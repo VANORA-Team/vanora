@@ -284,6 +284,8 @@ export interface AgentSessionConfig {
 	 * exposes no tools.
 	 */
 	allowedToolNames?: string[];
+	/** Apply the allowlist to MCP and indirect tool calls too. Used by hosted child sessions. */
+	strictToolAllowlist?: boolean;
 	/** Optional denylist of tool names or patterns. When provided, matching tools are not exposed. */
 	excludedToolNames?: string[];
 	/**
@@ -502,7 +504,9 @@ export class AgentSession {
 		if (config.allowedToolNames) {
 			this._allowedTools = createToolNameMatcher(config.allowedToolNames);
 			this._allowlistFiltersMcp =
-				config.allowedToolNames.length === 0 || config.allowedToolNames.some((entry) => entry.startsWith("mcp__"));
+				config.strictToolAllowlist === true ||
+				config.allowedToolNames.length === 0 ||
+				config.allowedToolNames.some((entry) => entry.startsWith("mcp__"));
 		}
 		this._excludedTools = config.excludedToolNames ? createToolNameMatcher(config.excludedToolNames) : undefined;
 		this._baseToolsOverride = config.baseToolsOverride;
@@ -1527,6 +1531,13 @@ export class AgentSession {
 
 	getToolDefinition(name: string): ToolDefinition | undefined {
 		return this._toolDefinitions.get(name)?.definition;
+	}
+
+	/** Register a session-bound tool supplied by the native host. */
+	registerCustomTool(definition: ToolDefinition): void {
+		if (this._toolDefinitions.has(definition.name)) throw new Error(`Tool already registered: ${definition.name}`);
+		this._customTools.push(definition);
+		this._refreshToolRegistry();
 	}
 
 	/**

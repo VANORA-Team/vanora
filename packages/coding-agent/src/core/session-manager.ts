@@ -1137,6 +1137,18 @@ export class SessionManager {
 		return this.persist;
 	}
 
+	/** Persist host-owned session metadata before the first conversation message. */
+	flush(): void {
+		if (!this.persist || !this.sessionFile || this.flushed) return;
+		const fd = openSync(this.sessionFile, "wx");
+		try {
+			for (const entry of this.fileEntries) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+		} finally {
+			closeSync(fd);
+		}
+		this.flushed = true;
+	}
+
 	getCwd(): string {
 		return this.cwd;
 	}

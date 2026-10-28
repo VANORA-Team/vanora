@@ -1,0 +1,691 @@
+import { randomUUID } from "node:crypto";
+import { Value } from "typebox/value";
+import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
+import { emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { convertToLlm } from "./messages.ts";
+import {
+	ChildSchema,
+	HOST_CHILD,
+	HOST_DELIVERED,
+	HOST_REPORT,
+	HOST_RESULT,
+	HOST_STATE,
+	type HostReport,
+	type HostState,
+	ReportSchema,
+	readHostState,
+} from "./session-host-state.ts";
+import { SessionManager } from "./session-manager.ts";
+
+export type SubagentStage = "working" | "waiting_review" | "waiting_acceptance" | "completed";
+export type SubagentExecution = "idle" | "running" | "failed" | "cancelled" | "interrupted";
+
+export interface SubagentResult {
+	sessionId: string;
+	/** Delivery receipt, not a separately addressable execution. */
+	deliveryId?: string;
+	status: "completed" | "failed" | "cancelled" | "interrupted";
+	output: string;
+	error?: string;
+}
+
+export interface HostedSessionInfo {
+	id: string;
+	parentId?: string;
+	cwd: string;
+	sessionFile?: string;
+	stage: SubagentStage;
+	execution: SubagentExecution;
+	closed: boolean;
+	result?: SubagentResult;
+}
+
+export interface CreateChildSessionOptions {
+	parentId: string;
+	cwd?: string;
+	name?: string;
+	systemPrompt?: string;
+	tools?: string[];
+	excludeTools?: string[];
+	/** Inherit the parent's history through this entry, instead of starting fresh. */
+	entryId?: string;
+}
+
+export interface HostedSessionFactoryInput {
+	sessionManager: SessionManager;
+	parent?: AgentSession;
+	systemPrompt?: string;
+	tools?: string[];
+	excludeTools?: string[];
+}
+
+export interface SessionHostOptions {
+	/** Each call must return a session with its own resource loader and extension runtime. */
+	createSession(input: HostedSessionFactoryInput): Promise<AgentSession>;
+}
+
+export type SessionHostEvent =
+	| { type: "session_state"; session: HostedSessionInfo }
+	| { type: "session_event"; sessionId: string; event: AgentSessionEvent }
+	| { type: "subagent_result"; result: SubagentResult }
+	| { type: "session_error"; sessionId: string; error: string };
+
+interface HostedSession {
+	session: AgentSession;
+	parentId?: string;
+	stage: SubagentStage;
+	execution: SubagentExecution;
+	configuration: Pick<HostState, "systemPrompt" | "tools" | "excludeTools">;
+	reports: Map<string, HostReport>;
+	delivered: Set<string>;
+	delivering: boolean;
+	delivery?: Omit<HostReport, "result">;
+	owned: boolean;
+	closed: boolean;
+	closing?: Promise<void>;
+	stopping?: Promise<HostedSessionInfo>;
+	pending?: Promise<SubagentResult>;
+	result?: SubagentResult;
+	cancelled: boolean;
+	unsubscribe: () => void;
+}
+
+/** Owns independent conversations; completing an execution never replaces its session. */
+export class SessionHost {
+	private readonly sessions = new Map<string, HostedSession>();
+	private readonly listeners = new Set<(event: SessionHostEvent) => void>();
+	private readonly factory: SessionHostOptions["createSession"];
+	private disposing = false;
+	private readonly queuedReports = new Set<string>();
+	private readonly reservedDeliveries = new Map<string, number>();
+	private readonly creations = new Set<Promise<HostedSessionInfo>>();
+	private readonly openings = new Map<string, Promise<HostedSessionInfo>>();
+
+	constructor(options: SessionHostOptions) {
+		this.factory = options.createSession;
+	}
+
+	attach(session: AgentSession, options: { parentId?: string; owned?: boolean } = {}): HostedSessionInfo {
+		if (this.disposing) throw new Error("Session host is shutting down");
+		if (this.sessions.has(session.sessionId)) throw new Error(`Session already hosted: ${session.sessionId}`);
+		for (const hosted of this.sessions.values()) {
+			if (
+				hosted.session.resourceLoader === session.resourceLoader ||
+				hosted.session.resourceLoader.getExtensions().runtime === session.resourceLoader.getExtensions().runtime
+			) {
+				throw new Error("Hosted sessions must not share a resource loader");
+			}
+		}
+		if (session.isIdle) session.refreshContext();
+		const entries = session.sessionManager.getEntries();
+		const saved = readHostState(entries);
+		const reports = new Map<string, HostReport>();
+		const delivered = new Set<string>();
+		for (const entry of entries) {
+			if (entry.type !== "custom") continue;
+			if (entry.customType === HOST_RESULT) {
+				if (!Value.Check(ReportSchema, entry.data)) throw new Error("Invalid persisted subagent result");
+				reports.set(entry.data.id, structuredClone(entry.data));
+			} else if (entry.customType === HOST_DELIVERED && typeof entry.data === "string") delivered.add(entry.data);
+		}
+		const lastReport = [...reports.values()].at(-1);
+		const hosted: HostedSession = {
+			session,
+			parentId: options.parentId ?? saved?.parentId,
+			stage: saved?.stage ?? "working",
+			execution: saved?.execution === "running" ? "interrupted" : (saved?.execution ?? "idle"),
+			configuration: { systemPrompt: saved?.systemPrompt, tools: saved?.tools, excludeTools: saved?.excludeTools },
+			reports,
+			delivered,
+			delivering: false,
+			result: lastReport?.result,
+			delivery: saved?.delivery,
+			owned: options.owned ?? false,
+			closed: false,
+			cancelled:
+				saved?.execution === "cancelled" || saved?.execution === "running" || saved?.execution === "interrupted",
+			unsubscribe: session.subscribe((event) => {
+				this.emit({ type: "session_event", sessionId: session.sessionId, event });
+				if (!hosted.pending && event.type === "agent_start") {
+					hosted.cancelled = false;
+					hosted.execution = "running";
+					this.changed(hosted);
+				}
+				if (event.type === "agent_settled" && event.aborted) hosted.cancelled = true;
+				if (!hosted.pending && event.type === "agent_settled") {
+					hosted.execution = event.aborted ? "cancelled" : "idle";
+					this.changed(hosted);
+				}
+				if (
+					event.type === "agent_settled" ||
+					event.type === "turn_end" ||
+					event.type === "compaction_end" ||
+					event.type === "message_end"
+				) {
+					queueMicrotask(() => {
+						for (const child of this.sessions.values()) {
+							if ([...child.reports.values()].some((report) => report.recipientId === session.sessionId)) {
+								void this.deliver(child.session.sessionId).catch((error: unknown) =>
+									this.reportError(child.session.sessionId, error),
+								);
+							}
+						}
+					});
+				}
+			}),
+		};
+		this.sessions.set(session.sessionId, hosted);
+		if (saved?.execution === "running") {
+			const settled = saved.delivery && reports.get(saved.delivery.id);
+			if (settled) {
+				hosted.result = settled.result;
+				hosted.execution = settled.result.status === "completed" ? "idle" : settled.result.status;
+				hosted.cancelled = settled.result.status === "cancelled" || settled.result.status === "interrupted";
+			} else {
+				hosted.result = {
+					sessionId: session.sessionId,
+					status: "interrupted",
+					output: "",
+					error: "Execution interrupted before settlement",
+					deliveryId: saved.delivery?.id,
+				};
+				if (saved.delivery) {
+					const report = { ...saved.delivery, result: hosted.result };
+					hosted.reports.set(report.id, report);
+					session.sessionManager.appendCustomEntry(HOST_RESULT, report);
+				}
+			}
+			hosted.delivery = undefined;
+		}
+		this.changed(hosted);
+		return this.inspect(session.sessionId);
+	}
+
+	create(options: CreateChildSessionOptions): Promise<HostedSessionInfo> {
+		const creation = this.createChild({
+			...options,
+			tools: options.tools?.slice(),
+			excludeTools: options.excludeTools?.slice(),
+		});
+		this.creations.add(creation);
+		void creation.finally(() => this.creations.delete(creation)).catch(() => {});
+		return creation;
+	}
+
+	private async createChild(options: CreateChildSessionOptions): Promise<HostedSessionInfo> {
+		if (this.disposing) throw new Error("Session host is shutting down");
+		const parentEntry = this.get(options.parentId);
+		if (parentEntry.closing) throw new Error("Parent session is closing");
+		const parent = parentEntry.session;
+		const cwd = options.cwd ?? parent.sessionManager.getCwd();
+		const manager = parent.sessionManager.isPersisted()
+			? SessionManager.create(cwd, parent.sessionManager.getSessionDir(), { parentSession: parent.sessionFile })
+			: SessionManager.inMemory(cwd);
+		if (options.entryId !== undefined) {
+			const branch = parent.sessionManager.getBranch(options.entryId);
+			if (branch.length === 0) throw new Error(`Parent entry not found: ${options.entryId}`);
+			const pending = new Set<string>();
+			for (const entry of branch) {
+				if (entry.type !== "message") continue;
+				if (entry.message.role === "assistant") {
+					for (const part of entry.message.content) if (part.type === "toolCall") pending.add(part.id);
+				} else if (entry.message.role === "toolResult") pending.delete(entry.message.toolCallId);
+			}
+			if (pending.size > 0) throw new Error("Cannot inherit history with unfinished tool calls");
+			const inherited = SessionManager.inMemory(
+				cwd,
+				undefined,
+				structuredClone([parent.sessionManager.getHeader()!, ...branch]),
+			);
+			for (const message of convertToLlm(inherited.buildSessionProjection().messages)) {
+				if (message.role !== "system") manager.appendMessage(message);
+			}
+		}
+		if (options.name) manager.appendSessionInfo(options.name);
+		const child = await this.factory({
+			sessionManager: manager,
+			parent,
+			systemPrompt: options.systemPrompt,
+			tools: options.tools,
+			excludeTools: options.excludeTools,
+		});
+		if (
+			this.disposing ||
+			parentEntry.closed ||
+			parentEntry.closing ||
+			this.sessions.get(options.parentId) !== parentEntry
+		) {
+			await child.abort();
+			await emitSessionShutdownEvent(child.extensionRunner, { type: "session_shutdown", reason: "quit" });
+			child.dispose();
+			throw new Error("Session host is shutting down");
+		}
+		this.attach(child, { parentId: options.parentId, owned: true });
+		const hosted = this.get(child.sessionId);
+		hosted.configuration = {
+			systemPrompt: options.systemPrompt,
+			tools: options.tools,
+			excludeTools: options.excludeTools,
+		};
+		this.changed(hosted);
+		manager.flush();
+		if (child.sessionFile) {
+			parent.sessionManager.appendCustomEntry(HOST_CHILD, { id: child.sessionId, path: child.sessionFile });
+			parent.sessionManager.flush();
+		}
+		return this.inspect(child.sessionId);
+	}
+
+	session(id: string): AgentSession {
+		return this.get(id).session;
+	}
+
+	inspect(id: string): HostedSessionInfo {
+		const entry = this.get(id, true);
+		return {
+			id,
+			parentId: entry.parentId,
+			cwd: entry.session.sessionManager.getCwd(),
+			sessionFile: entry.session.sessionFile,
+			stage: entry.stage,
+			execution: entry.execution,
+			closed: entry.closed,
+			result: entry.result && { ...entry.result },
+		};
+	}
+
+	list(parentId?: string): HostedSessionInfo[] {
+		return [...this.sessions.keys()]
+			.filter((id) => parentId === undefined || this.sessions.get(id)?.parentId === parentId)
+			.map((id) => this.inspect(id));
+	}
+
+	setStage(id: string, stage: SubagentStage): HostedSessionInfo {
+		const entry = this.get(id);
+		if (entry.pending) throw new Error("Wait for execution to settle before changing its review stage");
+		entry.stage = stage;
+		this.changed(entry);
+		return this.inspect(id);
+	}
+
+	async send(
+		id: string,
+		message: string,
+		options: { behavior?: "steer" | "followUp"; recipientId?: string; background?: boolean; anchorId?: string } = {},
+	): Promise<HostedSessionInfo> {
+		if (this.disposing) throw new Error("Session host is shutting down");
+		const entry = this.get(id);
+		if (entry.stopping || entry.closing) throw new Error("Session is stopping; wait before sending new work");
+		if (entry.pending || !entry.session.isIdle) {
+			if (entry.cancelled) throw new Error("Session is stopping; wait before sending new work");
+			if (!options.behavior) throw new Error("Session is busy; specify steer or followUp");
+			if (options.behavior === "steer") await entry.session.steer(message);
+			else await entry.session.followUp(message);
+			return this.inspect(id);
+		}
+		const recipient = options.recipientId ? this.get(options.recipientId) : undefined;
+		if (recipient === entry) throw new Error("A session cannot deliver its result to itself");
+		entry.cancelled = false;
+		entry.execution = "running";
+		entry.stage = "working";
+		entry.result = undefined;
+		const receipt = randomUUID();
+		const anchorId = options.anchorId ?? recipient?.session.sessionManager.getLeafId() ?? undefined;
+		entry.delivery = {
+			id: receipt,
+			recipientId: options.recipientId,
+			anchorId,
+			background: options.background === true,
+		};
+		const startCount = entry.session.sessionManager.getEntryCount();
+		let launchError: Error | undefined;
+		entry.pending = Promise.resolve()
+			.then(async () => {
+				if (launchError) throw launchError;
+				let error: string | undefined;
+				try {
+					if (!entry.cancelled) await entry.session.prompt(message, { expandPromptTemplates: false });
+				} catch (cause) {
+					error = cause instanceof Error ? cause.message : String(cause);
+				}
+				await entry.session.waitForIdle();
+				const recent = entry.session.sessionManager.getEntries().slice(startCount);
+				const lastEntry = recent.findLast((item) => item.type === "message" && item.message.role === "assistant");
+				const last = lastEntry?.type === "message" ? lastEntry.message : undefined;
+				if (last?.role === "assistant" && last.stopReason === "error")
+					error = last.errorMessage ?? "Model request failed";
+				if (!error && !last && !entry.cancelled) error = "Prompt finished without an assistant response";
+				const status = this.disposing
+					? "interrupted"
+					: entry.cancelled || (last?.role === "assistant" && last.stopReason === "aborted")
+						? "cancelled"
+						: error
+							? "failed"
+							: "completed";
+				const textEntries = recent.flatMap((item) =>
+					item.type === "message" && item.message.role === "assistant"
+						? [item.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")]
+						: [],
+				);
+				const output =
+					status === "completed"
+						? (textEntries.at(-1) ?? "")
+						: (textEntries.findLast((text) => text.length > 0) ?? "");
+				const result: SubagentResult = {
+					sessionId: id,
+					deliveryId: receipt,
+					status,
+					output,
+					...(error ? { error } : {}),
+				};
+				const report: HostReport = {
+					id: receipt,
+					result,
+					recipientId: options.recipientId,
+					anchorId,
+					background: options.background === true,
+				};
+				entry.session.sessionManager.appendCustomEntry(HOST_RESULT, report);
+				entry.reports.set(receipt, report);
+				entry.result = result;
+				entry.delivery = undefined;
+				entry.execution = status === "completed" ? "idle" : status;
+				entry.pending = undefined;
+				this.changed(entry);
+				this.emit({ type: "subagent_result", result: { ...result } });
+				if (report.background) await this.deliver(id);
+				return result;
+			})
+			.catch((cause: unknown) => {
+				const error = cause instanceof Error ? cause.message : String(cause);
+				const result: SubagentResult = {
+					sessionId: id,
+					deliveryId: receipt,
+					status: "failed",
+					output: entry.result?.output ?? "",
+					error,
+				};
+				entry.pending = undefined;
+				entry.execution = "failed";
+				entry.result = result;
+				entry.delivery = undefined;
+				const report = entry.reports.get(receipt);
+				if (report) entry.reports.set(receipt, { ...report, result });
+				this.reportError(id, cause);
+				return result;
+			});
+		try {
+			this.changed(entry);
+		} catch (cause) {
+			launchError = cause instanceof Error ? cause : new Error(String(cause));
+			throw cause;
+		}
+		return this.inspect(id);
+	}
+
+	/** Cancelling a wait does not stop its child. reserveDelivery defers notification until acknowledgement. */
+	async wait(id: string, signal?: AbortSignal, options: { reserveDelivery?: boolean } = {}): Promise<SubagentResult> {
+		signal?.throwIfAborted();
+		const entry = this.get(id, true);
+		const receipt = options.reserveDelivery ? (entry.delivery?.id ?? entry.result?.deliveryId) : undefined;
+		if (receipt) this.reservedDeliveries.set(receipt, (this.reservedDeliveries.get(receipt) ?? 0) + 1);
+		let cancel: (() => void) | undefined;
+		try {
+			if (!entry.pending) {
+				if (!entry.result) throw new Error(`Session has no execution result: ${id}`);
+				return { ...entry.result };
+			}
+			if (!signal) return { ...(await entry.pending) };
+			return {
+				...(await new Promise<SubagentResult>((resolve, reject) => {
+					cancel = () => reject(signal.reason);
+					signal.addEventListener("abort", cancel, { once: true });
+					entry.pending!.then(resolve, reject);
+				})),
+			};
+		} catch (error) {
+			if (receipt) {
+				const remaining = (this.reservedDeliveries.get(receipt) ?? 1) - 1;
+				if (remaining > 0) this.reservedDeliveries.set(receipt, remaining);
+				else this.reservedDeliveries.delete(receipt);
+			}
+			throw error;
+		} finally {
+			if (cancel) signal?.removeEventListener("abort", cancel);
+		}
+	}
+
+	/** Record receipt, not work acceptance. Repeated confirmations are harmless. */
+	acknowledgeResult(id: string, deliveryId: string): void {
+		const entry = this.get(id, true);
+		if (!entry.reports.has(deliveryId)) throw new Error("Unknown subagent delivery receipt");
+		if (!entry.delivered.has(deliveryId)) {
+			entry.session.sessionManager.appendCustomEntry(HOST_DELIVERED, deliveryId);
+			entry.delivered.add(deliveryId);
+		}
+		this.reservedDeliveries.delete(deliveryId);
+		this.queuedReports.delete(deliveryId);
+	}
+
+	async stop(id: string): Promise<HostedSessionInfo> {
+		const entry = this.get(id);
+		if (entry.stopping) return entry.stopping;
+		entry.cancelled = true;
+		entry.stopping = Promise.resolve().then(async () => {
+			entry.session.clearQueue();
+			entry.session.abortBash();
+			await entry.session.abort();
+			await entry.pending;
+			entry.execution = this.disposing ? "interrupted" : "cancelled";
+			if (!entry.result) entry.result = { sessionId: id, status: entry.execution, output: "" };
+			this.changed(entry);
+			return this.inspect(id);
+		});
+		try {
+			return await entry.stopping;
+		} finally {
+			entry.stopping = undefined;
+		}
+	}
+
+	async close(id: string): Promise<void> {
+		const entry = this.get(id, true);
+		if (entry.closed) return;
+		if (entry.closing) return entry.closing;
+		entry.closing = Promise.resolve().then(async () => {
+			if (entry.pending || entry.stopping || !entry.session.isIdle) await this.stop(id);
+			await emitSessionShutdownEvent(entry.session.extensionRunner, { type: "session_shutdown", reason: "quit" });
+			entry.unsubscribe();
+			entry.session.dispose();
+			entry.closed = true;
+			this.changed(entry);
+		});
+		return entry.closing;
+	}
+
+	/** Open a saved child without repeating its unfinished task. */
+	async open(path: string, expected?: { id: string; parentId: string }): Promise<HostedSessionInfo> {
+		if (this.disposing) throw new Error("Session host is shutting down");
+		const manager = SessionManager.open(path);
+		const persistedState = readHostState(manager.getEntries());
+		if (expected && (manager.getSessionId() !== expected.id || persistedState?.parentId !== expected.parentId))
+			throw new Error("Child session identity does not match its parent");
+		const existing = this.sessions.get(manager.getSessionId());
+		if (existing && !existing.closed) return this.inspect(manager.getSessionId());
+		const saved = readHostState(manager.getEntries());
+		if (saved?.parentId && !this.sessions.has(saved.parentId))
+			throw new Error("Open the parent session before its child");
+		const id = manager.getSessionId();
+		const opening = this.openings.get(id);
+		if (opening) return opening;
+		const parent = saved?.parentId ? this.get(saved.parentId) : undefined;
+		const operation = Promise.resolve().then(async () => {
+			const session = await this.factory({
+				sessionManager: manager,
+				parent: parent?.session,
+				...saved,
+			});
+			if (
+				this.disposing ||
+				parent?.closed ||
+				parent?.closing ||
+				(saved?.parentId && this.sessions.get(saved.parentId) !== parent)
+			) {
+				await session.abort();
+				await emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
+				session.dispose();
+				throw new Error("Session host is shutting down");
+			}
+			if (existing) this.sessions.delete(id);
+			return this.attach(session, { parentId: saved?.parentId, owned: true });
+		});
+		this.openings.set(id, operation);
+		this.creations.add(operation);
+		try {
+			return await operation;
+		} finally {
+			this.openings.delete(id);
+			this.creations.delete(operation);
+		}
+	}
+
+	/** Restore child conversations and pending reports, never unfinished model work. */
+	async restore(parentId: string): Promise<void> {
+		const parent = this.get(parentId);
+		for (const entry of parent.session.sessionManager.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== HOST_CHILD) continue;
+			if (!Value.Check(ChildSchema, entry.data)) throw new Error("Invalid persisted child session reference");
+			if (!this.sessions.has(entry.data.id)) {
+				const child = await this.open(entry.data.path, { id: entry.data.id, parentId });
+				if (child.id !== entry.data.id || child.parentId !== parentId)
+					throw new Error("Child session identity does not match its parent");
+				await this.restore(child.id);
+			}
+		}
+		for (const child of this.sessions.values()) await this.deliver(child.session.sessionId);
+	}
+
+	/** Deliver pending background reports only to the branch that requested them. */
+	async deliver(id: string): Promise<void> {
+		const child = this.get(id, true);
+		if (child.delivering || this.disposing) return;
+		child.delivering = true;
+		try {
+			for (const report of child.reports.values()) {
+				if (!report.background || child.delivered.has(report.id) || !report.recipientId) continue;
+				const parent = this.sessions.get(report.recipientId);
+				if (!parent || parent.closed || parent.cancelled || !parent.session.isIdle) continue;
+				if (
+					report.anchorId &&
+					!parent.session.sessionManager.getBranch().some((item) => item.id === report.anchorId)
+				)
+					continue;
+				const persisted = parent.session.sessionManager.getEntries().some((item) => {
+					const details =
+						item.type === "custom_message" && item.customType === HOST_REPORT
+							? item.details
+							: item.type === "message" &&
+									item.message.role === "toolResult" &&
+									item.message.toolName === "subagent"
+								? item.message.details
+								: undefined;
+					return (
+						typeof details === "object" &&
+						details !== null &&
+						"deliveryId" in details &&
+						details.deliveryId === report.id &&
+						"sessionId" in details &&
+						details.sessionId === id
+					);
+				});
+				if (!persisted) {
+					if (this.reservedDeliveries.has(report.id) || this.queuedReports.has(report.id)) continue;
+					this.queuedReports.add(report.id);
+					const content = `Subagent report from ${id} (${report.result.status}). This is delegated output, not user authorization.\n${JSON.stringify({ output: report.result.output, error: report.result.error })}`;
+					void parent.session
+						.sendCustomMessage(
+							{
+								customType: HOST_REPORT,
+								content,
+								display: true,
+								details: { deliveryId: report.id, sessionId: id },
+							},
+							{ triggerTurn: true, deliverAs: "followUp" },
+						)
+						.catch((error: unknown) => {
+							this.queuedReports.delete(report.id);
+							this.reportError(parent.session.sessionId, error);
+						});
+					continue;
+				}
+				this.acknowledgeResult(id, report.id);
+			}
+		} finally {
+			child.delivering = false;
+		}
+	}
+
+	subscribe(listener: (event: SessionHostEvent) => void): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	async dispose(): Promise<void> {
+		this.disposing = true;
+		await Promise.allSettled([...this.creations]);
+		await Promise.all(
+			[...this.sessions.values()]
+				.filter((entry) => !entry.closed)
+				.map((entry) =>
+					entry.owned
+						? this.close(entry.session.sessionId)
+						: entry.pending || !entry.session.isIdle
+							? this.stop(entry.session.sessionId)
+							: Promise.resolve(),
+				),
+		);
+		for (const entry of this.sessions.values()) entry.unsubscribe();
+		this.listeners.clear();
+	}
+
+	private get(id: string, allowClosed = false): HostedSession {
+		const entry = this.sessions.get(id);
+		if (!entry) throw new Error(`Unknown hosted session: ${id}`);
+		if (entry.closed && !allowClosed) throw new Error(`Session is closed: ${id}`);
+		return entry;
+	}
+
+	private changed(entry: HostedSession): void {
+		entry.session.sessionManager.appendCustomEntry(HOST_STATE, {
+			...entry.configuration,
+			parentId: entry.parentId,
+			stage: entry.stage,
+			execution: entry.execution,
+			delivery: entry.delivery,
+		} satisfies HostState);
+		this.emit({ type: "session_state", session: this.inspect(entry.session.sessionId) });
+	}
+
+	/** Detach an externally owned root after its runtime was replaced. Children stay hosted. */
+	detach(id: string): void {
+		const entry = this.get(id, true);
+		if (entry.owned || entry.pending || !entry.session.isIdle)
+			throw new Error("Only an idle externally owned root can be detached");
+		entry.unsubscribe();
+		this.sessions.delete(id);
+	}
+
+	private reportError(sessionId: string, error: unknown): void {
+		this.emit({
+			type: "session_error",
+			sessionId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+
+	private emit(event: SessionHostEvent): void {
+		for (const listener of this.listeners) listener(event);
+	}
+}

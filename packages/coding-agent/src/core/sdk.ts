@@ -85,6 +85,8 @@ export interface CreateAgentSessionOptions {
 	 * These entries take exact names. Mixing them with plain entries throws.
 	 */
 	tools?: string[];
+	/** Apply an explicit allowlist to MCP and indirect calls as well. */
+	strictToolAllowlist?: boolean;
 	/**
 	 * Optional denylist of tool names or patterns to disable. Applies after `tools` when both are
 	 * provided, MCP tools included.
@@ -464,6 +466,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		usesDefaultTools: (options.tools === undefined || toolModifiers !== undefined) && !options.noTools,
 		defaultToolModifiers: toolModifiers,
 		allowedToolNames,
+		strictToolAllowlist: options.strictToolAllowlist,
 		excludedToolNames,
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,

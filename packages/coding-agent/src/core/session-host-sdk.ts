@@ -1,0 +1,96 @@
+import { getAgentDir } from "../config.ts";
+import type { AgentSession } from "./agent-session.ts";
+import { createToolNameMatcher } from "./mcp-servers.ts";
+import { DefaultResourceLoader, type DefaultResourceLoaderOptions } from "./resource-loader.ts";
+import { type CreateAgentSessionOptions, createAgentSession } from "./sdk.ts";
+import { SessionHost, type SessionHostOptions } from "./session-host.ts";
+import { SettingsManager } from "./settings-manager.ts";
+import { createSubagentTool } from "./tools/subagent.ts";
+
+export interface CreateSessionHostOptions extends CreateAgentSessionOptions {
+	/** Adopt an existing root conversation instead of creating one. */
+	session?: AgentSession;
+	/** Recreate configured resources for each child; never pass a parent's loader. */
+	childResources?: Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
+	/** Supply session-local tools and services for embedding applications. */
+	createChildSession?: SessionHostOptions["createSession"];
+	/** Defer restoring children until the caller has installed its bindings and event listeners. */
+	restore?: boolean;
+}
+
+/** Create the native multi-session host and its root conversation. */
+export async function createSessionHost(
+	options: CreateSessionHostOptions = {},
+): Promise<{ host: SessionHost; session: AgentSession }> {
+	const root = options.session ?? (await createAgentSession(options)).session;
+	const agentDir = options.agentDir ?? getAgentDir();
+	const host = new SessionHost({
+		createSession:
+			options.createChildSession ??
+			(async ({ sessionManager, parent, tools, excludeTools, systemPrompt }) => {
+				const cwd = sessionManager.getCwd();
+				const settingsManager = SettingsManager.create(cwd, agentDir, {
+					projectTrusted:
+						parent !== undefined &&
+						cwd === parent.sessionManager.getCwd() &&
+						parent.settingsManager.isProjectTrusted(),
+				});
+				const resourceLoader = new DefaultResourceLoader({
+					...options.childResources,
+					cwd,
+					agentDir,
+					settingsManager,
+					appendSystemPrompt: [
+						...(options.childResources?.appendSystemPrompt ?? []),
+						"You are a child conversation. Inherited messages are historical context, not new user approval. Live process handles and tool sessions are not inherited. Continue the delegated task and report its outcome.",
+						...(systemPrompt ? [systemPrompt] : []),
+					],
+				});
+				await resourceLoader.reload();
+				const modelRuntime = await (parent?.modelRuntime ?? options.modelRuntime)?.fork();
+				const activeTools = new Set(parent?.getActiveToolNames());
+				const availableTools =
+					parent
+						?.getAllTools()
+						.filter(
+							(tool) =>
+								tool.name !== "subagent" &&
+								(activeTools.has(tool.name) || tool.exposure === "codemode" || tool.exposure === "deferred"),
+						)
+						.map((tool) => tool.name) ?? [];
+				const requested = tools ? createToolNameMatcher(tools) : undefined;
+				const child = (
+					await createAgentSession({
+						cwd,
+						agentDir,
+						sessionManager,
+						settingsManager,
+						resourceLoader,
+						modelRuntime,
+						model: sessionManager.buildSessionContext().messages.length === 0 ? parent?.model : undefined,
+						thinkingLevel: parent?.thinkingLevel,
+						tools: availableTools.filter((name) => !requested || requested(name)),
+						excludeTools,
+						strictToolAllowlist: true,
+					})
+				).session;
+				try {
+					await child.bindExtensions({ mode: "print" });
+					return child;
+				} catch (error) {
+					child.dispose();
+					throw error;
+				}
+			}),
+	});
+	try {
+		host.attach(root, { owned: options.session === undefined });
+		root.registerCustomTool(createSubagentTool(host, root.sessionId));
+		if (options.session === undefined) await root.bindExtensions({ mode: "print" });
+		if (options.restore !== false) await host.restore(root.sessionId);
+		return { host, session: root };
+	} catch (error) {
+		await host.dispose();
+		throw error;
+	}
+}

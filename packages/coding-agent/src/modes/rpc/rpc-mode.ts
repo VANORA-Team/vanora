@@ -25,10 +25,13 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { createSessionHost } from "../../core/session-host-sdk.ts";
+import { createSubagentTool } from "../../core/tools/subagent.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+import { handleSubagentCommand } from "./rpc-subagents.ts";
 import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
@@ -56,10 +59,24 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
+	const { host: sessionHost } = await createSessionHost({
+		session,
+		agentDir: runtimeHost.services.agentDir,
+		restore: false,
+	});
+	let hostedRoot = session;
 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		writeRawStdout(serializeJsonLine(obj));
 	};
+
+	const unsubscribeHost = sessionHost.subscribe((event) => {
+		if (event.type === "session_event" && event.sessionId === session.sessionId) return;
+		output({
+			type: "session_host_event",
+			event: event.type === "session_event" ? { ...event, event: toJsonEvent(event.event) } : event,
+		});
+	});
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -316,6 +333,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		if (session !== hostedRoot) {
+			sessionHost.detach(hostedRoot.sessionId);
+			sessionHost.attach(session);
+			session.registerCustomTool(createSubagentTool(sessionHost, session.sessionId));
+			hostedRoot = session;
+		}
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",
@@ -361,6 +384,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribeBackpressure = session.agent.subscribe(async () => {
 			await waitForRawStdoutBackpressure();
 		});
+		await sessionHost.restore(hostedRoot.sessionId);
 	};
 
 	const registerSignalHandlers = (): void => {
@@ -387,6 +411,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		const id = command.id;
 
 		switch (command.type) {
+			case "subagent_create":
+			case "subagent_send":
+			case "subagent_stage":
+			case "subagent_open":
+			case "subagent_list":
+			case "subagent_wait":
+			case "subagent_ack":
+			case "subagent_stop":
+			case "subagent_close":
+			case "subagent_deliver":
+			case "subagent_inspect":
+				return success(id, command.type, await handleSubagentCommand(sessionHost, session.sessionId, command));
+
 			// =================================================================
 			// Prompting
 			// =================================================================
@@ -733,6 +770,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
+		unsubscribeHost();
+		await sessionHost.dispose();
 		await runtimeHost.dispose();
 		detachInput();
 		process.stdin.pause();

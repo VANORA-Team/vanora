@@ -10,14 +10,31 @@ import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { HostedSessionInfo, SessionHostEvent, SubagentResult } from "../../core/session-host.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import type { JsonAgentSessionEvent } from "../json-event.ts";
+import type { RpcSubagentCommand } from "./rpc-subagents.ts";
+
+export type JsonSessionHostEvent =
+	| Exclude<SessionHostEvent, { type: "session_event" }>
+	| {
+			type: "session_event";
+			sessionId: string;
+			event: JsonAgentSessionEvent;
+	  };
+
+export interface RpcSessionHostEvent {
+	type: "session_host_event";
+	event: JsonSessionHostEvent;
+}
 
 // ============================================================================
 // RPC Commands (stdin)
 // ============================================================================
 
 export type RpcCommand =
+	| RpcSubagentCommand
 	// Prompting
 	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
@@ -114,6 +131,13 @@ export interface RpcSessionState {
 
 // Success responses with data
 export type RpcResponse =
+	| {
+			id?: string;
+			type: "response";
+			command: RpcSubagentCommand["type"];
+			success: true;
+			data: HostedSessionInfo | SubagentResult | { sessions: HostedSessionInfo[] } | { acknowledged: true };
+	  }
 	// Prompting
 	| { id?: string; type: "response"; command: "prompt"; success: true; data: { disposition: PromptDisposition } }
 	| { id?: string; type: "response"; command: "steer"; success: true; data: { disposition: QueuedInputDisposition } }

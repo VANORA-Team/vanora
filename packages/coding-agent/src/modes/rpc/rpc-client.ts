@@ -10,10 +10,12 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { HostedSessionInfo, SubagentResult, SubagentStage } from "../../core/session-host.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
-import type { RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
+import type { RpcSubagentCommand } from "./rpc-subagents.ts";
+import type { JsonSessionHostEvent, RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
 
 // ============================================================================
 // Types
@@ -24,6 +26,7 @@ type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : n
 
 /** RpcCommand without the id field (for internal send) */
 type RpcCommandBody = DistributiveOmit<RpcCommand, "id">;
+type SubagentSendOptions = { behavior?: "steer" | "followUp"; background?: boolean };
 
 export interface RpcClientOptions {
 	/** Path to the CLI entry point (default: searches for dist/cli.js) */
@@ -57,6 +60,7 @@ export class RpcClient {
 	private process: ChildProcess | null = null;
 	private stopReadingStdout: (() => void) | null = null;
 	private eventListeners: RpcEventListener[] = [];
+	private hostEventListeners: Array<(event: JsonSessionHostEvent) => void> = [];
 	private pendingRequests: Map<string, { resolve: (response: RpcResponse) => void; reject: (error: Error) => void }> =
 		new Map();
 	private requestId = 0;
@@ -177,6 +181,88 @@ export class RpcClient {
 				this.eventListeners.splice(index, 1);
 			}
 		};
+	}
+
+	onSessionHostEvent(listener: (event: JsonSessionHostEvent) => void): () => void {
+		this.hostEventListeners.push(listener);
+		return () => {
+			const index = this.hostEventListeners.indexOf(listener);
+			if (index !== -1) this.hostEventListeners.splice(index, 1);
+		};
+	}
+
+	async createSubagent(
+		options: Omit<Extract<RpcSubagentCommand, { type: "subagent_create" }>, "type" | "id"> = {},
+	): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ ...options, type: "subagent_create" }));
+	}
+
+	/** Foreground results are confirmed before resolving; background calls return session state. */
+	sendToSubagent(
+		sessionId: string,
+		message: string,
+		options: SubagentSendOptions & { background: true },
+	): Promise<HostedSessionInfo>;
+	sendToSubagent(
+		sessionId: string,
+		message: string,
+		options?: SubagentSendOptions & { background?: false },
+	): Promise<SubagentResult>;
+	sendToSubagent(
+		sessionId: string,
+		message: string,
+		options?: SubagentSendOptions,
+	): Promise<HostedSessionInfo | SubagentResult>;
+	async sendToSubagent(
+		sessionId: string,
+		message: string,
+		options: SubagentSendOptions = {},
+	): Promise<HostedSessionInfo | SubagentResult> {
+		const response = await this.send({ type: "subagent_send", sessionId, message, ...options });
+		if (options.background) return this.getData<HostedSessionInfo>(response);
+		const result = this.getData<SubagentResult>(response);
+		if (result.deliveryId) await this.acknowledgeSubagentResult(sessionId, result.deliveryId);
+		return result;
+	}
+
+	async inspectSubagent(sessionId: string): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_inspect", sessionId }));
+	}
+
+	async listSubagents(parentId?: string): Promise<HostedSessionInfo[]> {
+		return this.getData<{ sessions: HostedSessionInfo[] }>(await this.send({ type: "subagent_list", parentId }))
+			.sessions;
+	}
+
+	/** Wait for a result and confirm receipt before resolving. */
+	async waitForSubagent(sessionId: string): Promise<SubagentResult> {
+		const result = this.getData<SubagentResult>(await this.send({ type: "subagent_wait", sessionId }));
+		if (result.deliveryId) await this.acknowledgeSubagentResult(sessionId, result.deliveryId);
+		return result;
+	}
+
+	async acknowledgeSubagentResult(sessionId: string, deliveryId: string): Promise<void> {
+		this.getData(await this.send({ type: "subagent_ack", sessionId, deliveryId }));
+	}
+
+	async stopSubagent(sessionId: string): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_stop", sessionId }));
+	}
+
+	async closeSubagent(sessionId: string): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_close", sessionId }));
+	}
+
+	async setSubagentStage(sessionId: string, stage: SubagentStage): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_stage", sessionId, stage }));
+	}
+
+	async openSubagent(path: string): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_open", path }));
+	}
+
+	async deliverSubagentResult(sessionId: string): Promise<HostedSessionInfo> {
+		return this.getData(await this.send({ type: "subagent_deliver", sessionId }));
 	}
 
 	/**
@@ -532,6 +618,11 @@ export class RpcClient {
 				return;
 			}
 
+			if (data.type === "session_host_event") {
+				for (const listener of [...this.hostEventListeners]) listener(data.event as JsonSessionHostEvent);
+				return;
+			}
+
 			// Otherwise it's an event. Iterate a snapshot so listeners that unsubscribe during dispatch
 			// do not cause later listeners to miss this event.
 			for (const listener of [...this.eventListeners]) {
@@ -577,10 +668,13 @@ export class RpcClient {
 		const fullCommand = { ...command, id } as RpcCommand;
 
 		return new Promise((resolve, reject) => {
-			const timeout = setTimeout(() => {
-				this.pendingRequests.delete(id);
-				reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
-			}, 30000);
+			const timeout =
+				command.type === "subagent_wait" || (command.type === "subagent_send" && command.background !== true)
+					? undefined
+					: setTimeout(() => {
+							this.pendingRequests.delete(id);
+							reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
+						}, 30000);
 
 			this.pendingRequests.set(id, {
 				resolve: (response) => {

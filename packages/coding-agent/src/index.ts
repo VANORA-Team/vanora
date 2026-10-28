@@ -277,6 +277,18 @@ export {
 	type PromptTemplate,
 } from "./core/sdk.ts";
 export {
+	type CreateChildSessionOptions,
+	type HostedSessionFactoryInput,
+	type HostedSessionInfo,
+	SessionHost,
+	type SessionHostEvent,
+	type SessionHostOptions,
+	type SubagentExecution,
+	type SubagentResult,
+	type SubagentStage,
+} from "./core/session-host.ts";
+export { type CreateSessionHostOptions, createSessionHost } from "./core/session-host-sdk.ts";
+export {
 	type BranchSummaryEntry,
 	buildContextEntries,
 	buildSessionContext,
@@ -392,6 +404,7 @@ export {
 	withFileMutationQueue,
 } from "./core/tools/index.ts";
 export { formatReadLineRange } from "./core/tools/render-utils.ts";
+export { createSubagentTool } from "./core/tools/subagent.ts";
 export {
 	hasTrustRequiringProjectResources,
 	type ProjectTrustDecision,

@@ -13,6 +13,7 @@ import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
+import { HOST_REPORT } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
@@ -99,6 +100,16 @@ async function createRuntimeHost(options: {
 		throw new Error("Test model not found");
 	}
 
+	const createResponseStream = () => {
+		const stream = createAssistantMessageEventStream();
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: createAssistantMessage("") });
+			setTimeout(() => {
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
+			}, options.responseDelayMs);
+		});
+		return stream;
+	};
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
@@ -106,16 +117,7 @@ async function createRuntimeHost(options: {
 			systemPrompt: "Test",
 			tools: [],
 		},
-		streamFn: (_model, _context, _options) => {
-			const stream = createAssistantMessageEventStream();
-			queueMicrotask(() => {
-				stream.push({ type: "start", partial: createAssistantMessage("") });
-				setTimeout(() => {
-					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
-				}, options.responseDelayMs);
-			});
-			return stream;
-		},
+		streamFn: createResponseStream,
 	});
 
 	const sessionManager = SessionManager.inMemory();
@@ -124,6 +126,7 @@ async function createRuntimeHost(options: {
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
 	if (options.withAuth) {
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		modelRegistry.registerProvider(model.provider, { api: model.api, streamSimple: createResponseStream });
 	}
 
 	const session = new AgentSession({
@@ -137,6 +140,7 @@ async function createRuntimeHost(options: {
 
 	const runtimeHost = {
 		session,
+		services: { agentDir: tempDir },
 		newSession: vi.fn(async () => ({ cancelled: true })),
 		switchSession: vi.fn(async () => ({ cancelled: true })),
 		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
@@ -161,6 +165,7 @@ async function createRuntimeHost(options: {
 }
 
 async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): Promise<{
+	runtimeHost: AgentSessionRuntime;
 	lineHandler: (line: string) => void;
 	cleanup: () => Promise<void>;
 }> {
@@ -168,10 +173,28 @@ async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): P
 	rpcIo.lineHandler = undefined;
 
 	const { runtimeHost, cleanup } = await createRuntimeHost(options);
+	const sigtermListeners = new Set(process.listeners("SIGTERM"));
+	const sighupListeners = new Set(process.listeners("SIGHUP"));
+	const inputEndListeners = new Set(process.stdin.listeners("end"));
 	void runRpcMode(runtimeHost);
 	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
 
-	return { lineHandler: rpcIo.lineHandler!, cleanup };
+	return {
+		runtimeHost,
+		lineHandler: rpcIo.lineHandler!,
+		cleanup: async () => {
+			await cleanup();
+			for (const listener of process.listeners("SIGTERM")) {
+				if (!sigtermListeners.has(listener)) process.off("SIGTERM", listener);
+			}
+			for (const listener of process.listeners("SIGHUP")) {
+				if (!sighupListeners.has(listener)) process.off("SIGHUP", listener);
+			}
+			for (const listener of process.stdin.listeners("end")) {
+				if (!inputEndListeners.has(listener)) process.stdin.off("end", listener as () => void);
+			}
+		},
+	};
 }
 
 describe("RPC prompt response semantics", () => {
@@ -389,6 +412,176 @@ describe("RPC prompt response semantics", () => {
 					followUp: type === "follow_up" ? ["B"] : [],
 				});
 			});
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("rebinds the host when the root instance changes but its conversation ID does not", async () => {
+		const { runtimeHost, lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0 });
+		const previous = runtimeHost.session;
+		const replacement = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: previous.model, systemPrompt: "Test", tools: [] },
+				streamFn: (model, context, options) => previous.modelRuntime.streamSimple(model, context, options),
+			}),
+			sessionManager: previous.sessionManager,
+			settingsManager: previous.settingsManager,
+			cwd: previous.sessionManager.getCwd(),
+			modelRuntime: previous.modelRuntime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		try {
+			await previous.abort();
+			previous.dispose();
+			Object.defineProperty(runtimeHost, "session", { value: replacement });
+			const rebind = vi.mocked(runtimeHost.setRebindSession).mock.calls[0][0];
+			if (!rebind) throw new Error("RPC rebind callback missing");
+			await rebind(replacement);
+			expect(replacement.sessionId).toBe(previous.sessionId);
+			expect(replacement.getActiveToolNames()).toContain("subagent");
+			lineHandler(JSON.stringify({ id: "rebound-create", type: "subagent_create", tools: [] }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines).some((line) => line.id === "rebound-create")).toBe(true),
+			);
+			const response = parseOutputLines(rpcIo.outputLines).find((line) => line.id === "rebound-create")!;
+			expect(response.success).toBe(true);
+			const child = response.data as { id: string };
+			lineHandler(
+				JSON.stringify({
+					id: "rebound-send",
+					type: "subagent_send",
+					sessionId: child.id,
+					message: "background task",
+					background: true,
+				}),
+			);
+			await vi.waitFor(() =>
+				expect(
+					replacement.messages.some((message) => message.role === "custom" && message.customType === HOST_REPORT),
+				).toBe(true),
+			);
+			lineHandler(JSON.stringify({ id: "rebound-close", type: "subagent_close", sessionId: child.id }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({ id: "rebound-close", success: true }),
+				),
+			);
+		} finally {
+			await replacement.abort();
+			replacement.dispose();
+			await cleanup();
+		}
+	});
+
+	it("creates, inspects and closes a native child without replacing the RPC root", async () => {
+		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0 });
+		try {
+			lineHandler(JSON.stringify({ id: "root-state", type: "get_state" }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines).some((line) => line.id === "root-state")).toBe(true),
+			);
+			const root = parseOutputLines(rpcIo.outputLines).find((line) => line.id === "root-state")!.data as {
+				sessionId: string;
+			};
+			lineHandler(JSON.stringify({ id: "child-create", type: "subagent_create", tools: ["read"] }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines).some((line) => line.id === "child-create")).toBe(true),
+			);
+			const created = parseOutputLines(rpcIo.outputLines).find((line) => line.id === "child-create")!;
+			expect(created.success).toBe(true);
+			const child = created.data as { id: string; parentId: string };
+			expect(child.parentId).toBe(root.sessionId);
+			lineHandler(
+				JSON.stringify({
+					id: "child-send",
+					type: "subagent_send",
+					sessionId: child.id,
+					message: "do delegated work",
+				}),
+			);
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({
+						id: "child-send",
+						success: true,
+						data: expect.objectContaining({ status: "completed", output: "done" }),
+					}),
+				),
+			);
+			lineHandler(JSON.stringify({ id: "child-wait", type: "subagent_wait", sessionId: child.id }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({
+						id: "child-wait",
+						success: true,
+						data: expect.objectContaining({ status: "completed", output: "done" }),
+					}),
+				),
+			);
+			const delivered = parseOutputLines(rpcIo.outputLines).find((line) => line.id === "child-wait")!.data as {
+				deliveryId: string;
+			};
+			lineHandler(
+				JSON.stringify({
+					id: "child-ack",
+					type: "subagent_ack",
+					sessionId: child.id,
+					deliveryId: delivered.deliveryId,
+				}),
+			);
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({ id: "child-ack", success: true, data: { acknowledged: true } }),
+				),
+			);
+			expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+				expect.objectContaining({
+					type: "session_host_event",
+					event: expect.objectContaining({
+						type: "session_event",
+						sessionId: child.id,
+						event: expect.objectContaining({ type: "agent_settled" }),
+					}),
+				}),
+			);
+			expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+				expect.objectContaining({
+					type: "session_host_event",
+					event: expect.objectContaining({
+						type: "session_state",
+						session: expect.objectContaining({ id: child.id }),
+					}),
+				}),
+			);
+			lineHandler(
+				JSON.stringify({ id: "child-invalid", type: "subagent_stage", sessionId: child.id, stage: "unrecognized" }),
+			);
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({ id: "child-invalid", success: false, error: "Invalid subagent command" }),
+				),
+			);
+			lineHandler(JSON.stringify({ id: "child-close", type: "subagent_close", sessionId: child.id }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({
+						id: "child-close",
+						success: true,
+						data: expect.objectContaining({ closed: true }),
+					}),
+				),
+			);
+			lineHandler(JSON.stringify({ id: "root-after-close", type: "get_state" }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({
+						id: "root-after-close",
+						data: expect.objectContaining({ sessionId: root.sessionId }),
+					}),
+				),
+			);
 		} finally {
 			await cleanup();
 		}

@@ -175,6 +175,8 @@ export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
+	private readonly createDefaultProviders: () => readonly Provider[];
+	private readonly modelsStore: ModelsStore;
 	private readonly builtins = new Map<string, Provider>();
 	private readonly nativeExtensionProviders = new Map<string, Provider>();
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
@@ -202,14 +204,16 @@ export class ModelRuntime implements Models {
 		config: ModelConfig,
 		modelsPath: string | undefined,
 		modelsStore: ModelsStore,
-		providers: readonly Provider[],
+		createDefaultProviders: () => readonly Provider[],
 		modelNetworkEnabled: boolean,
 	) {
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
-		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
+		this.modelsStore = modelsStore;
+		this.createDefaultProviders = createDefaultProviders;
+		this.defaultBuiltins = new Map(createDefaultProviders().map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
 		this.rebuildProviders();
@@ -226,25 +230,27 @@ export class ModelRuntime implements Models {
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
-		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
-			if (provider.id === "radius") return provider;
-			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
-			if (provider.id === "openrouter") {
-				return withPersonalizedCatalog(
-					provider,
-					personalizeOpenRouterCatalog,
-					options.catalogBaseUrl,
-					builtinModelDataGeneratedAt,
-				);
-			}
-			return withRemoteCatalog(provider, options.catalogBaseUrl, builtinModelDataGeneratedAt);
-		});
+		const catalogBaseUrl = options.catalogBaseUrl;
+		const createDefaultProviders = () =>
+			builtinProviderCatalog.builtinProviders().map((provider) => {
+				if (provider.id === "radius") return provider;
+				// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
+				if (provider.id === "openrouter") {
+					return withPersonalizedCatalog(
+						provider,
+						personalizeOpenRouterCatalog,
+						catalogBaseUrl,
+						builtinModelDataGeneratedAt,
+					);
+				}
+				return withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt);
+			});
 		const runtime = new ModelRuntime(
 			credentials,
 			config,
 			modelsPath,
 			modelsStore,
-			providers,
+			createDefaultProviders,
 			process.env.PI_OFFLINE === undefined,
 		);
 		runtime.configureRadiusProviders();
@@ -265,6 +271,35 @@ export class ModelRuntime implements Models {
 		} finally {
 			if (timeout) clearTimeout(timeout);
 		}
+		return runtime;
+	}
+
+	/** Independent provider registrations with the same credential source, including runtime keys. */
+	async fork(): Promise<ModelRuntime> {
+		const modelsStore = new InMemoryCodingAgentModelsStore();
+		const entries = await Promise.all(
+			[...this.providerIds()].map(async (providerId) => ({
+				providerId,
+				entry: await this.modelsStore.read(providerId),
+			})),
+		);
+		for (const { providerId, entry } of entries) {
+			if (entry) await modelsStore.write(providerId, entry);
+		}
+		const runtime = new ModelRuntime(
+			new RuntimeCredentials(this.credentials),
+			this.config,
+			this.modelsPath,
+			modelsStore,
+			this.createDefaultProviders,
+			this.modelNetworkEnabled,
+		);
+		for (const [id, provider] of this.nativeExtensionProviders) runtime.nativeExtensionProviders.set(id, provider);
+		for (const [id, config] of this.extensionProviders) runtime.extensionProviders.set(id, { ...config });
+		for (const [id, models] of this.virtualModels) runtime.virtualModels.set(id, new Map(models));
+		runtime.configureRadiusProviders();
+		runtime.rebuildProviders();
+		await runtime.refresh({ allowNetwork: false });
 		return runtime;
 	}
 
