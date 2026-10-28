@@ -76,6 +76,7 @@ function parseOutputLines(): Array<Record<string, unknown>> {
 function createRuntimeHost(harness: Harness): AgentSessionRuntime {
 	return {
 		session: harness.session,
+		services: { agentDir: harness.tempDir },
 		newSession: vi.fn(async () => ({ cancelled: true })),
 		switchSession: vi.fn(async () => ({ cancelled: true })),
 		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
