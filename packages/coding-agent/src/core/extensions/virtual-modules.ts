@@ -1,15 +1,14 @@
-import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
-import * as bundledPiAiCompat from "@earendil-works/pi-ai/compat";
-import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
-import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
-import * as bundledPiAiProviders from "@earendil-works/pi-ai/providers/all";
-import * as bundledPiTui from "@earendil-works/pi-tui";
+import * as bundledPiAgentCore from "@vanora/agent";
+import * as bundledPiAi from "@vanora/ai";
+import * as bundledPiAiCompat from "@vanora/ai/compat";
+import * as bundledPiAiModels from "@vanora/ai/models";
+import * as bundledPiAiOauth from "@vanora/ai/oauth";
+import * as bundledPiAiProviders from "@vanora/ai/providers/all";
+import * as bundledPiTui from "@vanora/tui";
 import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
 import * as bundledTypeboxValue from "typebox/value";
-// This import is safe because loader.ts exports are not re-exported from index.ts.
-// Extensions can therefore import from @earendil-works/pi-coding-agent.
-import * as bundledPiCodingAgent from "../../index.ts";
+import * as bundledVanora from "../../index.ts";
 
 /** Modules available to extensions in source and compiled binary runtimes. */
 export const VIRTUAL_MODULES: Record<string, unknown> = {
@@ -19,23 +18,13 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 	"@sinclair/typebox": bundledTypebox,
 	"@sinclair/typebox/compile": bundledTypeboxCompile,
 	"@sinclair/typebox/value": bundledTypeboxValue,
-	"@earendil-works/pi-agent-core": bundledPiAgentCore,
-	"@earendil-works/pi-tui": bundledPiTui,
-	// Extensions resolve the pi-ai root to the compat entrypoint (a strict
-	// superset of the core entrypoint): existing extensions using the old
-	// global API keep working at runtime until compat is removed.
-	"@earendil-works/pi-ai": bundledPiAiCompat,
-	"@earendil-works/pi-ai/compat": bundledPiAiCompat,
-	"@earendil-works/pi-ai/models": bundledPiAiModels,
-	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
-	"@earendil-works/pi-ai/providers/all": bundledPiAiProviders,
-	"@earendil-works/pi-coding-agent": bundledPiCodingAgent,
-	"@mariozechner/pi-agent-core": bundledPiAgentCore,
-	"@mariozechner/pi-tui": bundledPiTui,
-	"@mariozechner/pi-ai": bundledPiAiCompat,
-	"@mariozechner/pi-ai/compat": bundledPiAiCompat,
-	"@mariozechner/pi-ai/models": bundledPiAiModels,
-	"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
-	"@mariozechner/pi-ai/providers/all": bundledPiAiProviders,
-	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
+	vanora: bundledVanora,
+	"vanora/sdk": bundledVanora,
+	"vanora/agent": bundledPiAgentCore,
+	"vanora/tui": bundledPiTui,
+	"vanora/ai": bundledPiAi,
+	"vanora/ai/compat": bundledPiAiCompat,
+	"vanora/ai/models": bundledPiAiModels,
+	"vanora/ai/oauth": bundledPiAiOauth,
+	"vanora/ai/providers/all": bundledPiAiProviders,
 };

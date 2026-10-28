@@ -5,8 +5,8 @@
  * tool that queues a follow-up command to trigger reload.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { ExtensionAPI } from "vanora";
 
 export default function (pi: ExtensionAPI) {
 	// Command entrypoint for reload.

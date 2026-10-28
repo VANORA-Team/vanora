@@ -20,12 +20,12 @@
  *   pi -e ./tool-override.ts
  */
 
-import type { TextContent } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { constants, readFileSync } from "fs";
 import { access, appendFile, readFile } from "fs/promises";
 import { join, resolve } from "path";
 import { Type } from "typebox";
+import { type ExtensionAPI, getAgentDir, withFileMutationQueue } from "vanora";
+import type { TextContent } from "vanora/ai";
 
 const LOG_FILE = join(getAgentDir(), "read-access.log");
 

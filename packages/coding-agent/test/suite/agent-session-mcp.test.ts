@@ -1,9 +1,9 @@
 import { readFileSync, rmSync } from "node:fs";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { SystemMessage, ToolResultMessage } from "@earendil-works/pi-ai/compat";
-import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
-import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import { Type } from "typebox";
+import { fauxAssistantMessage, fauxToolCall } from "vanora/ai";
+import type { SystemMessage, ToolResultMessage } from "vanora/ai/compat";
+import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "vanora/mcp";
+import { createInMemoryTransportPair } from "vanora/mcp/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/types.ts";
 import type { SessionManager } from "../../src/core/session-manager.ts";
@@ -1234,8 +1234,10 @@ describe("AgentSession MCP tools after resume and reload", () => {
 			await loadDocsSearch(first.harness);
 
 			// Like plan mode restoring its tools, or an extension adding one to the current loadout.
-			const setLoadout: ExtensionFactory = (pi) => {
-				pi.on("session_start", () => pi.setActiveTools(loadout ? [...loadout] : [...pi.getActiveTools(), "read"]));
+			const setLoadout: ExtensionFactory = (vanora) => {
+				vanora.on("session_start", () =>
+					vanora.setActiveTools(loadout ? [...loadout] : [...vanora.getActiveTools(), "read"]),
+				);
 			};
 			const second = await setup(first.harness.sessionManager, [setLoadout]);
 			await vi.waitFor(() =>

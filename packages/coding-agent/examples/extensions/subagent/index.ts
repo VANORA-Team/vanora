@@ -16,9 +16,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
@@ -26,9 +24,11 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	withFileMutationQueue,
-} from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+} from "vanora";
+import type { AgentToolResult, ThinkingLevel } from "vanora/agent";
+import type { Message } from "vanora/ai";
+import { StringEnum } from "vanora/ai";
+import { Container, Markdown, Spacer, Text } from "vanora/tui";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 
 const MAX_PARALLEL_TASKS = 8;

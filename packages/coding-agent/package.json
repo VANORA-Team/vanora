@@ -1,13 +1,14 @@
 {
-	"name": "@earendil-works/pi-coding-agent",
-	"version": "1.4.0",
+	"name": "vanora",
+	"version": "0.0.1",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
-	"piConfig": {
-		"configDir": ".pi"
+	"vanoraConfig": {
+		"name": "vanora",
+		"configDir": ".vanora"
 	},
 	"bin": {
-		"pi": "dist/bundle/cli.js"
+		"vanora": "dist/cli.js"
 	},
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -16,8 +17,235 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
+		"./sdk": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
 		"./rpc-entry": {
-			"import": "./dist/bundle/rpc-entry.js"
+			"import": "./dist/rpc-entry.js"
+		},
+		"./package.json": "./package.json",
+		"./telemetry": {
+			"types": "./dist/modules/telemetry/dist/index.d.ts",
+			"import": "./dist/modules/telemetry/dist/index.js"
+		},
+		"./telemetry/render": {
+			"types": "./dist/modules/telemetry/dist/render.d.ts",
+			"import": "./dist/modules/telemetry/dist/render.js"
+		},
+		"./telemetry/testing": {
+			"types": "./dist/modules/telemetry/dist/testing/index.d.ts",
+			"import": "./dist/modules/telemetry/dist/testing/index.js"
+		},
+		"./chord": {
+			"types": "./dist/modules/chord/dist/index.d.ts",
+			"import": "./dist/modules/chord/dist/index.js"
+		},
+		"./chord/context": {
+			"types": "./dist/modules/chord/dist/context/index.d.ts",
+			"import": "./dist/modules/chord/dist/context/index.js"
+		},
+		"./chord/output": {
+			"types": "./dist/modules/chord/dist/output.d.ts",
+			"import": "./dist/modules/chord/dist/output.js"
+		},
+		"./chord/delta": {
+			"types": "./dist/modules/chord/dist/delta/index.d.ts",
+			"import": "./dist/modules/chord/dist/delta/index.js"
+		},
+		"./chord/node": {
+			"types": "./dist/modules/chord/dist/node.d.ts",
+			"import": "./dist/modules/chord/dist/node.js"
+		},
+		"./chord/telemetry-sqlite": {
+			"types": "./dist/modules/chord/dist/telemetry-sqlite/index.d.ts",
+			"import": "./dist/modules/chord/dist/telemetry-sqlite/index.js"
+		},
+		"./chord/sqlite": {
+			"types": "./dist/modules/chord/dist/sqlite/index.d.ts",
+			"import": "./dist/modules/chord/dist/sqlite/index.js"
+		},
+		"./chord/sqlite/node": {
+			"types": "./dist/modules/chord/dist/sqlite/node.d.ts",
+			"import": "./dist/modules/chord/dist/sqlite/node.js"
+		},
+		"./chord/sqlite/cloudflare": {
+			"types": "./dist/modules/chord/dist/sqlite/cloudflare.d.ts",
+			"import": "./dist/modules/chord/dist/sqlite/cloudflare.js"
+		},
+		"./tui": {
+			"types": "./dist/modules/tui/dist/index.d.ts",
+			"import": "./dist/modules/tui/dist/index.js"
+		},
+		"./codemode": {
+			"types": "./dist/modules/codemode/dist/index.d.ts",
+			"import": "./dist/modules/codemode/dist/index.js"
+		},
+		"./codemode/declarations": {
+			"types": "./dist/modules/codemode/dist/declarations.d.ts",
+			"import": "./dist/modules/codemode/dist/declarations.js"
+		},
+		"./codemode/source": {
+			"types": "./dist/modules/codemode/dist/source.d.ts",
+			"import": "./dist/modules/codemode/dist/source.js"
+		},
+		"./codemode/portable": {
+			"types": "./dist/modules/codemode/dist/portable.d.ts",
+			"import": "./dist/modules/codemode/dist/portable.js"
+		},
+		"./codemode/cloudflare": {
+			"types": "./dist/modules/codemode/dist/cloudflare.d.ts",
+			"import": "./dist/modules/codemode/dist/cloudflare.js"
+		},
+		"./codemode/worker": {
+			"types": "./dist/modules/codemode/dist/runtime/worker.d.ts",
+			"import": "./dist/modules/codemode/dist/runtime/worker.js"
+		},
+		"./mcp": {
+			"types": "./dist/modules/mcp/dist/index.d.ts",
+			"import": "./dist/modules/mcp/dist/index.js"
+		},
+		"./mcp/oauth": {
+			"types": "./dist/modules/mcp/dist/oauth/index.d.ts",
+			"import": "./dist/modules/mcp/dist/oauth/index.js"
+		},
+		"./mcp/testing": {
+			"types": "./dist/modules/mcp/dist/testing/index.d.ts",
+			"import": "./dist/modules/mcp/dist/testing/index.js"
+		},
+		"./ai": {
+			"types": "./dist/modules/ai/dist/index.d.ts",
+			"import": "./dist/modules/ai/dist/index.js"
+		},
+		"./ai/models": {
+			"types": "./dist/modules/ai/dist/models.d.ts",
+			"import": "./dist/modules/ai/dist/models.js"
+		},
+		"./ai/compat": {
+			"types": "./dist/modules/ai/dist/compat.d.ts",
+			"import": "./dist/modules/ai/dist/compat.js"
+		},
+		"./ai/providers/*": {
+			"types": "./dist/modules/ai/dist/providers/*.d.ts",
+			"import": "./dist/modules/ai/dist/providers/*.js"
+		},
+		"./ai/api/*": {
+			"types": "./dist/modules/ai/dist/api/*.d.ts",
+			"import": "./dist/modules/ai/dist/api/*.js"
+		},
+		"./ai/utils/*": {
+			"types": "./dist/modules/ai/dist/utils/*.d.ts",
+			"import": "./dist/modules/ai/dist/utils/*.js"
+		},
+		"./ai/oauth": {
+			"types": "./dist/modules/ai/dist/oauth.d.ts",
+			"import": "./dist/modules/ai/dist/oauth.js"
+		},
+		"./ai/bedrock-provider": {
+			"types": "./dist/modules/ai/dist/bedrock-provider.d.ts",
+			"import": "./dist/modules/ai/dist/bedrock-provider.js"
+		},
+		"./ai/bun-oauth": {
+			"types": "./dist/modules/ai/dist/bun-oauth.d.ts",
+			"import": "./dist/modules/ai/dist/bun-oauth.js"
+		},
+		"./durable": {
+			"types": "./dist/modules/durable/dist/index.d.ts",
+			"import": "./dist/modules/durable/dist/index.js",
+			"default": "./dist/modules/durable/dist/index.js"
+		},
+		"./durable/env": {
+			"types": "./dist/modules/durable/dist/env/index.d.ts",
+			"import": "./dist/modules/durable/dist/env/index.js",
+			"default": "./dist/modules/durable/dist/env/index.js"
+		},
+		"./durable/env/node": {
+			"types": "./dist/modules/durable/dist/env/node.d.ts",
+			"import": "./dist/modules/durable/dist/env/node.js",
+			"default": "./dist/modules/durable/dist/env/node.js"
+		},
+		"./durable/codemode": {
+			"types": "./dist/modules/durable/dist/codemode/index.d.ts",
+			"import": "./dist/modules/durable/dist/codemode/index.js",
+			"default": "./dist/modules/durable/dist/codemode/index.js"
+		},
+		"./durable/tool-search": {
+			"types": "./dist/modules/durable/dist/tool-search/index.d.ts",
+			"import": "./dist/modules/durable/dist/tool-search/index.js",
+			"default": "./dist/modules/durable/dist/tool-search/index.js"
+		},
+		"./durable/tools": {
+			"types": "./dist/modules/durable/dist/tools/index.d.ts",
+			"import": "./dist/modules/durable/dist/tools/index.js",
+			"default": "./dist/modules/durable/dist/tools/index.js"
+		},
+		"./durable/images": {
+			"types": "./dist/modules/durable/dist/images/index.d.ts",
+			"import": "./dist/modules/durable/dist/images/index.js",
+			"default": "./dist/modules/durable/dist/images/index.js"
+		},
+		"./durable/images/node": {
+			"types": "./dist/modules/durable/dist/images/node.d.ts",
+			"import": "./dist/modules/durable/dist/images/node.js",
+			"default": "./dist/modules/durable/dist/images/node.js"
+		},
+		"./durable/images/cloudflare": {
+			"types": "./dist/modules/durable/dist/images/cloudflare.d.ts",
+			"import": "./dist/modules/durable/dist/images/cloudflare.js",
+			"default": "./dist/modules/durable/dist/images/cloudflare.js"
+		},
+		"./durable/storage/memory": {
+			"types": "./dist/modules/durable/dist/storage/memory.d.ts",
+			"import": "./dist/modules/durable/dist/storage/memory.js",
+			"default": "./dist/modules/durable/dist/storage/memory.js"
+		},
+		"./durable/storage/indexeddb": {
+			"types": "./dist/modules/durable/dist/storage/indexeddb.d.ts",
+			"import": "./dist/modules/durable/dist/storage/indexeddb.js",
+			"default": "./dist/modules/durable/dist/storage/indexeddb.js"
+		},
+		"./durable/storage/jsonl": {
+			"types": "./dist/modules/durable/dist/storage/jsonl/index.d.ts",
+			"import": "./dist/modules/durable/dist/storage/jsonl/index.js",
+			"default": "./dist/modules/durable/dist/storage/jsonl/index.js"
+		},
+		"./durable/storage/jsonl/node": {
+			"types": "./dist/modules/durable/dist/storage/jsonl/node.d.ts",
+			"import": "./dist/modules/durable/dist/storage/jsonl/node.js",
+			"default": "./dist/modules/durable/dist/storage/jsonl/node.js"
+		},
+		"./durable/storage/sqlite": {
+			"types": "./dist/modules/durable/dist/storage/sqlite/index.d.ts",
+			"import": "./dist/modules/durable/dist/storage/sqlite/index.js",
+			"default": "./dist/modules/durable/dist/storage/sqlite/index.js"
+		},
+		"./durable/storage/sqlite/cloudflare": {
+			"types": "./dist/modules/durable/dist/storage/sqlite/cloudflare.d.ts",
+			"import": "./dist/modules/durable/dist/storage/sqlite/cloudflare.js",
+			"default": "./dist/modules/durable/dist/storage/sqlite/cloudflare.js"
+		},
+		"./durable/storage/sqlite/node": {
+			"types": "./dist/modules/durable/dist/storage/sqlite/node.d.ts",
+			"import": "./dist/modules/durable/dist/storage/sqlite/node.js",
+			"default": "./dist/modules/durable/dist/storage/sqlite/node.js"
+		},
+		"./durable/testing": {
+			"types": "./dist/modules/durable/dist/testing/index.d.ts",
+			"import": "./dist/modules/durable/dist/testing/index.js",
+			"default": "./dist/modules/durable/dist/testing/index.js"
+		},
+		"./env": {
+			"types": "./dist/modules/env/dist/index.d.ts",
+			"import": "./dist/modules/env/dist/index.js",
+			"default": "./dist/modules/env/dist/index.js"
+		},
+		"./agent": {
+			"types": "./dist/modules/agent/dist/index.d.ts",
+			"import": "./dist/modules/agent/dist/index.js"
+		},
+		"./tui/*": {
+			"types": "./dist/modules/tui/dist/*.d.ts",
+			"import": "./dist/modules/tui/dist/*.js"
 		}
 	},
 	"files": [
@@ -30,9 +258,9 @@
 	],
 	"scripts": {
 		"clean": "shx rm -rf dist",
-		"build": "npm run build:unbundled && node ../../scripts/build-coding-agent-bundle.mjs",
+		"build": "npm run build:unbundled && node ../../scripts/build-coding-agent-bundle.mjs && node ../../scripts/assemble-vanora.mjs",
 		"build:unbundled": "tsc -p tsconfig.build.json && shx chmod +x dist/cli.js dist/rpc-entry.js && npm run copy-assets",
-		"build:binary": "npm --prefix ../tui run build && npm --prefix ../telemetry run build && npm --prefix ../ai run build && npm --prefix ../agent run build && npm run build && bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./dist/bun/cli.js ./src/utils/image-resize-worker.ts ./src/extensions/codemode/worker.ts --outfile dist/pi && npm run copy-binary-assets",
+		"build:binary": "npm --prefix ../tui run build && npm --prefix ../telemetry run build && npm --prefix ../ai run build && npm --prefix ../agent run build && npm run build && bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./dist/bun/cli.js ./src/utils/image-resize-worker.ts ./src/extensions/codemode/worker.ts --outfile dist/vanora && npm run copy-binary-assets",
 		"copy-assets": "shx mkdir -p dist/modes/interactive/theme && shx cp src/modes/interactive/theme/*.json dist/modes/interactive/theme/ && shx mkdir -p dist/modes/interactive/assets && shx cp src/modes/interactive/assets/*.png dist/modes/interactive/assets/ && shx mkdir -p dist/core/export-html/vendor && shx cp src/core/export-html/template.html src/core/export-html/template.css src/core/export-html/template.js dist/core/export-html/ && shx cp src/core/export-html/vendor/*.js dist/core/export-html/vendor/",
 		"copy-binary-assets": "shx cp package.json dist/ && shx cp README.md dist/ && shx cp CHANGELOG.md dist/ && shx mkdir -p dist/theme && shx cp src/modes/interactive/theme/*.json dist/theme/ && shx mkdir -p dist/assets && shx cp src/modes/interactive/assets/*.png dist/assets/ && shx mkdir -p dist/export-html/vendor && shx cp src/core/export-html/template.html dist/export-html/ && shx cp src/core/export-html/vendor/*.js dist/export-html/vendor/ && shx cp -r docs dist/ && shx cp -r examples dist/ && shx cp ../../node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm dist/",
 		"test": "vitest --run",
@@ -41,22 +269,30 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
-		"@earendil-works/pi-agent-core": "1.4.0",
-		"@earendil-works/pi-ai": "1.4.0",
-		"@earendil-works/pi-codemode": "1.4.0",
-		"@earendil-works/pi-mcp": "1.4.0",
-		"@earendil-works/pi-tui": "1.4.0",
+		"@anthropic-ai/sdk": "0.129.0",
+		"@aws-sdk/client-bedrock-runtime": "3.1127.0",
+		"@google/genai": "2.21.0",
+		"@modelcontextprotocol/sdk": "1.32.2",
+		"@silvia-odwyer/photon": "0.3.3",
 		"@silvia-odwyer/photon-node": "0.3.4",
+		"@smithy/node-http-handler": "4.12.1",
 		"brace-expansion": "5.0.12",
 		"chalk": "6.0.0",
 		"cross-spawn": "7.0.6",
 		"diff": "8.0.4",
+		"get-east-asian-width": "1.6.0",
 		"grok-mermaid": "0.2.3",
 		"highlight.js": "10.7.3",
 		"hosted-git-info": "9.0.3",
+		"http-proxy-agent": "9.1.0",
+		"https-proxy-agent": "9.1.0",
 		"ignore": "7.0.8",
 		"jiti": "2.7.0",
+		"marked": "18.0.11",
+		"marked-cjk-friendly": "0.1.2",
 		"minimatch": "10.2.6",
+		"openai": "7.19.0",
+		"partial-json": "0.1.7",
 		"proper-lockfile": "4.1.2",
 		"quickjs-wasi": "3.6.2",
 		"semver": "7.8.5",
@@ -73,6 +309,15 @@
 		"@types/node": "22.19.19",
 		"@types/proper-lockfile": "4.1.4",
 		"@types/semver": "7.7.1",
+		"@vanora/agent": "0.0.1",
+		"@vanora/ai": "0.0.1",
+		"@vanora/chord": "0.0.1",
+		"@vanora/codemode": "0.0.1",
+		"@vanora/durable": "0.0.1",
+		"@vanora/env": "0.0.1",
+		"@vanora/mcp": "0.0.1",
+		"@vanora/telemetry": "0.0.1",
+		"@vanora/tui": "0.0.1",
 		"marked": "18.0.11",
 		"shx": "0.3.4",
 		"vitest": "4.1.12"

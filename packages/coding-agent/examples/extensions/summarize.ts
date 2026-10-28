@@ -1,7 +1,7 @@
-import { uuidv7 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionCommandContext } from "vanora";
+import { DynamicBorder, getMarkdownTheme } from "vanora";
+import { uuidv7 } from "vanora/ai";
+import { Container, Markdown, matchesKey, Text } from "vanora/tui";
 
 type ContentBlock = {
 	type?: string;

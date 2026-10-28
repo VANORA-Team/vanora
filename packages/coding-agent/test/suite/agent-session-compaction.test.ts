@@ -1,4 +1,5 @@
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
+import type { AgentMessage, AgentTool } from "vanora/agent";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
@@ -9,8 +10,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 	type TranscriptContext,
-} from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+} from "vanora/ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import { createHarness, getUserTexts, type Harness } from "./harness.ts";

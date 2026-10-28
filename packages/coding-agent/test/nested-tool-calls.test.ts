@@ -1,6 +1,6 @@
-import type { AgentTool, AgentToolCall } from "@earendil-works/pi-agent-core";
-import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import type { AgentTool, AgentToolCall } from "vanora/agent";
+import type { Usage } from "vanora/ai";
 import { describe, expect, it } from "vitest";
 import {
 	NESTED_CALL_LIMITS,

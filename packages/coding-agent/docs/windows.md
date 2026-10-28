@@ -1,8 +1,8 @@
-# Run Pi on Windows
+# Run Vanora on Windows
 
-Run Pi either as a native Windows process or inside Windows Subsystem for Linux (WSL). Native Windows uses Git Bash by default for Bash commands and can optionally expose PowerShell to the model. Pi inside WSL uses the Linux environment and its Bash installation.
+Run Vanora either as a native Windows process or inside Windows Subsystem for Linux (WSL). Native Windows uses Git Bash by default for Bash commands and can optionally expose PowerShell to the model. Vanora inside WSL uses the Linux environment and its Bash installation.
 
-Follow the main [Quickstart](quickstart.md) to install and authenticate Pi. Use this page to choose and configure its command environment.
+Follow the main [Quickstart](quickstart.md) to install and authenticate Vanora. Use this page to choose and configure its command environment.
 
 ## Choose native Windows or WSL
 
@@ -16,20 +16,20 @@ Follow the main [Quickstart](quickstart.md) to install and authenticate Pi. Use 
 
 For most native Windows users, installing [Git for Windows](https://git-scm.com/download/win) is sufficient.
 
-Pi resolves Bash in this order:
+Vanora resolves Bash in this order:
 
-1. `shellPath` from `~/.pi/agent/settings.json`
+1. `shellPath` from `~/.vanora/agent/settings.json`
 2. Git Bash at `%ProgramFiles%\Git\bin\bash.exe`
 3. Git Bash at `%ProgramFiles(x86)%\Git\bin\bash.exe`
 4. `bash.exe` on `PATH`, including Cygwin, MSYS2, or legacy WSL Bash
 
-Start Pi and enter this command to verify the shell:
+Start Vanora and enter this command to verify the shell:
 
 ```text
 !printf 'Bash is working\n'
 ```
 
-If Pi cannot find Bash, it reports the locations it checked. Install Git for Windows, put another Bash executable on `PATH`, or configure `shellPath`.
+If Vanora cannot find Bash, it reports the locations it checked. Install Git for Windows, put another Bash executable on `PATH`, or configure `shellPath`.
 
 ## Let the model use PowerShell
 
@@ -42,7 +42,7 @@ PowerShell discovery checks these locations in order:
 3. `powershell.exe` on `PATH`
 4. `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
 
-To replace the model-facing `bash` tool with `powershell`, add this to `~/.pi/agent/settings.json`:
+To replace the model-facing `bash` tool with `powershell`, add this to `~/.vanora/agent/settings.json`:
 
 ```json
 {
@@ -52,7 +52,7 @@ To replace the model-facing `bash` tool with `powershell`, add this to `~/.pi/ag
 
 `["-bash", "+powershell"]` does the same while keeping any other default tools you configured.
 
-Restart Pi, then ask it to run a harmless PowerShell command. The `!` and `!!` editor commands continue to use Bash. The `powershell` tool is available only when Pi runs as a native Windows process.
+Restart Vanora, then ask it to run a harmless PowerShell command. The `!` and `!!` editor commands continue to use Bash. The `powershell` tool is available only when Vanora runs as a native Windows process.
 
 See [Settings](settings.md#tools) for other tool combinations.
 
@@ -60,11 +60,11 @@ See [Settings](settings.md#tools) for other tool combinations.
 
 WSL path conversion on Windows and extra Git branch polling in WSL recognize `/mnt/<drive>`, not custom mount roots.
 
-When using the legacy WSL `bash.exe` launcher from Windows, Pi sends commands over stdin to avoid command-line quoting problems.
+When using the legacy WSL `bash.exe` launcher from Windows, Vanora sends commands over stdin to avoid command-line quoting problems.
 
 ## Use a custom Bash executable
 
-Set `shellPath` when Bash is installed somewhere Pi does not discover automatically:
+Set `shellPath` when Bash is installed somewhere Vanora does not discover automatically:
 
 ```json
 {
@@ -78,4 +78,4 @@ See [Configure shell commands](shell-aliases.md) for command prefixes, aliases, 
 
 ## Configure Windows Terminal
 
-Windows Terminal reserves or rewrites some modified keys. See [Windows Terminal](terminal-setup.md#windows-terminal) to configure `Shift+Enter` and `Alt+Enter`, and [Keybindings](keybindings.md) for Pi's Windows and WSL shortcut defaults.
+Windows Terminal reserves or rewrites some modified keys. See [Windows Terminal](terminal-setup.md#windows-terminal) to configure `Shift+Enter` and `Alt+Enter`, and [Keybindings](keybindings.md) for Vanora's Windows and WSL shortcut defaults.

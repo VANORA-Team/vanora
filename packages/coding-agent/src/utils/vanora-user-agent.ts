@@ -1,6 +1,6 @@
-import { formatUserAgent } from "@earendil-works/pi-ai";
+import { formatUserAgent } from "@vanora/ai";
 
 /** pi's `User-Agent` for its own network requests; the same detailed form pi-ai sends to providers. */
-export function getPiUserAgent(version: string): string {
+export function getVanoraUserAgent(version: string): string {
 	return formatUserAgent({ userAgent: "detailed", version });
 }

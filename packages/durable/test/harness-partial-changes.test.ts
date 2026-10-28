@@ -1,11 +1,6 @@
-import { copyJson } from "@earendil-works/chord";
-import { type Op, track } from "@earendil-works/chord/delta";
-import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type ToolCall,
-	ToolCallArgumentsStream,
-} from "@earendil-works/pi-ai";
+import { type AssistantMessage, type AssistantMessageEvent, type ToolCall, ToolCallArgumentsStream } from "@vanora/ai";
+import { copyJson } from "@vanora/chord";
+import { type Op, track } from "@vanora/chord/delta";
 import { describe, expect, it } from "vitest";
 import type { LiveState } from "../src/harness/live.ts";
 import { PartialChanges, type PartialMessage } from "../src/harness/partial-changes.ts";

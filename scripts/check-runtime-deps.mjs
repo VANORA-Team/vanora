@@ -17,11 +17,14 @@ import {
 } from "typescript/unstable/ast/is";
 import { API } from "typescript/unstable/sync";
 import { getPublicWorkspacePackages } from "./release-packages.mjs";
+import { findPackageDirectories } from "./package-workspaces.mjs";
+import { VANORA_MODULES } from "./vanora-modules.mjs";
 
 // Packages without tsconfig.build.json are checked against a synthetic config.
 const fallbackConfigName = "tsconfig.runtime-deps-fallback.json";
 const fallbackConfig = JSON.stringify({ include: ["src/**/*"] });
 const failures = [];
+const shippedModules = new Set(VANORA_MODULES.map((name) => `@vanora/${name}`));
 
 function checkSource(source, manifest) {
 	const file = source.fileName;
@@ -30,6 +33,9 @@ function checkSource(source, manifest) {
 		...Object.keys(manifest.dependencies ?? {}),
 		...Object.keys(manifest.optionalDependencies ?? {}),
 		...Object.keys(manifest.peerDependencies ?? {}),
+		...(manifest.name === "vanora"
+			? Object.keys(manifest.devDependencies ?? {}).filter((name) => shippedModules.has(name))
+			: []),
 	]);
 
 	function checkSpecifier(node) {
@@ -88,7 +94,17 @@ function checkSource(source, manifest) {
 	visit(source);
 }
 
-const packages = getPublicWorkspacePackages()
+const publicPackages = getPublicWorkspacePackages();
+const internalPackages = findPackageDirectories().filter((directory) => {
+	let manifest;
+	try {
+		manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+	} catch (error) {
+		throw new Error(`Cannot read runtime dependency manifest in ${directory}`, { cause: error });
+	}
+	return manifest.private === true && shippedModules.has(manifest.name);
+});
+const packages = [...publicPackages, ...internalPackages.map((directory) => ({ directory }))]
 	.map(({ directory }) => ({ directory, sourceDirectory: resolve(directory, "src") }))
 	.filter(({ sourceDirectory }) => existsSync(sourceDirectory))
 	.map(({ directory, sourceDirectory }) => {

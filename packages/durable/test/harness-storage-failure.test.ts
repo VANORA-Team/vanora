@@ -1,6 +1,6 @@
 import { runInNewContext } from "node:vm";
-import type { Context } from "@earendil-works/chord";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels } from "@vanora/ai";
+import type { Context } from "@vanora/chord";
 import {
 	createRegistry,
 	defineExtension,
@@ -12,7 +12,7 @@ import {
 	StorageRequestError,
 	type TaskId,
 	watchEvents,
-} from "@earendil-works/pi-durable";
+} from "@vanora/durable";
 import { describe, expect, it } from "vitest";
 import { safeNow } from "../src/harness/harness.ts";
 import { conversationViews } from "../src/harness/view.ts";

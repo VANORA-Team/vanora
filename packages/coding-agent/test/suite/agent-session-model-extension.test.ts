@@ -1,4 +1,5 @@
-import type { AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
+import type { AgentTool, ThinkingLevel } from "vanora/agent";
 import {
 	fauxAssistantMessage,
 	fauxToolCall,
@@ -6,8 +7,7 @@ import {
 	type JsonObject,
 	type Model,
 	type Usage,
-} from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+} from "vanora/ai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BuildSystemPromptOptions, ExtensionAPI } from "../../src/index.ts";
 import { createHarness, getAssistantTexts, type Harness } from "./harness.ts";

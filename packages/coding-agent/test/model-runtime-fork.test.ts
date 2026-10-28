@@ -1,4 +1,4 @@
-import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
+import { getBuiltinModelDataGeneratedAt } from "vanora/ai/providers/all";
 import { expect, it } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";

@@ -1,6 +1,6 @@
 {
-	"name": "@earendil-works/chord",
-	"version": "1.4.0",
+	"name": "@vanora/chord",
+	"version": "0.0.1",
 	"description": "Typed host runtime for plugins, contracts, replicated state, and RPC over JSON links",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -85,7 +85,7 @@
 		"node": ">=22.19.0"
 	},
 	"dependencies": {
-		"@earendil-works/pi-telemetry": "1.4.0",
+		"@vanora/telemetry": "0.0.1",
 		"typebox": "1.3.27"
 	},
 	"devDependencies": {
@@ -93,5 +93,6 @@
 		"shx": "0.3.4",
 		"vitest": "4.1.12",
 		"ws": "8.21.0"
-	}
+	},
+	"private": true
 }

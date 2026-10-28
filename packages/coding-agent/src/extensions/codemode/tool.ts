@@ -22,10 +22,10 @@
  */
 
 import { join } from "node:path";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { CodemodeJsonSchema, CodemodeTool } from "@earendil-works/pi-codemode";
-import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
-import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
+import type { AgentTool } from "@vanora/agent";
+import type { CodemodeJsonSchema, CodemodeTool } from "@vanora/codemode";
+import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "@vanora/codemode/declarations";
+import { CODEMODE_SOURCE_GRAMMAR } from "@vanora/codemode/source";
 import { type Static, Type } from "typebox";
 import { getDocsPath } from "../../config.ts";
 import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } from "../../core/extensions/types.ts";

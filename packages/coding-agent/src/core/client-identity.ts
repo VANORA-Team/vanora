@@ -1,4 +1,4 @@
-import { type ClientIdentity, PI_ATTRIBUTION } from "@earendil-works/pi-ai";
+import { type ClientIdentity, VANORA_ATTRIBUTION } from "@vanora/ai";
 import { VERSION } from "../config.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { isInstallTelemetryEnabled } from "./telemetry.ts";
@@ -11,6 +11,6 @@ export function getClientIdentity(settingsManager: SettingsManager): ClientIdent
 	return {
 		userAgent: "detailed",
 		version: VERSION,
-		attribution: isInstallTelemetryEnabled(settingsManager) ? PI_ATTRIBUTION : null,
+		attribution: isInstallTelemetryEnabled(settingsManager) ? VANORA_ATTRIBUTION : null,
 	};
 }

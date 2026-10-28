@@ -3,14 +3,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	type Conversation,
-	defineTask,
-	type Harness,
-	LiveDoc,
-	type Storage,
-	type TaskId,
-} from "@earendil-works/pi-durable";
+import { type Conversation, defineTask, type Harness, LiveDoc, type Storage, type TaskId } from "@vanora/durable";
 import { afterEach, describe, expect, it } from "vitest";
 import { SCHEDULER_INDEX_SIZES } from "../src/harness/harness.ts";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";

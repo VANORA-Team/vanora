@@ -1,4 +1,5 @@
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
+import type { AgentTool } from "vanora/agent";
 import {
 	type AssistantMessage,
 	type ClassifierModel,
@@ -6,8 +7,7 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
-} from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+} from "vanora/ai";
 import { afterEach, describe, expect, it } from "vitest";
 import jevRouter from "../examples/extensions/jev-router.ts";
 import { VIRTUAL_MODEL_STATE_ENTRY, type VirtualModelStateData } from "../src/core/virtual-models.ts";

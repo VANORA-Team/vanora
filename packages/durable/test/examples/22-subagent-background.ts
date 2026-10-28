@@ -8,11 +8,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AssistantMessage, type FauxResponseStep, Type } from "@earendil-works/pi-ai";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { type AssistantMessage, type FauxResponseStep, Type } from "@vanora/ai";
+import { createModels } from "@vanora/ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@vanora/ai/providers/faux";
+import { openaiProvider } from "@vanora/ai/providers/openai";
+import { BACKGROUND_CONTEXT } from "@vanora/chord/context";
 import {
 	AssistantEntry,
 	type ConversationId,

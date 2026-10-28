@@ -1,7 +1,7 @@
-import type { Context, Draft, JsonValue, WatchChange, WatchHandle } from "@earendil-works/chord";
-import type { Op } from "@earendil-works/chord/delta";
-import type { Message, Models } from "@earendil-works/pi-ai";
-import type { TelemetryCarrier } from "@earendil-works/pi-telemetry";
+import type { Message, Models } from "@vanora/ai";
+import type { Context, Draft, JsonValue, WatchChange, WatchHandle } from "@vanora/chord";
+import type { Op } from "@vanora/chord/delta";
+import type { TelemetryCarrier } from "@vanora/telemetry";
 import type { ExecutionEnv } from "./env/index.ts";
 import type {
 	Agent,

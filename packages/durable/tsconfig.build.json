@@ -3,8 +3,8 @@
 	"compilerOptions": {
 		"outDir": "./dist",
 		"paths": {
-			"@earendil-works/chord": ["../chord/dist/index.d.ts"],
-			"@earendil-works/pi-ai": ["../ai/dist/index.d.ts"]
+			"@vanora/chord": ["../chord/dist/index.d.ts"],
+			"@vanora/ai": ["../ai/dist/index.d.ts"]
 		},
 		"rootDir": "./src"
 	},

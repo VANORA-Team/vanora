@@ -7,10 +7,10 @@
  * The arguments are the command that starts a stdio MCP server.
  */
 
-import { Agent } from "@earendil-works/pi-agent-core";
-import { createModels } from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
+import { Agent } from "@vanora/agent";
+import { createModels } from "@vanora/ai";
+import { anthropicProvider } from "@vanora/ai/providers/anthropic";
+import { McpClient, StdioTransport } from "@vanora/mcp";
 import { createCodemodeTool, createMcpTools, createNestedToolRunner } from "./tools.ts";
 
 const [command, ...args] = process.argv.slice(2);

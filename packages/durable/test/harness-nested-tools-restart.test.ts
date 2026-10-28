@@ -1,7 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Context } from "@earendil-works/chord";
 import {
 	type AssistantMessage,
 	fauxAssistantMessage,
@@ -9,7 +8,8 @@ import {
 	fauxToolCall,
 	type ToolResultMessage,
 	Type,
-} from "@earendil-works/pi-ai";
+} from "@vanora/ai";
+import type { Context } from "@vanora/chord";
 import {
 	type AgentEvent,
 	defineExtension,
@@ -24,7 +24,7 @@ import {
 	ToolTask,
 	type ToolTaskInput,
 	watchEvents,
-} from "@earendil-works/pi-durable";
+} from "@vanora/durable";
 import { afterEach, describe, expect, it } from "vitest";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
 import { allEntries, type ChatSetup, chatSetup, openChat } from "./chat-support.ts";

@@ -1,7 +1,7 @@
 {
-	"name": "@earendil-works/pi-env",
-	"version": "1.4.0",
-	"description": "Remote execution environments for Pi Durable: a small daemon deployed over SSH and its ExecutionEnv client",
+	"name": "@vanora/env",
+	"version": "0.0.1",
+	"description": "Remote execution environments for Vanora Durable: a small daemon deployed over SSH and its ExecutionEnv client",
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -23,7 +23,7 @@
 	],
 	"scripts": {
 		"clean": "shx rm -rf dist",
-		"build": "tsc -p tsconfig.build.json",
+		"build": "tsc -p tsconfig.build.json && node ../../scripts/prepare-env-daemon.mjs",
 		"build:daemon": "cargo build --manifest-path daemon/Cargo.toml --locked",
 		"test": "vitest --run",
 		"prepublishOnly": "npm run clean && npm run build"
@@ -45,11 +45,12 @@
 		"node": ">=22.19.0"
 	},
 	"dependencies": {
-		"@earendil-works/chord": "1.4.0",
-		"@earendil-works/pi-durable": "1.4.0"
+		"@vanora/chord": "0.0.1",
+		"@vanora/durable": "0.0.1"
 	},
 	"devDependencies": {
 		"shx": "0.3.4",
 		"vitest": "4.1.12"
-	}
+	},
+	"private": true
 }

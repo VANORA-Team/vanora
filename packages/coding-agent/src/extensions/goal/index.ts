@@ -1,4 +1,4 @@
-import { Box, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Spacer, Text } from "@vanora/tui";
 import { type Static, Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "../../core/extensions/types.ts";
 import {

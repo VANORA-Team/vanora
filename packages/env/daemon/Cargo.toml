@@ -1,8 +1,8 @@
 [package]
-name = "pi-env"
+name = "vanora-env"
 version = "0.1.0"
 edition = "2024"
-description = "Remote execution environment daemon for Pi Durable"
+description = "Remote execution environment daemon for Vanora Durable"
 publish = false
 
 [dependencies]

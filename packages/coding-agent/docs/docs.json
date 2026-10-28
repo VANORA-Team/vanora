@@ -12,8 +12,8 @@
           "path": "quickstart.md"
         },
         {
-          "title": "How Pi Works",
-          "path": "how-pi-works.md"
+          "title": "How Vanora Works",
+          "path": "how-vanora-works.md"
         }
       ]
     },
@@ -21,10 +21,10 @@
       "title": "Guides",
       "items": [
         {
-          "title": "Run Pi",
+          "title": "Run Vanora",
           "items": [
             {
-              "title": "Use Pi in the Terminal",
+              "title": "Use Vanora in the Terminal",
               "path": "usage.md"
             },
             {
@@ -36,11 +36,11 @@
               "path": "sessions.md"
             },
             {
-              "title": "Run Pi Safely",
+              "title": "Run Vanora Safely",
               "path": "security.md"
             },
             {
-              "title": "Isolate Pi",
+              "title": "Isolate Vanora",
               "path": "containerization.md"
             },
             {
@@ -60,24 +60,24 @@
               "path": "shell-aliases.md"
             },
             {
-              "title": "Run Pi in tmux",
+              "title": "Run Vanora in tmux",
               "path": "tmux.md"
             },
             {
-              "title": "Run Pi on Windows",
+              "title": "Run Vanora on Windows",
               "path": "windows.md"
             },
             {
-              "title": "Run Pi on Android",
+              "title": "Run Vanora on Android",
               "path": "termux.md"
             }
           ]
         },
         {
-          "title": "Customize Pi",
+          "title": "Customize Vanora",
           "items": [
             {
-              "title": "Configure Pi",
+              "title": "Configure Vanora",
               "path": "configuration.md"
             },
             {
@@ -93,7 +93,7 @@
               "path": "themes.md"
             },
             {
-              "title": "Use Pi Packages",
+              "title": "Use Vanora Packages",
               "path": "packages.md"
             },
             {
@@ -103,7 +103,7 @@
           ]
         },
         {
-          "title": "Build on Pi",
+          "title": "Build on Vanora",
           "items": [
             {
               "title": "Build Extensions",

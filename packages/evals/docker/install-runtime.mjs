@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installConsumer } from "../../../scripts/local-package-install.mjs";
@@ -38,10 +38,9 @@ execFileSync(
 	{ cwd: installDirectory, stdio: "inherit" },
 );
 
-for (const packageName of artifactNames) {
-	if (packageName === codingAgentName) continue;
-	const packageDirectory = join(installDirectory, "node_modules", ...packageName.split("/"));
-	if (!existsSync(packageDirectory)) continue;
+const modulesDirectory = join(installDirectory, "node_modules", codingAgentName, "dist", "modules");
+for (const moduleName of readdirSync(modulesDirectory)) {
+	const packageDirectory = join(modulesDirectory, moduleName);
 	for (const entry of readdirSync(packageDirectory, { withFileTypes: true })) {
 		if (
 			(entry.isDirectory() && ["docs", "examples", "src", "test", "tests"].includes(entry.name)) ||

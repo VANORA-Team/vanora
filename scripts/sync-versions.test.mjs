@@ -30,29 +30,29 @@ test("pins published and private dependencies without touching registry aliases,
 	const root = await mkdtemp(join(tmpdir(), "pi-sync-versions-"));
 	try {
 		await writeManifest(root, "packages/ai", {
-			name: "@earendil-works/pi-ai",
+			name: "@vanora/ai",
 			version: "2.0.0",
 		});
 		await writeManifest(root, "packages/coding-agent", {
-			name: "@earendil-works/pi-coding-agent",
+			name: "vanora",
 			version: "2.0.0",
 			dependencies: {
-				"@earendil-works/pi-ai": "^2.0.0",
+				"@vanora/ai": "^2.0.0",
 			},
 			devDependencies: {
-				"@earendil-works/pi-ai": "~1.0.0",
+				"@vanora/ai": "~1.0.0",
 			},
 			optionalDependencies: {
-				"@earendil-works/pi-ai": "1.0.0",
+				"@vanora/ai": "1.0.0",
 			},
 		});
 		await writeManifest(root, "packages/evals", {
-			name: "@earendil-works/pi-evals",
+			name: "@vanora/evals",
 			version: "9.9.9",
 			private: true,
 			dependencies: {
-				"@earendil-works/pi-coding-agent": "^1.0.0",
-				"@mariozechner/pi-ai": "npm:@earendil-works/pi-ai@1.0.0",
+				"vanora": "^1.0.0",
+				"ai-alias": "npm:@vanora/ai@1.0.0",
 			},
 		});
 		await writeManifest(root, "packages/coding-agent/install-lock", {
@@ -60,7 +60,7 @@ test("pins published and private dependencies without touching registry aliases,
 			version: "0.0.0",
 			private: true,
 			dependencies: {
-				"@earendil-works/pi-coding-agent": "^1.0.0",
+				"vanora": "^1.0.0",
 			},
 		});
 
@@ -69,20 +69,20 @@ test("pins published and private dependencies without touching registry aliases,
 
 		const agentManifest = await readManifest(root, "packages/coding-agent");
 		for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
-			assert.equal(agentManifest[section]["@earendil-works/pi-ai"], "2.0.0");
+			assert.equal(agentManifest[section]["@vanora/ai"], "2.0.0");
 		}
 		const evalsManifest = await readManifest(root, "packages/evals");
-		assert.equal(evalsManifest.dependencies["@earendil-works/pi-coding-agent"], "2.0.0");
-		assert.equal(evalsManifest.dependencies["@mariozechner/pi-ai"], "npm:@earendil-works/pi-ai@1.0.0");
+		assert.equal(evalsManifest.dependencies["vanora"], "2.0.0");
+		assert.equal(evalsManifest.dependencies["ai-alias"], "npm:@vanora/ai@1.0.0");
 		const generatedManifest = await readManifest(root, "packages/coding-agent/install-lock");
-		assert.equal(generatedManifest.dependencies["@earendil-works/pi-coding-agent"], "^1.0.0");
+		assert.equal(generatedManifest.dependencies["vanora"], "^1.0.0");
 
 		const alreadySynced = runSyncVersions(root);
 		assert.equal(alreadySynced.status, 0, alreadySynced.stderr);
 		assert.match(alreadySynced.stdout, /All inter-package dependencies are already in sync/);
 
 		await writeManifest(root, "packages/ai", {
-			name: "@earendil-works/pi-ai",
+			name: "@vanora/ai",
 			version: "3.0.0",
 		});
 		const lockstepFailure = runSyncVersions(root);
@@ -96,16 +96,16 @@ test("writes the pi-ai version constant", async () => {
 	const root = await mkdtemp(join(tmpdir(), "pi-sync-versions-"));
 	try {
 		await writeManifest(root, "packages/ai", {
-			name: "@earendil-works/pi-ai",
+			name: "@vanora/ai",
 			version: "2.0.0",
 		});
 		const versionPath = join(root, "packages/ai/src/utils/version.ts");
 		await mkdir(join(root, "packages/ai/src/utils"), { recursive: true });
-		await writeFile(versionPath, 'export const PI_AI_VERSION = "1.0.0";\n');
+		await writeFile(versionPath, 'export const VANORA_AI_VERSION = "1.0.0";\n');
 
 		const result = runSyncVersions(root);
 		assert.equal(result.status, 0, result.stderr);
-		assert.match(await readFile(versionPath, "utf8"), /export const PI_AI_VERSION = "2\.0\.0";\n$/);
+		assert.match(await readFile(versionPath, "utf8"), /export const VANORA_AI_VERSION = "2\.0\.0";\n$/);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

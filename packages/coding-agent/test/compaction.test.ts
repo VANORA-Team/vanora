@@ -1,8 +1,8 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai/compat";
-import { getModel } from "@earendil-works/pi-ai/compat";
 import { readFileSync } from "fs";
 import { join } from "path";
+import type { AgentMessage } from "vanora/agent";
+import type { AssistantMessage, Usage } from "vanora/ai/compat";
+import { getModel } from "vanora/ai/compat";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	type CompactionSettings,

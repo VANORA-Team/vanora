@@ -1,6 +1,6 @@
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
-import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from "vanora/ai";
+import type { ToolResultMessage } from "vanora/ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";

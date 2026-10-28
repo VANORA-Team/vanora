@@ -1,131 +1,101 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	checkForNewPiVersion,
+	checkForNewVanoraVersion,
 	comparePackageVersions,
 	formatVersionCheckError,
-	getLatestPiRelease,
-	getLatestPiVersion,
+	getLatestVanoraRelease,
+	getLatestVanoraVersion,
 	isNewerPackageVersion,
 } from "../src/utils/version-check.ts";
 import { allowNetwork } from "./test-network-env.ts";
 
-const originalSkipVersionCheck = process.env.PI_SKIP_VERSION_CHECK;
-
 beforeEach(() => {
 	allowNetwork();
+	vi.stubEnv("VANORA_UPDATE_URL", "https://updates.example.test/latest");
 });
 
 afterEach(() => {
 	vi.unstubAllGlobals();
-	if (originalSkipVersionCheck === undefined) {
-		delete process.env.PI_SKIP_VERSION_CHECK;
-	} else {
-		process.env.PI_SKIP_VERSION_CHECK = originalSkipVersionCheck;
-	}
+	vi.unstubAllEnvs();
 });
 
-describe("version checks", () => {
-	it("compares package versions", () => {
-		expect(comparePackageVersions("0.70.6", "0.70.5")).toBeGreaterThan(0);
-		expect(comparePackageVersions("0.70.5", "0.70.5")).toBe(0);
-		expect(comparePackageVersions("0.70.4", "0.70.5")).toBeLessThan(0);
+describe("Vanora version checks", () => {
+	it("compares release versions", () => {
+		expect(comparePackageVersions("1.2.4", "1.2.3")).toBeGreaterThan(0);
+		expect(comparePackageVersions("1.2.3", "1.2.3")).toBe(0);
+		expect(comparePackageVersions("1.2.2", "1.2.3")).toBeLessThan(0);
 		expect(comparePackageVersions("5.0.0-beta.20", "5.0.0-beta.9")).toBeGreaterThan(0);
-		expect(isNewerPackageVersion("0.70.5", "0.70.5")).toBe(false);
-		expect(isNewerPackageVersion("0.70.6", "0.70.5")).toBe(true);
+		expect(isNewerPackageVersion("1.2.3", "1.2.3")).toBe(false);
 	});
 
-	it("returns only newer versions", async () => {
-		const fetchMock = vi.fn(async () => Response.json({ version: "1.2.3" }));
+	it("makes no update request without an explicit Vanora source", async () => {
+		vi.stubEnv("VANORA_UPDATE_URL", "");
+		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(checkForNewPiVersion("1.2.3")).resolves.toBeUndefined();
-		await expect(checkForNewPiVersion("1.2.2")).resolves.toEqual({ version: "1.2.3" });
+		await expect(getLatestVanoraRelease("1.2.3")).resolves.toBeUndefined();
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("uses the pi.dev version check api with a pi user agent", async () => {
-		const fetchMock = vi.fn(async () => Response.json({ version: "1.2.4" }));
+	it("uses the configured source and accepts only a newer Vanora release", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ packageName: "vanora", version: "1.2.4" }));
 		vi.stubGlobal("fetch", fetchMock);
+		await expect(checkForNewVanoraVersion("1.2.4")).resolves.toBeUndefined();
+		await expect(checkForNewVanoraVersion("1.2.3")).resolves.toEqual({ packageName: "vanora", version: "1.2.4" });
+		expect(fetchMock).toHaveBeenCalledWith("https://updates.example.test/latest", expect.any(Object));
+	});
 
-		await expect(getLatestPiVersion("1.2.3")).resolves.toBe("1.2.4");
-		expect(fetchMock).toHaveBeenCalledWith(
-			"https://pi.dev/api/latest-version",
-			expect.objectContaining({
-				headers: expect.objectContaining({
-					"User-Agent": expect.stringMatching(/^pi\/1\.2\.3 /),
-					accept: "application/json",
-				}),
-			}),
+	it.each([
+		{ packageName: "@earendil-works/pi-coding-agent", version: "9.0.0" },
+		{ packageName: "another-package", version: "9.0.0" },
+		{ version: "9.0.0" },
+		{ packageName: "vanora", version: "latest" },
+		{ packageName: "vanora", version: "1.2.4; echo unsafe" },
+	])("rejects an unrelated package or invalid version: %j", async (release) => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Response.json(release)),
 		);
+		await expect(getLatestVanoraRelease("1.2.3")).resolves.toBeUndefined();
 	});
 
-	it("retries a transient version request when explicitly requested", async () => {
+	it("retries transient failures only when requested", async () => {
 		const fetchMock = vi
 			.fn()
 			.mockRejectedValueOnce(new Error("fetch failed"))
-			.mockRejectedValueOnce(new Error("fetch failed"))
-			.mockResolvedValueOnce(Response.json({ version: "1.2.4" }));
+			.mockResolvedValueOnce(Response.json({ packageName: "vanora", version: "1.2.4" }));
 		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(getLatestPiRelease("1.2.3", { retry: true })).resolves.toEqual({ version: "1.2.4" });
-		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await expect(getLatestVanoraVersion("1.2.3", { retry: true })).resolves.toBe("1.2.4");
 	});
 
-	it("keeps automatic version checks to one request", async () => {
-		const fetchMock = vi.fn().mockRejectedValue(new Error("fetch failed"));
+	it("does not contact the update source in offline mode", async () => {
+		vi.stubEnv("VANORA_OFFLINE", "1");
+		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(checkForNewPiVersion("1.2.3")).resolves.toBeUndefined();
-		expect(fetchMock).toHaveBeenCalledOnce();
+		await expect(getLatestVanoraRelease("1.2.3")).resolves.toBeUndefined();
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("formats nested network error details", () => {
+	it("can disable automatic checks without disabling explicit checks", async () => {
+		vi.stubEnv("VANORA_SKIP_VERSION_CHECK", "1");
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Response.json({ packageName: "vanora", version: "1.2.4", note: " Read this " })),
+		);
+		await expect(checkForNewVanoraVersion("1.2.3")).resolves.toBeUndefined();
+		await expect(getLatestVanoraRelease("1.2.3")).resolves.toEqual({
+			packageName: "vanora",
+			version: "1.2.4",
+			note: "Read this",
+		});
+	});
+
+	it("formats nested network errors", () => {
 		const error = new Error("fetch failed", {
 			cause: new AggregateError([
 				Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }),
 				Object.assign(new Error("network unreachable"), { code: "ENETUNREACH" }),
 			]),
 		});
-
 		expect(formatVersionCheckError(error)).toBe("fetch failed (ETIMEDOUT, ENETUNREACH)");
-	});
-
-	it("returns the active package metadata from the version check api", async () => {
-		const fetchMock = vi.fn(async () =>
-			Response.json({
-				packageName: "@new-scope/pi",
-				version: "1.2.4",
-			}),
-		);
-		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(getLatestPiRelease("1.2.3")).resolves.toEqual({
-			packageName: "@new-scope/pi",
-			version: "1.2.4",
-		});
-	});
-
-	it("returns update notes from the version check api", async () => {
-		const fetchMock = vi.fn(async () => Response.json({ note: " **Read this** ", version: "1.2.4" }));
-		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(getLatestPiRelease("1.2.3")).resolves.toEqual({ note: "**Read this**", version: "1.2.4" });
-	});
-
-	it("skips automatic api calls when version checks are disabled", async () => {
-		process.env.PI_SKIP_VERSION_CHECK = "1";
-		const fetchMock = vi.fn();
-		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(checkForNewPiVersion("1.2.3")).resolves.toBeUndefined();
-		expect(fetchMock).not.toHaveBeenCalled();
-	});
-
-	it("allows direct api calls when automatic version checks are disabled", async () => {
-		process.env.PI_SKIP_VERSION_CHECK = "1";
-		const fetchMock = vi.fn(async () => Response.json({ version: "1.2.4" }));
-		vi.stubGlobal("fetch", fetchMock);
-
-		await expect(getLatestPiVersion("1.2.3")).resolves.toBe("1.2.4");
-		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 });

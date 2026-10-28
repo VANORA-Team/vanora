@@ -1,6 +1,6 @@
-import { type Context, type JsonValue, Watch, type WatchChange, type WatchHandle } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT, withoutAbortSignal } from "@earendil-works/chord/context";
-import { applyImmutable, type Op } from "@earendil-works/chord/delta";
+import { type Context, type JsonValue, Watch, type WatchChange, type WatchHandle } from "@vanora/chord";
+import { BACKGROUND_CONTEXT, withoutAbortSignal } from "@vanora/chord/context";
+import { applyImmutable, type Op } from "@vanora/chord/delta";
 import { contained, guardObserver, type ObservedCommit, observation, type SessionImpl } from "../session/session.ts";
 import type {
 	ConversationId,

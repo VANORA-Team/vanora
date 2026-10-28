@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
+import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
 import type { InlineExtension } from "../../src/core/extensions/types.ts";
 import type { SessionHost } from "../../src/core/session-host.ts";

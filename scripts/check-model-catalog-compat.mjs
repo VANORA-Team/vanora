@@ -31,7 +31,7 @@ import { parseArgs } from "node:util";
 import { MINIMUM_PI_VERSION } from "./model-catalog-minimum-version.mjs";
 import { compareModelCatalogPiVersions } from "./model-catalog-protocol.ts";
 
-const PI_AI_PACKAGE = "@earendil-works/pi-ai";
+const PI_AI_PACKAGE = "@vanora/ai";
 
 /** Read a release's built-in model data (`dist/providers/data`) as model lists by provider. */
 function readBuiltinModels(dataDir) {

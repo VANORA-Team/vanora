@@ -1,5 +1,5 @@
-import { type Component, TuiMainScreen } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { type Component, TuiMainScreen } from "vanora/tui";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";

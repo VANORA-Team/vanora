@@ -12,9 +12,9 @@
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { createModels } from "@vanora/ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@vanora/ai/providers/faux";
+import { BACKGROUND_CONTEXT as context } from "@vanora/chord/context";
 import { Type } from "typebox";
 import {
 	type Conversation,

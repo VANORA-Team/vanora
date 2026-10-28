@@ -11,10 +11,11 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	visibleWidth,
-} from "@earendil-works/pi-tui";
+} from "@vanora/tui";
 import { theme } from "../theme/theme.ts";
 import { ARMIN_HEIGHT, ARMIN_WIDTH, isArminPixel } from "./armin.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
+import { VANORA_MARK, VANORA_MARK_HEIGHT, VANORA_MARK_WIDTH, vanoraLogoColorAt } from "./vanora-logo.ts";
 
 /**
  * Fullscreen 3D easter eggs: the pi logo (header logo click) and Armin (/arminsayshi). Both are bitmaps built from
@@ -142,6 +143,20 @@ function piLogoModel(origin: { column: number; row: number }): Model {
 		puzzleMoves: (random) => (random < 0.4 ? 2 : 1),
 		origin,
 	});
+}
+
+function vanoraLogoModel(origin: { column: number; row: number }): Model {
+	return createModel(
+		VANORA_MARK_WIDTH,
+		VANORA_MARK_HEIGHT,
+		(column, row) => (VANORA_MARK[row]?.[column] ? vanoraLogoColorAt(row / (VANORA_MARK_HEIGHT - 1)) : undefined),
+		{
+			cameraDistance: 10,
+			widthShare: 0.35,
+			puzzleMoves: (random) => (random < 0.4 ? 2 : 1),
+			origin,
+		},
+	);
 }
 
 function arminModel(color: Rgb): Model {
@@ -835,7 +850,7 @@ class BlockRaster {
 /**
  * Which easter egg to play. The pi logo lifts off the header logo, whose top-left cell is at `column`, `row`.
  */
-export type EasterEgg3d = { kind: "pi-logo"; column: number; row: number } | { kind: "armin" };
+export type EasterEgg3d = { kind: "pi-logo" | "vanora-logo"; column: number; row: number } | { kind: "armin" };
 
 let playing = false;
 
@@ -860,7 +875,11 @@ export async function playEasterEgg3d(tui: TUI, screen: readonly string[], egg: 
 		return;
 	}
 	const model =
-		egg.kind === "armin" ? arminModel(toRgb(theme.colors.accent)) : piLogoModel({ column: egg.column, row: egg.row });
+		egg.kind === "armin"
+			? arminModel(toRgb(theme.colors.accent))
+			: egg.kind === "vanora-logo"
+				? vanoraLogoModel({ column: egg.column, row: egg.row })
+				: piLogoModel({ column: egg.column, row: egg.row });
 	const animation = new EasterEgg3dAnimation(tui, screen, model, colors, () => {
 		playing = false;
 		overlay.hide();

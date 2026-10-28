@@ -1,4 +1,4 @@
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels } from "@vanora/ai";
 import {
 	type AnyTask,
 	createRegistry,
@@ -10,7 +10,7 @@ import {
 	type RegistryReader,
 	type ReportInfo,
 	type Storage,
-} from "@earendil-works/pi-durable";
+} from "@vanora/durable";
 import { context, flush } from "./session-support.ts";
 
 export type Deferred<T = void> = {

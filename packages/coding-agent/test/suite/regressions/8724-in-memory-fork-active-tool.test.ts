@@ -1,6 +1,6 @@
-import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import type { AgentTool, AgentToolResult } from "vanora/agent";
+import { fauxAssistantMessage, fauxToolCall } from "vanora/ai";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	AgentSessionRuntime,

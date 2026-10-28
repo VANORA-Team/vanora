@@ -1,6 +1,6 @@
-import type { Context } from "@earendil-works/chord";
-import { withAbortSignal, withCancel } from "@earendil-works/chord/context";
-import { createModels, Type } from "@earendil-works/pi-ai";
+import { createModels, Type } from "@vanora/ai";
+import type { Context } from "@vanora/chord";
+import { withAbortSignal, withCancel } from "@vanora/chord/context";
 import {
 	type CommitPublication,
 	type Conversation,
@@ -17,8 +17,8 @@ import {
 	type StorageWrite,
 	type TaskId,
 	type TaskRuntime,
-} from "@earendil-works/pi-durable";
-import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
+} from "@vanora/durable";
+import { InMemoryTelemetryContext } from "@vanora/telemetry";
 import { describe, expect, it } from "vitest";
 import { addHooks, addTask, addTool, user } from "./harness-support.ts";
 import { ControlledStorage, context, flush, LateResolvingStorage, observeCommits } from "./session-support.ts";

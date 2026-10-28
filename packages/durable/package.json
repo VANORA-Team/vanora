@@ -1,6 +1,6 @@
 {
-	"name": "@earendil-works/pi-durable",
-	"version": "1.4.0",
+	"name": "@vanora/durable",
+	"version": "0.0.1",
 	"description": "Durable conversation, task, and document runtime for Pi",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -119,7 +119,7 @@
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
-		"test": "vitest --run && PI_DURABLE_DOCUMENT_RETENTION_MS=0 vitest --run && npm run test:workers",
+		"test": "vitest --run && VANORA_DURABLE_DOCUMENT_RETENTION_MS=0 vitest --run && npm run test:workers",
 		"test:workers": "vitest --run --config test-workers/vitest.config.ts",
 		"bench:storage": "vitest bench --config vitest.benchmark.config.ts",
 		"bench:storage:memory": "node --conditions=source --experimental-strip-types test/storage-memory.ts",
@@ -150,10 +150,10 @@
 		"node": ">=22.19.0"
 	},
 	"dependencies": {
-		"@earendil-works/chord": "1.4.0",
-		"@earendil-works/pi-ai": "1.4.0",
-		"@earendil-works/pi-codemode": "1.4.0",
-		"@earendil-works/pi-telemetry": "1.4.0",
+		"@vanora/chord": "0.0.1",
+		"@vanora/ai": "0.0.1",
+		"@vanora/codemode": "0.0.1",
+		"@vanora/telemetry": "0.0.1",
 		"@silvia-odwyer/photon": "0.3.3",
 		"diff": "8.0.4",
 		"typebox": "1.3.27"
@@ -163,5 +163,6 @@
 		"fake-indexeddb": "6.2.6",
 		"shx": "0.3.4",
 		"vitest": "4.1.12"
-	}
+	},
+	"private": true
 }

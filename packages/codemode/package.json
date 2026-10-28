@@ -1,6 +1,6 @@
 {
-	"name": "@earendil-works/pi-codemode",
-	"version": "1.4.0",
+	"name": "@vanora/codemode",
+	"version": "0.0.1",
 	"description": "Sandboxed JavaScript execution where the only capability is calling injected tools",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -72,5 +72,6 @@
 	"devDependencies": {
 		"shx": "0.3.4",
 		"vitest": "4.1.12"
-	}
+	},
+	"private": true
 }

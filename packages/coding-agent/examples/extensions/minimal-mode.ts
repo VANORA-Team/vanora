@@ -16,7 +16,8 @@
  * Then use ctrl+o to toggle between minimal (collapsed) and full (expanded) views.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { homedir } from "os";
+import type { ExtensionAPI } from "vanora";
 import {
 	createBashToolDefinition,
 	createEditToolDefinition,
@@ -26,9 +27,8 @@ import {
 	createReadToolDefinition,
 	createWriteToolDefinition,
 	formatReadLineRange,
-} from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { homedir } from "os";
+} from "vanora";
+import { Text } from "vanora/tui";
 
 /**
  * Shorten a path by replacing home directory with ~

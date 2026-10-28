@@ -1,12 +1,6 @@
-import {
-	type Context,
-	type JsonValue,
-	NativeWatch,
-	type NativeWatchChange,
-	type WatchEnd,
-} from "@earendil-works/chord";
-import type { Op, Path } from "@earendil-works/chord/delta";
-import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Usage } from "@vanora/ai";
+import { type Context, type JsonValue, NativeWatch, type NativeWatchChange, type WatchEnd } from "@vanora/chord";
+import type { Op, Path } from "@vanora/chord/delta";
 import type { ObservedCommit } from "../session/session.ts";
 import type {
 	CommitChange,

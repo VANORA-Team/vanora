@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionHost } from "../../src/core/session-host.ts";
 import { HOST_DELIVERED, HOST_REPORT, HOST_RESULT, HOST_STATE } from "../../src/core/session-host-state.ts";

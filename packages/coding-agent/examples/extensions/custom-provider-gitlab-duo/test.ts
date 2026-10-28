@@ -8,10 +8,10 @@
  *   node test.ts claude-sonnet-4-5-20250929 --thinking
  */
 
-import { type Api, type Context, type Model, registerApiProvider, streamSimple } from "@earendil-works/pi-ai/compat";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "fs";
 import { join } from "path";
+import { getAgentDir } from "vanora";
+import { type Api, type Context, type Model, registerApiProvider, streamSimple } from "vanora/ai/compat";
 import { MODELS, streamGitLabDuo } from "./index.ts";
 
 const MODEL_MAP = new Map(MODELS.map((m) => [m.id, m]));

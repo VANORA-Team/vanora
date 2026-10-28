@@ -2,8 +2,8 @@
 // each kind of listener then sees.
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import type { JsonValue } from "@earendil-works/chord";
-import { applyImmutable } from "@earendil-works/chord/delta";
+import type { JsonValue } from "@vanora/chord";
+import { applyImmutable } from "@vanora/chord/delta";
 import {
 	type CommitChange,
 	type CommitOptions,
@@ -15,7 +15,7 @@ import {
 	ReadOnlySession,
 	type SetTimer,
 	type StorageWrite,
-} from "@earendil-works/pi-durable";
+} from "@vanora/durable";
 import { describe, expect, it } from "vitest";
 import { type ObservedCommit, SessionImpl } from "../src/session/session.ts";
 import { ControlledStorage, context, createConversation, flush } from "./session-support.ts";

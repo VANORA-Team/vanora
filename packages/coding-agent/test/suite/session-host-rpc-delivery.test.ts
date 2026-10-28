@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage } from "vanora/ai/compat";
 import { afterEach, expect, it } from "vitest";
 import { SessionHost } from "../../src/core/session-host.ts";
 import { HOST_DELIVERED, HOST_REPORT } from "../../src/core/session-host-state.ts";

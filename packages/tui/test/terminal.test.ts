@@ -9,16 +9,16 @@ import {
 } from "../src/terminal.ts";
 
 describe("resolveEscapeTimeoutMs", () => {
-	it("uses PI_TUI_ESC_TIMEOUT when configured", () => {
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "80" }), 80);
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "80", SSH_TTY: "/dev/pts/1" }), 80);
+	it("uses VANORA_TUI_ESC_TIMEOUT when configured", () => {
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "80" }), 80);
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "80", SSH_TTY: "/dev/pts/1" }), 80);
 	});
 
-	it("ignores invalid PI_TUI_ESC_TIMEOUT values", () => {
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "abc" }), 10);
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "0" }), 10);
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "-5" }), 10);
-		assert.equal(resolveEscapeTimeoutMs({ PI_TUI_ESC_TIMEOUT: "" }), 10);
+	it("ignores invalid VANORA_TUI_ESC_TIMEOUT values", () => {
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "abc" }), 10);
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "0" }), 10);
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "-5" }), 10);
+		assert.equal(resolveEscapeTimeoutMs({ VANORA_TUI_ESC_TIMEOUT: "" }), 10);
 	});
 
 	it("defaults to 100ms over SSH", () => {
@@ -239,14 +239,14 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		const clear = "\x1b]7501;state=clear\x1b\\";
 
 		function withOverride(value: string | undefined, fn: () => void): void {
-			const previous = process.env.PI_PROGRAM_STATUS;
-			if (value === undefined) delete process.env.PI_PROGRAM_STATUS;
-			else process.env.PI_PROGRAM_STATUS = value;
+			const previous = process.env.VANORA_PROGRAM_STATUS;
+			if (value === undefined) delete process.env.VANORA_PROGRAM_STATUS;
+			else process.env.VANORA_PROGRAM_STATUS = value;
 			try {
 				fn();
 			} finally {
-				if (previous === undefined) delete process.env.PI_PROGRAM_STATUS;
-				else process.env.PI_PROGRAM_STATUS = previous;
+				if (previous === undefined) delete process.env.VANORA_PROGRAM_STATUS;
+				else process.env.VANORA_PROGRAM_STATUS = previous;
 			}
 		}
 
@@ -289,7 +289,7 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 			});
 		});
 
-		it("skips the query when PI_PROGRAM_STATUS is set", () => {
+		it("skips the query when VANORA_PROGRAM_STATUS is set", () => {
 			withOverride("1", () => {
 				const harness = setupNegotiation();
 				try {

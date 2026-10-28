@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Developer wrapper that runs pi from this checkout's latest `npm run build`.
-# Development invocations use PI_EXPERIMENTAL=1 by default. Pass --stable to use
-# the next pi executable on PATH; `pi update` also uses stable so self-update
+# Developer wrapper that runs Vanora from this checkout's latest `npm run build`.
+# Development invocations use VANORA_EXPERIMENTAL=1 by default. Pass --stable to use
+# the next Vanora executable on PATH; `vanora update` also uses stable so self-update
 # works.
 #
 # From the repository root, install with:
 #   mkdir -p "$HOME/.local/bin"
-#   ln -s "$PWD/scripts/auto-pi.sh" "$HOME/.local/bin/pi"
+#   ln -s "$PWD/scripts/auto-vanora.sh" "$HOME/.local/bin/vanora"
 #
-# ~/.local/bin must appear before the stable pi installation on PATH.
+# ~/.local/bin must appear before the stable Vanora installation on PATH.
 
 # Resolve this script through symlinks so repo_dir points at the development
 # checkout rather than the directory containing the `pi` symlink.
@@ -27,13 +27,13 @@ done
 script_dir="$(cd -P "$(dirname "$script_path")" && pwd)"
 repo_dir="$(cd "$script_dir/.." && pwd)"
 
-find_stable_pi() {
+find_stable_vanora() {
 	local path_entry candidate candidate_dir
 	local -a path_entries
 	IFS=: read -r -a path_entries <<< "${PATH:-}"
 	for path_entry in "${path_entries[@]}"; do
 		[[ -n "$path_entry" ]] || path_entry=.
-		candidate="$path_entry/pi"
+		candidate="$path_entry/vanora"
 		[[ -x "$candidate" && ! -d "$candidate" ]] || continue
 		[[ "$candidate" -ef "$script_path" ]] && continue
 		candidate_dir="$(cd -P "$(dirname "$candidate")" && pwd)" || continue
@@ -58,18 +58,18 @@ if [[ "${args[0]:-}" == "update" ]]; then
 fi
 
 if [[ "$use_stable" == true ]]; then
-	if ! stable_pi="$(find_stable_pi)"; then
-		echo "error: could not find a stable pi executable after the auto-pi wrapper on PATH" >&2
+	if ! stable_vanora="$(find_stable_vanora)"; then
+		echo "error: could not find a stable Vanora executable after the auto-vanora wrapper on PATH" >&2
 		exit 1
 	fi
-	exec "$stable_pi" ${args[@]+"${args[@]}"}
+	exec "$stable_vanora" ${args[@]+"${args[@]}"}
 fi
 
-dev_pi="$repo_dir/packages/coding-agent/dist/bundle/cli.js"
-if [[ ! -x "$dev_pi" ]]; then
-	echo "error: development pi build not found; run \`npm run build\` in $repo_dir" >&2
+dev_vanora="$repo_dir/packages/coding-agent/dist/bundle/cli.js"
+if [[ ! -x "$dev_vanora" ]]; then
+	echo "error: development Vanora build not found; run \`npm run build\` in $repo_dir" >&2
 	exit 1
 fi
 
-export PI_EXPERIMENTAL="${PI_EXPERIMENTAL:-1}"
-exec "$dev_pi" ${args[@]+"${args[@]}"}
+export VANORA_EXPERIMENTAL="${VANORA_EXPERIMENTAL:-1}"
+exec "$dev_vanora" ${args[@]+"${args[@]}"}

@@ -2,8 +2,9 @@
 // the next commit that reads or writes `pi.live` or within `settings.progress.persistWithinMs`. Crashes are simulated
 // by failing the Harness: from that moment nothing more reaches Storage, as when the process dies; the reopened Harness
 // resumes from what was stored.
-import { applyImmutable } from "@earendil-works/chord/delta";
-import { fauxAssistantMessage, fauxText, fauxToolCall, Type } from "@earendil-works/pi-ai";
+
+import { fauxAssistantMessage, fauxText, fauxToolCall, Type } from "@vanora/ai";
+import { applyImmutable } from "@vanora/chord/delta";
 import {
 	AssistantEntry,
 	type ConversationId,
@@ -15,7 +16,7 @@ import {
 	type LiveState,
 	type TaskId,
 	ToolResultEntry,
-} from "@earendil-works/pi-durable";
+} from "@vanora/durable";
 import { describe, expect, it } from "vitest";
 import type { PartialMessage } from "../src/harness/partial-changes.ts";
 import type { SessionImpl } from "../src/session/session.ts";
