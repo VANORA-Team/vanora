@@ -141,7 +141,7 @@ function renderWordmarkLine(text: string, color: boolean): string[] {
 }
 
 /** Text fallback for terminals too narrow for the lettering. */
-export function vanoraCodeTextLine(color = !process.env.NO_COLOR): string {
+function vanoraCodeTextLine(color = !process.env.NO_COLOR): string {
 	if (!color) return VANORA_CODE_NAME;
 	const [r, g, b] = vanoraLogoColorAt(0.5);
 	return `${foregroundAnsi(rgbColor(r, g, b), theme.getColorMode())}${VANORA_CODE_NAME}\x1b[0m`;

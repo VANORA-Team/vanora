@@ -10,7 +10,7 @@ import {
 } from "@vanora/tui";
 import { theme } from "../theme/theme.ts";
 
-export type MessageSender = "user" | "assistant";
+type MessageSender = "user" | "assistant";
 
 /** The half-width cell that marks the speaker on every row of the block. */
 const SENDER_BAR = "▌";

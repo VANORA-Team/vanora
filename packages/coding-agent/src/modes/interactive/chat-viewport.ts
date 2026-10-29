@@ -1,6 +1,6 @@
 import { type Component, Frame, HStack, ScrollView, type ScrollViewScrollbar, VStack } from "@vanora/tui";
 
-export interface ChatViewportOptions {
+interface ChatViewportOptions {
 	readonly document: Component;
 	/** Landing page shown while there is no conversation yet. */
 	readonly emptyState?: Component;
@@ -22,7 +22,7 @@ export interface ChatViewportOptions {
 	readonly scrollbarThumbStyle?: (text: string) => string;
 }
 
-export interface ChatViewport {
+interface ChatViewport {
 	readonly root: Component;
 	readonly transcript: ScrollView;
 }

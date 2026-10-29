@@ -15,7 +15,7 @@ type ChatContext = {
 	outputPad: number;
 	activeAssistantBlock: AssistantMessageComponent | undefined;
 	submittedUserMessage: undefined;
-	showMessageRole: () => boolean;
+	showMessageBlock: () => boolean;
 	messageTerminalColumns: () => number;
 	getMarkdownThemeWithSettings: () => MarkdownTheme;
 	getMarkdownTransformers: () => [];
@@ -36,7 +36,7 @@ function createContext(): ChatContext {
 		outputPad: 1,
 		activeAssistantBlock: undefined,
 		submittedUserMessage: undefined,
-		showMessageRole: () => true,
+		showMessageBlock: () => true,
 		messageTerminalColumns: () => 120,
 		getMarkdownThemeWithSettings: getMarkdownTheme,
 		getMarkdownTransformers: () => [],

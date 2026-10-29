@@ -615,7 +615,7 @@ export class InteractiveMode {
 	private conversationStarted = false;
 	private submittedUserMessage: UserMessageComponent | undefined;
 	private readonly messageTerminalColumns = () => (this.ui.mode === "fullscreen" ? this.ui.terminal.columns : 0);
-	private readonly showMessageRole = () => this.ui.mode === "fullscreen";
+	private readonly showMessageBlock = () => this.ui.mode === "fullscreen";
 	private sidebarEnabled = true;
 	/** The sidebar is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
@@ -3618,7 +3618,7 @@ export class InteractiveMode {
 							this.getMarkdownTransformers(),
 							undefined,
 							undefined,
-							this.showMessageRole,
+							this.showMessageBlock,
 						);
 						this.activeAssistantBlock = this.streamingComponent;
 						if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
@@ -4147,7 +4147,7 @@ export class InteractiveMode {
 					this.getMarkdownTransformers(),
 					options?.messageId,
 					options?.timestamp,
-					this.showMessageRole,
+					this.showMessageBlock,
 				);
 				if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
 				this.chatContainer.addChild(assistantComponent);
