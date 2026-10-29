@@ -3705,7 +3705,6 @@ export class InteractiveMode {
 					this.streamingMessage = undefined;
 					this.footer.invalidate();
 				}
-				this.sessionSidebar?.refresh();
 				this.ui.requestRender();
 				break;
 
