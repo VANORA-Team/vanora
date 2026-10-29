@@ -46,12 +46,6 @@ describe("Frame", () => {
 		]);
 	});
 
-	it("reserves only the requested edges", () => {
-		const frame = render(new Frame(new Text("body", 0, 0), { edges: { top: false, left: false } }), 8, 4);
-		assert.deepEqual(visible(frame.lines), ["body   │", "       │", "       │", "───────┘"]);
-		assert.deepEqual(frame.root.children[0]?.rect, { x: 0, y: 0, width: 7, height: 3 });
-	});
-
 	it("truncates a colored, wide-character title without changing the frame width", () => {
 		const frame = new Frame(new Text("", 0, 0), {
 			title: "很长的会话标题",

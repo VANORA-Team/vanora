@@ -10,9 +10,10 @@ import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 export interface FrameOptions {
 	title?: string;
-	edges?: Partial<FrameEdges>;
 	borderStyle?: (text: string) => string;
 }
+
+const ALL_EDGES: Readonly<FrameEdges> = { top: true, right: true, bottom: true, left: true };
 
 /** Border cells reserved inside the allocated rectangle, including very small viewports. */
 export function getFrameInsets(edges: Readonly<FrameEdges>, width: number, height: number) {
@@ -51,7 +52,7 @@ export class Frame extends Container {
 			type: "frame",
 			component: this.content,
 			title: this.options.title,
-			edges: { top: true, right: true, bottom: true, left: true, ...this.options.edges },
+			edges: ALL_EDGES,
 			borderStyle: this.options.borderStyle,
 		};
 	}

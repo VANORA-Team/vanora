@@ -24,7 +24,7 @@ export interface StackLayoutNode {
 	align: "stretch" | "start" | "center" | "end";
 }
 
-export interface ScrollLayoutState {
+interface ScrollLayoutState {
 	readonly scrollTop: number;
 	readonly primary: boolean;
 	readonly overscroll: "chain" | "contain";
@@ -56,7 +56,7 @@ export interface FrameLayoutNode {
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode | FrameLayoutNode;
 
-export interface LayoutComponent extends Component {
+interface LayoutComponent extends Component {
 	[LAYOUT_NODE](): LayoutNode;
 }
 
