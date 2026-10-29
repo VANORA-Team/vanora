@@ -8,12 +8,12 @@ The package runs in two kinds of environments. Each has its own sandbox class, b
 
 | Environment | Sandbox | Import from | Where scripts run |
 | --- | --- | --- | --- |
-| Node and Bun | `CodemodeSandbox` | `vanora/codemode` | a worker thread per execution |
+| Node.js | `CodemodeSandbox` | `vanora/codemode` | a worker thread per execution |
 | Cloudflare Workers and Durable Objects | `RemoteCodemodeSandbox` | `vanora/codemode/portable` | a Durable Object in a separately deployed Worker |
 
-See [Usage on Node and Bun](#usage-on-node-and-bun) and [Usage on Cloudflare Workers](#usage-on-cloudflare-workers). A third sandbox, `InlineCodemodeSandbox`, runs scripts on the calling thread for other runtimes, or on Cloudflare when blocking the caller is acceptable.
+See [Usage on Node.js](#usage-on-nodejs) and [Usage on Cloudflare Workers](#usage-on-cloudflare-workers). A third sandbox, `InlineCodemodeSandbox`, runs scripts on the calling thread for other runtimes, or on Cloudflare when blocking the caller is acceptable.
 
-## Usage on Node and Bun
+## Usage on Node.js
 
 ```ts
 import { CodemodeSandbox } from "vanora/codemode";
@@ -59,7 +59,7 @@ await sandbox.close();
 
 `memoryLimitBytes` caps the VM's heap. Allocations beyond it fail inside the script as `InternalError: out of memory`.
 
-Aborts, timeouts, and `close()` request worker termination without waiting for the worker to exit. On Bun, a built-in such as a long `String.prototype.indexOf` may not poll QuickJS's interrupt handler, so its worker can keep computing until the built-in returns. Stopping unrefs the worker after requesting termination, because `terminate()` refs it internally. This does not guarantee computation has stopped. On Bun 1.4.0, a pending `terminate()` can still delay host process exit despite `unref()`; cancellation results and `close()` do not wait for it.
+Aborts, timeouts, and `close()` request worker termination without waiting for the worker to exit. A non-interruptible built-in may continue computing until it returns. Stopping unrefs the worker after requesting termination, because `terminate()` refs it internally; cancellation results and `close()` do not wait for worker exit.
 
 Hosts that limit concurrency can track actual worker lifetime with `onWorkerStarted(exited)`, called for each worker started by `execute()` or `start()`. Its promise resolves when that worker exits, not when the script result settles:
 
@@ -103,7 +103,7 @@ text(JSON.parse(source).name);
 
 Supported fields are `max_output_tokens`, a token budget for the output, and `timeout_ms`, a hard deadline. The sandbox does not act on them; the caller decides. The options line is replaced by an empty line, so line numbers in stack traces still match the input. Empty input, invalid JSON, unknown fields, an options line without code, or an options line on any line but the first throw `CodemodeSourceError`. `CODEMODE_SOURCE_GRAMMAR` is a Lark grammar for providers that support grammar-constrained tool input. Both are also available from the lightweight `vanora/codemode/source` entry.
 
-## Bundled Node and Bun hosts
+## Bundled Node.js hosts
 
 By default `CodemodeSandbox` loads `quickjs-wasi/quickjs.wasm` from the installed package and starts the worker file that sits next to this package's module. Neither exists on disk when the host is bundled, so pass both:
 
@@ -119,17 +119,14 @@ const sandbox = new CodemodeSandbox({
 });
 ```
 
-`workerUrl` accepts a URL or string. For a Bun compiled executable, include the worker as an
-additional build entrypoint and pass its relative source path as a string, for example
-`"./src/codemode-worker.ts"`; Bun resolves that form from its embedded module graph.
 
 ## Usage on Cloudflare Workers
 
-`CodemodeSandbox` needs Node or Bun. It runs each script in a worker thread and reads the QuickJS binary from disk. Cloudflare Workers have neither, and they cannot compile WebAssembly at runtime. Two other sandboxes have the same API, the same script environment, and the same `CodemodeResult`. Only where the VM runs differs:
+`CodemodeSandbox` needs Node.js. It runs each script in a worker thread and reads the QuickJS binary from disk. Cloudflare Workers do not provide these APIs, and they cannot compile WebAssembly at runtime. Two other sandboxes have the same API, the same script environment, and the same `CodemodeResult`. Only where the VM runs differs:
 
 | Sandbox | Where the VM runs | Use it for |
 | --- | --- | --- |
-| `CodemodeSandbox` | a worker thread | Node and Bun |
+| `CodemodeSandbox` | a worker thread | Node.js |
 | `RemoteCodemodeSandbox` | another isolate, usually a Durable Object in a separate Worker | a Durable Object that runs an agent session |
 | `InlineCodemodeSandbox` | the calling thread | anywhere else with WebAssembly, when blocking the caller is acceptable |
 
@@ -363,12 +360,12 @@ Each `execute()` starts a worker thread (about 20 ms including VM creation) that
 
 The worker evaluates a prelude inside the VM that holds the single host bridge in a closure and builds `tools`, `console`, and globals on top of it. The script is compiled as an async function body.
 
-Tool calls are relayed to the host thread as messages; the host runs the tool and posts the JSON result back. The host owns the deadline and the abort signal. When either fires, it sets a shared interrupt flag that the VM polls, then calls `worker.terminate()`. The flag is needed on Bun, where `terminate()` cannot stop a thread that is spinning in wasm (`while (true) {}` or `while (true) await null`).
+Tool calls are relayed to the host thread as messages; the host runs the tool and posts the JSON result back. The host owns the deadline and the abort signal. When either fires, it sets a shared interrupt flag that the VM polls, then calls `worker.terminate()`. The flag lets the VM stop scripts spinning in wasm (`while (true) {}` or `while (true) await null`) before the worker exits.
 
 The worker keeps script execution off the host thread: QuickJS runs synchronously, so a spinning script on the host thread would block its event loop.
 
 ## Runtime notes
 
-- Node and Bun support memory limits, interrupts, and a catchable `RangeError` for deep recursion (QuickJS's stack guard is enabled; without it the wasm stack overflows and traps). Bun may delay worker exit during non-interruptible built-ins; results do not wait for exit.
+- Node.js supports memory limits, interrupts, and a catchable `RangeError` for deep recursion (QuickJS's stack guard is enabled; without it the wasm stack overflows and traps).
 - Stack traces use QuickJS frames (`at f (codemode.js:2:31)`), prefixed with `Name: message` like V8. The wrapper prefix shares line 1 with the script, so line numbers are exact; column numbers on line 1 are shifted.
 - QuickJS is an interpreter. Glue code and filtering tool results are fast enough; heavy computation is slower than in V8.

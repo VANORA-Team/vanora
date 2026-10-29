@@ -2,11 +2,11 @@
 
 RPC mode runs Vanora as a long-lived subprocess controlled through JSON records on stdin and stdout. Use it for language-independent integrations, process isolation, IDEs, and custom user interfaces.
 
-For an in-process Node.js or Bun integration, prefer the [SDK](sdk.md). For a subprocess-based TypeScript integration, prefer the exported `RpcClient`, which starts Vanora, correlates responses, exposes typed command methods, and delivers events to listeners.
+For an in-process Node.js integration, prefer the [SDK](sdk.md). For a subprocess-based TypeScript integration, prefer the exported `RpcClient`, which starts Vanora, correlates responses, exposes typed command methods, and delivers events to listeners.
 
 | Interface | Process boundary | Control model | Best fit |
 |---|---|---|---|
-| [SDK](sdk.md) | In process | Direct TypeScript methods and events | Node.js or Bun hosts that want complete API access |
+| [SDK](sdk.md) | In process | Direct TypeScript methods and events | Node.js hosts that want complete API access |
 | RPC | Child process | JSONL commands, responses, and events | Other languages, isolated processes, IDEs, or custom clients |
 
 ## Start RPC mode

@@ -142,18 +142,16 @@ writes transitive overrides to `package.json` for npm or `pnpm-workspace.yaml`
 for pnpm. Keep the artifact directory available while installing or updating
 the consumer. Re-run both commands after changing Vanora source.
 
-## Building standalone binaries from release source
+## Install the CLI
 
-GitHub releases include a versioned source archive covered by the release's `SHA256SUMS` file. Extract it and run the same build script used for the official standalone binaries:
+Vanora requires Node.js 22.19.0 or newer. Install the published CLI with npm:
 
 ```bash
-VERSION="<release-version>"
-tar -xzf "vanora-${VERSION}-source.tar.gz"
-cd "vanora-${VERSION}"
-./scripts/build-binaries.sh --offline-model-data --platform linux-x64 --out "$PWD/out"
+npm install -g vanora
+vanora
 ```
 
-The archive includes release model data and native prebuilds. `--offline-model-data` uses that model data without refreshing provider catalogs. The script installs dependencies and builds the executable with its runtime assets; pass `--skip-install` if dependencies are already provided.
+GitHub releases provide a versioned source archive; standalone executable archives are not published.
 
 ## Supply-chain hardening
 

@@ -1820,7 +1820,7 @@ export class DefaultPackageManager implements PackageManager {
 	private getPackageManagerName(): string {
 		const npmCommand = this.getNpmCommand();
 		const normalizeCommandName = (command: string): string => basename(command).replace(/\.(cmd|exe)$/i, "");
-		const supportedPackageManagers = new Set(["npm", "pnpm", "bun"]);
+		const supportedPackageManagers = new Set(["npm", "pnpm"]);
 		const directCommand = normalizeCommandName(npmCommand.command);
 		const separatorIndex = npmCommand.args.lastIndexOf("--");
 		if (separatorIndex >= 0) {
@@ -1847,8 +1847,6 @@ export class DefaultPackageManager implements PackageManager {
 
 	private getGitDependencyInstallArgs(): string[] {
 		switch (this.getPackageManagerName()) {
-			case "bun":
-				return ["install", "--omit=dev", "--omit=peer"];
 			case "pnpm":
 				return [
 					"install",
@@ -1874,12 +1872,9 @@ export class DefaultPackageManager implements PackageManager {
 		const installRoot = existsSync(root) ? realpathSync(root) : root;
 		const packageManagerName = this.getPackageManagerName();
 		// Extension packages run inside pi and resolve pi APIs through loader aliases/virtual modules.
-		// Disable peer dependency resolution for managed installs (npm's --legacy-peer-deps, and
-		// equivalent bun/pnpm settings) so package managers do not install or solve host-provided
+		// Disable peer dependency resolution for managed installs (npm's --legacy-peer-deps and
+		// equivalent pnpm settings) so package managers do not install or solve host-provided
 		// @vanora/* peers. Stale auto-installed host peers can otherwise block updates.
-		if (packageManagerName === "bun") {
-			return ["install", ...specs, "--cwd", installRoot, "--omit=peer"];
-		}
 		if (packageManagerName === "pnpm") {
 			return [
 				"install",
@@ -1909,10 +1904,6 @@ export class DefaultPackageManager implements PackageManager {
 		// npm writes broken nested package-lock.json paths when --prefix goes through a symlink.
 		const installRoot = realpathSync(root);
 		const packageManagerName = this.getPackageManagerName();
-		if (packageManagerName === "bun") {
-			await this.runNpmCommand(["uninstall", source.name, "--cwd", installRoot]);
-			return;
-		}
 		const args = ["uninstall", source.name, "--prefix", installRoot];
 		if (packageManagerName !== "pnpm") {
 			args.push("--legacy-peer-deps", "--no-audit", "--no-fund");
@@ -2131,12 +2122,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (this.globalNpmRoot && this.globalNpmRootCommandKey === commandKey) {
 			return this.globalNpmRoot;
 		}
-		if (this.getPackageManagerName() === "bun") {
-			const binDir = this.runNpmCommandSync(["pm", "bin", "-g"]).trim();
-			this.globalNpmRoot = join(dirname(binDir), "install", "global", "node_modules");
-		} else {
-			this.globalNpmRoot = this.runNpmCommandSync(["root", "-g"]).trim();
-		}
+		this.globalNpmRoot = this.runNpmCommandSync(["root", "-g"]).trim();
 		this.globalNpmRootCommandKey = commandKey;
 		return this.globalNpmRoot;
 	}

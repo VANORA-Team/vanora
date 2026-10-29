@@ -13,9 +13,9 @@ function defaultWorkerUrl(): URL {
  * Each execution gets its own worker thread and QuickJS VM. A fresh worker per run keeps
  * termination simple: a runaway script, including one that only spins the microtask queue, is
  * killed with `terminate()` and cannot poison a later run. Before terminating, the host sets a
- * shared interrupt flag that the VM polls, because Bun's `terminate()` cannot stop a thread that
- * is spinning in wasm. Stopping requests termination without waiting for exit: some built-ins do
- * not poll the flag, so on Bun a worker can outlive the script's result.
+ * shared interrupt flag that the VM polls, so scripts spinning in wasm can stop promptly. Stopping
+ * requests termination without waiting for exit: some built-ins do not poll the flag, so a worker
+ * can outlive the script's result.
  */
 function workerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 	return async (data, events) => {
@@ -58,8 +58,7 @@ function workerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 		});
 		const stop = async (): Promise<void> => {
 			Atomics.store(new Int32Array(interrupt), 0, 1);
-			// A non-interruptible built-in can delay Bun's terminate() until it returns (#10748).
-			// Do not hold up the result while that worker exits.
+			// Do not hold up the result while a non-interruptible built-in finishes.
 			void worker.terminate().catch(() => undefined);
 			// terminate() refs the worker internally; unref it after requesting termination.
 			worker.unref();
@@ -77,7 +76,7 @@ function workerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 /**
  * Runs JavaScript in a QuickJS VM (a separate wasm instance) inside a worker thread. The worker
  * keeps script execution off the host thread: QuickJS runs synchronously, so a spinning script on
- * the host thread would block its event loop. Requires `node:worker_threads` (Node or Bun); see
+ * the host thread would block its event loop. Requires `node:worker_threads`; see
  * `InlineCodemodeSandbox` and `RemoteCodemodeSandbox` in `@vanora/codemode/portable`
  * for other runtimes.
  */

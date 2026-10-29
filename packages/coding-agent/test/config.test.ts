@@ -105,24 +105,6 @@ function createYarnGlobalInstall(): { globalDir: string; packageDir: string } {
 	return { globalDir, packageDir };
 }
 
-function createBunGlobalInstall(): { packageDir: string } {
-	const temp = mkdtempSync(join(tmpdir(), "pi-bun-"));
-	const prefix = join(temp, ".bun");
-	const bunBin = join(prefix, "bin");
-	const root = join(prefix, "install", "global", "node_modules");
-	const scopeDir = join(root, "@earendil-works");
-	const packageDir = join(scopeDir, "pi-coding-agent");
-	mkdirSync(packageDir, { recursive: true });
-	mkdirSync(bunBin, { recursive: true });
-	writeFileSync(join(bunBin, process.platform === "win32" ? "bun.cmd" : "bun"), createFakeBunScript(bunBin));
-	chmodSync(join(bunBin, process.platform === "win32" ? "bun.cmd" : "bun"), 0o755);
-	tempDir = temp;
-	process.env.PATH = `${bunBin}${delimiter}${originalPath ?? ""}`;
-	process.env.VANORA_PACKAGE_DIR = packageDir;
-	setExecPath(join(packageDir, "dist", "cli.js"));
-	return { packageDir };
-}
-
 function createFakePnpmScript(root: string): string {
 	if (process.platform === "win32") {
 		return `@echo off\r\nif "%1"=="root" if "%2"=="-g" echo ${root}\r\n`;
@@ -137,14 +119,6 @@ function createFakeYarnScript(globalDir: string): string {
 	}
 	const escapedGlobalDir = globalDir.replaceAll("'", "'\\''");
 	return `#!/bin/sh\nif [ "$1" = "global" ] && [ "$2" = "dir" ]; then\n\tprintf '%s\\n' '${escapedGlobalDir}'\n\texit 0\nfi\nexit 1\n`;
-}
-
-function createFakeBunScript(bunBin: string): string {
-	if (process.platform === "win32") {
-		return `@echo off\r\nif "%1"=="pm" if "%2"=="bin" if "%3"=="-g" echo ${bunBin}\r\n`;
-	}
-	const escapedBunBin = bunBin.replaceAll("'", "'\\''");
-	return `#!/bin/sh\nif [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then\n\tprintf '%s\\n' '${escapedBunBin}'\n\texit 0\nfi\nexit 1\n`;
 }
 
 describe("findNodePackageDir", () => {
@@ -279,19 +253,6 @@ describe("detectInstallMethod", () => {
 		expect(getUpdateInstruction("vanora")).toBe("Run: npm install -g --ignore-scripts --min-release-age=0 vanora");
 	});
 
-	test("self-updates bun global installs from bun pm bin", () => {
-		createBunGlobalInstall();
-
-		const command = getSelfUpdateCommand("vanora");
-
-		expect(detectInstallMethod()).toBe("bun");
-		expect(command).toEqual({
-			command: "bun",
-			args: ["install", "-g", "--ignore-scripts", "--minimum-release-age=0", "vanora"],
-			display: "bun install -g --ignore-scripts --minimum-release-age=0 vanora",
-		});
-	});
-
 	test("self-updates renamed pnpm global installs by removing the old package first", () => {
 		createPnpmGlobalInstall();
 
@@ -381,31 +342,6 @@ describe("detectInstallMethod", () => {
 					command: "yarn",
 					args: ["global", "add", "--ignore-scripts", "@new-scope/pi"],
 					display: "yarn global add --ignore-scripts @new-scope/pi",
-				},
-			],
-		});
-	});
-
-	test("self-updates renamed bun global installs by removing the old package first", () => {
-		createBunGlobalInstall();
-
-		const command = getSelfUpdateCommand("vanora", undefined, "@new-scope/pi");
-
-		expect(detectInstallMethod()).toBe("bun");
-		expect(command).toEqual({
-			command: "bun",
-			args: ["install", "-g", "--ignore-scripts", "--minimum-release-age=0", "@new-scope/pi"],
-			display: "bun uninstall -g vanora && bun install -g --ignore-scripts --minimum-release-age=0 @new-scope/pi",
-			steps: [
-				{
-					command: "bun",
-					args: ["uninstall", "-g", "vanora"],
-					display: "bun uninstall -g vanora",
-				},
-				{
-					command: "bun",
-					args: ["install", "-g", "--ignore-scripts", "--minimum-release-age=0", "@new-scope/pi"],
-					display: "bun install -g --ignore-scripts --minimum-release-age=0 @new-scope/pi",
 				},
 			],
 		});

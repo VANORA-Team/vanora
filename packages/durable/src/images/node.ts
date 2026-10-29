@@ -19,7 +19,7 @@ export type NodePhotonImagesOptions = {
 };
 
 /**
- * `createPhotonImages()` for Node and Bun, with Photon's WebAssembly read from the installed `@silvia-odwyer/photon`,
+ * `createPhotonImages()` for Node.js, with Photon's WebAssembly read from the installed `@silvia-odwyer/photon`,
  * by default in a worker thread that keeps the process alive only while it prepares an image. A worker that cannot
  * start falls back to the calling thread. A single-file binary cannot resolve the package: read its own copy of
  * `photon_rs_bg.wasm` and call `createPhotonImages()`.

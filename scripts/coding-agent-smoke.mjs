@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 export const codingAgentName = "vanora";
 
-export function smokeTestCodingAgent(directory, runtime = process.execPath) {
+export function smokeTestCodingAgent(directory) {
 	const packageDir = join(directory, "node_modules", codingAgentName);
 	const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
 	const home = mkdtempSync(join(tmpdir(), "vanora-install-home-"));
@@ -32,9 +32,9 @@ assert.equal(typeof createAgentSession, "function");
 assert.equal(typeof SessionManager.inMemory, "function");
 assert.equal(typeof ModelRuntime.create, "function");
 `);
-		execFileSync(runtime, [entry], { cwd: directory, env, stdio: ["inherit", "pipe", "pipe"], timeout: 30_000 });
+		execFileSync(process.execPath, [entry], { cwd: directory, env, stdio: ["inherit", "pipe", "pipe"], timeout: 30_000 });
 		for (const cli of new Set([manifest.bin.vanora, "dist/cli.js"])) {
-			const output = execFileSync(runtime, [join(packageDir, cli), "--version"], {
+			const output = execFileSync(process.execPath, [join(packageDir, cli), "--version"], {
 				cwd: directory,
 				encoding: "utf8",
 				env,
@@ -47,5 +47,5 @@ assert.equal(typeof ModelRuntime.create, "function");
 		rmSync(entry, { force: true });
 		rmSync(home, { recursive: true, force: true });
 	}
-	console.log(`Coding-agent policy smoke tests passed (${runtime}).`);
+	console.log("Coding-agent policy smoke tests passed (Node.js).");
 }

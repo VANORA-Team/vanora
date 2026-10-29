@@ -17,7 +17,7 @@ import { VANORA_AI_VERSION } from "../src/utils/version.ts";
 
 const ACME = { name: "acme", url: "https://acme.example" };
 
-const runtime = process.versions.bun ? `bun/${process.versions.bun}` : `node/${process.version}`;
+const runtime = `node/${process.version}`;
 
 function target(provider: string, baseUrl: string) {
 	return { provider, baseUrl };

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `CodemodeSandbox` now supports Node.js only; Bun runtime support has been removed.
+
 ## [1.4.0] - 2026-10-21
 
 ## [1.3.0] - 2026-10-15

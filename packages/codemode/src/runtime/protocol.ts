@@ -32,7 +32,7 @@ export interface WorkerData extends VmStartData {
 	wasm: CodemodeWasmModule;
 	/**
 	 * One Int32 the host sets to non-zero before terminating the worker. The VM's interrupt handler
-	 * polls it, because Bun's `worker.terminate()` cannot stop a thread that is spinning in wasm.
+	 * polls it, because worker termination cannot stop a thread that is spinning in wasm.
 	 */
 	interrupt: SharedArrayBuffer;
 }

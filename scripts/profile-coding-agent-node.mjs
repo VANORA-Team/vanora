@@ -10,9 +10,7 @@ const repoRoot = resolve(__dirname, "..");
 const packageDir = join(repoRoot, "packages", "coding-agent");
 const distCliPath = join(packageDir, "dist", "cli.js");
 const bundledDistCliPath = join(packageDir, "dist", "bundle", "cli.js");
-const srcCliPath = join(packageDir, "src", "cli.ts");
 const defaultNodeProfileDir = join(repoRoot, "profiles-node");
-const defaultBunProfileDir = join(repoRoot, "profiles-bun");
 const agentDirEnvName = "VANORA_AGENT_DIR";
 const startupBenchmarkEnvName = "VANORA_STARTUP_BENCHMARK";
 
@@ -20,25 +18,22 @@ function printHelp() {
 	console.log(`Usage:
   node scripts/profile-coding-agent-node.mjs [options]
 
-Profiles coding-agent startup with the runtime selected below:
-- npm run profile:tui     -> builds packages/coding-agent and profiles TUI startup with Node
-- npm run profile:rpc     -> builds packages/coding-agent and profiles RPC startup with Node
-- bun run profile:tui     -> profiles TUI startup from src/cli.ts directly with Bun
-- bun run profile:rpc     -> profiles RPC startup from src/cli.ts directly with Bun
+Profiles coding-agent startup with Node.js:
+- npm run profile:tui     -> builds packages/coding-agent and profiles TUI startup
+- npm run profile:rpc     -> builds packages/coding-agent and profiles RPC startup
 
 Options:
   --mode <name>          tui or rpc (default: tui)
   --runs <n>             Number of measured runs (default: 1)
   --warmup <n>           Number of warmup runs before measurements (default: 0)
   --profile-dir <dir>    CPU profile output directory
-                         Default: profiles-node for Node, profiles-bun for Bun
+                         Default: profiles-node
   --label <name>         Profile name prefix (default: <mode>-startup)
-  --runtime <name>       node, bun, or auto (default: auto)
   --agent-dir <dir>      Use a specific VANORA_AGENT_DIR for the benchmark run
   --isolated-agent-dir   Use a fresh temporary agent dir instead of the normal one
   --bundle               Build and profile the bundled Node entrypoint instead of dist/cli.js
   --no-offline           Do not force VANORA_OFFLINE=1 / VANORA_SKIP_VERSION_CHECK=1
-  --skip-build           Reuse the selected build output without rebuilding first (Node only)
+  --skip-build           Reuse the selected build output without rebuilding first
   --cpu-profile          Write CPU profiles for benchmark runs
   --help                 Show this help
 
@@ -58,13 +53,6 @@ function parseIntegerFlag(value, name) {
 	return parsed;
 }
 
-function parseRuntime(value) {
-	if (value === "auto" || value === "node" || value === "bun") {
-		return value;
-	}
-	throw new Error(`Invalid --runtime: ${value}`);
-}
-
 function parseMode(value) {
 	if (value === "tui" || value === "rpc") {
 		return value;
@@ -82,7 +70,6 @@ function parseArgs(argv) {
 		label: undefined,
 		offline: true,
 		build: true,
-		runtime: "auto",
 		agentDir: undefined,
 		isolatedAgentDir: false,
 		cpuProfile: false,
@@ -127,7 +114,6 @@ function parseArgs(argv) {
 				arg === "--warmup" ||
 				arg === "--profile-dir" ||
 				arg === "--label" ||
-				arg === "--runtime" ||
 				arg === "--agent-dir") &&
 			index + 1 >= argv.length
 		) {
@@ -159,11 +145,6 @@ function parseArgs(argv) {
 			continue;
 		}
 
-		if (arg === "--runtime") {
-			options.runtime = parseRuntime(argv[++index]);
-			continue;
-		}
-
 		if (arg === "--agent-dir") {
 			options.agentDir = resolve(argv[++index]);
 			continue;
@@ -175,23 +156,8 @@ function parseArgs(argv) {
 	return options;
 }
 
-function detectRuntimeFromPackageManager() {
-	const userAgent = process.env.npm_config_user_agent ?? "";
-	return userAgent.startsWith("bun/") ? "bun" : "node";
-}
-
-function resolveRuntime(requestedRuntime) {
-	if (requestedRuntime === "auto") {
-		return detectRuntimeFromPackageManager();
-	}
-	return requestedRuntime;
-}
-
-function resolveProfileDir(runtime, requestedProfileDir) {
-	if (requestedProfileDir) {
-		return requestedProfileDir;
-	}
-	return runtime === "bun" ? defaultBunProfileDir : defaultNodeProfileDir;
+function resolveProfileDir(requestedProfileDir) {
+	return requestedProfileDir ?? defaultNodeProfileDir;
 }
 
 function resolveLabel(mode, requestedLabel) {
@@ -347,22 +313,10 @@ async function runBuild(bundle) {
 	process.stdout.write(`Build completed in ${formatMs(performance.now() - startedAt)}\n`);
 }
 
-function getRuntimeCommand(runtime, mode, profileDir, profileName, cpuProfile, nodeEntryPath) {
+function getRuntimeCommand(mode, profileDir, profileName, cpuProfile, nodeEntryPath) {
 	const benchmarkArgs = ["--no-session"];
 	if (mode === "rpc") {
 		benchmarkArgs.push("--mode", "rpc");
-	}
-
-	if (runtime === "bun") {
-		const args = [];
-		if (cpuProfile) {
-			args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
-		}
-		args.push(srcCliPath, ...benchmarkArgs);
-		return {
-			executable: "bun",
-			args,
-		};
 	}
 
 	const args = [];
@@ -393,7 +347,7 @@ function createBenchmarkEnv(options, isolatedAgentDir) {
 	return env;
 }
 
-async function runTuiBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
+async function runTuiBenchmarkRun({ runIndex, measuredIndex, options, profileDir }) {
 	const runNumber = runIndex + 1;
 	const suffix = String(runNumber).padStart(3, "0");
 	const profileName = `${options.label}-${suffix}.cpuprofile`;
@@ -404,12 +358,11 @@ async function runTuiBenchmarkRun({ runtime, runIndex, measuredIndex, options, p
 	}
 
 	const nodeEntryPath = options.bundle ? bundledDistCliPath : distCliPath;
-	const command = getRuntimeCommand(runtime, "tui", profileDir, profileName, options.cpuProfile, nodeEntryPath);
+	const command = getRuntimeCommand("tui", profileDir, profileName, options.cpuProfile, nodeEntryPath);
 	const child = spawn(command.executable, command.args, {
 		cwd: packageDir,
 		env: createBenchmarkEnv(options, isolatedAgentDir),
 		stdio: ["inherit", "inherit", "pipe"],
-		shell: process.platform === "win32" && runtime === "bun",
 	});
 
 	let stderr = "";
@@ -453,7 +406,7 @@ function splitJsonLines(buffer, onLine) {
 	}
 }
 
-async function runRpcBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
+async function runRpcBenchmarkRun({ runIndex, measuredIndex, options, profileDir }) {
 	const runNumber = runIndex + 1;
 	const suffix = String(runNumber).padStart(3, "0");
 	const profileName = `${options.label}-${suffix}.cpuprofile`;
@@ -464,12 +417,11 @@ async function runRpcBenchmarkRun({ runtime, runIndex, measuredIndex, options, p
 	}
 
 	const nodeEntryPath = options.bundle ? bundledDistCliPath : distCliPath;
-	const command = getRuntimeCommand(runtime, "rpc", profileDir, profileName, options.cpuProfile, nodeEntryPath);
+	const command = getRuntimeCommand("rpc", profileDir, profileName, options.cpuProfile, nodeEntryPath);
 	const child = spawn(command.executable, command.args, {
 		cwd: packageDir,
 		env: createBenchmarkEnv(options, isolatedAgentDir),
 		stdio: ["pipe", "pipe", "pipe"],
-		shell: process.platform === "win32" && runtime === "bun",
 	});
 
 	let stdoutBuffer = "";
@@ -565,25 +517,15 @@ async function main() {
 		throw new Error("TUI benchmark must be run from an interactive terminal.");
 	}
 
-	const runtime = resolveRuntime(options.runtime);
-	if (options.bundle && runtime !== "node") {
-		throw new Error("--bundle only supports the Node runtime");
-	}
 	options.label = resolveLabel(options.mode, options.label);
-	const profileDir = resolveProfileDir(runtime, options.profileDir);
+	const profileDir = resolveProfileDir(options.profileDir);
 
-	if (runtime === "node" && options.build) {
+	if (options.build) {
 		await runBuild(options.bundle);
 	}
-	if (runtime === "bun") {
-		process.stdout.write(
-			`Using Bun runtime with ${options.mode === "rpc" ? "packages/coding-agent/src/cli.ts --mode rpc" : "packages/coding-agent/src/cli.ts"}\n`,
-		);
-	}
 
-	const entryPath = runtime === "bun" ? srcCliPath : options.bundle ? bundledDistCliPath : distCliPath;
+	const entryPath = options.bundle ? bundledDistCliPath : distCliPath;
 	if (
-		runtime === "node" &&
 		!options.bundle &&
 		!options.build &&
 		existsSync(distCliPath) &&
@@ -602,7 +544,6 @@ async function main() {
 	for (let runIndex = 0; runIndex < totalRuns; runIndex++) {
 		const measuredIndex = runIndex >= options.warmup ? runIndex - options.warmup + 1 : undefined;
 		const result = await runBenchmarkRun({
-			runtime,
 			runIndex,
 			measuredIndex,
 			options,
@@ -628,7 +569,7 @@ async function main() {
 	const maxElapsedRun = measuredRuns.reduce((slowest, run) => (run.elapsedMs > slowest.elapsedMs ? run : slowest));
 	if (measuredRuns.length === 1) {
 		process.stdout.write("\nResult\n");
-		process.stdout.write(`  runtime:          ${runtime}${options.bundle ? " (bundle)" : ""}\n`);
+		process.stdout.write(`  runtime:          Node.js${options.bundle ? " (bundle)" : ""}\n`);
 		process.stdout.write(`  mode:             ${options.mode}\n`);
 		process.stdout.write(`  elapsed:          ${formatMs(measuredRuns[0].elapsedMs)}\n`);
 		for (const [label, summary] of timingSummaries.entries()) {
@@ -646,7 +587,7 @@ async function main() {
 	}
 
 	process.stdout.write("\nSummary\n");
-	process.stdout.write(`  runtime:          ${runtime}${options.bundle ? " (bundle)" : ""}\n`);
+	process.stdout.write(`  runtime:          Node.js${options.bundle ? " (bundle)" : ""}\n`);
 	process.stdout.write(`  mode:             ${options.mode}\n`);
 	process.stdout.write(`  elapsed min:      ${formatMs(elapsedSummary.min)}\n`);
 	process.stdout.write(`  elapsed median:   ${formatMs(elapsedSummary.median)}\n`);

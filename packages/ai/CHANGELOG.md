@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Removed Bun runtime support and the `@vanora/ai/bun-oauth` export.
 - `appendGrammarToolInputJsonDelta()` (`api/constrained-sampling`) takes the input delta instead of the whole input so far and no longer closes the input; close it with the new `closeGrammarToolInputJson()` ([#9265](https://github.com/earendil-works/pi/issues/9265))
 
 ### Added

@@ -45,7 +45,7 @@ const BUDGETS = {
 		"./utils/*": { maxFiles: 3, forbid: ["providers/", "api/", "index.ts"] },
 	},
 	"packages/codemode": {
-		// Node and Bun users never load the Cloudflare entry, which imports the `cloudflare:workers` built-in.
+		// Node users never load the Cloudflare entry, which imports the `cloudflare:workers` built-in.
 		".": { maxFiles: 12, forbid: ["codemode/src/cloudflare.ts"] },
 		// Runtimes without Node built-ins (Workers, browsers) import these; neither may reach the worker-thread host
 		// or the file-based wasm loader.

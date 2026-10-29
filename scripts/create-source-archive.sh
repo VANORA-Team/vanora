@@ -116,7 +116,6 @@ tar -tzf "$temporary_archive" > "$manifest"
 required_paths=(
     "package.json"
     "package-lock.json"
-    "scripts/build-binaries.sh"
     "packages/ai/src/models.generated.ts"
     "packages/ai/src/providers/data/.manifest.json"
     "packages/tui/native/napi.h"

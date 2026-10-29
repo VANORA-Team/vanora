@@ -87,7 +87,7 @@ Vanora supplies these packages to extensions and skills:
 - `vanora/tui`
 - `typebox`
 
-Declare the host-provided packages listed above in `peerDependencies` with a `"*"` range and do not bundle them. Vanora suppresses automatic peer installation for managed npm packages and git packages installed with npm, pnpm, or Bun. Local packages are not installed or modified, so their dependency tree remains the package author's responsibility.
+Declare the host-provided packages listed above in `peerDependencies` with a `"*"` range and do not bundle them. Vanora suppresses automatic peer installation for managed npm packages and git packages installed with npm or pnpm. Local packages are not installed or modified, so their dependency tree remains the package author's responsibility.
 
 Do not list host-provided packages in `dependencies`. A physical copy can bypass Vanora's extension module mapping in compiled ESM and create duplicate classes, registries, and initialization work. Vanora reports an extension warning when it detects this manifest configuration. Other Vanora packages used as dependencies must be included in the published tarball and referenced through their `node_modules` resource paths.
 

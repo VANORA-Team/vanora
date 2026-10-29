@@ -4,7 +4,7 @@ import { VANORA_AI_VERSION } from "./version.ts";
 /**
  * The `User-Agent` sent to providers:
  * - `"detailed"`: `vanora/<version> (<platform>; <runtime>/<runtime version>; <arch>)`, or `vanora/<version> (browser)`
- *   outside Node.js and Bun.
+ *   outside Node.js.
  * - `"short"`: `vanora`.
  * - `{ custom }`: the given value.
  */
@@ -70,7 +70,6 @@ export function getClientVersion(identity?: ClientIdentity): string {
 function runtimeDescription(): string | undefined {
 	if (typeof process === "undefined") return undefined;
 	const versions = process.versions;
-	if (versions?.bun) return `bun/${versions.bun}`;
 	if (versions?.node) return `node/${process.version}`;
 	return undefined;
 }

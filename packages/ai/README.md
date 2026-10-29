@@ -1756,7 +1756,7 @@ const models = createModels();
 models.setProvider(amazonBedrockProvider());
 ```
 
-In normal Node package usage and code-split bundles, Bedrock loads its AWS SDK implementation lazily. For a standalone single-file bundle that must include Bedrock support, register the implementation module explicitly:
+In normal Node.js package usage and code-split bundles, Bedrock loads its AWS SDK implementation lazily. For a single-file bundle that must include Bedrock support, register the implementation module explicitly:
 
 ```typescript
 import { setBedrockProviderModule } from 'vanora/ai/api/bedrock-converse-stream.lazy';

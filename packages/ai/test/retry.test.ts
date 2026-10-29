@@ -7,7 +7,7 @@ const openAIExplicitRetryMessage =
 const bedrockExplicitRetryMessage =
 	'{"message":"The system encountered an unexpected error during processing. Try your request again."}';
 const nvidiaNIMResourceExhaustedMessage = "ResourceExhausted: Worker local total request limit reached (288/48)";
-const bunFetchSocketClosedMessage =
+const fetchSocketClosedMessage =
 	"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
 const openAIResponsesEarlyEofMessage = "OpenAI Responses stream ended before a terminal response event";
 const wrappedDnsLookupError =
@@ -34,10 +34,10 @@ describe("provider retry classification", () => {
 		).toBe(true);
 	});
 
-	it("matches Bun fetch socket drop wording", () => {
+	it("matches fetch socket drop wording", () => {
 		expect(
 			isRetryableAssistantError(
-				fauxAssistantMessage("", { stopReason: "error", errorMessage: bunFetchSocketClosedMessage }),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: fetchSocketClosedMessage }),
 			),
 		).toBe(true);
 	});

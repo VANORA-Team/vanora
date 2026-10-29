@@ -813,37 +813,6 @@ Content`,
 			);
 		});
 
-		it("should use bun --cwd for npm package installs", async () => {
-			settingsManager = SettingsManager.inMemory({
-				npmCommand: ["mise", "exec", "bun@1", "--", "bun"],
-			});
-			packageManager = new DefaultPackageManager({
-				cwd: tempDir,
-				agentDir,
-				settingsManager,
-			});
-
-			const runCommandSpy = vi.spyOn(packageManager as any, "runCommand").mockResolvedValue(undefined);
-
-			await packageManager.install("npm:@scope/pkg");
-
-			expect(runCommandSpy).toHaveBeenCalledWith(
-				"mise",
-				[
-					"exec",
-					"bun@1",
-					"--",
-					"bun",
-					"install",
-					"@scope/pkg",
-					"--cwd",
-					realpathSync(join(agentDir, "npm")),
-					"--omit=peer",
-				],
-				undefined,
-			);
-		});
-
 		it("should install git package dependencies without auto-installing peers", async () => {
 			const source = "git:github.com/user/repo";
 			const targetDir = join(agentDir, "git", "github.com", "user", "repo");
@@ -1029,35 +998,6 @@ Content`,
 				],
 				{ cwd: targetDir },
 			);
-		});
-
-		it("should disable peer installation for git package dependencies with bun", async () => {
-			settingsManager = SettingsManager.inMemory({
-				npmCommand: ["bun"],
-			});
-			packageManager = new DefaultPackageManager({
-				cwd: tempDir,
-				agentDir,
-				settingsManager,
-			});
-
-			const source = "git:github.com/user/repo";
-			const targetDir = join(agentDir, "git", "github.com", "user", "repo");
-			const runCommandSpy = vi
-				.spyOn(packageManager as any, "runCommand")
-				.mockImplementation(async (...callArgs: unknown[]) => {
-					const [command, args] = callArgs as [string, string[]];
-					if (command === "git" && args[0] === "clone") {
-						mkdirSync(targetDir, { recursive: true });
-						writeFileSync(join(targetDir, "package.json"), JSON.stringify({ name: "repo", version: "1.0.0" }));
-					}
-				});
-
-			await packageManager.install(source);
-
-			expect(runCommandSpy).toHaveBeenCalledWith("bun", ["install", "--omit=dev", "--omit=peer"], {
-				cwd: targetDir,
-			});
 		});
 
 		it("should update git package dependencies without auto-installing peers", async () => {

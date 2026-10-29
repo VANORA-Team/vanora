@@ -516,7 +516,7 @@ Telemetry is diagnostics, not durable application state. Do not persist a `Telem
 
 Attribute values are intentionally limited to primitive scalars and arrays. Domain instrumentation should avoid prompts, completions, tool arguments or output, file contents, provider payloads, headers, credentials, and free-form error details unless its schema and data policy explicitly allow them.
 
-The package does not use `AsyncLocalStorage` or another runtime-specific ambient context API. It is suitable for Node.js, Bun, browsers, and workers; backend adapters remain responsible for their own runtime compatibility.
+The package does not use `AsyncLocalStorage` or another runtime-specific ambient context API. It is suitable for Node.js, browsers, and workers; backend adapters remain responsible for their own runtime compatibility.
 
 ## API Reference
 

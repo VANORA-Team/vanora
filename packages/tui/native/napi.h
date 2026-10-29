@@ -1,7 +1,7 @@
 #ifndef PI_NAPI_H
 #define PI_NAPI_H
 
-// Resolve the small N-API surface we use from Node or Bun, without Node headers
+// Resolve the small N-API surface we use without depending on Node headers
 // or a link-time dependency on a particular runtime.
 #include <stdbool.h>
 #include <stddef.h>

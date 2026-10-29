@@ -4,7 +4,7 @@ By default, running `vanora` opens the interactive terminal interface. When inpu
 
 All four modes use the same agent, sessions, resources, and tools. The mode determines how input enters Vanora, how output is exposed, and whether the process remains available for more commands.
 
-The SDK is not a CLI mode. It embeds the agent directly in a Node.js or Bun process. See the [SDK](sdk.md) when direct TypeScript access is preferable to a process boundary.
+The SDK is not a CLI mode. It embeds the agent directly in a Node.js process. See the [SDK](sdk.md) when direct TypeScript access is preferable to a process boundary.
 
 ## Choose a mode
 

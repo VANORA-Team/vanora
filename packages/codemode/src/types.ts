@@ -131,19 +131,19 @@ export interface CodemodeSandboxBaseOptions {
 	memoryLimitBytes?: number;
 }
 
-/** Options of `CodemodeSandbox`, which runs each VM in a Node or Bun worker thread. */
+/** Options of `CodemodeSandbox`, which runs each VM in a Node worker thread. */
 export interface CodemodeSandboxOptions extends CodemodeSandboxBaseOptions {
 	/**
 	 * Compiled `quickjs-wasi/quickjs.wasm`, usually from {@link loadQuickJSWasm}. Default:
 	 * `loadQuickJSWasm()`, the file in the installed `quickjs-wasi` package. Pass it when that file
-	 * is not on disk, for example in a Bun compiled executable.
+	 * is not on disk, for example in a bundled executable.
 	 */
 	wasm?: CodemodeWasmModule | Promise<CodemodeWasmModule>;
 	/**
 	 * Worker entry that imports `@vanora/codemode/worker`. Default: this package's own
 	 * worker file. Pass it when this package is bundled, since the default is resolved relative to
-	 * the module that creates the sandbox. Bun compiled executables require the relative string
-	 * specifier of an embedded build entrypoint; other hosts usually use a URL.
+	 * the module that creates the sandbox. Bundled executables may require a string specifier
+	 * for an embedded build entrypoint; other hosts usually use a URL.
 	 */
 	workerUrl?: string | URL;
 	/**
@@ -155,7 +155,7 @@ export interface CodemodeSandboxOptions extends CodemodeSandboxBaseOptions {
 	acquireWorker?(): () => void;
 	/**
 	 * Called once for each worker started by execute() or start(). `exited` resolves when that worker
-	 * actually exits, which may be after the result and close() settle: on Bun a non-interruptible
+	 * actually exits, which may be after the result and close() settle: a non-interruptible
 	 * built-in can delay termination. Use it to keep the worker counted against host concurrency
 	 * limits until it exits. A thrown callback error fails the execution and requests worker termination.
 	 */
