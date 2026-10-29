@@ -3,26 +3,59 @@ import { type Component, Container, Markdown, type MarkdownTheme, MouseRegion, S
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
+import { MessageBlock } from "./message-block.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
+interface MessageSection {
+	readonly container: Container;
+	/** Blank row that separates this section from the content above it. */
+	readonly separator?: Spacer;
+	message: AssistantMessage;
+	streaming: boolean;
+}
+
+const emptyMessage: AssistantMessage = {
+	role: "assistant",
+	content: [],
+	api: "unknown",
+	provider: "unknown",
+	model: "unknown",
+	timestamp: 0,
+	stopReason: "stop",
+	usage: {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+};
+
+function hasToolCalls(message: AssistantMessage): boolean {
+	return message.content.some((content) => content.type === "toolCall");
+}
+
 /**
- * Component that renders a complete assistant message
+ * Component that renders a complete assistant turn: every assistant message and the tool calls it
+ * made share one speaker block, so the bar and background run through the whole turn.
  */
-export class AssistantMessageComponent extends Container {
-	private contentContainer: Container;
+export class AssistantMessageComponent extends MessageBlock {
+	/** Assistant messages and tool rows in the order they arrived. */
+	private readonly body = new Container();
+	private readonly sections: MessageSection[] = [];
+	private readonly tools: Component[] = [];
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
 	private hiddenThinkingLabel: string;
 	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
-	private lastMessage?: AssistantMessage;
-	private hasToolCalls = false;
-	private isStreaming = false;
 	private messageId?: string;
 	private timestamp?: string;
+	private readonly showSenderBar: () => boolean;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 
 	constructor(
@@ -34,8 +67,9 @@ export class AssistantMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		showSenderBar: () => boolean = () => false,
 	) {
-		super();
+		super("assistant", showSenderBar);
 
 		this.hideThinkingBlock = hideThinkingBlock;
 		this.markdownTheme = markdownTheme;
@@ -44,48 +78,69 @@ export class AssistantMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
-
-		// Container for text/thinking content
-		this.contentContainer = new Container();
-		this.addChild(this.contentContainer);
+		this.showSenderBar = showSenderBar;
+		this.addChild(this.body);
 
 		if (message) {
 			this.updateContent(message);
 		}
 	}
 
+	/** Start a new assistant message inside the same turn, after any tool rows already shown. */
+	startSection(): void {
+		const container = new Container();
+		const separator = this.body.children.length > 0 ? new Spacer(1) : undefined;
+		if (separator) this.body.addChild(separator);
+		this.body.addChild(container);
+		this.sections.push({ container, separator, message: emptyMessage, streaming: false });
+	}
+
+	/** Drop the message that was still streaming when the turn ended, keeping earlier content. */
+	discardSection(): void {
+		const section = this.sections.pop();
+		if (!section) return;
+		if (section.separator) this.body.removeChild(section.separator);
+		this.body.removeChild(section.container);
+	}
+
+	get isEmpty(): boolean {
+		return this.body.children.length === 0;
+	}
+
+	/** Tool calls and their output belong to the assistant turn that requested them. */
+	addTool(component: Component): void {
+		this.tools.push(component);
+		this.body.addChild(component);
+	}
+
+	get toolComponents(): readonly Component[] {
+		return this.tools;
+	}
+
 	override invalidate(): void {
 		super.invalidate();
-		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
-		}
+		this.rebuildSections();
 	}
 
 	setHideThinkingBlock(hide: boolean): void {
 		this.hideThinkingBlock = hide;
 		this.thinkingVisibilityOverrides.clear();
-		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
-		}
+		this.rebuildSections();
 	}
 
 	setHiddenThinkingLabel(label: string): void {
 		this.hiddenThinkingLabel = label;
-		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
-		}
+		this.rebuildSections();
 	}
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
-		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
-		}
+		this.rebuildSections();
 	}
 
 	override render(width: number): string[] {
 		const lines = super.render(width);
-		if (this.hasToolCalls || lines.length === 0) {
+		if (this.sections.some((section) => hasToolCalls(section.message)) || lines.length === 0) {
 			return lines;
 		}
 
@@ -94,23 +149,35 @@ export class AssistantMessageComponent extends Container {
 		return lines;
 	}
 
-	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
-		this.lastMessage = message;
-		this.isStreaming = isStreaming;
+	updateContent(message: AssistantMessage, isStreaming = false): void {
+		let section = this.sections[this.sections.length - 1];
+		if (!section) {
+			this.startSection();
+			section = this.sections[this.sections.length - 1]!;
+		}
+		section.message = message;
+		section.streaming = isStreaming;
+		this.renderSection(section);
+	}
 
-		// Clear content container
-		this.contentContainer.clear();
+	private rebuildSections(): void {
+		for (const section of this.sections) this.renderSection(section);
+	}
+
+	private renderSection(section: MessageSection): void {
+		const { message, streaming, container } = section;
+		container.clear();
 
 		// Spacers are added lazily, right before the next visible content block. This puts a blank
 		// line before the first visible block and after each visible thinking run that is followed
 		// by more visible content, while hidden thinking runs without a label contribute nothing.
-		let needsSpacer = true;
+		let needsSpacer = !this.showSenderBar();
 		const addVisibleChild = (child: Component) => {
 			if (needsSpacer) {
-				this.contentContainer.addChild(new Spacer(1));
+				container.addChild(new Spacer(1));
 				needsSpacer = false;
 			}
-			this.contentContainer.addChild(child);
+			container.addChild(child);
 		};
 
 		// Render content in order
@@ -124,7 +191,7 @@ export class AssistantMessageComponent extends Container {
 					new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
 						transform: createMarkdownTransform(
 							"assistant",
-							this.isStreaming,
+							streaming,
 							this.markdownTransformers,
 							this.messageId,
 							this.timestamp,
@@ -169,7 +236,7 @@ export class AssistantMessageComponent extends Container {
 							{
 								transform: createMarkdownTransform(
 									"assistant-thinking",
-									this.isStreaming,
+									streaming,
 									this.markdownTransformers,
 									this.messageId,
 									this.timestamp,
@@ -180,7 +247,7 @@ export class AssistantMessageComponent extends Container {
 					new MouseRegion(thinkingComponent, (event) => {
 						if (event.type !== "click" || event.button !== "left") return undefined;
 						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
-						if (this.lastMessage) this.updateContent(this.lastMessage);
+						this.rebuildSections();
 						return { handled: true };
 					}),
 				);
@@ -193,25 +260,23 @@ export class AssistantMessageComponent extends Container {
 		// Check if incomplete/failed - show after partial content.
 		// For aborted/error tool calls, tool execution components show the error.
 		// Length stops can happen before a tool call is complete, so surface them here too.
-		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
-		this.hasToolCalls = hasToolCalls;
 		if (message.stopReason === "length") {
-			this.contentContainer.addChild(new Spacer(1));
-			this.contentContainer.addChild(
+			container.addChild(new Spacer(1));
+			container.addChild(
 				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
 			);
-		} else if (!hasToolCalls) {
+		} else if (!hasToolCalls(message)) {
 			if (message.stopReason === "aborted") {
 				const abortMessage =
 					message.errorMessage && message.errorMessage !== "Request was aborted"
 						? message.errorMessage
 						: "Operation aborted";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
 			} else if (message.stopReason === "error") {
 				const errorMsg = message.errorMessage || "Unknown error";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
 			}
 		}
 	}

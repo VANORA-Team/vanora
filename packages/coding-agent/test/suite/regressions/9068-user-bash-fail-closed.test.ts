@@ -116,11 +116,13 @@ async function startRpcHarness(extension: (pi: ExtensionAPI) => void): Promise<{
 }
 
 type InteractiveBashContext = {
+	conversationStarted: boolean;
+	startConversation(this: InteractiveBashContext): void;
 	defaultEditor: { onSubmit?: (text: string) => Promise<void> | void };
 	editor: { addToHistory?: (text: string) => void };
 	session: Harness["session"];
 	sessionManager: Harness["sessionManager"];
-	ui: { requestRender(): void };
+	ui: { mode: "regular"; requestRender(): void };
 	chatContainer: { addChild(component: unknown): void };
 	pendingMessagesContainer: { addChild(component: unknown): void };
 	pendingBashComponents: unknown[];
@@ -132,6 +134,7 @@ type InteractiveBashContext = {
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as {
 	setupEditorSubmitHandler(this: InteractiveBashContext): void;
+	startConversation(this: InteractiveBashContext): void;
 	handleBashCommand(this: InteractiveBashContext, command: string, excludeFromContext?: boolean): Promise<void>;
 };
 
@@ -238,11 +241,13 @@ describe("Interactive user_bash failure handling (#9068)", () => {
 		});
 		const executeBash = vi.spyOn(harness.session, "executeBash").mockResolvedValue(localResult);
 		const context: InteractiveBashContext = {
+			conversationStarted: false,
+			startConversation: interactiveModePrototype.startConversation,
 			defaultEditor: {},
 			editor: { addToHistory: vi.fn() },
 			session: harness.session,
 			sessionManager: harness.sessionManager,
-			ui: { requestRender: vi.fn() },
+			ui: { mode: "regular", requestRender: vi.fn() },
 			chatContainer: { addChild: vi.fn() },
 			pendingMessagesContainer: { addChild: vi.fn() },
 			pendingBashComponents: [],

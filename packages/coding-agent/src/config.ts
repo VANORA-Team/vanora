@@ -486,7 +486,7 @@ try {
 const vanoraConfigName: string | undefined = pkg.vanoraConfig?.name;
 export const PACKAGE_NAME: string = pkg.name || "vanora";
 export const APP_NAME: string = vanoraConfigName || "vanora";
-export const APP_TITLE: string = "Vanora";
+export const APP_TITLE: string = "Vanora Code";
 export const CONFIG_DIR_NAME: string = pkg.vanoraConfig?.configDir || ".vanora";
 export const VERSION: string = pkg.version || "0.0.0";
 

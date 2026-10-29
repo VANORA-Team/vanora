@@ -1,0 +1,150 @@
+import { type Component, CURSOR_MARKER, Editor, stripTerminalSequences, TuiAltScreen, visibleWidth } from "vanora/tui";
+import { beforeEach, describe, expect, test } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import { PromptInput } from "../src/modes/interactive/components/prompt-input.ts";
+import {
+	vanoraCodeWordmarkHeight,
+	vanoraCodeWordmarkLines,
+	vanoraCodeWordmarkWidth,
+} from "../src/modes/interactive/components/vanora-logo.ts";
+import { WelcomeScreen } from "../src/modes/interactive/components/welcome-screen.ts";
+import { getEditorTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
+
+function welcome(rows: number, editorRows = 1): WelcomeScreen {
+	const editor: Component = {
+		invalidate: () => {},
+		render: (width) =>
+			Array.from({ length: editorRows }, (_, index) => `${index === 0 ? CURSOR_MARKER : ""}${" ".repeat(width)}`),
+	};
+	return new WelcomeScreen(
+		new PromptInput(
+			editor,
+			() => "",
+			() => undefined,
+		),
+		() => rows,
+		"0.0.1",
+	);
+}
+
+beforeEach(() => initTheme("dark", false));
+
+describe("welcome screen", () => {
+	test("centers the entire logo and framed input group, with the version at the terminal bottom right", () => {
+		const lines = welcome(40).render(120).map(stripTerminalSequences);
+		expect(lines).toHaveLength(40);
+		expect(lines[39]).toBe(`${" ".repeat(114)}v0.0.1`);
+		const occupied = lines
+			.slice(0, -1)
+			.map((line, index) => (line.trim() ? index : -1))
+			.filter((index) => index >= 0);
+		const first = occupied[0]!;
+		const last = occupied[occupied.length - 1]!;
+		expect(Math.abs(first - (38 - last))).toBeLessThanOrEqual(1);
+		const top = lines[lines.findIndex((line) => line.includes("Model:")) - 3]!;
+		expect(top.indexOf("┌")).toBe(22);
+		expect(top.indexOf("┐")).toBe(97);
+		expect(lines.join("\n")).not.toContain("Your AI coding assistant");
+	});
+
+	test("keeps the model on the left and the send hint at the input's bottom right", () => {
+		const lines = welcome(40).render(120).map(stripTerminalSequences);
+		const metadata = lines.find((line) => line.includes("Model:"))!;
+		expect(metadata.indexOf("Model:")).toBe(23);
+		expect(metadata.indexOf("Enter to send") + "Enter to send".length).toBe(97);
+		expect(metadata.endsWith("│")).toBe(true);
+		expect(lines.filter((line) => line.includes("Enter to send"))).toHaveLength(1);
+	});
+
+	test("positions the cursor correctly when the centered input is clicked", async () => {
+		const terminal = new VirtualTerminal(120, 40);
+		const ui = new TuiAltScreen(terminal);
+		const editor = new Editor(ui, getEditorTheme(), { bordered: false });
+		editor.setText("hello");
+		const input = new PromptInput(
+			editor,
+			() => editor.getText(),
+			() => undefined,
+		);
+		ui.setLayoutRoot(new WelcomeScreen(input, () => terminal.rows, "0.0.1"));
+		ui.setFocus(editor);
+		ui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const row = lines.findIndex((line) => line.includes("hello"));
+			const column = lines[row]!.indexOf("hello") + 2;
+			terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
+			terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}m`);
+			terminal.sendInput("X");
+			await terminal.waitForRender();
+			expect(editor.getText()).toBe("heXllo");
+			expect(ui.getFocusedComponent()).toBe(editor);
+			expect(terminal.getViewport()[39]).toMatch(/v0\.0\.1$/);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	test.each([
+		[80, 4],
+		[32, 8],
+	])("fits the compact lettering at width %i without losing the input", (width, logoRows) => {
+		const lines = welcome(32).render(width).map(stripTerminalSequences);
+		expect(lines.filter((line) => /[█▀▄]/.test(line))).toHaveLength(logoRows);
+		expect(lines.join("\n")).toMatch(/[└┘│─]/);
+		expect(lines.join("\n")).toContain(width >= 80 ? "Model: Not selected" : "Model:");
+	});
+
+	test("uses text when space is short and retains the cursor, frame, and corner version after resizing", () => {
+		for (const [width, height] of [
+			[120, 40],
+			[80, 24],
+			[32, 10],
+			[120, 40],
+		]) {
+			const lines = welcome(height, 2).render(width);
+			expect(lines).toHaveLength(height);
+			expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+			expect(lines.some((line) => line.includes(CURSOR_MARKER))).toBe(true);
+			expect(stripTerminalSequences(lines[height - 1]!)).toMatch(/v0\.0\.1$/);
+			if (height === 10) expect(lines.join("\n")).toContain("Vanora Code");
+		}
+	});
+});
+
+describe("wordmark", () => {
+	test("renders a small mixed-case wordmark without outlines or shadows", () => {
+		const lines = vanoraCodeWordmarkLines({ width: 140, rows: 20, color: false });
+		expect(vanoraCodeWordmarkHeight()).toBe(4);
+		expect(vanoraCodeWordmarkWidth()).toBe(44);
+		expect(lines).toHaveLength(4);
+		expect(lines.every((line) => line.length === 44)).toBe(true);
+		expect(lines.every((line) => /^[█▀▄ ]+$/.test(line))).toBe(true);
+		// Lowercase anora starts below the capital V; the capital C starts at the same height as V.
+		expect(lines[0]!.slice(0, 5).trim()).not.toBe("");
+		expect(lines[0]!.slice(6, 24).trim()).toBe("");
+		expect(lines[0]!.slice(27, 32).trim()).not.toBe("");
+	});
+
+	test("uses an unclipped one-line, two-line, or text variant according to the available rectangle", () => {
+		for (const [width, rows] of [
+			[140, 20],
+			[80, 20],
+			[30, 10],
+			[80, 3],
+		]) {
+			const lines = vanoraCodeWordmarkLines({ width, rows, color: false });
+			expect(lines.length).toBeLessThanOrEqual(rows);
+			expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+		}
+	});
+
+	test("adjusts colors for a light background without changing the glyph geometry", () => {
+		const dark = vanoraCodeWordmarkLines({ width: 140, rows: 20, color: true });
+		initTheme("light", false);
+		const light = vanoraCodeWordmarkLines({ width: 140, rows: 20, color: true });
+		expect(light.map(stripTerminalSequences)).toEqual(dark.map(stripTerminalSequences));
+		expect(light).not.toEqual(dark);
+	});
+});

@@ -13,7 +13,7 @@ export type CustomEditorOptions = EditorOptions & {
 export class CustomEditor extends Editor {
 	private keybindings: KeybindingsManager;
 	private workingStatusIndicator: StatusIndicator | undefined;
-	public readonly embedWorkingStatus: boolean;
+	private readonly workingStatusInBorder: boolean;
 	public actionHandlers: Map<AppKeybinding, () => void> = new Map();
 
 	// Special handlers that can be dynamically replaced
@@ -26,7 +26,11 @@ export class CustomEditor extends Editor {
 	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, options?: CustomEditorOptions) {
 		super(tui, theme, options);
 		this.keybindings = keybindings;
-		this.embedWorkingStatus = options?.embedWorkingStatus ?? false;
+		this.workingStatusInBorder = options?.embedWorkingStatus ?? false;
+	}
+
+	get embedWorkingStatus(): boolean {
+		return this.workingStatusInBorder && this.getBordered();
 	}
 
 	setWorkingStatusIndicator(indicator: StatusIndicator | undefined): void {

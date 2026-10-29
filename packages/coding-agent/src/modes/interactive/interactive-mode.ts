@@ -160,9 +160,11 @@ import {
 	formatAuthSelectorProviderType,
 	OAuthSelectorComponent,
 } from "./components/oauth-selector.ts";
+import { PromptInput } from "./components/prompt-input.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import { SessionSelectorComponent } from "./components/session-selector.ts";
+import { SessionSidebarComponent } from "./components/session-sidebar.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
 import {
@@ -187,6 +189,7 @@ import {
 	vanoraWordmark,
 	vanoraWordmarkTail,
 } from "./components/vanora-logo.ts";
+import { WelcomeScreen } from "./components/welcome-screen.ts";
 import { editInExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchText } from "./model-search.ts";
@@ -303,6 +306,14 @@ function isCompactionCostNotice(item: RenderSessionItem): item is CompactionCost
 
 function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "usage" }> {
 	return "type" in item && item.type === "usage";
+}
+
+/** Chat children plus the tool rows nested inside assistant message blocks. */
+function* chatComponents(container: Container): Generator<Component> {
+	for (const child of container.children) {
+		yield child;
+		if (child instanceof AssistantMessageComponent) yield* child.toolComponents;
+	}
 }
 
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
@@ -518,6 +529,8 @@ export class InteractiveMode {
 
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
+	/** The assistant block that owns tool calls until the next assistant message starts. */
+	private activeAssistantBlock: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
 
@@ -540,6 +553,7 @@ export class InteractiveMode {
 
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
+	private unsubscribeResize?: () => void;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	// Track if editor is in bash mode (text starts with !)
@@ -593,6 +607,18 @@ export class InteractiveMode {
 
 	// Header container that holds the built-in or custom header
 	private headerContainer: Container;
+
+	// Landing page and persistent session sidebar
+	private welcomeScreen: WelcomeScreen | undefined;
+	private sessionSidebar: SessionSidebarComponent | undefined;
+	/** Set once a conversation message is rendered; the landing page is shown until then. */
+	private conversationStarted = false;
+	private submittedUserMessage: UserMessageComponent | undefined;
+	private readonly messageTerminalColumns = () => (this.ui.mode === "fullscreen" ? this.ui.terminal.columns : 0);
+	private readonly showMessageRole = () => this.ui.mode === "fullscreen";
+	private sidebarEnabled = true;
+	/** The sidebar is only shown above this terminal width; narrower terminals fall back to the session selector. */
+	private readonly sidebarMinTerminalWidth = 100;
 
 	// Built-in header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
@@ -664,6 +690,7 @@ export class InteractiveMode {
 		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
+			bordered: tuiMode === "regular",
 			embedWorkingStatus: true,
 		});
 		this.editor = this.defaultEditor;
@@ -938,6 +965,7 @@ export class InteractiveMode {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
 		this.renderer = nextUi;
+		this.defaultEditor?.setBordered(mode === "regular");
 		this.options.tuiMode = mode;
 		this.mountInteractiveTui(nextUi, components);
 		nextUi.invalidate();
@@ -946,6 +974,7 @@ export class InteractiveMode {
 		nextUi.start();
 		this.themeController.rebindTui();
 		this.rebindExtensionTerminalInputListeners();
+		this.rebindResizeListener();
 		if (
 			restoreProgress &&
 			this.settingsManager.getShowTerminalProgress() &&
@@ -981,14 +1010,45 @@ export class InteractiveMode {
 
 		// Keep one component tree and remount it when changing renderers.
 		this.renderWidgets(); // Initialize with default spacer
+		const prompt = new PromptInput(
+			this.editorContainer,
+			() => (this.editorContainer.children[0] === this.editor ? this.editor.getText() : undefined),
+			() => (isUnknownModel(this.session.model) ? undefined : this.session.model?.id),
+		);
+		this.welcomeScreen = new WelcomeScreen(prompt, () => this.ui.terminal.rows, this.version);
+		this.sessionSidebar = new SessionSidebarComponent(
+			(onProgress, signal) =>
+				SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal),
+			this.sessionManager.getSessionFile(),
+		);
+		this.sessionSidebar.onSelect = (sessionPath) => {
+			void this.handleSidebarSessionSelect(sessionPath);
+		};
+		this.sessionSidebar.onNew = () => {
+			void this.handleClearCommand();
+		};
+		this.sessionSidebar.onClose = () => {
+			this.sidebarEnabled = false;
+			this.syncSidebarFocus();
+			this.ui.requestRender();
+		};
+		void this.sessionSidebar.refresh();
 		const viewport = createChatViewport({
-			document: this.documentContainer,
+			document: this.chatContainer,
+			emptyState: this.welcomeScreen,
+			isEmpty: () => !this.conversationStarted,
 			pendingMessages: this.pendingMessagesContainer,
 			status: this.statusContainer,
 			widgetsAbove: this.widgetContainerAbove,
-			editor: this.editorContainer,
+			editor: prompt,
 			widgetsBelow: this.widgetContainerBelow,
-			footer: this.footerContainer,
+			footer: {
+				render: (width) => (this.customFooter ? this.footerContainer.render(width) : []),
+				invalidate: () => this.footerContainer.invalidate(),
+				handleMouse: (event) => this.footerContainer.handleMouse(event),
+			},
+			sidebar: this.sessionSidebar,
+			sidebarVisible: () => this.isSidebarVisible(),
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
@@ -1012,6 +1072,7 @@ export class InteractiveMode {
 
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
+		this.rebindResizeListener();
 		this.isInitialized = true;
 		this.programStatus.report();
 		this.ensurePngTranscoder();
@@ -1251,6 +1312,7 @@ export class InteractiveMode {
 
 		// Process initial messages
 		if (initialMessage) {
+			this.startConversation(initialMessage);
 			try {
 				await this.session.prompt(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
@@ -1261,6 +1323,7 @@ export class InteractiveMode {
 
 		if (initialMessages) {
 			for (const message of initialMessages) {
+				this.startConversation(message);
 				try {
 					await this.session.prompt(message);
 				} catch (error: unknown) {
@@ -2232,6 +2295,8 @@ export class InteractiveMode {
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
+		this.conversationStarted = false;
+		this.submittedUserMessage = undefined;
 		this.pendingMessagesContainer.clear();
 		this.compactionQueuedMessages = [];
 		this.streamingComponent = undefined;
@@ -2403,7 +2468,7 @@ export class InteractiveMode {
 
 	private setHiddenThinkingLabel(label?: string): void {
 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
-		for (const child of this.chatContainer.children) {
+		for (const child of chatComponents(this.chatContainer)) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
 			}
@@ -2625,6 +2690,12 @@ export class InteractiveMode {
 			subscription.unsubscribe();
 			subscription.unsubscribe = this.ui.addInputListener(subscription.handler);
 		}
+	}
+
+	/** Re-subscribe the resize handler after the renderer is replaced. */
+	private rebindResizeListener(): void {
+		this.unsubscribeResize?.();
+		this.unsubscribeResize = this.ui.onResize(() => this.syncSidebarFocus());
 	}
 
 	private clearExtensionTerminalInputListeners(): void {
@@ -3101,6 +3172,7 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
 		this.defaultEditor.onAction("app.session.fork", () => this.showUserMessageSelector());
 		this.defaultEditor.onAction("app.session.resume", () => this.showSessionSelector());
+		this.defaultEditor.onAction("app.session.toggleSidebar", () => this.toggleSessionSidebar());
 
 		this.defaultEditor.onChange = (text: string) => {
 			const wasBashMode = this.isBashMode;
@@ -3178,10 +3250,50 @@ export class InteractiveMode {
 		this.showStatus("Startup is still in progress");
 	}
 
+	/** The sidebar shows when the user has not dismissed it and the terminal is wide enough for both panes. */
+	private isSidebarVisible(): boolean {
+		return this.sidebarEnabled && this.ui.terminal.columns >= this.sidebarMinTerminalWidth;
+	}
+
+	/** A hidden sidebar cannot keep keyboard focus, so hand it back to the editor. */
+	private syncSidebarFocus(): void {
+		if (this.isSidebarVisible()) return;
+		if (this.ui.getFocusedComponent() === this.sessionSidebar) {
+			this.ui.setFocus(this.editor);
+		}
+	}
+
+	/** Toggle the persistent session sidebar, or fall back to the full session selector on narrow terminals. */
+	private toggleSessionSidebar(): void {
+		if (this.ui.terminal.columns < this.sidebarMinTerminalWidth) {
+			this.showSessionSelector();
+			return;
+		}
+		if (this.ui.getFocusedComponent() === this.sessionSidebar) {
+			this.sidebarEnabled = false;
+		} else if (this.sessionSidebar) {
+			this.sidebarEnabled = true;
+			void this.sessionSidebar.refresh();
+			this.ui.setFocus(this.sessionSidebar);
+		}
+		this.syncSidebarFocus();
+		this.ui.requestRender();
+	}
+
+	/** Switch the active session from the sidebar and keep its list in sync. */
+	private async handleSidebarSessionSelect(sessionPath: string): Promise<void> {
+		const result = await this.handleResumeSession(sessionPath);
+		if (result.cancelled) return;
+		this.sessionSidebar?.setCurrentSessionPath(this.sessionManager.getSessionFile());
+		void this.sessionSidebar?.refresh();
+		this.ui.requestRender();
+	}
+
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			this.startConversation();
 
 			// Handle commands
 			if (text === "/settings") {
@@ -3366,6 +3478,9 @@ export class InteractiveMode {
 				return;
 			}
 
+			// Leave the landing page before provider validation, keeping failed submissions visible.
+			this.startConversation(text);
+
 			// Normal message submission
 			// First, move any pending bash components to chat
 			this.flushPendingBashComponents();
@@ -3471,6 +3586,7 @@ export class InteractiveMode {
 			case "session_info_changed":
 				this.updateTerminalTitle();
 				this.footer.invalidate();
+				this.sessionSidebar?.refresh();
 				this.ui.requestRender();
 				break;
 
@@ -3488,16 +3604,27 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.streamingComponent = new AssistantMessageComponent(
-						undefined,
-						this.hideThinkingBlock,
-						this.getMarkdownThemeWithSettings(),
-						this.hiddenThinkingLabel,
-						this.outputPad,
-						this.getMarkdownTransformers(),
-					);
+					const block = this.activeAssistantBlock;
+					if (block) {
+						block.startSection();
+						this.streamingComponent = block;
+					} else {
+						this.streamingComponent = new AssistantMessageComponent(
+							undefined,
+							this.hideThinkingBlock,
+							this.getMarkdownThemeWithSettings(),
+							this.hiddenThinkingLabel,
+							this.outputPad,
+							this.getMarkdownTransformers(),
+							undefined,
+							undefined,
+							this.showMessageRole,
+						);
+						this.activeAssistantBlock = this.streamingComponent;
+						if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
+						this.chatContainer.addChild(this.streamingComponent);
+					}
 					this.streamingMessage = event.message;
-					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 					this.ui.requestRender();
 				}
@@ -3525,7 +3652,7 @@ export class InteractiveMode {
 									this.sessionManager.getCwd(),
 								);
 								component.setExpanded(this.toolOutputExpanded);
-								this.chatContainer.addChild(component);
+								this.addToolToChat(component);
 								this.pendingTools.set(content.id, component);
 							} else {
 								const component = this.pendingTools.get(content.id);
@@ -3578,6 +3705,7 @@ export class InteractiveMode {
 					this.streamingMessage = undefined;
 					this.footer.invalidate();
 				}
+				this.sessionSidebar?.refresh();
 				this.ui.requestRender();
 				break;
 
@@ -3604,7 +3732,7 @@ export class InteractiveMode {
 						this.sessionManager.getCwd(),
 					);
 					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					this.addToolToChat(component);
 					this.pendingTools.set(event.toolCallId, component);
 				}
 				component.markExecutionStarted();
@@ -3638,10 +3766,17 @@ export class InteractiveMode {
 				}
 				this.clearStatusIndicator("working");
 				if (this.streamingComponent) {
-					this.chatContainer.removeChild(this.streamingComponent);
+					this.streamingComponent.discardSection();
+					if (this.streamingComponent.isEmpty) {
+						this.chatContainer.removeChild(this.streamingComponent);
+						if (this.activeAssistantBlock === this.streamingComponent) {
+							this.activeAssistantBlock = undefined;
+						}
+					}
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 				}
+				this.activeAssistantBlock = undefined;
 				this.pendingTools.clear();
 
 				this.ui.requestRender();
@@ -3859,10 +3994,36 @@ export class InteractiveMode {
 		this.chatContainer.addChild(component);
 	}
 
+	private startConversation(text?: string): void {
+		if (!this.conversationStarted && this.ui.mode === "fullscreen") {
+			this.chatContainer.clear();
+			this.activeAssistantBlock = undefined;
+		}
+		this.conversationStarted = true;
+		if (text !== undefined && this.ui.mode === "fullscreen") {
+			this.submittedUserMessage = new UserMessageComponent(
+				text,
+				this.getMarkdownThemeWithSettings(),
+				this.outputPad,
+				this.getMarkdownTransformers(),
+				undefined,
+				undefined,
+				this.messageTerminalColumns,
+			);
+			if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
+			this.chatContainer.addChild(this.submittedUserMessage);
+		}
+	}
+
 	private addMessageToChat(
 		message: AgentMessage,
 		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
-	): void {
+	): AssistantMessageComponent | undefined {
+		this.startConversation();
+		if (message.role === "user" && this.submittedUserMessage) {
+			this.chatContainer.removeChild(this.submittedUserMessage);
+			this.submittedUserMessage = undefined;
+		}
 		switch (message.role) {
 			case "bashExecution": {
 				const component = new BashExecutionComponent(
@@ -3922,6 +4083,7 @@ export class InteractiveMode {
 			case "system":
 				break;
 			case "user": {
+				this.activeAssistantBlock = undefined;
 				const textContent = this.getUserMessageText(message);
 				if (textContent) {
 					if (this.chatContainer.children.length > 0) {
@@ -3947,6 +4109,7 @@ export class InteractiveMode {
 								this.getMarkdownTransformers(),
 								options?.messageId,
 								options?.timestamp,
+								this.messageTerminalColumns,
 							);
 							this.chatContainer.addChild(userComponent);
 						}
@@ -3958,6 +4121,7 @@ export class InteractiveMode {
 							this.getMarkdownTransformers(),
 							options?.messageId,
 							options?.timestamp,
+							this.messageTerminalColumns,
 						);
 						this.chatContainer.addChild(userComponent);
 					}
@@ -3968,6 +4132,12 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
+				const existing = this.activeAssistantBlock;
+				if (existing) {
+					existing.startSection();
+					existing.updateContent(message);
+					return existing;
+				}
 				const assistantComponent = new AssistantMessageComponent(
 					message,
 					this.hideThinkingBlock,
@@ -3977,9 +4147,12 @@ export class InteractiveMode {
 					this.getMarkdownTransformers(),
 					options?.messageId,
 					options?.timestamp,
+					this.showMessageRole,
 				);
+				if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
 				this.chatContainer.addChild(assistantComponent);
-				break;
+				this.activeAssistantBlock = assistantComponent;
+				return assistantComponent;
 			}
 			case "toolResult": {
 				// Tool results are rendered inline with tool calls, handled separately
@@ -3989,6 +4162,13 @@ export class InteractiveMode {
 				const _exhaustive: never = message;
 			}
 		}
+		return undefined;
+	}
+
+	/** Tool rows belong to the assistant message that requested them, or to the chat when none is active. */
+	private addToolToChat(component: ToolExecutionComponent): void {
+		if (this.activeAssistantBlock) this.activeAssistantBlock.addTool(component);
+		else this.chatContainer.addChild(component);
 	}
 
 	private renderSessionItems(
@@ -3997,6 +4177,7 @@ export class InteractiveMode {
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
 		this.pendingTools.clear();
+		this.activeAssistantBlock = undefined;
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 		// Cache misses are not persisted, unlike successful cache-warming usage.
 		// Re-derive them and inject them after the assistant messages that paid for them.
@@ -4027,7 +4208,7 @@ export class InteractiveMode {
 			// Assistant messages need special handling for tool calls
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
-				this.addMessageToChat(message, {
+				const block = this.addMessageToChat(message, {
 					messageId: meta?.id,
 					timestamp: meta?.timestamp,
 				});
@@ -4048,7 +4229,8 @@ export class InteractiveMode {
 							this.sessionManager.getCwd(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						if (block) block.addTool(component);
+						else this.chatContainer.addChild(component);
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
 							let errorMessage: string;
@@ -4276,6 +4458,8 @@ export class InteractiveMode {
 
 	private rebuildChatFromMessages(): void {
 		this.chatContainer.clear();
+		this.conversationStarted = false;
+		this.submittedUserMessage = undefined;
 		this.renderSessionEntries(this.sessionManager.buildContextEntries());
 	}
 
@@ -4583,11 +4767,16 @@ export class InteractiveMode {
 		if (isExpandable(activeHeader)) {
 			activeHeader.setExpanded(expanded);
 		}
-		for (const container of [this.loadedResourcesContainer, this.chatContainer]) {
+		for (const container of [this.loadedResourcesContainer]) {
 			for (const child of container.children) {
 				if (isExpandable(child)) {
 					child.setExpanded(expanded);
 				}
+			}
+		}
+		for (const child of chatComponents(this.chatContainer)) {
+			if (isExpandable(child)) {
+				child.setExpanded(expanded);
 			}
 		}
 		this.showStatus(`Tool output: ${expanded ? "expanded" : "collapsed"}`);
@@ -4595,7 +4784,7 @@ export class InteractiveMode {
 
 	/** Update rendered assistant messages without rebuilding live tool components. */
 	private updateThinkingBlockVisibility(): void {
-		for (const child of this.chatContainer.children) {
+		for (const child of chatComponents(this.chatContainer)) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHideThinkingBlock(this.hideThinkingBlock);
 			}
@@ -4981,7 +5170,7 @@ export class InteractiveMode {
 					},
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
-						for (const child of this.chatContainer.children) {
+						for (const child of chatComponents(this.chatContainer)) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setShowImages(enabled);
 							}
@@ -4989,7 +5178,7 @@ export class InteractiveMode {
 					},
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
-						for (const child of this.chatContainer.children) {
+						for (const child of chatComponents(this.chatContainer)) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setImageWidthCells(width);
 							}
@@ -5099,11 +5288,14 @@ export class InteractiveMode {
 					onOutputPadChange: (padding) => {
 						this.settingsManager.setOutputPad(padding);
 						this.outputPad = padding;
-						for (const container of [this.chatContainer, this.pendingMessagesContainer]) {
-							for (const child of container.children) {
-								if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
-									child.setOutputPad(padding);
-								}
+						for (const child of this.pendingMessagesContainer.children) {
+							if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
+								child.setOutputPad(padding);
+							}
+						}
+						for (const child of chatComponents(this.chatContainer)) {
+							if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
+								child.setOutputPad(padding);
 							}
 						}
 						this.ui.requestRender();
@@ -6951,8 +7143,8 @@ export class InteractiveMode {
 			if (result.cancelled) {
 				return;
 			}
-			this.chatContainer.addChild(new Spacer(1));
-			this.chatContainer.addChild(new ThemedText(() => theme.fg("accent", "✓ New session started"), 1, 1));
+			this.sessionSidebar?.setCurrentSessionPath(this.sessionManager.getSessionFile());
+			this.sessionSidebar?.refresh();
 			this.ui.requestRender();
 		} catch (error: unknown) {
 			await this.handleFatalRuntimeError("Failed to create session", error);

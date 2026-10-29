@@ -1,7 +1,19 @@
+import type { UserMessage } from "vanora/ai";
+import { Container, type MarkdownTheme, Text } from "vanora/tui";
 import { describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 type SubmitContext = {
+	conversationStarted: boolean;
+	chatContainer: Container;
+	ui: { mode: "fullscreen" };
+	startConversation(this: SubmitContext, text?: string): void;
+	getMarkdownThemeWithSettings: () => MarkdownTheme;
+	getUserMessageText: (message: UserMessage) => string;
+	getMarkdownTransformers: () => [];
+	messageTerminalColumns: () => number;
+	outputPad: number;
 	defaultEditor: { onSubmit?: (text: string) => void };
 	editor: {
 		addToHistory?: (text: string) => void;
@@ -31,13 +43,26 @@ type StartupSubmitContext = {
 type InteractiveModePrivate = {
 	handleStartupSubmit(this: StartupSubmitContext, text: string): void;
 	setupEditorSubmitHandler(this: SubmitContext): void;
+	startConversation(this: SubmitContext, text?: string): void;
+	getUserMessageText(message: UserMessage): string;
+	addMessageToChat(this: SubmitContext, message: UserMessage): void;
 	getUserInput(this: InputContext): Promise<string>;
 };
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrivate;
 
 function createSubmitContext(): SubmitContext {
+	initTheme("dark", false);
 	return {
+		conversationStarted: false,
+		chatContainer: new Container(),
+		ui: { mode: "fullscreen" },
+		startConversation: interactiveModePrototype.startConversation,
+		getMarkdownThemeWithSettings: getMarkdownTheme,
+		getUserMessageText: interactiveModePrototype.getUserMessageText,
+		getMarkdownTransformers: () => [],
+		messageTerminalColumns: () => 120,
+		outputPad: 1,
 		defaultEditor: {},
 		editor: {
 			addToHistory: vi.fn(),
@@ -76,6 +101,39 @@ describe("InteractiveMode startup input", () => {
 		expect(context.pendingUserInputs).toEqual(["early prompt"]);
 		expect(context.flushPendingBashComponents).toHaveBeenCalledTimes(1);
 		expect(context.editor.addToHistory).toHaveBeenCalledWith("early prompt");
+	});
+
+	it("leaves the landing page as soon as a message is submitted, before the provider accepts it", async () => {
+		const context = createSubmitContext();
+		const submitted: string[] = [];
+		context.chatContainer.addChild(new Text("startup resource listing", 0, 0));
+		context.onInputCallback = (text) => {
+			expect(context.conversationStarted).toBe(true);
+			submitted.push(text);
+		};
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("hello");
+		expect(context.conversationStarted).toBe(true);
+		expect(submitted).toEqual(["hello"]);
+		const rendered = context.chatContainer.render(90).join("\n");
+		expect(rendered).toContain("hello");
+		expect(rendered).not.toContain("startup resource listing");
+	});
+
+	it("replaces the submitted user message when the session accepts it, without displaying it twice", async () => {
+		const context = createSubmitContext();
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("hello");
+		interactiveModePrototype.addMessageToChat.call(context, { role: "user", content: "hello", timestamp: 0 });
+		expect(context.chatContainer.render(90).join("\n").match(/hello/g)).toHaveLength(1);
+	});
+
+	it("keeps the landing page for an empty submission", async () => {
+		const context = createSubmitContext();
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("  ");
+		expect(context.conversationStarted).toBe(false);
+		expect(context.pendingUserInputs).toEqual([]);
 	});
 
 	it("returns queued startup input before installing a new input callback", async () => {

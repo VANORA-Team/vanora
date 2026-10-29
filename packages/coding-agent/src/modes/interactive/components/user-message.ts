@@ -1,7 +1,8 @@
-import { Container, Markdown, type MarkdownTheme } from "@vanora/tui";
+import { Markdown, type MarkdownTheme } from "@vanora/tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
+import { MessageBlock } from "./message-block.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
@@ -10,13 +11,14 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 /**
  * Component that renders a user message
  */
-export class UserMessageComponent extends Container {
+export class UserMessageComponent extends MessageBlock {
 	private text: string;
 	private markdownTheme: MarkdownTheme;
 	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private readonly showBlock: boolean;
 
 	constructor(
 		text: string,
@@ -25,8 +27,10 @@ export class UserMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		getTerminalColumns?: () => number,
 	) {
-		super();
+		super("user", () => (getTerminalColumns?.() ?? 0) > 0);
+		this.showBlock = (getTerminalColumns?.() ?? 0) > 0;
 		this.text = text;
 		this.markdownTheme = markdownTheme;
 		this.outputPad = outputPad;
@@ -43,8 +47,7 @@ export class UserMessageComponent extends Container {
 
 	private rebuild(): void {
 		this.clear();
-		// The Markdown pads and colors its own background: a Box around it would keep a second full-width copy of every
-		// line, with identical output.
+		// The block owns the background, so the Markdown only colors its text.
 		this.addChild(
 			new Markdown(
 				this.text,
@@ -53,7 +56,7 @@ export class UserMessageComponent extends Container {
 				this.markdownTheme,
 				{
 					color: (content: string) => theme.fg("userMessageText", content),
-					bgColor: (content: string) => theme.bg("userMessageBg", content),
+					bgColor: this.showBlock ? undefined : (content: string) => theme.bg("userMessageBg", content),
 				},
 				{
 					preserveOrderedListMarkers: true,
