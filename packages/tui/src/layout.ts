@@ -1,6 +1,7 @@
+import { getFrameInsets, renderFrameEdge } from "./components/frame.ts";
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
-import { getLayoutNode } from "./layout-node.ts";
+import { type FrameLayoutNode, getLayoutNode } from "./layout-node.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
 import {
@@ -30,6 +31,7 @@ export interface LayoutBox {
 	lineOffset?: number;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
+	frame?: FrameLayoutNode;
 	layer: number;
 }
 
@@ -100,7 +102,17 @@ function translateBox(box: LayoutBox, deltaY: number): void {
 
 function updateClips(box: LayoutBox, parentClip: LayoutRect): void {
 	box.clip = intersect(parentClip, box.rect);
-	for (const child of box.children) updateClips(child, box.clip);
+	let childClip = box.clip;
+	if (box.frame) {
+		const insets = getFrameInsets(box.frame.edges, box.rect.width, box.rect.height);
+		childClip = intersect(childClip, {
+			x: box.rect.x + insets.left,
+			y: box.rect.y + insets.top,
+			width: box.rect.width - insets.left - insets.right,
+			height: box.rect.height - insets.top - insets.bottom,
+		});
+	}
+	for (const child of box.children) updateClips(child, childClip);
 }
 
 function layoutComponent(
@@ -131,6 +143,46 @@ function layoutComponent(
 			lineOffset,
 			layer: 0,
 		};
+	}
+
+	if (node.type === "frame") {
+		const insets = getFrameInsets(node.edges, safeWidth, height ?? Number.MAX_SAFE_INTEGER);
+		const contentWidth = safeWidth - insets.left - insets.right;
+		const contentHeight = height === undefined ? undefined : Math.max(0, height - insets.top - insets.bottom);
+		const contentClip = intersect(clip, {
+			x: x + insets.left,
+			y: y + insets.top,
+			width: contentWidth,
+			height: contentHeight ?? clip.height,
+		});
+		const child =
+			contentWidth > 0 && contentHeight !== 0
+				? layoutComponent(
+						context,
+						node.component,
+						x + insets.left,
+						y + insets.top,
+						contentWidth,
+						contentHeight,
+						contentClip,
+					)
+				: undefined;
+		const rect = {
+			x,
+			y,
+			width: safeWidth,
+			height: height ?? (child?.rect.height ?? 0) + insets.top + insets.bottom,
+		};
+		const box: LayoutBox = {
+			component,
+			rect,
+			clip: intersect(clip, rect),
+			children: child ? [child] : [],
+			frame: node,
+			layer: 0,
+		};
+		if (child) child.parent = box;
+		return box;
 	}
 
 	if (node.type === "scroll") {
@@ -378,6 +430,35 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 	}
 
 	paintScrollbar(box, screen, totalWidth);
+
+	if (box.frame) {
+		const { rect, clip, frame } = box;
+		const insets = getFrameInsets(frame.edges, rect.width, rect.height);
+		const paint = (text: string, x: number, y: number): void => {
+			if (y < clip.y || y >= clip.y + clip.height || y < 0 || y >= screen.length) return;
+			const start = Math.max(x, clip.x);
+			const end = Math.min(x + visibleWidth(text), clip.x + clip.width);
+			if (end <= start) return;
+			screen[y] = compositeTuiLine(
+				screen[y] ?? "",
+				sliceByColumn(text, start - x, end - start, true),
+				start,
+				end - start,
+				totalWidth,
+			);
+		};
+		if (insets.top) paint(renderFrameEdge(frame, rect.width, true), rect.x, rect.y);
+		if (insets.bottom) paint(renderFrameEdge(frame, rect.width, false), rect.x, rect.y + rect.height - 1);
+		const vertical = frame.borderStyle?.("│") ?? "│";
+		for (
+			let y = Math.max(rect.y + insets.top, clip.y);
+			y < Math.min(rect.y + rect.height - insets.bottom, clip.y + clip.height);
+			y++
+		) {
+			if (insets.left) paint(vertical, rect.x, y);
+			if (insets.right) paint(vertical, rect.x + rect.width - 1, y);
+		}
+	}
 }
 
 export function renderLayoutFrame(

@@ -39,7 +39,22 @@ export interface ScrollLayoutNode {
 	state: ScrollLayoutState;
 }
 
-export type LayoutNode = StackLayoutNode | ScrollLayoutNode;
+export interface FrameEdges {
+	top: boolean;
+	right: boolean;
+	bottom: boolean;
+	left: boolean;
+}
+
+export interface FrameLayoutNode {
+	type: "frame";
+	component: Component;
+	title?: string;
+	edges: Readonly<FrameEdges>;
+	borderStyle?: (text: string) => string;
+}
+
+export type LayoutNode = StackLayoutNode | ScrollLayoutNode | FrameLayoutNode;
 
 export interface LayoutComponent extends Component {
 	[LAYOUT_NODE](): LayoutNode;
