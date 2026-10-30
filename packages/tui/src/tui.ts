@@ -139,6 +139,35 @@ export interface Component {
 	 * Called when theme changes or when component needs to re-render from scratch.
 	 */
 	invalidate(): void;
+
+	/**
+	 * Change counter, bumped whenever this component or a descendant changes what it renders.
+	 * Parents use it to skip re-rendering unchanged children.
+	 */
+	revision?: number;
+}
+
+/** A component that can report its height and render a line range without rendering everything. */
+export interface VirtualDocument extends Component {
+	/** Total rendered line count at this width. */
+	measureLines(width: number): number;
+	/** Lines [start, end) as a full render at this width would produce them. */
+	renderLines(width: number, start: number, end: number): string[];
+}
+
+export function isVirtualDocument(component: Component): component is VirtualDocument {
+	return typeof (component as Partial<VirtualDocument>).measureLines === "function";
+}
+
+const componentParents = new WeakMap<Component, Container>();
+
+/** Mark a component and its ancestors as changed, so cached parents re-render it. */
+export function markComponentChanged(component: Component): void {
+	let current: Component | undefined = component;
+	while (current) {
+		current.revision = (current.revision ?? 0) + 1;
+		current = componentParents.get(current);
+	}
 }
 
 export type TuiInputListenerResult = { consume?: boolean; data?: string } | undefined;
@@ -358,23 +387,39 @@ type OverlayFocusRestorePolicy = "clear" | "preserve";
 export class Container implements Component {
 	children: Component[] = [];
 	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private renderCache?: { width: number; childLines: string[][]; lines: string[] };
 
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.insertChild(this.children.length, component);
+	}
+
+	/** Insert a child at a position, keeping change tracking in sync for subclasses. */
+	insertChild(index: number, component: Component): void {
+		componentParents.set(component, this);
+		this.children.splice(index, 0, component);
+		this.renderCache = undefined;
+		markComponentChanged(this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
+			componentParents.delete(component);
 			this.children.splice(index, 1);
+			this.renderCache = undefined;
+			markComponentChanged(this);
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) componentParents.delete(child);
 		this.children = [];
+		this.renderCache = undefined;
+		markComponentChanged(this);
 	}
 
 	invalidate(): void {
+		markComponentChanged(this);
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
@@ -403,16 +448,33 @@ export class Container implements Component {
 	}
 
 	render(width: number): string[] {
-		const lines: string[] = [];
 		const mouseChildren: Array<{ component: Component; height: number }> = [];
+		const childLines: string[][] = [];
 		for (const child of this.children) {
-			const childLines = child.render(width);
-			mouseChildren.push({ component: child, height: childLines.length });
-			for (const line of childLines) {
+			const lines = child.render(width);
+			mouseChildren.push({ component: child, height: lines.length });
+			childLines.push(lines);
+		}
+		this.mouseLayout = { width, children: mouseChildren };
+
+		// Children return the same arrays while they are unchanged, so an unchanged frame can
+		// reuse the previous concatenation instead of copying every line again.
+		const cache = this.renderCache;
+		if (
+			cache?.width === width &&
+			cache.childLines.length === childLines.length &&
+			cache.childLines.every((lines, index) => lines === childLines[index])
+		) {
+			return cache.lines;
+		}
+
+		const lines: string[] = [];
+		for (const block of childLines) {
+			for (const line of block) {
 				lines.push(line);
 			}
 		}
-		this.mouseLayout = { width, children: mouseChildren };
+		this.renderCache = { width, childLines, lines };
 		return lines;
 	}
 }

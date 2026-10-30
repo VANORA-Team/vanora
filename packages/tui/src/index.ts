@@ -77,6 +77,7 @@ export {
 	type StackOptions,
 	VStack,
 } from "./components/v-stack.ts";
+export { VirtualStack } from "./components/virtual-stack.ts";
 // Editor component interface (for custom editors)
 export type { EditorComponent } from "./editor-component.ts";
 // Fuzzy matching
@@ -163,6 +164,8 @@ export {
 	type Focusable,
 	isFocusable,
 	isViewportTUI,
+	isVirtualDocument,
+	markComponentChanged,
 	type OverlayAnchor,
 	type OverlayBounds,
 	type OverlayHandle,
@@ -181,6 +184,7 @@ export {
 	type TuiMouseEventType,
 	type TuiStopOptions,
 	type ViewportTUI,
+	type VirtualDocument,
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";

@@ -3,7 +3,7 @@ import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { type FrameLayoutNode, getLayoutNode } from "./layout-node.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
+import { type Component, CURSOR_MARKER, compositeTuiLine, isVirtualDocument, type VirtualDocument } from "./tui.ts";
 import {
 	extractAnsiCode,
 	getActiveBackgroundAnsi,
@@ -31,6 +31,10 @@ export interface LayoutBox {
 	lineOffset?: number;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
+	/** Scroll content that renders a line range instead of everything. */
+	scrollVirtual?: VirtualDocument;
+	/** Box whose content is rendered on demand by `virtualDocument`. */
+	virtualDocument?: VirtualDocument;
 	frame?: FrameLayoutNode;
 	layer: number;
 }
@@ -188,6 +192,37 @@ function layoutComponent(
 	if (node.type === "scroll") {
 		const previousScrollTop = node.state.scrollTop;
 		const contentWidth = node.state.getContentWidth(safeWidth);
+		const scrollView = node.state as ScrollView;
+		if (isVirtualDocument(node.component)) {
+			// The document reports its height and renders only the painted rows, so a long
+			// transcript costs the same per frame as a short one.
+			const contentHeight = node.component.measureLines(contentWidth);
+			const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
+			node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
+			const rect = { x, y, width: safeWidth, height: viewportHeight };
+			const childClip = intersect(clip, rect);
+			const childBox: LayoutBox = {
+				component: node.component,
+				rect: { x, y: y - node.state.scrollTop, width: contentWidth, height: contentHeight },
+				clip: childClip,
+				children: [],
+				virtualDocument: node.component,
+				layer: 0,
+			};
+			const box: LayoutBox = {
+				component,
+				rect,
+				clip: childClip,
+				children: [childBox],
+				scrollView,
+				scrollVirtual: node.component,
+				layer: 0,
+			};
+			childBox.parent = box;
+			updateClips(childBox, childClip);
+			if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
+			return box;
+		}
 		const childBox = layoutComponent(
 			context,
 			node.component,
@@ -201,7 +236,6 @@ function layoutComponent(
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
-		const scrollView = node.state as ScrollView;
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
@@ -379,43 +413,75 @@ function paintScrollbar(box: LayoutBox, screen: string[], totalWidth: number): v
 	}
 }
 
+function paintSourceRow(box: LayoutBox, row: number, sourceLine: string, screen: string[], totalWidth: number): void {
+	let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
+	const imageMetadata = getKittyImageMetadata(line);
+	if (imageMetadata) {
+		const clipBottom = Math.min(screen.length, box.clip.y + box.clip.height);
+		const visibleRows = Math.min(imageMetadata.rows, clipBottom - row);
+		if (visibleRows < imageMetadata.rows) line = cropKittyImageLine(line, 0, visibleRows);
+	}
+	// Fast path: a full-width box painting onto an untouched row can use the
+	// source line reference directly. Compositing here would rebuild the row
+	// string through ANSI/grapheme segmentation every frame; padding is
+	// unnecessary because rows are written with erase-line and the final
+	// width clamp still truncates over-wide lines.
+	if (box.rect.x === 0 && box.rect.width >= totalWidth && (isImageLine(line) || !screen[row])) {
+		screen[row] = line;
+	} else if (!screen[row] && box.rect.x >= 0 && box.rect.x + box.rect.width <= totalWidth) {
+		// Untouched row: pad around the box instead of compositing cell by cell. The
+		// padding keeps the row at the full width, so the terminal erase-line contract
+		// still holds when the source line is shorter than the box.
+		const lineWidth = visibleWidth(line);
+		screen[row] =
+			lineWidth > box.rect.width
+				? compositeTuiLine("", line, box.rect.x, box.rect.width, totalWidth)
+				: " ".repeat(box.rect.x) + line + " ".repeat(totalWidth - box.rect.x - lineWidth);
+	} else {
+		screen[row] = compositeTuiLine(screen[row] ?? "", line, box.rect.x, box.rect.width, totalWidth);
+	}
+}
+
 function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
-	if (box.lines) {
+	if (box.virtualDocument) {
+		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
+		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
+		if (lastRow > firstRow) {
+			const start = firstRow - box.rect.y;
+			const lines = box.virtualDocument.renderLines(box.rect.width, start, start + (lastRow - firstRow));
+			for (let row = firstRow; row < lastRow; row++) {
+				const sourceLine = lines[row - firstRow];
+				if (sourceLine !== undefined) paintSourceRow(box, row, sourceLine, screen, totalWidth);
+			}
+		}
+	} else if (box.lines) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
 		for (let row = firstRow; row < lastRow; row++) {
 			const sourceLine = box.lines[offset + row - box.rect.y];
 			if (sourceLine === undefined) continue;
-			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
-			const imageMetadata = getKittyImageMetadata(line);
-			if (imageMetadata) {
-				const clipBottom = Math.min(screen.length, box.clip.y + box.clip.height);
-				const visibleRows = Math.min(imageMetadata.rows, clipBottom - row);
-				if (visibleRows < imageMetadata.rows) line = cropKittyImageLine(line, 0, visibleRows);
-			}
-			// Fast path: a full-width box painting onto an untouched row can use the
-			// source line reference directly. Compositing here would rebuild the row
-			// string through ANSI/grapheme segmentation every frame; padding is
-			// unnecessary because rows are written with erase-line and the final
-			// width clamp still truncates over-wide lines.
-			if (box.rect.x === 0 && box.rect.width >= totalWidth && (isImageLine(line) || !screen[row])) {
-				screen[row] = line;
-			} else {
-				screen[row] = compositeTuiLine(screen[row] ?? "", line, box.rect.x, box.rect.width, totalWidth);
-			}
+			paintSourceRow(box, row, sourceLine, screen, totalWidth);
 		}
 	}
 	for (const child of box.children) paintBox(child, screen, totalWidth);
 
-	if (box.scrollView && box.scrollContentLines && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
+	if (
+		box.scrollView &&
+		(box.scrollContentLines || box.scrollVirtual) &&
+		box.scrollView.scrollTop > 0 &&
+		box.rect.height > 0
+	) {
 		// Find the nearest image line above the viewport. Placeholder rows below an
 		// image line may contain padding, borders, or side-by-side text, so the search
 		// is bounded by the tallest registered image instead of by row content.
 		const scrollTop = box.scrollView.scrollTop;
 		const minRow = Math.max(0, scrollTop - getMaxKittyImageRows());
+		const windowStart = box.scrollContentLines ? 0 : minRow;
+		const windowLines =
+			box.scrollContentLines ?? box.scrollVirtual!.renderLines(box.children[0]!.rect.width, minRow, scrollTop);
 		for (let imageRow = scrollTop - 1; imageRow >= minRow; imageRow--) {
-			const imageLine = box.scrollContentLines[imageRow] ?? "";
+			const imageLine = windowLines[imageRow - windowStart] ?? "";
 			if (!isImageLine(imageLine)) continue;
 			const metadata = getKittyImageMetadata(imageLine);
 			if (!metadata) continue;
@@ -450,13 +516,36 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 		if (insets.top) paint(renderFrameEdge(frame, rect.width, true), rect.x, rect.y);
 		if (insets.bottom) paint(renderFrameEdge(frame, rect.width, false), rect.x, rect.y + rect.height - 1);
 		const vertical = frame.borderStyle?.("│") ?? "│";
+		const innerWidth = Math.max(0, rect.width - insets.left - insets.right);
+		// Fully visible frame: splice the borders into the painted row with two slices instead of
+		// compositing each border cell separately, which rescans the row per cell.
+		const splice =
+			rect.x >= clip.x &&
+			rect.x + rect.width <= clip.x + clip.width &&
+			rect.x >= 0 &&
+			rect.x + rect.width <= totalWidth;
 		for (
 			let y = Math.max(rect.y + insets.top, clip.y);
 			y < Math.min(rect.y + rect.height - insets.bottom, clip.y + clip.height);
 			y++
 		) {
-			if (insets.left) paint(vertical, rect.x, y);
-			if (insets.right) paint(vertical, rect.x + rect.width - 1, y);
+			if (splice) {
+				const row = screen[y] ?? "";
+				const before = rect.x > 0 ? sliceByColumn(row, 0, rect.x, true) : "";
+				const inner = innerWidth > 0 ? sliceByColumn(row, rect.x + insets.left, innerWidth, true) : "";
+				const afterStart = rect.x + rect.width;
+				const after = afterStart < totalWidth ? sliceByColumn(row, afterStart, totalWidth - afterStart, true) : "";
+				// Rows the content did not touch come back empty from the slicer; pad them so the
+				// borders keep their columns.
+				const beforePadded = before + " ".repeat(Math.max(0, rect.x - visibleWidth(before)));
+				const innerPadded = inner + " ".repeat(Math.max(0, innerWidth - visibleWidth(inner)));
+				const afterPadded = after + " ".repeat(Math.max(0, totalWidth - afterStart - visibleWidth(after)));
+				screen[y] =
+					`${beforePadded}${insets.left ? vertical : ""}${innerPadded}${insets.right ? vertical : ""}${afterPadded}`;
+			} else {
+				if (insets.left) paint(vertical, rect.x, y);
+				if (insets.right) paint(vertical, rect.x + rect.width - 1, y);
+			}
 		}
 	}
 }

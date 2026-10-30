@@ -1,4 +1,4 @@
-import type { Component } from "../tui.ts";
+import { type Component, markComponentChanged } from "../tui.ts";
 import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
@@ -42,6 +42,7 @@ export class Text implements Component {
 	}
 
 	invalidate(): void {
+		markComponentChanged(this);
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;

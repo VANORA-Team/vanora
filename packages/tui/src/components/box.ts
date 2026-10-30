@@ -1,4 +1,10 @@
-import { type Component, dispatchMouseEvent, type TuiMouseDispatchResult, type TuiMouseEvent } from "../tui.ts";
+import {
+	type Component,
+	dispatchMouseEvent,
+	markComponentChanged,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+} from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
@@ -71,6 +77,7 @@ export class Box implements Component {
 	}
 
 	invalidate(): void {
+		markComponentChanged(this);
 		this.invalidateCache();
 		for (const child of this.children) {
 			child.invalidate?.();

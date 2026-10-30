@@ -39,12 +39,18 @@ export function renderFrameEdge(node: FrameLayoutNode, width: number, top: boole
 export class Frame extends Container {
 	private readonly content: Component;
 	private readonly options: FrameOptions;
+	private frameCache?: { width: number; content: readonly string[]; lines: string[] };
 
 	constructor(content: Component, options: FrameOptions = {}) {
 		super();
 		this.content = content;
 		this.options = options;
 		this.addChild(content);
+	}
+
+	override invalidate(): void {
+		super.invalidate();
+		this.frameCache = undefined;
 	}
 
 	[LAYOUT_NODE](): FrameLayoutNode {
@@ -73,14 +79,30 @@ export class Frame extends Container {
 		const insets = getFrameInsets(node.edges, safeWidth, Number.MAX_SAFE_INTEGER);
 		const inner = safeWidth - insets.left - insets.right;
 		const content = inner > 0 ? this.content.render(inner) : [];
+		const cache = this.frameCache;
+		if (cache?.width === safeWidth && cache.content === content) return cache.lines;
+
 		const vertical = node.borderStyle?.("│") ?? "│";
-		return [
-			...(insets.top ? [renderFrameEdge(node, safeWidth, true)] : []),
-			...content.map((line) => {
-				const text = truncateToWidth(line, inner, "");
-				return `${insets.left ? vertical : ""}${text}${" ".repeat(Math.max(0, inner - visibleWidth(text)))}${insets.right ? vertical : ""}`;
-			}),
-			...(insets.bottom ? [renderFrameEdge(node, safeWidth, false)] : []),
-		];
+		const left = insets.left ? vertical : "";
+		const right = insets.right ? vertical : "";
+		const reuse = cache?.width === safeWidth ? cache : undefined;
+		const paint = (line: string): string => {
+			const measured = visibleWidth(line);
+			const fits = measured <= inner;
+			const text = fits ? line : truncateToWidth(line, inner, "");
+			const padding = Math.max(0, inner - (fits ? measured : visibleWidth(text)));
+			return `${left}${text}${padding > 0 ? " ".repeat(padding) : ""}${right}`;
+		};
+
+		const lines: string[] = [];
+		const edgeOffset = insets.top ? 1 : 0;
+		if (insets.top) lines.push(renderFrameEdge(node, safeWidth, true));
+		for (let index = 0; index < content.length; index++) {
+			const source = content[index]!;
+			lines.push(reuse?.content[index] === source ? reuse.lines[index + edgeOffset]! : paint(source));
+		}
+		if (insets.bottom) lines.push(renderFrameEdge(node, safeWidth, false));
+		this.frameCache = { width: safeWidth, content, lines };
+		return lines;
 	}
 }
