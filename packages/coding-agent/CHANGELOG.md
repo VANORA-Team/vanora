@@ -15,11 +15,13 @@
 
 ### Changed
 
+- Updated the welcome-screen wordmark to uppercase, hand-composed terminal lettering with close double-line details and a theme-aware magenta-to-cyan gradient. Rendering uses text characters only; product names and interface text remain unchanged.
 - `pi update` for installs from the pi.dev installer no longer passes `--min-release-age=0` to `npm ci`. The release lockfile pins every package, so the flag had no effect, and security scanners that block it stopped the update ([#11262](https://github.com/earendil-works/pi/issues/11262))
 - `/model` and `/scoped-models` now show a model's name next to its ID when the name adds words the ID lacks, such as a renamed `models.json` override ([#5916](https://github.com/earendil-works/pi/issues/5916), [#11347](https://github.com/earendil-works/pi/pull/11347))
 
 ### Fixed
 
+- Fixed the session sidebar's `includeMessagesText` listing option being missing from `SessionManager.list`, which blocked type checking and local releases. Metadata-only listings preserve sidebar titles, counts, activity times, progress, and cancellation without accumulating searchable message text.
 - Fixed the session sidebar reloading every session file after each assistant message
 - Fixed `pi install` and `pi remove` adding ever deeper nested entries to the npm `package-lock.json` when the agent directory is reached through a symlink, such as `~/.pi` linked into a dotfiles repo. pi now passes the resolved real path to npm ([#11358](https://github.com/earendil-works/pi/issues/11358))
 - MCP sign-in now rejects authorization endpoints and other OAuth metadata URLs that are not `http:` or `https:`. Before, a malicious MCP server could supply a `file:` or custom protocol URL, which pi passed to the platform URL handler.

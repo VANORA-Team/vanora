@@ -54,90 +54,78 @@ export function vanoraWordmarkTail(): string {
 /** The product name as shown in the interface. The command, package, and config directory stay `vanora`. */
 export const VANORA_CODE_NAME = APP_TITLE;
 
-/** Mixed-case seven-pixel glyphs, packed into four terminal rows with half blocks. */
-const BLOCK_GLYPHS: Readonly<Record<string, readonly string[]>> = {
-	V: ["10001", "10001", "10001", "10001", "01010", "01010", "00100"],
-	a: ["000", "000", "011", "001", "111", "101", "111"],
-	n: ["000", "000", "110", "101", "101", "101", "101"],
-	o: ["000", "000", "111", "101", "101", "101", "111"],
-	r: ["00", "00", "11", "10", "10", "10", "10"],
-	C: ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
-	d: ["001", "001", "111", "101", "101", "101", "111"],
-	e: ["000", "000", "111", "101", "111", "100", "111"],
+/**
+ * Hand-composed capitals. Each glyph includes its own close double-line detail inside seven columns;
+ * these are not displaced copies of a whole-letter contour. No raster assets or image protocols are used.
+ */
+const WORDMARK_GLYPHS: Readonly<Record<string, readonly string[]>> = {
+	V: ["█╗   █╗", "█║   █║", "█║   █║", "█║   █║", "╚█╗ █╔╝", " ╚█▄█╝ ", "  ╚█╝  ", "   ╚╝  "],
+	A: [" ████╗ ", "█╔═══█╗", "█║   █║", "█║   █║", "██████║", "█╔═══█║", "█║   █║", "╚╝   ╚╝"],
+	N: ["█╗   █╗", "██╗  █║", "█╚█╗ █║", "█║╚█╗█║", "█║ ╚██║", "█║  ╚█║", "█║   █║", "╚╝   ╚╝"],
+	O: [" ████╗ ", "█╔═══█╗", "█║   █║", "█║   █║", "█║   █║", "█║   █║", "╚████╔╝", " ╚═══╝ "],
+	R: ["█████╗ ", "█╔═══█╗", "█║   █║", "█████╔╝", "█╔═█╔╝ ", "█║ ╚█╗ ", "█║  ╚█╗", "╚╝   ╚╝"],
+	C: [" █████╗", "█╔════╝", "█║     ", "█║     ", "█║     ", "█║     ", "╚█████╗", " ╚════╝"],
+	D: ["█████╗ ", "█╔═══█╗", "█║   █║", "█║   █║", "█║   █║", "█║   █║", "█████╔╝", "╚════╝ "],
+	E: ["██████╗", "█╔════╝", "█║     ", "█████╗ ", "█╔═══╝ ", "█║     ", "██████╗", "╚═════╝"],
 };
 
-const GLYPH_HEIGHT = 7;
-const LETTER_GAP = 1;
-const WORD_GAP = 3;
+const GLYPH_HEIGHT = 8;
+const LETTER_GAP = " ";
+const WORD_GAP = "   ";
 
-/** Build the filled-cell mask for one line of block lettering. */
-function wordmask(text: string): boolean[][] {
-	const rows: boolean[][] = Array.from({ length: GLYPH_HEIGHT }, () => []);
-	for (const word of text.split(" ")) {
+function wordmarkCells(text: string): string[] {
+	const rows = Array<string>(GLYPH_HEIGHT).fill("");
+	for (const word of text.toUpperCase().split(" ")) {
 		if (rows[0]!.length > 0) {
-			for (const row of rows) for (let gap = 0; gap < WORD_GAP; gap++) row.push(false);
+			for (let row = 0; row < GLYPH_HEIGHT; row++) rows[row] += WORD_GAP;
 		}
-		for (const [letterIndex, letter] of [...word].entries()) {
-			const glyph = BLOCK_GLYPHS[letter];
-			if (!glyph) throw new Error(`No block glyph for "${letter}"`);
-			if (letterIndex > 0) {
-				for (const row of rows) for (let gap = 0; gap < LETTER_GAP; gap++) row.push(false);
-			}
+		for (const [index, letter] of [...word].entries()) {
+			const glyph = WORDMARK_GLYPHS[letter];
+			if (!glyph) throw new Error(`No wordmark glyph for "${letter}"`);
 			for (let row = 0; row < GLYPH_HEIGHT; row++) {
-				for (const pixel of glyph[row]!) rows[row]!.push(pixel === "1");
+				rows[row] += `${index > 0 ? LETTER_GAP : ""}${glyph[row]!}`;
 			}
 		}
 	}
 	return rows;
 }
 
-/** Columns occupied by one line of block lettering. */
+/** Columns occupied by the hand-composed lettering, including its inline line details. */
 export function vanoraCodeWordmarkWidth(text = VANORA_CODE_NAME): number {
-	return wordmask(text)[0]!.length;
+	return wordmarkCells(text)[0]!.length;
 }
 
-/** Rows occupied by one line of block lettering. */
 export function vanoraCodeWordmarkHeight(): number {
-	return Math.ceil(GLYPH_HEIGHT / 2);
+	return GLYPH_HEIGHT;
 }
 
-/** Render two pixel rows per terminal row, without an outline or shadow. */
 function renderWordmarkLine(text: string, color: boolean): string[] {
-	const mask = wordmask(text);
-	const width = mask[0]!.length;
-	const cells = Array.from({ length: vanoraCodeWordmarkHeight() }, (_, row) =>
-		Array.from({ length: width }, (_, column) => {
-			const top = mask[row * 2]![column];
-			const bottom = mask[row * 2 + 1]?.[column];
-			return top ? (bottom ? "█" : "▀") : bottom ? "▄" : " ";
-		}),
-	);
-	return cells.map((row) => {
-		if (!color) return row.join("");
-		return row
-			.map((glyph, x) => {
-				if (glyph === " ") return glyph;
-				const amount = x / (width - 1);
-				const stops =
-					theme.appearance === "light"
-						? [
-								[166, 27, 201],
-								[71, 61, 190],
-								[0, 126, 151],
-							]
-						: [
-								[225, 32, 245],
-								[77, 77, 255],
-								[0, 220, 230],
-							];
-				const from = stops[amount < 0.5 ? 0 : 1]!;
-				const to = stops[amount < 0.5 ? 1 : 2]!;
-				const blend = amount < 0.5 ? amount * 2 : (amount - 0.5) * 2;
-				const rgb = from.map((value, index) => Math.round(value + (to[index]! - value) * blend));
-				return `${foregroundAnsi(rgbColor(rgb[0]!, rgb[1]!, rgb[2]!), theme.getColorMode())}${glyph}\x1b[0m`;
-			})
-			.join("");
+	const cells = wordmarkCells(text);
+	if (!color) return cells;
+	const width = cells[0]!.length;
+	const stops =
+		theme.appearance === "light"
+			? [
+					[166, 27, 201],
+					[71, 61, 190],
+					[0, 126, 151],
+				]
+			: [
+					[225, 32, 245],
+					[77, 77, 255],
+					[0, 220, 230],
+				];
+	const colors = Array.from({ length: width }, (_, x) => {
+		const amount = x / (width - 1);
+		const from = stops[amount < 0.5 ? 0 : 1]!;
+		const to = stops[amount < 0.5 ? 1 : 2]!;
+		const blend = amount < 0.5 ? amount * 2 : (amount - 0.5) * 2;
+		const rgb = from.map((value, index) => Math.round(value + (to[index]! - value) * blend));
+		return foregroundAnsi(rgbColor(rgb[0]!, rgb[1]!, rgb[2]!), theme.getColorMode());
 	});
+	return cells.map((row) =>
+		[...row].map((glyph, x) => (glyph !== " " ? `${colors[x]}${glyph}\x1b[0m` : glyph)).join(""),
+	);
 }
 
 /** Text fallback for terminals too narrow for the lettering. */
@@ -156,7 +144,7 @@ export interface VanoraCodeWordmarkOptions {
 }
 
 /**
- * The `Vanora Code` lettering in the layout that fits: one line, two lines, or plain text.
+ * The uppercase `VANORA CODE` lettering in the layout that fits: one line, two lines, or plain text.
  * Line breaks never split a word, and a short terminal falls back to text so the input keeps its rows.
  */
 export function vanoraCodeWordmarkLines(options: VanoraCodeWordmarkOptions): string[] {

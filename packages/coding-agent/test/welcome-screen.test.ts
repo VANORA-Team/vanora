@@ -1,8 +1,19 @@
-import { type Component, CURSOR_MARKER, Editor, stripTerminalSequences, TuiAltScreen, visibleWidth } from "vanora/tui";
-import { beforeEach, describe, expect, test } from "vitest";
+import {
+	type Component,
+	CURSOR_MARKER,
+	Editor,
+	resetCapabilitiesCache,
+	setCapabilities,
+	stripTerminalSequences,
+	TuiAltScreen,
+	visibleWidth,
+} from "vanora/tui";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { isImageLine } from "../../tui/src/terminal-image.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { PromptInput } from "../src/modes/interactive/components/prompt-input.ts";
 import {
+	VANORA_CODE_NAME,
 	vanoraCodeWordmarkHeight,
 	vanoraCodeWordmarkLines,
 	vanoraCodeWordmarkWidth,
@@ -27,7 +38,15 @@ function welcome(rows: number, editorRows = 1): WelcomeScreen {
 	);
 }
 
-beforeEach(() => initTheme("dark", false));
+beforeEach(() => {
+	setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+	initTheme("dark", false);
+});
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+	resetCapabilitiesCache();
+});
 
 describe("welcome screen", () => {
 	test("centers the entire logo and framed input group, with the version at the terminal bottom right", () => {
@@ -56,44 +75,55 @@ describe("welcome screen", () => {
 		expect(lines.filter((line) => line.includes("Enter to send"))).toHaveLength(1);
 	});
 
-	test("positions the cursor correctly when the centered input is clicked", async () => {
-		const terminal = new VirtualTerminal(120, 40);
-		const ui = new TuiAltScreen(terminal);
-		const editor = new Editor(ui, getEditorTheme(), { bordered: false });
-		editor.setText("hello");
-		const input = new PromptInput(
-			editor,
-			() => editor.getText(),
-			() => undefined,
-		);
-		ui.setLayoutRoot(new WelcomeScreen(input, () => terminal.rows, "0.0.1"));
-		ui.setFocus(editor);
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			const lines = terminal.getViewport();
-			const row = lines.findIndex((line) => line.includes("hello"));
-			const column = lines[row]!.indexOf("hello") + 2;
-			terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
-			terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}m`);
-			terminal.sendInput("X");
-			await terminal.waitForRender();
-			expect(editor.getText()).toBe("heXllo");
-			expect(ui.getFocusedComponent()).toBe(editor);
-			expect(terminal.getViewport()[39]).toMatch(/v0\.0\.1$/);
-		} finally {
-			ui.stop();
-		}
-	});
+	test.each([null, "kitty"] as const)(
+		"positions the cursor correctly when the centered input is clicked (%s)",
+		async (images) => {
+			setCapabilities({ images, trueColor: true, hyperlinks: false });
+			const terminal = new VirtualTerminal(120, 40);
+			const ui = new TuiAltScreen(terminal);
+			const editor = new Editor(ui, getEditorTheme(), { bordered: false });
+			editor.setText("hello");
+			const input = new PromptInput(
+				editor,
+				() => editor.getText(),
+				() => undefined,
+			);
+			ui.setLayoutRoot(new WelcomeScreen(input, () => terminal.rows, "0.0.1"));
+			ui.setFocus(editor);
+			ui.start();
+			try {
+				await terminal.waitForRender();
+				const lines = terminal.getViewport();
+				const row = lines.findIndex((line) => line.includes("hello"));
+				const column = lines[row]!.indexOf("hello") + 2;
+				terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
+				terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}m`);
+				terminal.sendInput("X");
+				await terminal.waitForRender();
+				expect(editor.getText()).toBe("heXllo");
+				expect(ui.getFocusedComponent()).toBe(editor);
+				expect(terminal.getViewport()[39]).toMatch(/v0\.0\.1$/);
+			} finally {
+				ui.stop();
+			}
+		},
+	);
 
 	test.each([
-		[80, 4],
-		[32, 8],
-	])("fits the compact lettering at width %i without losing the input", (width, logoRows) => {
+		[120, 7],
+		[80, 14],
+	])("fits the hand-composed lettering at width %i without losing the input", (width, logoRows) => {
 		const lines = welcome(32).render(width).map(stripTerminalSequences);
-		expect(lines.filter((line) => /[█▀▄]/.test(line))).toHaveLength(logoRows);
-		expect(lines.join("\n")).toMatch(/[└┘│─]/);
-		expect(lines.join("\n")).toContain(width >= 80 ? "Model: Not selected" : "Model:");
+		expect(lines.filter((line) => /[█▄]/.test(line))).toHaveLength(logoRows);
+		expect(lines.join("\n")).toMatch(/[╔╗╚╝║═]/);
+		expect(lines.join("\n")).toContain("Model: Not selected");
+	});
+
+	test.each(["kitty", "iterm2"] as const)("uses only characters even when %s images are supported", (images) => {
+		setCapabilities({ images, trueColor: true, hyperlinks: false });
+		const lines = welcome(40).render(120);
+		expect(lines.some(isImageLine)).toBe(false);
+		expect(lines.join("\n")).toContain("║");
 	});
 
 	test("uses text when space is short and retains the cursor, frame, and corner version after resizing", () => {
@@ -114,23 +144,46 @@ describe("welcome screen", () => {
 });
 
 describe("wordmark", () => {
-	test("renders a small mixed-case wordmark without outlines or shadows", () => {
+	test("composes uppercase VANORA CODE with inline double-line details, not shifted contours", () => {
 		const lines = vanoraCodeWordmarkLines({ width: 140, rows: 20, color: false });
-		expect(vanoraCodeWordmarkHeight()).toBe(4);
-		expect(vanoraCodeWordmarkWidth()).toBe(44);
-		expect(lines).toHaveLength(4);
-		expect(lines.every((line) => line.length === 44)).toBe(true);
-		expect(lines.every((line) => /^[█▀▄ ]+$/.test(line))).toBe(true);
-		// Lowercase anora starts below the capital V; the capital C starts at the same height as V.
-		expect(lines[0]!.slice(0, 5).trim()).not.toBe("");
-		expect(lines[0]!.slice(6, 24).trim()).toBe("");
-		expect(lines[0]!.slice(27, 32).trim()).not.toBe("");
+		expect(vanoraCodeWordmarkHeight()).toBe(8);
+		expect(vanoraCodeWordmarkWidth()).toBe(81);
+		expect(lines).toHaveLength(8);
+		expect(lines.every((line) => visibleWidth(line) === 81)).toBe(true);
+		expect(lines.join("\n")).toMatch(/[╔╗╚╝║═]/);
+		expect(lines.join("\n")).not.toMatch(/[┌┐└┘│─]/);
+		for (const column of [0, 8, 16, 24, 32, 40, 50, 58, 66, 74]) {
+			expect(lines[0]!.slice(column, column + 7)).toContain("█");
+		}
+		// The fine-line detail sits directly beside the stroke in the same seven-column glyph.
+		expect(lines[0]!.slice(0, 7)).toBe("█╗   █╗");
+		expect(lines[1]!.slice(0, 7)).toBe("█║   █║");
+		expect(lines.map((line) => line.slice(8, 15))).toEqual([
+			" ████╗ ",
+			"█╔═══█╗",
+			"█║   █║",
+			"█║   █║",
+			"██████║",
+			"█╔═══█║",
+			"█║   █║",
+			"╚╝   ╚╝",
+		]);
+		expect(lines[7]).not.toMatch(/[█▄]/);
+	});
+
+	test("retains mixed-case product text when there is no room for the logo", () => {
+		expect(VANORA_CODE_NAME).toBe("Vanora Code");
+		expect(vanoraCodeWordmarkLines({ width: 32, rows: 20, color: false })).toEqual(["Vanora Code"]);
 	});
 
 	test("uses an unclipped one-line, two-line, or text variant according to the available rectangle", () => {
 		for (const [width, rows] of [
 			[140, 20],
 			[80, 20],
+			[47, 17],
+			[81, 8],
+			[80, 17],
+			[47, 16],
 			[30, 10],
 			[80, 3],
 		]) {
@@ -138,6 +191,13 @@ describe("wordmark", () => {
 			expect(lines.length).toBeLessThanOrEqual(rows);
 			expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
 		}
+	});
+
+	test("honors NO_COLOR without changing the hand-composed glyphs", () => {
+		vi.stubEnv("NO_COLOR", "1");
+		const lines = vanoraCodeWordmarkLines({ width: 140, rows: 20 });
+		expect(lines.join("\n")).not.toContain("\x1b");
+		expect(lines).toEqual(vanoraCodeWordmarkLines({ width: 140, rows: 20, color: false }));
 	});
 
 	test("adjusts colors for a light background without changing the glyph geometry", () => {

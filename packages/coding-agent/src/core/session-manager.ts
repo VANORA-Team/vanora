@@ -242,6 +242,11 @@ export interface SessionInfo {
 	allMessagesText: string;
 }
 
+export interface SessionListOptions {
+	/** Include searchable user/assistant text in allMessagesText. Defaults to true. */
+	includeMessagesText?: boolean;
+}
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -800,7 +805,9 @@ async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
 	fileStats?: Stats,
+	options: SessionListOptions = {},
 ): Promise<SessionInfo | null> {
+	const includeMessagesText = options.includeMessagesText ?? true;
 	try {
 		const stats = fileStats ?? (await stat(filePath));
 		let header: SessionHeader | null = null;
@@ -841,11 +848,13 @@ async function buildSessionInfo(
 			const message = entry.message;
 			if (!isMessageWithContent(message)) continue;
 			if (message.role !== "user" && message.role !== "assistant") continue;
+			// Metadata-only callers still need the first user message as a title fallback.
+			if (!includeMessagesText && (firstMessage || message.role !== "user")) continue;
 
 			const textContent = extractTextContent(message);
 			if (!textContent) continue;
 
-			allMessages.push(textContent);
+			if (includeMessagesText) allMessages.push(textContent);
 			if (!firstMessage && message.role === "user") {
 				firstMessage = textContent;
 			}
@@ -925,12 +934,13 @@ function buildSessionInfosWithConcurrency(
 	files: SessionFileCandidate[],
 	onLoaded: (info: SessionInfo | null, index: number) => void,
 	signal?: AbortSignal,
+	options?: SessionListOptions,
 ): Promise<(SessionInfo | null)[]> {
 	return mapWithConcurrency(
 		files,
 		MAX_CONCURRENT_SESSION_INFO_LOADS,
 		async (file, index) => {
-			const info = await buildSessionInfo(file.path, signal, file.stats);
+			const info = await buildSessionInfo(file.path, signal, file.stats, options);
 			onLoaded(info, index);
 			return info;
 		},
@@ -942,6 +952,7 @@ async function listSessionsFromDir(
 	dir: string,
 	onProgress?: SessionListProgress,
 	signal?: AbortSignal,
+	options?: SessionListOptions,
 ): Promise<SessionInfo[]> {
 	signal?.throwIfAborted();
 	if (!existsSync(dir)) return [];
@@ -965,7 +976,9 @@ async function listSessionsFromDir(
 				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
 			},
 			signal,
+			options,
 		);
+		signal?.throwIfAborted();
 		return results.filter((info): info is SessionInfo => info !== null);
 	} catch {
 		signal?.throwIfAborted();
@@ -1919,6 +1932,7 @@ export class SessionManager {
 		sessionDir?: string,
 		onProgress?: SessionListProgress,
 		signal?: AbortSignal,
+		options?: SessionListOptions,
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
@@ -1927,7 +1941,7 @@ export class SessionManager {
 		const progress: SessionListProgress | undefined = onProgress
 			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
 			: undefined;
-		const sessions = (await listSessionsFromDir(dir, progress, signal)).filter(includeSession);
+		const sessions = (await listSessionsFromDir(dir, progress, signal, options)).filter(includeSession);
 		return sortSessionInfos(sessions);
 	}
 
