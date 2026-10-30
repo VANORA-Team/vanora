@@ -1,5 +1,14 @@
 import type { AssistantMessage } from "@vanora/ai";
-import { type Component, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "@vanora/tui";
+import {
+	type Component,
+	Container,
+	Markdown,
+	type MarkdownTheme,
+	MouseRegion,
+	markComponentChanged,
+	Spacer,
+	Text,
+} from "@vanora/tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
@@ -75,16 +84,19 @@ export class AssistantMessageComponent extends MessageBlock {
 		this.hideThinkingBlock = hide;
 		this.thinkingVisibilityOverrides.clear();
 		this.contentDirty = true;
+		markComponentChanged(this);
 	}
 
 	setHiddenThinkingLabel(label: string): void {
 		this.hiddenThinkingLabel = label;
 		this.contentDirty = true;
+		markComponentChanged(this);
 	}
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
 		this.contentDirty = true;
+		markComponentChanged(this);
 	}
 
 	override render(width: number): string[] {
@@ -103,6 +115,7 @@ export class AssistantMessageComponent extends MessageBlock {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 		this.contentDirty = true;
+		markComponentChanged(this);
 	}
 
 	private renderContent(): void {

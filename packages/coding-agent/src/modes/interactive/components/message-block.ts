@@ -12,6 +12,13 @@ import { theme } from "../theme/theme.ts";
 
 type MessageSender = "user" | "assistant";
 
+/** Same length and same line objects. */
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false;
+	return true;
+}
+
 /** The half-width cell that marks the speaker on every row of the block. */
 const SENDER_BAR = "▌";
 
@@ -67,13 +74,10 @@ export class MessageBlock extends Container {
 		const lines = super.render(contentWidth);
 		if (lines.length === 0) return [];
 
-		// Children cache their own lines, so identical line objects mean an identical frame.
+		// Children cache their own lines, so an unchanged tree returns the same array and an
+		// identical frame can be reused without comparing every line.
 		const painted = this.painted;
-		if (
-			painted?.width === safeWidth &&
-			painted.source.length === lines.length &&
-			painted.source.every((line, index) => line === lines[index])
-		) {
+		if (painted?.width === safeWidth && (painted.source === lines || sameLines(painted.source, lines))) {
 			return painted.lines;
 		}
 
