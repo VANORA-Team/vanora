@@ -42,6 +42,8 @@ function senderBackground(sender: MessageSender): string {
 export class MessageBlock extends Container {
 	private readonly sender: MessageSender;
 	private readonly enabled: () => boolean;
+	/** Last painted frame, reused while the children return the same lines. */
+	private painted?: { width: number; source: readonly string[]; lines: string[] };
 
 	constructor(sender: MessageSender, enabled: () => boolean = () => true) {
 		super();
@@ -49,24 +51,46 @@ export class MessageBlock extends Container {
 		this.enabled = enabled;
 	}
 
+	override invalidate(): void {
+		super.invalidate();
+		this.painted = undefined;
+	}
+
 	override render(width: number): string[] {
 		const safeWidth = Math.max(1, Math.floor(width));
-		if (!this.enabled()) return super.render(safeWidth);
+		if (!this.enabled()) {
+			this.painted = undefined;
+			return super.render(safeWidth);
+		}
 		const contentWidth = safeWidth - 1;
 		if (contentWidth <= 0) return [];
 		const lines = super.render(contentWidth);
 		if (lines.length === 0) return [];
+
+		// Children cache their own lines, so identical line objects mean an identical frame.
+		const painted = this.painted;
+		if (
+			painted?.width === safeWidth &&
+			painted.source.length === lines.length &&
+			painted.source.every((line, index) => line === lines[index])
+		) {
+			return painted.lines;
+		}
 
 		const bar = senderBar(this.sender);
 		const background = senderBackground(this.sender);
 		// Reopen the block background after any reset inside the line, so nested components keep
 		// their own colors while the rest of the row stays inside the block.
 		const reopen = `$&${background}`;
-		return lines.map((line) => {
-			const text = truncateToWidth(line, contentWidth, "");
-			const padded = text + " ".repeat(Math.max(0, contentWidth - visibleWidth(text)));
-			return `${background}${bar}${padded.replace(/\x1b\[(?:0|49)m/g, reopen)}\x1b[49m`;
+		const result = lines.map((line) => {
+			const measured = visibleWidth(line);
+			const fits = measured <= contentWidth;
+			const text = fits ? line : truncateToWidth(line, contentWidth, "");
+			const padding = Math.max(0, contentWidth - (fits ? measured : visibleWidth(text)));
+			return `${background}${bar}${text.replace(/\x1b\[(?:0|49)m/g, reopen)}${padding > 0 ? " ".repeat(padding) : ""}\x1b[49m`;
 		});
+		this.painted = { width: safeWidth, source: lines, lines: result };
+		return result;
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
