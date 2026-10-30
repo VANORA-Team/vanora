@@ -3,6 +3,7 @@ import {
 	Container,
 	foregroundAnsi,
 	indexedColor,
+	isImageLine,
 	rgbColor,
 	type TuiMouseEvent,
 	truncateToWidth,
@@ -87,6 +88,9 @@ export class MessageBlock extends Container {
 		// their own colors while the rest of the row stays inside the block.
 		const reopen = `$&${background}`;
 		const result = lines.map((line) => {
+			// Inline images are placed by the terminal at the cursor, not laid out as text. Measuring
+			// or truncating their escape sequences corrupts the payload and shifts the image.
+			if (isImageLine(line)) return `${background}${bar}${line}\x1b[49m`;
 			const measured = visibleWidth(line);
 			const fits = measured <= contentWidth;
 			const text = fits ? line : truncateToWidth(line, contentWidth, "");

@@ -490,6 +490,11 @@ describe("iTerm2 image encoding", () => {
 		const sequence = encodeITerm2("AAAA", { width: 2, height: "auto" });
 		assert.strictEqual(sequence, "\x1b]1337;File=inline=1;size=3;width=2;height=auto:AAAA\x07");
 	});
+
+	it("measures the cursor movement before the payload as zero width", () => {
+		const sequence = encodeITerm2("AAAA", { width: 2, height: "auto" });
+		assert.strictEqual(visibleWidth(`\x1b[19A${sequence}`), 0);
+	});
 });
 
 describe("Kitty image cursor movement", () => {

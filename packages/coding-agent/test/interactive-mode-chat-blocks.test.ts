@@ -1,6 +1,14 @@
 import type { AgentMessage } from "vanora/agent";
 import type { AssistantMessage } from "vanora/ai";
-import { Container, type MarkdownTheme, stripTerminalSequences } from "vanora/tui";
+import {
+	Container,
+	Image,
+	isImageLine,
+	type MarkdownTheme,
+	resetCapabilitiesCache,
+	setCapabilities,
+	stripTerminalSequences,
+} from "vanora/tui";
 import { beforeEach, describe, expect, it } from "vitest";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
@@ -96,5 +104,22 @@ describe("InteractiveMode assistant message blocks", () => {
 		expect(first?.toolComponents).toEqual([tool]);
 		expect(second?.toolComponents).toHaveLength(0);
 		expect(context.activeAssistantBlock).toBe(second);
+	});
+
+	it("does not truncate inline image escape rows", () => {
+		const payload =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+		for (const protocol of ["kitty", "iterm2"] as const) {
+			setCapabilities({ images: protocol, trueColor: true, hyperlinks: true });
+			try {
+				const context = createContext();
+				const block = context.addMessageToChat.call(context, assistantMessage("Reading."))!;
+				block.addTool(new Image(payload, "image/png", { fallbackColor: (text) => text }, { maxWidthCells: 40 }));
+				const imageLine = block.render(120).find((line) => isImageLine(line));
+				expect(imageLine).toContain(payload);
+			} finally {
+				resetCapabilitiesCache();
+			}
+		}
 	});
 });

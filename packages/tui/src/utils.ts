@@ -462,12 +462,15 @@ function ansiCodeLength(str: string, pos: number): number {
 
 	const next = str[pos + 1];
 
-	// CSI sequence: ESC [ ... m/G/K/H/J
+	// CSI sequence: ESC [ parameter/intermediate bytes... final byte (0x40-0x7e)
 	if (next === "[") {
 		for (let j = pos + 2; j < str.length; j++) {
 			const c = str.charCodeAt(j);
-			// m, G, K, H, J
-			if (c === 0x6d || c === 0x47 || c === 0x4b || c === 0x48 || c === 0x4a) return j + 1 - pos;
+			if (c >= 0x40 && c <= 0x7e) return j + 1 - pos;
+			// Parameter (0x30-0x3f) and intermediate (0x20-0x2f) bytes continue the sequence.
+			if (c >= 0x20 && c <= 0x3f) continue;
+			// A new escape or a non-CSI byte means this was not a CSI sequence.
+			return 0;
 		}
 		return 0;
 	}
@@ -1293,7 +1296,14 @@ export function sliceWithWidth(
 				// Keep original order: codes from before the range must precede codes at the boundary
 				result += pendingAnsi + ansi.code;
 				pendingAnsi = "";
-			} else if (currentCol < startCol) pendingAnsi += ansi.code;
+			} else if (
+				currentCol < startCol &&
+				((ansi.code.startsWith("\x1b[") && ansi.code.endsWith("m")) || ansi.code.startsWith("\x1b]8;"))
+			) {
+				// Only styling carries into a later slice. Replaying an image command from the
+				// clipped prefix would draw the same image again at the slice's new column.
+				pendingAnsi += ansi.code;
+			}
 			i += ansi.length;
 			continue;
 		}
