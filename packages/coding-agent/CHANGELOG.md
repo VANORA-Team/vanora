@@ -21,6 +21,9 @@
 
 ### Fixed
 
+- Kept slash-command selectors such as `/resume`, `/model`, and `/settings` in the landing-page input until a conversation starts, rather than switching to the chat workspace.
+- Wrapped long slash-command descriptions in the input instead of truncating them, including on the landing page and in narrow terminals.
+- Wrapped `/resume` shortcut hints, confirmations, and status messages so trailing shortcuts such as `ctrl+r rename` remain readable in narrow inputs.
 - Fixed the session sidebar's `includeMessagesText` listing option being missing from `SessionManager.list`, which blocked type checking and local releases. Metadata-only listings preserve sidebar titles, counts, activity times, progress, and cancellation without accumulating searchable message text.
 - Fixed the session sidebar reloading every session file after each assistant message
 - Fixed `pi install` and `pi remove` adding ever deeper nested entries to the npm `package-lock.json` when the agent directory is reached through a symlink, such as `~/.pi` linked into a dotfiles repo. pi now passes the resolved real path to npm ([#11358](https://github.com/earendil-works/pi/issues/11358))

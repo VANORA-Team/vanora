@@ -1,6 +1,6 @@
 import { getKeybindings } from "../keybindings.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../tui.ts";
-import { truncateToWidth, visibleWidth } from "../utils.ts";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
 const PRIMARY_COLUMN_GAP = 2;
@@ -35,6 +35,8 @@ export interface SelectListLayoutOptions {
 	minPrimaryColumnWidth?: number;
 	maxPrimaryColumnWidth?: number;
 	truncatePrimary?: (context: SelectListTruncatePrimaryContext) => string;
+	/** Show complete descriptions across multiple rows instead of truncating or hiding them. */
+	wrapDescriptions?: boolean;
 }
 
 export class SelectList implements Component {
@@ -42,6 +44,7 @@ export class SelectList implements Component {
 	private filteredItems: SelectItem[] = [];
 	private selectedIndex: number = 0;
 	private mousePressedIndex: number | undefined;
+	private renderedItemIndices: number[] = [];
 	private maxVisible: number = 5;
 	private theme: SelectListTheme;
 	private layout: SelectListLayoutOptions;
@@ -74,6 +77,7 @@ export class SelectList implements Component {
 
 	render(width: number): string[] {
 		const lines: string[] = [];
+		this.renderedItemIndices = [];
 
 		// If no items match filter, show message
 		if (this.filteredItems.length === 0) {
@@ -92,8 +96,14 @@ export class SelectList implements Component {
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
-			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			lines.push(this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth));
+			const description = this.layout.wrapDescriptions
+				? item.description
+				: item.description && normalizeToSingleLine(item.description);
+			const itemLines = this.renderItem(item, isSelected, width, description, primaryColumnWidth);
+			for (const line of itemLines) {
+				lines.push(line);
+				this.renderedItemIndices.push(i);
+			}
 		}
 
 		// Add scroll indicators if needed
@@ -118,8 +128,8 @@ export class SelectList implements Component {
 		// Hover must not change selection: the visible range is centered on it.
 		if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) return undefined;
 		const { startIndex, endIndex } = this.getVisibleRange();
-		const itemIndex = startIndex + event.y;
-		if (itemIndex < startIndex || itemIndex >= endIndex) return undefined;
+		const itemIndex = this.layout.wrapDescriptions ? this.renderedItemIndices[event.y] : startIndex + event.y;
+		if (itemIndex === undefined || itemIndex < startIndex || itemIndex >= endIndex) return undefined;
 
 		if (event.type === "press") {
 			this.mousePressedIndex = itemIndex;
@@ -184,13 +194,38 @@ export class SelectList implements Component {
 		item: SelectItem,
 		isSelected: boolean,
 		width: number,
-		descriptionSingleLine: string | undefined,
+		descriptionText: string | undefined,
 		primaryColumnWidth: number,
-	): string {
+	): string[] {
 		const prefix = isSelected ? "→ " : "  ";
 		const prefixWidth = visibleWidth(prefix);
 
-		if (descriptionSingleLine && width > 40) {
+		if (descriptionText && this.layout.wrapDescriptions) {
+			const inline = width - prefixWidth - primaryColumnWidth >= MIN_DESCRIPTION_WIDTH;
+			const columnWidth = inline ? primaryColumnWidth : Math.max(1, width - prefixWidth);
+			const primary = this.truncatePrimary(
+				item,
+				isSelected,
+				Math.max(1, columnWidth - PRIMARY_COLUMN_GAP),
+				columnWidth,
+			);
+			const descriptionStart = inline ? prefixWidth + columnWidth : Math.min(prefixWidth, Math.max(0, width - 1));
+			const indent = " ".repeat(descriptionStart);
+			const descriptions = wrapTextWithAnsi(descriptionText, Math.max(1, width - descriptionStart));
+			const lines = inline ? [] : [isSelected ? this.theme.selectedText(prefix + primary) : prefix + primary];
+			for (const [index, description] of descriptions.entries()) {
+				const leading = inline && index === 0 ? prefix + primary : "";
+				const spacing = leading ? " ".repeat(descriptionStart - visibleWidth(leading)) : indent;
+				lines.push(
+					isSelected
+						? this.theme.selectedText(leading + spacing + description)
+						: leading + this.theme.description(spacing + description),
+				);
+			}
+			return lines;
+		}
+
+		if (descriptionText && width > 40) {
 			const effectivePrimaryColumnWidth = Math.max(1, Math.min(primaryColumnWidth, width - prefixWidth - 4));
 			const maxPrimaryWidth = Math.max(1, effectivePrimaryColumnWidth - PRIMARY_COLUMN_GAP);
 			const truncatedValue = this.truncatePrimary(item, isSelected, maxPrimaryWidth, effectivePrimaryColumnWidth);
@@ -200,23 +235,23 @@ export class SelectList implements Component {
 			const remainingWidth = width - descriptionStart - 2; // -2 for safety
 
 			if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
-				const truncatedDesc = truncateToWidth(descriptionSingleLine, remainingWidth, "");
+				const truncatedDesc = truncateToWidth(descriptionText, remainingWidth, "");
 				if (isSelected) {
-					return this.theme.selectedText(`${prefix}${truncatedValue}${spacing}${truncatedDesc}`);
+					return [this.theme.selectedText(`${prefix}${truncatedValue}${spacing}${truncatedDesc}`)];
 				}
 
 				const descText = this.theme.description(spacing + truncatedDesc);
-				return prefix + truncatedValue + descText;
+				return [prefix + truncatedValue + descText];
 			}
 		}
 
 		const maxWidth = width - prefixWidth - 2;
 		const truncatedValue = this.truncatePrimary(item, isSelected, maxWidth, maxWidth);
 		if (isSelected) {
-			return this.theme.selectedText(`${prefix}${truncatedValue}`);
+			return [this.theme.selectedText(`${prefix}${truncatedValue}`)];
 		}
 
-		return prefix + truncatedValue;
+		return [prefix + truncatedValue];
 	}
 
 	private getPrimaryColumnWidth(): number {

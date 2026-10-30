@@ -3315,9 +3315,7 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
-			this.startConversation();
-
-			// Handle commands
+			// Open selectors in the current prompt, without leaving the landing page.
 			if (text === "/settings") {
 				this.showSettingsSelector();
 				this.editor.setText("");
@@ -3328,14 +3326,37 @@ export class InteractiveMode {
 				await this.showModelsSelector();
 				return;
 			}
-			if (text === "/model" || text.startsWith("/model ")) {
-				const searchTerm = text.startsWith("/model ") ? text.slice(7).trim() : undefined;
+			if (text === "/model") {
+				this.editor.setText("");
+				this.showModelSelector();
+				return;
+			}
+			if (text === "/thinking") {
+				this.editor.setText("");
+				this.showThinkingSelector();
+				return;
+			}
+			if (text === "/trust") {
+				this.showTrustSelector();
+				this.editor.setText("");
+				return;
+			}
+			if (text === "/resume") {
+				this.showSessionSelector();
+				this.editor.setText("");
+				return;
+			}
+
+			// Commands that write to the transcript still need the conversation view.
+			this.startConversation();
+			if (text.startsWith("/model ")) {
+				const searchTerm = text.slice(7).trim();
 				this.editor.setText("");
 				await this.handleModelCommand(searchTerm);
 				return;
 			}
-			if (text === "/thinking" || text.startsWith("/thinking ")) {
-				const searchTerm = text.startsWith("/thinking ") ? text.slice(10).trim() : undefined;
+			if (text.startsWith("/thinking ")) {
+				const searchTerm = text.slice(10).trim();
 				this.editor.setText("");
 				this.handleThinkingCommand(searchTerm);
 				return;
@@ -3401,11 +3422,6 @@ export class InteractiveMode {
 				this.editor.setText("");
 				return;
 			}
-			if (text === "/trust") {
-				this.showTrustSelector();
-				this.editor.setText("");
-				return;
-			}
 			if (text === "/login" || text.startsWith("/login ")) {
 				const providerRef = text.startsWith("/login ") ? text.slice(7).trim() : undefined;
 				this.editor.setText("");
@@ -3445,11 +3461,6 @@ export class InteractiveMode {
 			}
 			if (text === "/dementedelves") {
 				this.handleDementedDelves();
-				this.editor.setText("");
-				return;
-			}
-			if (text === "/resume") {
-				this.showSessionSelector();
 				this.editor.setText("");
 				return;
 			}

@@ -1,4 +1,5 @@
 import {
+	CombinedAutocompleteProvider,
 	type Component,
 	CURSOR_MARKER,
 	Editor,
@@ -103,6 +104,93 @@ describe("welcome screen", () => {
 				expect(editor.getText()).toBe("heXllo");
 				expect(ui.getFocusedComponent()).toBe(editor);
 				expect(terminal.getViewport()[39]).toMatch(/v0\.0\.1$/);
+			} finally {
+				ui.stop();
+			}
+		},
+	);
+
+	test("previews slash commands directly in the landing-page input without submitting them", async () => {
+		const terminal = new VirtualTerminal(120, 40);
+		const ui = new TuiAltScreen(terminal);
+		const editor = new Editor(ui, getEditorTheme(), { bordered: false });
+		editor.setAutocompleteProvider(
+			new CombinedAutocompleteProvider(
+				[
+					{ name: "resume", description: "Resume a session" },
+					{ name: "settings", description: "Open settings menu" },
+				],
+				process.cwd(),
+			),
+		);
+		const onSubmit = vi.fn();
+		editor.onSubmit = onSubmit;
+		const input = new PromptInput(
+			editor,
+			() => editor.getText(),
+			() => undefined,
+		);
+		ui.setLayoutRoot(new WelcomeScreen(input, () => terminal.rows, "0.0.1"));
+		ui.setFocus(editor);
+		ui.start();
+		try {
+			terminal.sendInput("/");
+			await vi.waitFor(() => {
+				const screen = terminal.getViewport().join("\n");
+				expect(screen).toContain("Resume a session");
+				expect(screen).toContain("Open settings menu");
+			});
+			for (const character of "resume") terminal.sendInput(character);
+			await vi.waitFor(() => {
+				const lines = terminal.getViewport();
+				expect(lines.join("\n")).toContain("Resume a session");
+				expect(lines.join("\n")).not.toContain("Open settings menu");
+				expect(lines.find((line) => line.includes("/resume"))).toMatch(/^\s+│\/resume/);
+				expect(lines[39]).toMatch(/v0\.0\.1$/);
+			});
+			expect(onSubmit).not.toHaveBeenCalled();
+			expect(ui.getFocusedComponent()).toBe(editor);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	test.each([120, 80, 40])(
+		"wraps the full command description inside the homepage input at width %i",
+		async (width) => {
+			const terminal = new VirtualTerminal(width, 40);
+			const ui = new TuiAltScreen(terminal);
+			const editor = new Editor(ui, getEditorTheme(), { bordered: false });
+			const description =
+				"Select a provider and a model from the available catalog, then confirm your selection without losing any command details.";
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([{ name: "model", description }], process.cwd()),
+			);
+			const input = new PromptInput(
+				editor,
+				() => editor.getText(),
+				() => undefined,
+			);
+			ui.setLayoutRoot(new WelcomeScreen(input, () => terminal.rows, "0.0.1"));
+			ui.setFocus(editor);
+			ui.start();
+			try {
+				terminal.sendInput("/");
+				await vi.waitFor(() => {
+					const lines = terminal.getViewport();
+					const content = lines
+						.filter((line) => line.trimStart().startsWith("│"))
+						.map((line) => line.slice(line.indexOf("│") + 1, line.lastIndexOf("│")))
+						.join("")
+						.replace(/\s+/g, "");
+					expect(content).toContain(description.replace(/\s+/g, ""));
+					expect(lines.findIndex((line) => line.includes("Select a provider"))).toBeLessThan(
+						lines.findIndex((line) => line.includes("details.")),
+					);
+					expect(lines.join("\n")).not.toContain("…");
+					expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+					expect(lines.some((line) => line.includes("Model: Not selected"))).toBe(true);
+				});
 			} finally {
 				ui.stop();
 			}

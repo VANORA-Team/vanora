@@ -135,6 +135,39 @@ describe("InteractiveMode startup input", () => {
 		expect(rendered).not.toContain("startup resource listing");
 	});
 
+	it.each([
+		["/settings", "showSettingsSelector"],
+		["/scoped-models", "showModelsSelector"],
+		["/model", "showModelSelector"],
+		["/thinking", "showThinkingSelector"],
+		["/trust", "showTrustSelector"],
+		["/resume", "showSessionSelector"],
+	])("keeps %s in the landing-page input instead of opening the conversation view", async (command, method) => {
+		const open = vi.fn();
+		const context = Object.assign(createSubmitContext(), { [method]: open });
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+
+		await context.defaultEditor.onSubmit?.(command);
+
+		expect(open).toHaveBeenCalledOnce();
+		expect(context.conversationStarted).toBe(false);
+		expect(context.pendingUserInputs).toEqual([]);
+		expect(context.session.prompt).not.toHaveBeenCalled();
+		expect(context.editor.setText).toHaveBeenCalledWith("");
+	});
+
+	it("still opens the conversation view for commands with transcript output", async () => {
+		const handleSessionCommand = vi.fn();
+		const context = Object.assign(createSubmitContext(), { handleSessionCommand });
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+
+		await context.defaultEditor.onSubmit?.("/session");
+
+		expect(handleSessionCommand).toHaveBeenCalledOnce();
+		expect(context.conversationStarted).toBe(true);
+		expect(context.pendingUserInputs).toEqual([]);
+	});
+
 	it("replaces the submitted user message when the session accepts it, without displaying it twice", async () => {
 		const context = createSubmitContext();
 		interactiveModePrototype.setupEditorSubmitHandler.call(context);

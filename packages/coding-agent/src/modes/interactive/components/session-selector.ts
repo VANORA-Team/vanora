@@ -12,6 +12,7 @@ import {
 	Text,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@vanora/tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.ts";
@@ -152,16 +153,16 @@ class SessionSelectorHeader implements Component {
 		const left = truncateToWidth(leftText, availableLeft, "");
 		const spacing = Math.max(0, width - visibleWidth(left) - visibleWidth(rightText));
 
-		// Build hint lines - changes based on state (all branches truncate to width)
+		// Wrap help and status text so every shortcut remains readable in narrow inputs.
 		let hintLine1: string;
 		let hintLine2: string;
 		if (this.confirmingDeletePath !== null) {
 			const confirmHint = `Delete session? ${keyHint("tui.select.confirm", "confirm")} · ${keyHint("tui.select.cancel", "cancel")}`;
-			hintLine1 = theme.fg("error", truncateToWidth(confirmHint, width, "…"));
+			hintLine1 = theme.fg("error", confirmHint);
 			hintLine2 = "";
 		} else if (this.statusMessage) {
 			const color = this.statusMessage.type === "error" ? "error" : "accent";
-			hintLine1 = theme.fg(color, truncateToWidth(this.statusMessage.message, width, "…"));
+			hintLine1 = theme.fg(color, this.statusMessage.message);
 			hintLine2 = "";
 		} else {
 			const pathState = this.showPath ? "(on)" : "(off)";
@@ -177,12 +178,26 @@ class SessionSelectorHeader implements Component {
 			if (this.showRenameHint) {
 				hint2Parts.push(keyHint("app.session.rename", "rename"));
 			}
-			const hint2 = hint2Parts.join(sep);
-			hintLine1 = truncateToWidth(hint1, width, "…");
-			hintLine2 = truncateToWidth(hint2, width, "…");
+			const shortcutLines: string[] = [];
+			let shortcutLine = "";
+			for (const hint of hint2Parts) {
+				if (shortcutLine && visibleWidth(shortcutLine + sep + hint) > width) {
+					shortcutLines.push(shortcutLine);
+					shortcutLine = hint;
+				} else {
+					shortcutLine += (shortcutLine ? sep : "") + hint;
+				}
+			}
+			shortcutLines.push(shortcutLine);
+			hintLine1 = hint1;
+			hintLine2 = shortcutLines.join("\n");
 		}
 
-		return [`${left}${" ".repeat(spacing)}${rightText}`, hintLine1, hintLine2];
+		return [
+			`${left}${" ".repeat(spacing)}${rightText}`,
+			...wrapTextWithAnsi(hintLine1, width),
+			...wrapTextWithAnsi(hintLine2, width),
+		];
 	}
 }
 

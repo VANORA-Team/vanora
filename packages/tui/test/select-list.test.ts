@@ -1,7 +1,8 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { SelectList } from "../src/components/select-list.ts";
-import { visibleWidth } from "../src/utils.ts";
+import type { TuiMouseEvent } from "../src/tui.ts";
+import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 
 const testTheme = {
 	selectedPrefix: (text: string) => text,
@@ -33,6 +34,83 @@ describe("SelectList", () => {
 		assert.ok(rendered.length > 0);
 		assert.ok(!rendered[0].includes("\n"));
 		assert.ok(rendered[0].includes("Line one Line two Line three"));
+	});
+
+	for (const width of [76, 40, 24, 12]) {
+		it(`wraps complete descriptions, including ANSI, CJK, and explicit newlines, at width ${width}`, () => {
+			const description =
+				"Select a model from the available providers without losing any details.\n\x1b[32m完整显示中文说明和所有参数\x1b[0m";
+			const list = new SelectList([{ value: "model", label: "model", description }], 5, testTheme, {
+				wrapDescriptions: true,
+			});
+			const lines = list.render(width).map(stripTerminalSequences);
+			assert.ok(lines.length > 1);
+			assert.ok(lines.every((line) => visibleWidth(line) <= width));
+			assert.equal(
+				lines.join("").replace("→ model", "").replace(/\s+/g, ""),
+				stripTerminalSequences(description).replace(/\s+/g, ""),
+			);
+		});
+	}
+
+	it("aligns continuation rows with the description and highlights the whole selected item", () => {
+		const list = new SelectList(
+			[
+				{
+					value: "model",
+					label: "model",
+					description: "Choose a provider and a model, then confirm your selection.",
+				},
+			],
+			5,
+			{ ...testTheme, selectedText: (text) => `\x1b[7m${text}\x1b[0m` },
+			{ minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 12, wrapDescriptions: true },
+		);
+		const lines = list.render(50);
+		assert.ok(lines.length > 1);
+		assert.ok(lines.every((line) => line.startsWith("\x1b[7m")));
+		const plain = lines.map(stripTerminalSequences);
+		assert.equal(plain[0].indexOf("Choose"), 14);
+		assert.ok(plain.slice(1).every((line) => /^ {14}\S/.test(line)));
+	});
+
+	it("maps wrapped description rows to items and preserves the pressed item when scrolling shifts on render", () => {
+		const list = new SelectList(
+			Array.from({ length: 6 }, (_, index) => ({
+				value: `item-${index}`,
+				label: `Item ${index}`,
+				description: "First line\nSecond line",
+			})),
+			3,
+			testTheme,
+			{ minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 12, wrapDescriptions: true },
+		);
+		const selected: string[] = [];
+		list.onSelect = (item) => selected.push(item.value);
+		list.setSelectedIndex(2);
+		const lines = list.render(60);
+		assert.equal(lines.length, 7);
+		const event: TuiMouseEvent = {
+			type: "press",
+			button: "left",
+			x: 15,
+			y: 5,
+			screenX: 15,
+			screenY: 5,
+			width: 60,
+			height: lines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		assert.equal(list.handleMouse(event)?.handled, true);
+		assert.equal(list.getSelectedItem()?.value, "item-3");
+		list.render(60);
+		list.handleMouse({ ...event, type: "click" });
+		assert.deepEqual(selected, ["item-3"]);
+		assert.equal(list.handleMouse({ ...event, type: "click", y: 6 }), undefined);
+		list.handleInput("\x1b[B");
+		assert.equal(list.getSelectedItem()?.value, "item-4");
 	});
 
 	it("keeps descriptions aligned when the primary text is truncated", () => {
