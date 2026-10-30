@@ -44,8 +44,9 @@ const SESSIONS_START = 2;
  */
 export class SessionSidebarComponent implements Component, Focusable {
 	private sessions: SessionInfo[] = [];
+	private listedSessions: SessionInfo[] = [];
+	private currentSession: SessionInfo | undefined;
 	private selectedIndex = 0;
-	private loading = false;
 	private error: string | undefined;
 	private currentPath: string | undefined;
 	private _focused = false;
@@ -53,6 +54,7 @@ export class SessionSidebarComponent implements Component, Focusable {
 	private loadToken = 0;
 	private loadController: AbortController | undefined;
 
+	onUpdate?: () => void;
 	onSelect?: (sessionPath: string) => void;
 	onNew?: () => void;
 	onClose?: () => void;
@@ -72,6 +74,28 @@ export class SessionSidebarComponent implements Component, Focusable {
 
 	setCurrentSessionPath(path: string | undefined): void {
 		this.currentPath = path;
+		const index = this.sessions.findIndex((session) => samePath(session.path, path));
+		if (index >= 0) this.selectedIndex = index;
+	}
+
+	/** Include the active session even before its first message is persisted. */
+	setCurrentSession(session: SessionInfo | undefined): void {
+		this.currentSession = session;
+		this.currentPath = session?.path;
+		this.updateSessions();
+	}
+
+	private updateSessions(): void {
+		const current = this.currentSession;
+		this.sessions = current
+			? [current, ...this.listedSessions.filter((session) => !samePath(session.path, current.path))].sort(
+					(a, b) => b.modified.getTime() - a.modified.getTime(),
+				)
+			: this.listedSessions;
+		const currentIndex = this.sessions.findIndex((session) => samePath(session.path, this.currentPath));
+		this.selectedIndex =
+			currentIndex >= 0 ? currentIndex : Math.min(this.selectedIndex, Math.max(0, this.sessions.length - 1));
+		this.onUpdate?.();
 	}
 
 	/** Reload the session list, keeping the selection on the current session when possible. */
@@ -80,24 +104,25 @@ export class SessionSidebarComponent implements Component, Focusable {
 		this.loadController?.abort();
 		const controller = new AbortController();
 		this.loadController = controller;
-		this.loading = true;
+		const hadSessions = this.listedSessions.length > 0;
 		this.error = undefined;
+		this.onUpdate?.();
 		try {
-			const sessions = await this.loader(undefined, controller.signal);
+			const sessions = await this.loader((_loaded, _total, partial) => {
+				if (token !== this.loadToken || !partial || hadSessions) return;
+				this.listedSessions = [...partial];
+				this.updateSessions();
+			}, controller.signal);
 			if (token !== this.loadToken) return;
-			const currentIndex = this.currentPath
-				? sessions.findIndex((session) => samePath(session.path, this.currentPath))
-				: -1;
-			this.sessions = sessions;
-			this.selectedIndex =
-				currentIndex >= 0 ? currentIndex : Math.min(this.selectedIndex, Math.max(0, sessions.length - 1));
+			this.listedSessions = sessions;
+			this.updateSessions();
 		} catch (err) {
 			if (token !== this.loadToken) return;
 			this.error = err instanceof Error ? err.message : String(err);
 		} finally {
 			if (token === this.loadToken) {
-				this.loading = false;
 				this.loadController = undefined;
+				this.onUpdate?.();
 			}
 		}
 	}
@@ -146,11 +171,7 @@ export class SessionSidebarComponent implements Component, Focusable {
 		rows.push(line(theme.fg("accent", "  + New session")));
 		rows.push("");
 
-		if (this.loading) {
-			rows.push(line(theme.fg("muted", "  Loading…")));
-		} else if (this.error) {
-			rows.push(line(theme.fg("error", `  Failed to load: ${this.error}`)));
-		} else if (this.sessions.length === 0) {
+		if (this.sessions.length === 0 && !this.error) {
 			rows.push(line(theme.fg("muted", "  No sessions")));
 		} else {
 			for (let index = 0; index < this.sessions.length; index++) {
@@ -173,6 +194,7 @@ export class SessionSidebarComponent implements Component, Focusable {
 			}
 		}
 
+		if (this.error) rows.push(line(theme.fg("error", `  Failed to load: ${this.error}`)));
 		rows.push("");
 		rows.push(line(theme.fg("muted", " ↑↓ Select · Enter Open · Esc Close")));
 		return rows;

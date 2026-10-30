@@ -801,6 +801,10 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
+// Only cache metadata-only listings; searchable transcript text can be very large.
+const MAX_CACHED_SESSION_INFOS = 256;
+const sessionInfoCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; info: SessionInfo }>();
+
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
@@ -810,6 +814,16 @@ async function buildSessionInfo(
 	const includeMessagesText = options.includeMessagesText ?? true;
 	try {
 		const stats = fileStats ?? (await stat(filePath));
+		const cached = !includeMessagesText ? sessionInfoCache.get(filePath) : undefined;
+		if (
+			cached &&
+			cached.mtimeMs === stats.mtimeMs &&
+			cached.ctimeMs === stats.ctimeMs &&
+			cached.size === stats.size
+		) {
+			signal?.throwIfAborted();
+			return structuredClone(cached.info);
+		}
 		let header: SessionHeader | null = null;
 		let messageCount = 0;
 		let firstMessage = "";
@@ -872,7 +886,7 @@ async function buildSessionInfo(
 					? new Date(headerTime)
 					: stats.mtime;
 
-		return {
+		const info: SessionInfo = {
 			path: filePath,
 			id: header.id,
 			cwd,
@@ -884,6 +898,20 @@ async function buildSessionInfo(
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.join(" "),
 		};
+		if (!includeMessagesText) {
+			sessionInfoCache.delete(filePath);
+			sessionInfoCache.set(filePath, {
+				mtimeMs: stats.mtimeMs,
+				ctimeMs: stats.ctimeMs,
+				size: stats.size,
+				info: structuredClone(info),
+			});
+			if (sessionInfoCache.size > MAX_CACHED_SESSION_INFOS) {
+				const oldest = sessionInfoCache.keys().next().value;
+				if (oldest !== undefined) sessionInfoCache.delete(oldest);
+			}
+		}
+		return info;
 	} catch {
 		signal?.throwIfAborted();
 		return null;
@@ -1160,6 +1188,39 @@ export class SessionManager {
 			closeSync(fd);
 		}
 		this.flushed = true;
+	}
+
+	/** Snapshot sidebar metadata without rereading the active session file. */
+	getSessionInfo(): SessionInfo | undefined {
+		const header = this.getHeader();
+		if (!this.sessionFile || !header) return undefined;
+		let messageCount = 0;
+		let firstMessage = "";
+		let lastActivityTime: number | undefined;
+		for (const entry of this.fileEntries) {
+			if (entry.type !== "message") continue;
+			messageCount++;
+			const activityTime = getMessageActivityTime(entry);
+			if (typeof activityTime === "number") {
+				lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
+			}
+			if (!firstMessage && isMessageWithContent(entry.message) && entry.message.role === "user") {
+				firstMessage = extractTextContent(entry.message);
+			}
+		}
+		const created = new Date(header.timestamp);
+		return {
+			path: this.sessionFile,
+			id: this.sessionId,
+			cwd: this.cwd,
+			name: this.getSessionName(),
+			parentSessionPath: header.parentSession,
+			created,
+			modified: lastActivityTime !== undefined && lastActivityTime > 0 ? new Date(lastActivityTime) : created,
+			messageCount,
+			firstMessage: firstMessage || "(no messages)",
+			allMessagesText: "",
+		};
 	}
 
 	getCwd(): string {

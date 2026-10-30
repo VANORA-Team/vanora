@@ -1,6 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { UserMessage } from "vanora/ai";
 import { Container, type MarkdownTheme, Text } from "vanora/tui";
 import { describe, expect, it, vi } from "vitest";
+import type { AgentSessionEvent } from "../src/core/agent-session.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SessionSidebarComponent } from "../src/modes/interactive/components/session-sidebar.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -40,7 +46,16 @@ type StartupSubmitContext = {
 	showStatus: (message: string) => void;
 };
 
+type MessageEndContext = {
+	isInitialized: boolean;
+	footer: { invalidate: () => void };
+	programStatus: { handleEvent: (event: AgentSessionEvent) => void };
+	sessionManager: SessionManager;
+	sessionSidebar: SessionSidebarComponent;
+};
+
 type InteractiveModePrivate = {
+	handleEvent(this: MessageEndContext, event: AgentSessionEvent): Promise<void>;
 	handleStartupSubmit(this: StartupSubmitContext, text: string): void;
 	setupEditorSubmitHandler(this: SubmitContext): void;
 	startConversation(this: SubmitContext, text?: string): void;
@@ -126,6 +141,45 @@ describe("InteractiveMode startup input", () => {
 		await context.defaultEditor.onSubmit?.("hello");
 		interactiveModePrototype.addMessageToChat.call(context, { role: "user", content: "hello", timestamp: 0 });
 		expect(context.chatContainer.render(90).join("\n").match(/hello/g)).toHaveLength(1);
+	});
+
+	it("syncs a new session's first user message after persistence without reloading the sidebar", async () => {
+		initTheme("dark", false);
+		const sessionDir = mkdtempSync(join(tmpdir(), "vanora-sidebar-first-message-"));
+		try {
+			const sessionManager = SessionManager.create(sessionDir, sessionDir);
+			const loader = vi.fn(async () => []);
+			const sidebar = new SessionSidebarComponent(loader);
+			await sidebar.refresh();
+			sidebar.setCurrentSession(sessionManager.getSessionInfo());
+			const onUpdate = vi.fn();
+			sidebar.onUpdate = onUpdate;
+			const context: MessageEndContext = {
+				isInitialized: true,
+				footer: { invalidate: vi.fn() },
+				programStatus: { handleEvent: vi.fn() },
+				sessionManager,
+				sessionSidebar: sidebar,
+			};
+			const message: UserMessage = { role: "user", content: "first prompt", timestamp: Date.now() };
+
+			// AgentSession dispatches message_end before appending the message to SessionManager.
+			const handled = interactiveModePrototype.handleEvent.call(context, { type: "message_end", message });
+			expect(sidebar.render(60).join("\n")).not.toContain("first prompt");
+			sessionManager.appendMessage(message);
+			await handled;
+
+			const row = sidebar.render(60).find((line) => line.includes("first prompt"));
+			expect(row).toContain("›");
+			expect(onUpdate).toHaveBeenCalledOnce();
+			expect(loader).toHaveBeenCalledOnce();
+			const onSelect = vi.fn();
+			sidebar.onSelect = onSelect;
+			sidebar.handleInput("\r");
+			expect(onSelect).toHaveBeenCalledWith(sessionManager.getSessionFile());
+		} finally {
+			rmSync(sessionDir, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps the landing page for an empty submission", async () => {

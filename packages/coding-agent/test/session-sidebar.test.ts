@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { SessionInfo } from "../src/core/session-manager.ts";
 import { SessionSidebarComponent } from "../src/modes/interactive/components/session-sidebar.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -41,6 +41,30 @@ describe("session sidebar", () => {
 		expect(lines).toContain("会话 B");
 		// The current session uses the accent marker.
 		expect(lines).toContain("›");
+	});
+
+	test("keeps empty or populated content visible during background refreshes without loading text", async () => {
+		const pending: Array<(sessions: SessionInfo[]) => void> = [];
+		const sidebar = new SessionSidebarComponent(() => new Promise<SessionInfo[]>((resolve) => pending.push(resolve)));
+		const onUpdate = vi.fn();
+		sidebar.onUpdate = onUpdate;
+		const initial = sidebar.refresh();
+		expect(sidebar.render(60).join("\n")).toContain("No sessions");
+		expect(sidebar.render(60).join("\n")).not.toContain("Loading");
+
+		pending.shift()!([session({ path: "/tmp/a.jsonl", name: "Existing session" })]);
+		await initial;
+		expect(onUpdate).toHaveBeenCalled();
+		const before = sidebar.render(60);
+		const refresh = sidebar.refresh();
+		expect(sidebar.render(60)).toEqual(before);
+		expect(sidebar.render(60).join("\n")).not.toContain("Loading");
+
+		onUpdate.mockClear();
+		pending.shift()!([]);
+		await refresh;
+		expect(sidebar.render(60).join("\n")).toContain("No sessions");
+		expect(onUpdate).toHaveBeenCalled();
 	});
 
 	test("navigates with the keyboard and selects a session", async () => {

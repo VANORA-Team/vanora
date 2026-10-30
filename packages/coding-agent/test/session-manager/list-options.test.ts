@@ -50,7 +50,7 @@ function createSession(project = cwd): SessionManager {
 
 describe("SessionManager.list options", () => {
 	it("omits searchable text without changing sidebar metadata", async () => {
-		createSession();
+		const session = createSession();
 		const [full] = await SessionManager.list(cwd, sessionDir);
 		const [metadata] = await SessionManager.list(cwd, sessionDir, undefined, undefined, {
 			includeMessagesText: false,
@@ -64,6 +64,13 @@ describe("SessionManager.list options", () => {
 			firstMessage: "first request",
 			modified: new Date(3),
 		});
+		expect(session.getSessionInfo()).toEqual(metadata);
+		const options = { includeMessagesText: false };
+		expect(await SessionManager.list(cwd, sessionDir, undefined, undefined, options)).toEqual([metadata]);
+		session.appendSessionInfo("Renamed session");
+		const [renamed] = await SessionManager.list(cwd, sessionDir, undefined, undefined, options);
+		expect(renamed).toMatchObject({ ...metadata, name: "Renamed session" });
+		expect(session.getSessionInfo()).toEqual(renamed);
 	});
 
 	it("includes searchable text when explicitly enabled", async () => {

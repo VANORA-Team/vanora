@@ -1026,6 +1026,8 @@ export class InteractiveMode {
 				}),
 			this.sessionManager.getSessionFile(),
 		);
+		this.sessionSidebar.onUpdate = () => this.ui.requestRender();
+		this.sessionSidebar.setCurrentSession(this.sessionManager.getSessionInfo());
 		this.sessionSidebar.onSelect = (sessionPath) => {
 			void this.handleSidebarSessionSelect(sessionPath);
 		};
@@ -2186,6 +2188,8 @@ export class InteractiveMode {
 		this.applyRuntimeSettings();
 
 		if (options.renderBeforeBind) {
+			this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo());
+			void this.sessionSidebar?.refresh();
 			this.renderCurrentSessionState();
 			this.subscribeToAgent();
 		}
@@ -3301,10 +3305,9 @@ export class InteractiveMode {
 
 	/** Switch the active session from the sidebar and keep its list in sync. */
 	private async handleSidebarSessionSelect(sessionPath: string): Promise<void> {
+		if (sessionPath === this.sessionManager.getSessionFile()) return;
 		const result = await this.handleResumeSession(sessionPath);
 		if (result.cancelled) return;
-		this.sessionSidebar?.setCurrentSessionPath(this.sessionManager.getSessionFile());
-		void this.sessionSidebar?.refresh();
 		this.ui.requestRender();
 	}
 
@@ -3605,7 +3608,7 @@ export class InteractiveMode {
 			case "session_info_changed":
 				this.updateTerminalTitle();
 				this.footer.invalidate();
-				this.sessionSidebar?.refresh();
+				this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo());
 				this.ui.requestRender();
 				break;
 
@@ -3680,6 +3683,8 @@ export class InteractiveMode {
 				break;
 
 			case "message_end":
+				// Public message_end listeners run just before the session manager persists the message.
+				queueMicrotask(() => this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo()));
 				if (event.message.role === "user") break;
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
@@ -7143,8 +7148,6 @@ export class InteractiveMode {
 			if (result.cancelled) {
 				return;
 			}
-			this.sessionSidebar?.setCurrentSessionPath(this.sessionManager.getSessionFile());
-			this.sessionSidebar?.refresh();
 			this.ui.requestRender();
 		} catch (error: unknown) {
 			await this.handleFatalRuntimeError("Failed to create session", error);
