@@ -232,6 +232,8 @@ See [Configuration](configuration.md) for saved configuration, [Security](securi
   Appends text or an existing file to the system prompt and is repeatable.
 - `--tui-mode <mode>`<br>
   Uses `fullscreen` (default) or `regular` terminal mode.
+- `--lang <auto|en|zh>`<br>
+  Sets the interface language for this run without changing `settings.json`. `auto` follows the terminal locale. See [Interface Language](i18n.md).
 - `--verbose`<br>
   Shows verbose interactive startup information, overriding `quietStartup`.
 - `-a`, `--approve`<br>

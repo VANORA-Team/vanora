@@ -6,6 +6,7 @@ import type { ThinkingLevel } from "@vanora/agent";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
+import { type LanguageSetting, normalizeLocale } from "../core/i18n/locale.ts";
 import { getToolListError, type TuiMode } from "../core/settings-manager.ts";
 
 export type Mode = "text" | "json" | "rpc";
@@ -49,6 +50,7 @@ export interface Args {
 	listModels?: string | true;
 	offline?: boolean;
 	tuiMode?: TuiMode;
+	lang?: LanguageSetting;
 	verbose?: boolean;
 	projectTrustOverride?: boolean;
 	messages: string[];
@@ -236,6 +238,22 @@ export function parseArgs(args: string[]): Args {
 					message: `Invalid TUI mode "${mode}". Valid values: regular, fullscreen`,
 				});
 			}
+		} else if (arg === "--lang") {
+			const value = args[i + 1];
+			if (value === undefined || value.startsWith("-")) {
+				result.diagnostics.push({ type: "error", message: "--lang requires auto, en, or zh" });
+				continue;
+			}
+			i++;
+			const locale = value === "auto" ? "auto" : normalizeLocale(value);
+			if (locale === undefined) {
+				result.diagnostics.push({
+					type: "error",
+					message: `Invalid language "${value}". Valid values: auto, en, zh`,
+				});
+				continue;
+			}
+			result.lang = locale;
 		} else if (arg === "--verbose") {
 			result.verbose = true;
 		} else if (arg === "--approve" || arg === "-a") {
@@ -338,6 +356,7 @@ ${chalk.bold("Options:")}
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --tui-mode <mode>              TUI mode: fullscreen (default) or regular
+  --lang <auto|en|zh>            UI language for this run (overrides settings)
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run
   --offline                      Disable startup network operations (same as VANORA_OFFLINE=1)

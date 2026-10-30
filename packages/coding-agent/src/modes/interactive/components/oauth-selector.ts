@@ -1,5 +1,6 @@
 import type { ApiKeyAuth, AuthCheck, OAuthAuth } from "@vanora/ai";
 import { Container, type Focusable, fuzzyFilter, getKeybindings, Input, Spacer, TruncatedText } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 
@@ -20,15 +21,15 @@ export function formatAuthSelectorProviderType(
 	authType: AuthSelectorProvider["authType"],
 	subscription?: boolean,
 ): string {
-	if (authType === "api_key") return "API key";
-	return subscription === false ? "account" : "subscription";
+	if (authType === "api_key") return t("auth.apiKeyType");
+	return subscription === false ? t("auth.typeAccount") : t("auth.typeSubscription");
 }
 
 /** Themed suffix describing whether and how a login option is configured, for example " ✓ configured". */
 export function formatAuthSelectorProviderStatus(provider: AuthSelectorProvider): string {
-	if (!provider.status) return theme.fg("muted", " • not configured");
+	if (!provider.status) return theme.fg("muted", t("auth.notConfigured"));
 	if (provider.status.type !== provider.authType) {
-		const label = `${formatAuthSelectorProviderType(provider.status.type, provider.subscription)} configured`;
+		const label = `${formatAuthSelectorProviderType(provider.status.type, provider.subscription)}${t("auth.configured")}`;
 		return theme.fg("muted", " • ") + theme.fg("warning", label);
 	}
 	if (
@@ -36,12 +37,12 @@ export function formatAuthSelectorProviderStatus(provider: AuthSelectorProvider)
 		provider.status.source === "OAuth" ||
 		provider.status.source === "stored credential"
 	) {
-		return theme.fg("success", " ✓ configured");
+		return theme.fg("success", t("auth.configuredCheck"));
 	}
 	const source = /^[A-Z][A-Z0-9_]*(?:, [A-Z][A-Z0-9_]*)*$/.test(provider.status.source)
-		? `env: ${provider.status.source}`
+		? t("auth.envSource", { source: provider.status.source })
 		: provider.status.source;
-	return theme.fg("success", ` ✓ ${source}`);
+	return theme.fg("success", t("auth.configuredSource", { source }));
 }
 
 /**
@@ -175,9 +176,9 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 			const message =
 				this.allProviders.length === 0
 					? this.mode === "login"
-						? "No providers available"
-						: "No providers logged in. Use /login first."
-					: "No matching providers";
+						? t("auth.noProvidersAvailable")
+						: t("auth.noProvidersLoggedIn")
+					: t("auth.noMatchingProviders");
 			this.listContainer.addChild(new TruncatedText(theme.fg("muted", `  ${message}`), 1, 0));
 		}
 	}

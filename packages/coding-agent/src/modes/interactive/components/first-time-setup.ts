@@ -1,5 +1,6 @@
 import { Container, getKeybindings, Spacer, Text } from "@vanora/tui";
 import { APP_NAME } from "../../../config.ts";
+import { t } from "../../../core/i18n/index.ts";
 import { SYSTEM_THEME_NAME } from "../theme/system-theme.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -16,16 +17,20 @@ export interface FirstTimeSetupOptions {
 	onCancel: () => void;
 }
 
-const THEME_OPTIONS: Array<{ value: string; label: string }> = [
-	{ value: SYSTEM_THEME_NAME, label: "System (matches your terminal colors)" },
-	{ value: "dark", label: "Dark" },
-	{ value: "light", label: "Light" },
-];
+function themeOptions(): Array<{ value: string; label: string }> {
+	return [
+		{ value: SYSTEM_THEME_NAME, label: t("setup.themeSystem") },
+		{ value: "dark", label: t("setup.themeDark") },
+		{ value: "light", label: t("setup.themeLight") },
+	];
+}
 
-const ANALYTICS_OPTIONS: Array<{ value: boolean; label: string }> = [
-	{ value: true, label: "Share anonymous usage data" },
-	{ value: false, label: "Don't share" },
-];
+function analyticsOptions(): Array<{ value: boolean; label: string }> {
+	return [
+		{ value: true, label: t("setup.shareAnalytics") },
+		{ value: false, label: t("setup.dontShare") },
+	];
+}
 
 const SETUP_LOGO_LINES = ["██████", "██  ██", "████  ██", "██    ██"];
 
@@ -56,33 +61,22 @@ export class FirstTimeSetupComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(new Text(theme.fg("accent", SETUP_LOGO_LINES.join("\n")), 1, 0));
 		this.addChild(new Spacer(1));
-		this.addChild(
-			new Text(theme.fg("accent", theme.bold(`Welcome to ${APP_NAME}, the minimal coding agent.`)), 1, 0),
-		);
+		this.addChild(new Text(theme.fg("accent", theme.bold(t("setup.welcome", { app: APP_NAME }))), 1, 0));
 		this.addChild(new Spacer(1));
 
 		if (this.step === "theme") {
-			this.addChild(new Text(theme.fg("text", "Pick a theme."), 1, 0));
+			this.addChild(new Text(theme.fg("text", t("setup.pickTheme")), 1, 0));
 			this.addChild(new Spacer(1));
 			this.addOptionList(
-				THEME_OPTIONS.map((option) => option.label),
+				themeOptions().map((option) => option.label),
 				this.themeIndex,
 			);
 		} else {
-			this.addChild(new Text(theme.fg("text", "Opt-in to anonymous usage data sharing?"), 1, 0));
-			this.addChild(
-				new Text(
-					theme.fg(
-						"muted",
-						"Opting in stores a tracking identifier in settings.json and enables anonymous\nusage analytics. This helps us to better debug, reproduce, and resolve issues\nand bugs within Vanora. You can observe what is shared using /privacy and make\nchanges anytime in settings.json.",
-					),
-					1,
-					0,
-				),
-			);
+			this.addChild(new Text(theme.fg("text", t("setup.analyticsQuestion")), 1, 0));
+			this.addChild(new Text(theme.fg("muted", t("setup.analyticsDescription")), 1, 0));
 			this.addChild(new Spacer(1));
 			this.addOptionList(
-				ANALYTICS_OPTIONS.map((option) => option.label),
+				analyticsOptions().map((option) => option.label),
 				this.analyticsIndex,
 			);
 		}
@@ -90,11 +84,11 @@ export class FirstTimeSetupComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
-				rawKeyHint("↑↓", "navigate") +
+				rawKeyHint("↑↓", t("setup.navigate")) +
 					"  " +
-					keyHint("tui.select.confirm", this.step === "theme" ? "continue" : "finish") +
+					keyHint("tui.select.confirm", this.step === "theme" ? t("setup.continue") : t("setup.finish")) +
 					"  " +
-					keyHint("tui.select.cancel", "skip setup"),
+					keyHint("tui.select.cancel", t("setup.skip")),
 				1,
 				0,
 			),
@@ -114,13 +108,13 @@ export class FirstTimeSetupComponent extends Container {
 
 	private moveSelection(delta: number): void {
 		if (this.step === "theme") {
-			const next = Math.max(0, Math.min(THEME_OPTIONS.length - 1, this.themeIndex + delta));
+			const next = Math.max(0, Math.min(themeOptions().length - 1, this.themeIndex + delta));
 			if (next !== this.themeIndex) {
 				this.themeIndex = next;
-				this.options.onThemePreview(THEME_OPTIONS[this.themeIndex].value);
+				this.options.onThemePreview(themeOptions()[this.themeIndex].value);
 			}
 		} else {
-			this.analyticsIndex = Math.max(0, Math.min(ANALYTICS_OPTIONS.length - 1, this.analyticsIndex + delta));
+			this.analyticsIndex = Math.max(0, Math.min(analyticsOptions().length - 1, this.analyticsIndex + delta));
 		}
 		this.update();
 	}
@@ -137,8 +131,8 @@ export class FirstTimeSetupComponent extends Container {
 				this.update();
 			} else {
 				this.options.onSubmit({
-					theme: THEME_OPTIONS[this.themeIndex].value,
-					shareAnalytics: ANALYTICS_OPTIONS[this.analyticsIndex].value,
+					theme: themeOptions()[this.themeIndex].value,
+					shareAnalytics: analyticsOptions()[this.analyticsIndex].value,
 				});
 			}
 		} else if (kb.matches(keyData, "tui.select.cancel")) {

@@ -1,5 +1,6 @@
 import { type Model, modelsAreEqual } from "@vanora/ai";
 import { Container, type Focusable, fuzzyFilter, getKeybindings, Input, Spacer, Text, type TUI } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import type { ModelRuntime } from "../../../core/model-runtime.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
 import { getDistinctModelName, getModelSelectorSearchText } from "../model-search.ts";
@@ -98,7 +99,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
 			this.addChild(this.scopeHintText);
 		} else {
-			const hintText = "Only showing models from configured providers. Use /login to add providers.";
+			const hintText = t("modelSelector.hint");
 			this.addChild(new Text(theme.fg("warning", hintText), 0, 0));
 		}
 		this.addChild(new Spacer(1));
@@ -130,7 +131,11 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				new Text(
 					theme.fg(
 						"dim",
-						`  ${keyDisplayText("tui.select.confirm")} to select · ${keyDisplayText("app.models.save")} to set as default · ${keyDisplayText("tui.select.cancel")} to cancel`,
+						t("modelSelector.selectHint", {
+							confirm: keyDisplayText("tui.select.confirm"),
+							save: keyDisplayText("app.models.save"),
+							cancel: keyDisplayText("tui.select.cancel"),
+						}),
 					),
 					0,
 					0,
@@ -184,15 +189,20 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			if (this.closed) return;
 			this.refreshStatusMessage = "";
 			if (result.aborted && timedOut) {
-				this.errorMessage = "Model refresh timed out; showing cached models.";
+				this.errorMessage = t("warning.refreshTimeoutShowing");
 			} else if (result.errors.size === 1) {
-				this.errorMessage = `Could not refresh ${result.errors.keys().next().value}; showing cached models.`;
+				this.errorMessage = t("modelSelector.errorOne", {
+					provider: String(result.errors.keys().next().value),
+				});
 			} else if (result.errors.size > 1) {
-				this.errorMessage = `Could not refresh ${result.errors.size} model catalogs (${[...result.errors.keys()].join(", ")}); showing cached models.`;
+				this.errorMessage = t("modelSelector.errorMany", {
+					count: result.errors.size,
+					providers: [...result.errors.keys()].join(", "),
+				});
 			} else {
 				this.errorMessage = this.modelRuntime.getError();
 				if (!this.errorMessage) {
-					this.refreshStatusMessage = "Model catalogs refreshed.";
+					this.refreshStatusMessage = t("status.modelCatalogsRefreshed");
 					this.refreshStatusSuccess = true;
 				}
 			}
@@ -203,8 +213,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			if (this.closed) return;
 			this.refreshStatusMessage = "";
 			this.errorMessage = timedOut
-				? "Model refresh timed out; showing cached models."
-				: `Could not refresh model catalogs: ${error instanceof Error ? error.message : String(error)}`;
+				? t("warning.refreshTimeoutShowing")
+				: t("warning.refreshFailedShowing", {
+						error: error instanceof Error ? error.message : String(error),
+					});
 			this.updateList();
 			this.tui.requestRender();
 		} finally {
@@ -237,13 +249,19 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private getScopeText(): string {
-		const allText = this.scope === "all" ? theme.fg("accent", "all") : theme.fg("muted", "all");
-		const scopedText = this.scope === "scoped" ? theme.fg("accent", "scoped") : theme.fg("muted", "scoped");
-		return `${theme.fg("muted", "Scope: ")}${allText}${theme.fg("muted", " | ")}${scopedText}`;
+		const allText =
+			this.scope === "all"
+				? theme.fg("accent", t("modelSelector.scopeAll"))
+				: theme.fg("muted", t("modelSelector.scopeAll"));
+		const scopedText =
+			this.scope === "scoped"
+				? theme.fg("accent", t("modelSelector.scopeScoped"))
+				: theme.fg("muted", t("modelSelector.scopeScoped"));
+		return `${theme.fg("muted", t("modelSelector.scope"))}${allText}${theme.fg("muted", " | ")}${scopedText}`;
 	}
 
 	private getScopeHintText(): string {
-		return keyHint("tui.input.tab", "scope") + theme.fg("muted", " (all/scoped)");
+		return keyHint("tui.input.tab", t("modelSelector.scopeAction")) + theme.fg("muted", t("modelSelector.scopeHint"));
 	}
 
 	private isDefaultModel(model: Model<any>): boolean {
@@ -311,7 +329,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const isSelected = i === this.selectedIndex;
 			const isCurrent = modelsAreEqual(this.currentModel, item.model);
 			const isDefault = this.isDefaultModel(item.model);
-			const defaultBadge = isDefault ? theme.fg("muted", " · default") : "";
+			const defaultBadge = isDefault ? theme.fg("muted", t("modelSelector.defaultBadge")) : "";
 
 			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
@@ -338,11 +356,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				this.listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
 			}
 		} else if (this.filteredModels.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
+			this.listContainer.addChild(new Text(theme.fg("muted", t("modelSelector.noMatching")), 0, 0));
 		} else {
 			const selected = this.filteredModels[this.selectedIndex];
 			this.listContainer.addChild(new Spacer(1));
-			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${selected.model.name}`), 0, 0));
+			this.listContainer.addChild(
+				new Text(theme.fg("muted", t("modelSelector.modelName", { name: selected.model.name })), 0, 0),
+			);
 		}
 		if (this.refreshStatusMessage) {
 			this.listContainer.addChild(new Spacer(1));

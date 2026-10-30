@@ -34,6 +34,7 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 | `doubleEscapeAction` | `"tree" \| "fork" \| "none"` | `"tree"` | Action for double Escape with an empty editor. |
 | `treeFilterMode` | `"default" \| "no-tools" \| "user-only" \| "labeled-only" \| "all"` | `"default"` | Initial filter used by `/tree`. |
 | `defaultProjectTrust` | `"ask" \| "always" \| "never"` | `"ask"` | Fallback project-trust behavior. **Can only be set in agent-directory settings.** |
+| `language` | `"auto" \| "en" \| "zh"` | `"auto"` | Interface language. `"auto"` follows the terminal locale (`LC_ALL`, `LC_MESSAGES`, `LANG`). **Can only be set in agent-directory settings.** See [Interface Language](i18n.md). |
 
 ## Tools
 

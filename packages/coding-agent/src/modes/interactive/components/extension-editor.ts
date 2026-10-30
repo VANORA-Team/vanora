@@ -13,6 +13,7 @@ import {
 	Text,
 	type TUI,
 } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { editInExternalEditor } from "../external-editor.ts";
 import { getEditorTheme, theme } from "../theme/theme.ts";
@@ -90,12 +91,12 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		// Add hint
 		const hint =
-			keyHint("tui.select.confirm", "submit") +
+			keyHint("tui.select.confirm", t("common.submit")) +
 			"  " +
-			keyHint("tui.input.newLine", "newline") +
+			keyHint("tui.input.newLine", t("common.newline")) +
 			"  " +
-			keyHint("tui.select.cancel", "cancel") +
-			`  ${keyHint("app.editor.external", "external editor")}`;
+			keyHint("tui.select.cancel", t("common.cancel")) +
+			`  ${keyHint("app.editor.external", t("common.externalEditorHint"))}`;
 		this.addChild(new Text(hint, 1, 0));
 
 		this.addChild(new Spacer(1));

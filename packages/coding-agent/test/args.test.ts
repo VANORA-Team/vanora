@@ -340,6 +340,23 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--lang flag", () => {
+		test("parses --lang", () => {
+			expect(parseArgs(["--lang", "zh"]).lang).toBe("zh");
+			expect(parseArgs(["--lang", "en-US"]).lang).toBe("en");
+			expect(parseArgs(["--lang", "auto"]).lang).toBe("auto");
+		});
+
+		test("reports invalid and missing language values", () => {
+			expect(parseArgs(["--lang", "fr"]).diagnostics).toEqual([
+				{ type: "error", message: 'Invalid language "fr". Valid values: auto, en, zh' },
+			]);
+			expect(parseArgs(["--lang", "--print"]).diagnostics).toEqual([
+				{ type: "error", message: "--lang requires auto, en, or zh" },
+			]);
+		});
+	});
+
 	describe("--no-skills flag", () => {
 		test("parses --no-skills flag", () => {
 			const result = parseArgs(["--no-skills"]);

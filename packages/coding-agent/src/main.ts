@@ -45,6 +45,7 @@ import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { applyLanguageSetting, t } from "./core/i18n/index.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
@@ -71,7 +72,9 @@ import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
-const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
+function extensionLoadFailureHint(): string {
+	return t("startup.extensionLoadHint", { flag: `${APP_NAME} -ne` });
+}
 
 /**
  * Read all content from piped stdin.
@@ -99,7 +102,12 @@ async function readPipedStdin(): Promise<string | undefined> {
 function reportDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
 	for (const diagnostic of diagnostics) {
 		const color = diagnostic.type === "error" ? chalk.red : diagnostic.type === "warning" ? chalk.yellow : chalk.dim;
-		const prefix = diagnostic.type === "error" ? "Error: " : diagnostic.type === "warning" ? "Warning: " : "";
+		const prefix =
+			diagnostic.type === "error"
+				? t("diagnostics.errorPrefix")
+				: diagnostic.type === "warning"
+					? t("diagnostics.warningPrefix")
+					: "";
 		console.error(color(`${prefix}${diagnostic.message}`));
 	}
 }
@@ -383,7 +391,7 @@ export async function createSessionManager(
 				return forkSessionOrExit(resolved.path, cwd, sessionDir, parsed.sessionId);
 
 			case "not_found":
-				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
+				console.error(chalk.red(t("startup.noSessionMatching", { arg: resolved.arg })));
 				process.exit(1);
 		}
 	}
@@ -397,17 +405,17 @@ export async function createSessionManager(
 				return openSessionOrExit(resolved.path, sessionDir);
 
 			case "global": {
-				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
-				const shouldFork = await promptConfirm("Fork this session into current directory?");
+				console.log(chalk.yellow(t("startup.sessionFoundOtherProject", { cwd: resolved.cwd })));
+				const shouldFork = await promptConfirm(t("startup.forkIntoCurrent"));
 				if (!shouldFork) {
-					console.log(chalk.dim("Aborted."));
+					console.log(chalk.dim(t("startup.aborted")));
 					process.exit(0);
 				}
 				return forkSessionOrExit(resolved.path, cwd, sessionDir);
 			}
 
 			case "not_found":
-				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
+				console.error(chalk.red(t("startup.noSessionMatching", { arg: resolved.arg })));
 				process.exit(1);
 		}
 	}
@@ -562,8 +570,8 @@ async function promptForMissingSessionCwd(
 	settingsManager: SettingsManager,
 ): Promise<string | undefined> {
 	return showStartupSelector(settingsManager, formatMissingSessionCwdPrompt(issue), [
-		{ label: "Continue", value: issue.fallbackCwd },
-		{ label: "Cancel", value: undefined },
+		{ label: t("startup.continue"), value: issue.fallbackCwd },
+		{ label: t("startup.cancel"), value: undefined },
 	]);
 }
 
@@ -643,11 +651,11 @@ export async function main(args: string[], options?: MainOptions) {
 			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
 			result = await exportFromFile(parsed.export, outputPath);
 		} catch (error: unknown) {
-			const message = error instanceof Error ? error.message : "Failed to export session";
+			const message = error instanceof Error ? error.message : t("startup.exportFailed");
 			console.error(chalk.red(`Error: ${message}`));
 			process.exit(1);
 		}
-		console.log(`Exported to: ${result}`);
+		console.log(t("startup.exportedTo", { path: result }));
 		process.exit(0);
 	}
 
@@ -662,14 +670,14 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 
-	validateForkFlags(parsed);
-	validateSessionIdFlags(parsed);
-
 	// Run migrations (pass cwd for project-local migrations)
 	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
 	time("runMigrations");
 
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
+	applyLanguageSetting(parsed.lang ?? startupSettingsManager.getLanguage());
+	validateForkFlags(parsed);
+	validateSessionIdFlags(parsed);
 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
 
 	// Experimental first-time setup: theme choice and analytics opt-in.
@@ -920,7 +928,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	if (hasRuntimeErrors) {
 		if (runtime.diagnostics.some((diagnostic) => diagnostic.message.includes("Failed to load extension"))) {
-			console.error(chalk.yellow(EXTENSION_LOAD_FAILURE_HINT));
+			console.error(chalk.yellow(extensionLoadFailureHint()));
 		}
 		process.exit(1);
 	}
@@ -962,6 +970,7 @@ export async function main(args: string[], options?: MainOptions) {
 			verbose: parsed.verbose,
 			tuiMode: parsed.tuiMode,
 			initialThemeSetting: parsed.useTheme,
+			language: parsed.lang,
 		});
 		if (startupBenchmark) {
 			await interactiveMode.init();

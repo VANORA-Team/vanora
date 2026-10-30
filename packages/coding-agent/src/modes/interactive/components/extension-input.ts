@@ -3,6 +3,7 @@
  */
 
 import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -71,7 +72,11 @@ export class ExtensionInputComponent extends Container implements Focusable {
 		this.addChild(this.input);
 		this.addChild(new Spacer(1));
 		this.addChild(
-			new Text(`${keyHint("tui.select.confirm", "submit")}  ${keyHint("tui.select.cancel", "cancel")}`, 1, 0),
+			new Text(
+				`${keyHint("tui.select.confirm", t("common.submit"))}  ${keyHint("tui.select.cancel", t("common.cancel"))}`,
+				1,
+				0,
+			),
 		);
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());

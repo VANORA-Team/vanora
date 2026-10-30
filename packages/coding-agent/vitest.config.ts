@@ -9,7 +9,8 @@ export default mergeConfig(
 			environment: "node",
 			testTimeout: 30000,
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
-			env: { VANORA_OFFLINE: "1" },
+			// Pin the UI language so English assertions do not depend on the developer's locale.
+			env: { VANORA_OFFLINE: "1", VANORA_LANGUAGE: "en" },
 			unstubEnvs: true,
 			reporters: process.env.GITHUB_ACTIONS ? ["dot", "github-actions"] : ["dot"],
 			silent: "passed-only",

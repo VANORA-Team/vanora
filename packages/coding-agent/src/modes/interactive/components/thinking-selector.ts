@@ -11,6 +11,7 @@ import {
 	Spacer,
 	Text,
 } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { getSelectListTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
@@ -20,15 +21,15 @@ const THINKING_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
-const LEVEL_DESCRIPTIONS: Record<ThinkingLevel, string> = {
-	off: "No reasoning",
-	minimal: "Very brief reasoning (~1k tokens)",
-	low: "Light reasoning (~2k tokens)",
-	medium: "Moderate reasoning (~8k tokens)",
-	high: "Deep reasoning (~16k tokens)",
-	xhigh: "Extra-high reasoning (~32k tokens)",
-	max: "Maximum reasoning",
-};
+const LEVEL_DESCRIPTIONS = (): Record<ThinkingLevel, string> => ({
+	off: t("thinking.level.off"),
+	minimal: t("thinking.level.minimal"),
+	low: t("thinking.level.low"),
+	medium: t("thinking.level.medium"),
+	high: t("thinking.level.high"),
+	xhigh: t("thinking.level.xhigh"),
+	max: t("thinking.level.max"),
+});
 
 /**
  * Component that renders a thinking level selector with borders
@@ -64,20 +65,23 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 		this.onSelect = onSelect;
 		this.onCancel = onCancel;
 		this.onSelectAsDefault = onSelectAsDefault;
+		const levelDescriptions = LEVEL_DESCRIPTIONS();
 
 		this.allItems = availableLevels.map((level) => ({
 			value: level,
 			label: `${level === currentLevel ? "✓ " : "  "}${level}`,
 			description:
-				level === defaultThinkingLevel ? `${LEVEL_DESCRIPTIONS[level]} · default` : LEVEL_DESCRIPTIONS[level],
+				level === defaultThinkingLevel
+					? t("thinking.level.defaultSuffix", { description: levelDescriptions[level] })
+					: levelDescriptions[level],
 		}));
 
 		// Add top border
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.addChild(new Text("Thinking Level", 0, 0));
+		this.addChild(new Text(t("thinking.title"), 0, 0));
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(`${keyDisplayText("app.thinking.cycle")} cycles thinking levels in-session`, 0, 0));
+		this.addChild(new Text(t("thinking.cycleHint", { key: keyDisplayText("app.thinking.cycle") }), 0, 0));
 		this.addChild(new Spacer(1));
 
 		this.searchInput = new Input();
@@ -94,7 +98,11 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 			new Text(
 				theme.fg(
 					"dim",
-					`  ${keyDisplayText("tui.select.confirm")} to select · ${keyDisplayText("app.thinking.save")} to set as default · ${keyDisplayText("tui.select.cancel")} to cancel`,
+					t("thinking.footer", {
+						confirm: keyDisplayText("tui.select.confirm"),
+						save: keyDisplayText("app.thinking.save"),
+						cancel: keyDisplayText("tui.select.cancel"),
+					}),
 				),
 				0,
 				0,

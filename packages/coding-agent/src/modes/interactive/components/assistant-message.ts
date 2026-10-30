@@ -10,6 +10,7 @@ import {
 	Text,
 } from "@vanora/tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+import { t } from "../../../core/i18n/index.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 import { MessageBlock } from "./message-block.ts";
@@ -41,7 +42,7 @@ export class AssistantMessageComponent extends MessageBlock {
 		message?: AssistantMessage,
 		hideThinkingBlock = false,
 		markdownTheme: MarkdownTheme = getMarkdownTheme(),
-		hiddenThinkingLabel = "Thinking...",
+		hiddenThinkingLabel = t("status.thinkingPlaceholder"),
 		outputPad = 1,
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
@@ -230,21 +231,21 @@ export class AssistantMessageComponent extends MessageBlock {
 		// Length stops can happen before a tool call is complete, so surface them here too.
 		if (message.stopReason === "length") {
 			container.addChild(new Spacer(1));
-			container.addChild(
-				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
-			);
+			container.addChild(new Text(theme.fg("error", t("assistant.truncated")), this.outputPad, 0));
 		} else if (!hasToolCalls(message)) {
 			if (message.stopReason === "aborted") {
 				const abortMessage =
 					message.errorMessage && message.errorMessage !== "Request was aborted"
 						? message.errorMessage
-						: "Operation aborted";
+						: t("status.operationAborted");
 				container.addChild(new Spacer(1));
 				container.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
 			} else if (message.stopReason === "error") {
-				const errorMsg = message.errorMessage || "Unknown error";
+				const errorMsg = message.errorMessage || t("common.unknownError");
 				container.addChild(new Spacer(1));
-				container.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+				container.addChild(
+					new Text(theme.fg("error", t("assistant.error", { error: errorMsg })), this.outputPad, 0),
+				);
 			}
 		}
 		this.contentDirty = false;

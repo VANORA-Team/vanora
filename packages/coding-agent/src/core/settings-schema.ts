@@ -263,6 +263,12 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.quietStartup,
 			}),
 		),
+		language: Type.Optional(
+			Type.Union([Type.Literal("auto"), Type.Literal("en"), Type.Literal("zh")], {
+				description: 'UI language. Use "auto" to follow the terminal locale. Global setting only.',
+				default: SETTINGS_DEFAULTS.language,
+			}),
+		),
 		defaultProjectTrust: Type.Optional(
 			Type.Union([Type.Literal("ask"), Type.Literal("always"), Type.Literal("never")], {
 				description: "Global setting only.",

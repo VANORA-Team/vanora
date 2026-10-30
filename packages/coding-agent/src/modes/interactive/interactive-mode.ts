@@ -96,6 +96,7 @@ import type {
 } from "../../core/extensions/index.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
+import { applyLanguageSetting, type LanguageSetting, t, tPlural } from "../../core/i18n/index.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import type { McpHttpServerConfig } from "../../core/mcp-servers.ts";
 import { createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
@@ -116,7 +117,7 @@ import {
 	type UsageEntry,
 } from "../../core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
+import { getBuiltinSlashCommands } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
@@ -343,13 +344,16 @@ export function formatCrashExtensionHint(extensionMatches: readonly string[] | u
 			: quoted.length === 2
 				? quoted.join(" and ")
 				: `${quoted.slice(0, -1).join(", ")}, and ${quoted[quoted.length - 1]}`;
-	const noun = matches.length === 1 ? "extension" : "extensions";
-	const pronoun = matches.length === 1 ? "it" : "them";
-	return `A stack frame came from loaded ${noun} ${labels}, which may be involved. Try disabling ${pronoun} with \`${APP_NAME} config\`, or run \`${APP_NAME} -ne\` to confirm.`;
+	const noun = matches.length === 1 ? t("common.extension") : t("common.extensions");
+	const pronoun = matches.length === 1 ? t("common.extensionPronoun") : t("common.extensionsPronoun");
+	return t("warning.extensionStack", {
+		noun,
+		labels,
+		pronoun,
+		config: `${APP_NAME} config`,
+		noExtensions: `${APP_NAME} -ne`,
+	});
 }
-
-const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING =
-	"Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
 
 function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
@@ -387,8 +391,8 @@ function hasDefaultModelProvider(providerId: string): providerId is keyof typeof
 
 function llamaCppPostLoginGuidance(actionLabel: string, loadedModelCount: number): string {
 	return loadedModelCount === 0
-		? `${actionLabel}. No llama.cpp models are loaded. Use /llama to load a model, then /model to select it.`
-		: `${actionLabel}. Use /model to select a loaded llama.cpp model, or /llama to manage models.`;
+		? t("auth.llamaNoModels", { action: actionLabel })
+		: t("auth.llamaSelect", { action: actionLabel });
 }
 
 type LoginProviderCompletionOption = {
@@ -397,8 +401,6 @@ type LoginProviderCompletionOption = {
 	authTypes: AuthSelectorProvider["authType"][];
 	subscription?: boolean;
 };
-
-const RADIUS_LOGIN_INTRO = "Radius is a service crafted for Pi by the builders of Pi, Earendil Works";
 
 const AUTH_TYPE_ORDER = { oauth: 0, api_key: 1 } satisfies Record<AuthSelectorProvider["authType"], number>;
 
@@ -474,6 +476,8 @@ export interface InteractiveModeOptions {
 	tuiMode?: TuiMode;
 	/** Initial interactive theme setting for this invocation. */
 	initialThemeSetting?: string;
+	/** UI language override for this invocation (--lang). */
+	language?: LanguageSetting;
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
 }
@@ -514,9 +518,16 @@ export class InteractiveMode {
 	private workingMessage: string | undefined = undefined;
 	private workingVisible = true;
 	private workingIndicatorOptions: WorkingIndicatorOptions | undefined = undefined;
-	private readonly defaultWorkingMessage = "Working";
-	private readonly defaultHiddenThinkingLabel = "Thinking...";
-	private hiddenThinkingLabel = this.defaultHiddenThinkingLabel;
+	private hiddenThinkingLabelOverride: string | undefined;
+	private get defaultWorkingMessage(): string {
+		return t("status.working");
+	}
+	private get defaultHiddenThinkingLabel(): string {
+		return t("status.thinkingPlaceholder");
+	}
+	private get hiddenThinkingLabel(): string {
+		return this.hiddenThinkingLabelOverride ?? this.defaultHiddenThinkingLabel;
+	}
 
 	private lastSigintTime = 0;
 	private lastEscapeTime = 0;
@@ -652,6 +663,7 @@ export class InteractiveMode {
 
 	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {}) {
 		this.runtimeHost = runtimeHost;
+		applyLanguageSetting(options.language ?? this.settingsManager.getLanguage());
 		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
@@ -754,7 +766,7 @@ export class InteractiveMode {
 	}
 
 	private getBuiltInCommandConflictDiagnostics(extensionRunner: ExtensionRunner): ResourceDiagnostic[] {
-		const builtinNames = new Set(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
+		const builtinNames = new Set(getBuiltinSlashCommands().map((command) => command.name));
 		return extensionRunner
 			.getRegisteredCommands()
 			.filter((command) => builtinNames.has(command.name))
@@ -770,7 +782,7 @@ export class InteractiveMode {
 
 	private createBaseAutocompleteProvider(): AutocompleteProvider {
 		// Define commands for autocomplete
-		const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.map((command) => ({
+		const slashCommands: SlashCommand[] = getBuiltinSlashCommands().map((command) => ({
 			name: command.name,
 			description: command.description,
 			...(command.argumentHint && { argumentHint: command.argumentHint }),
@@ -903,10 +915,13 @@ export class InteractiveMode {
 		if (this.settingsManager.getCollapseChangelog()) {
 			const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
 			const latestVersion = versionMatch ? versionMatch[1] : this.version;
-			const condensedText = `Updated to v${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
+			const condensedText = t("startup.changelog.condensed", {
+				version: latestVersion,
+				command: theme.bold("/changelog"),
+			});
 			this.chatContainer.addChild(new Text(condensedText, 1, 0));
 		} else {
-			this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
+			this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", t("changelog.title"))), 1, 0));
 			this.chatContainer.addChild(new Spacer(1));
 			this.chatContainer.addChild(
 				new Markdown(this.changelogMarkdown.trim(), 1, 0, this.getMarkdownThemeWithSettings()),
@@ -1108,47 +1123,45 @@ export class InteractiveMode {
 
 			const expandedInstructions = () =>
 				[
-					hint("app.interrupt", "to interrupt"),
-					hint("app.clear", "to clear"),
-					rawKeyHint(`${keyText("app.clear")} twice`, "to exit"),
-					hint("app.exit", "to exit (empty)"),
-					hint("app.suspend", "to suspend"),
-					keyHint("tui.editor.deleteToLineEnd", "to delete to end"),
-					hint("app.thinking.cycle", "to cycle thinking level"),
+					hint("app.interrupt", t("startup.hint.interrupt")),
+					hint("app.clear", t("startup.hint.clear")),
+					rawKeyHint(`${keyText("app.clear")} ${t("startup.hint.twice")}`, t("startup.hint.exitTwice")),
+					hint("app.exit", t("startup.hint.exitEmpty")),
+					hint("app.suspend", t("startup.hint.suspend")),
+					keyHint("tui.editor.deleteToLineEnd", t("startup.hint.deleteToEnd")),
+					hint("app.thinking.cycle", t("startup.hint.cycleThinking")),
 					rawKeyHint(
 						`${keyText("app.model.cycleForward")}/${keyText("app.model.cycleBackward")}`,
-						"to cycle models",
+						t("startup.hint.cycleModels"),
 					),
-					hint("app.model.select", "to select model"),
-					hint("app.tools.expand", "to expand tools"),
-					hint("app.thinking.toggle", "to expand thinking"),
-					hint("app.editor.external", "for external editor"),
-					rawKeyHint("/", "for commands"),
-					rawKeyHint("!", "to run bash"),
-					rawKeyHint("!!", "to run bash (no context)"),
-					hint("app.message.followUp", "to queue follow-up"),
-					hint("app.message.dequeue", "to edit all queued messages"),
-					hint("app.clipboard.pasteImage", "to paste files on macOS, images, or text"),
-					rawKeyHint("drop files", "to attach"),
+					hint("app.model.select", t("startup.hint.selectModel")),
+					hint("app.tools.expand", t("startup.hint.expandTools")),
+					hint("app.thinking.toggle", t("startup.hint.expandThinking")),
+					hint("app.editor.external", t("startup.hint.externalEditor")),
+					rawKeyHint("/", t("startup.hint.commands")),
+					rawKeyHint("!", t("startup.hint.runBash")),
+					rawKeyHint("!!", t("startup.hint.runBashNoContext")),
+					hint("app.message.followUp", t("startup.hint.queueFollowUp")),
+					hint("app.message.dequeue", t("startup.hint.editQueued")),
+					hint("app.clipboard.pasteImage", t("startup.hint.pasteClipboard")),
+					rawKeyHint("drop files", t("startup.hint.attachFiles")),
 				].join("\n");
 			const compactInstructions = () =>
 				[
-					hint("app.interrupt", "interrupt"),
-					rawKeyHint(`${keyText("app.clear")}/${keyText("app.exit")}`, "clear/exit"),
-					rawKeyHint("/", "commands"),
-					rawKeyHint("!", "bash"),
-					hint("app.tools.expand", "more"),
+					hint("app.interrupt", t("startup.hint.compactInterrupt")),
+					rawKeyHint(`${keyText("app.clear")}/${keyText("app.exit")}`, t("startup.hint.clearExit")),
+					rawKeyHint("/", t("startup.hint.compactCommands")),
+					rawKeyHint("!", t("startup.hint.bash")),
+					hint("app.tools.expand", t("startup.hint.more")),
 				].join(theme.fg("muted", " · "));
 			const compactOnboarding = () =>
 				theme.fg(
 					"dim",
-					`Press ${keyText("app.tools.expand")} to show full startup help${showDetails ? " and loaded resources" : ""}.`,
+					t(showDetails ? "startup.compactOnboardingDetails" : "startup.compactOnboarding", {
+						key: keyText("app.tools.expand"),
+					}),
 				);
-			const onboarding = () =>
-				theme.fg(
-					"dim",
-					`Vanora can explain its own features and look up its docs. Ask it how to use or extend Vanora.`,
-				);
+			const onboarding = () => theme.fg("dim", t("startup.onboarding"));
 			const header = new BuiltInHeader(
 				() => `${withLogo(compactInstructions())}\n${compactOnboarding()}\n\n${onboarding()}`,
 				() => `${withLogo(expandedInstructions())}\n\n${onboarding()}`,
@@ -1295,12 +1308,12 @@ export class InteractiveMode {
 		}
 
 		if (migratedProviders && migratedProviders.length > 0) {
-			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
+			this.showWarning(t("warning.migratedCredentials", { providers: migratedProviders.join(", ") }));
 		}
 
 		const modelsJsonError = this.session.modelRuntime.getError();
 		if (modelsJsonError) {
-			this.showError(`models.json error: ${modelsJsonError}`);
+			this.showError(t("error.modelsJson", { error: modelsJsonError }));
 		}
 
 		if (modelFallbackMessage) {
@@ -1310,9 +1323,7 @@ export class InteractiveMode {
 		const crash = takeUnnotifiedCrash();
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
-			this.showWarning(
-				`${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
-			);
+			this.showWarning(t("warning.crash", { app: APP_NAME, when, message: crash.message }));
 		}
 
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
@@ -1323,7 +1334,7 @@ export class InteractiveMode {
 			try {
 				await this.session.prompt(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+				const errorMessage = error instanceof Error ? error.message : t("error.unknownErrorOccurred");
 				this.showError(errorMessage);
 			}
 		}
@@ -1334,7 +1345,7 @@ export class InteractiveMode {
 				try {
 					await this.session.prompt(message);
 				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+					const errorMessage = error instanceof Error ? error.message : t("error.unknownErrorOccurred");
 					this.showError(errorMessage);
 				}
 			}
@@ -1346,7 +1357,7 @@ export class InteractiveMode {
 			try {
 				await this.session.prompt(userInput);
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+				const errorMessage = error instanceof Error ? error.message : t("error.unknownErrorOccurred");
 				this.showError(errorMessage);
 			}
 		}
@@ -1407,11 +1418,11 @@ export class InteractiveMode {
 		if (extendedKeys === undefined) return undefined;
 
 		if (extendedKeys !== "on" && extendedKeys !== "always") {
-			return "tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux.";
+			return t("warning.tmuxExtendedKeys");
 		}
 
 		if (extendedKeysFormat === "xterm") {
-			return "tmux extended-keys-format is xterm. Pi works best with csi-u. Add `set -g extended-keys-format csi-u` to ~/.tmux.conf and restart tmux.";
+			return t("warning.tmuxExtendedKeysFormat");
 		}
 
 		return undefined;
@@ -1951,7 +1962,7 @@ export class InteractiveMode {
 						contextFiles.map((contextFile) => this.formatContextPath(contextFile.path)),
 						{ sort: false },
 					);
-				addLoadedSection("Context", contextCompactList, contextList);
+				addLoadedSection(t("startup.section.context"), contextCompactList, contextList);
 			}
 
 			const skills = skillsResult.skills;
@@ -1965,7 +1976,7 @@ export class InteractiveMode {
 						formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
 					});
 				const skillCompactList = () => formatCompactList(skills.map((skill) => skill.name));
-				addLoadedSection("Skills", skillCompactList, skillList);
+				addLoadedSection(t("startup.section.skills"), skillCompactList, skillList);
 			}
 
 			const templates = this.session.promptTemplates;
@@ -1986,7 +1997,7 @@ export class InteractiveMode {
 						},
 					});
 				const promptCompactList = () => formatCompactList(templates.map((template) => `/${template.name}`));
-				addLoadedSection("Prompts", promptCompactList, templateList);
+				addLoadedSection(t("startup.section.prompts"), promptCompactList, templateList);
 			}
 
 			if (extensions.length > 0) {
@@ -1999,7 +2010,7 @@ export class InteractiveMode {
 					});
 				const extensionLabels = this.getCompactExtensionLabels(extensions);
 				const extensionCompactList = () => formatCompactList(extensionLabels);
-				addLoadedSection("Extensions", extensionCompactList, extList, "mdHeading");
+				addLoadedSection(t("startup.section.extensions"), extensionCompactList, extList, "mdHeading");
 			}
 		}
 
@@ -2008,7 +2019,11 @@ export class InteractiveMode {
 			if (skillDiagnostics.length > 0) {
 				const warningLines = () => this.formatDiagnostics(skillDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
-					new ThemedText(() => `${theme.fg("warning", "[Skill conflicts]")}\n${warningLines()}`, 0, 0),
+					new ThemedText(
+						() => `${theme.fg("warning", `[${t("startup.diagnostics.skillConflicts")}]`)}\n${warningLines()}`,
+						0,
+						0,
+					),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -2017,7 +2032,11 @@ export class InteractiveMode {
 			if (promptDiagnostics.length > 0) {
 				const warningLines = () => this.formatDiagnostics(promptDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
-					new ThemedText(() => `${theme.fg("warning", "[Prompt conflicts]")}\n${warningLines()}`, 0, 0),
+					new ThemedText(
+						() => `${theme.fg("warning", `[${t("startup.diagnostics.promptConflicts")}]`)}\n${warningLines()}`,
+						0,
+						0,
+					),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -2041,7 +2060,11 @@ export class InteractiveMode {
 			if (extensionDiagnostics.length > 0) {
 				const warningLines = () => this.formatDiagnostics(extensionDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
-					new ThemedText(() => `${theme.fg("warning", "[Extension issues]")}\n${warningLines()}`, 0, 0),
+					new ThemedText(
+						() => `${theme.fg("warning", `[${t("startup.diagnostics.extensionIssues")}]`)}\n${warningLines()}`,
+						0,
+						0,
+					),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -2050,7 +2073,11 @@ export class InteractiveMode {
 			if (themeDiagnostics.length > 0) {
 				const warningLines = () => this.formatDiagnostics(themeDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
-					new ThemedText(() => `${theme.fg("warning", "[Theme conflicts]")}\n${warningLines()}`, 0, 0),
+					new ThemedText(
+						() => `${theme.fg("warning", `[${t("startup.diagnostics.themeConflicts")}]`)}\n${warningLines()}`,
+						0,
+						0,
+					),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -2075,7 +2102,7 @@ export class InteractiveMode {
 					try {
 						return await this.runtimeHost.newSession(options);
 					} catch (error: unknown) {
-						return this.handleFatalRuntimeError("Failed to create session", error);
+						return this.handleFatalRuntimeError(t("error.createSession"), error);
 					}
 				},
 				fork: async (entryId, options) => {
@@ -2083,11 +2110,11 @@ export class InteractiveMode {
 						const result = await this.runtimeHost.fork(entryId, options);
 						if (!result.cancelled) {
 							this.editor.setText(result.selectedText ?? "");
-							this.showStatus("Forked to new session");
+							this.showStatus(t("status.forked"));
 						}
 						return { cancelled: result.cancelled };
 					} catch (error: unknown) {
-						return this.handleFatalRuntimeError("Failed to fork session", error);
+						return this.handleFatalRuntimeError(t("error.forkSession"), error);
 					}
 				},
 				navigateTree: async (targetId, options) => {
@@ -2106,7 +2133,7 @@ export class InteractiveMode {
 					if (result.editorText && !this.editor.getText().trim()) {
 						this.editor.setText(result.editorText);
 					}
-					this.showStatus("Navigated to selected point");
+					this.showStatus(t("status.navigated"));
 					void this.flushCompactionQueue({ willRetry: false });
 					return { cancelled: false };
 				},
@@ -2255,8 +2282,10 @@ export class InteractiveMode {
 	}
 
 	private crashReportInstructions(): string {
-		const resume = this.session.sessionFile ? `run \`${APP_NAME} -r\` to resume the session, then` : "start pi and";
-		return `To report this crash: ${resume} run /bug. The crash details are attached automatically.`;
+		const resume = this.session.sessionFile
+			? t("crash.reportResume", { command: `${APP_NAME} -r` })
+			: t("crash.reportStart", { app: APP_NAME });
+		return t("crash.report", { resume });
 	}
 
 	private suggestBugReport(): void {
@@ -2291,13 +2320,17 @@ export class InteractiveMode {
 		this.installChangeWarningShown = true;
 		const cause =
 			change.kind === "updated"
-				? `${APP_NAME} was updated to ${change.version} while this session was running (${VERSION})`
-				: `The ${APP_NAME} installation this session runs from was removed or replaced`;
+				? t("warning.installChangedUpdated", {
+						app: APP_NAME,
+						version: change.version,
+						current: VERSION,
+					})
+				: t("warning.installChangedRemoved", { app: APP_NAME });
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		const restart = resumeCommand
-			? `Restart with \`${resumeCommand}\` to continue this session.`
-			: `Restart ${APP_NAME}.`;
-		this.showWarning(`${cause}. Features that load code on demand can fail until restart. ${restart}`);
+			? t("warning.restartWith", { command: resumeCommand })
+			: t("warning.restartApp", { app: APP_NAME });
+		this.showWarning(t("warning.installChangedBody", { cause, restart }));
 		return true;
 	}
 
@@ -2381,7 +2414,9 @@ export class InteractiveMode {
 				if (matchesKey(data, shortcutStr as KeyId)) {
 					// Run handler async, don't block input
 					Promise.resolve(shortcut.handler(createContext())).catch((err) => {
-						this.showError(`Shortcut handler error: ${err instanceof Error ? err.message : String(err)}`);
+						this.showError(
+							t("error.shortcutHandler", { error: err instanceof Error ? err.message : String(err) }),
+						);
 					});
 					return true;
 				}
@@ -2476,7 +2511,7 @@ export class InteractiveMode {
 	}
 
 	private setHiddenThinkingLabel(label?: string): void {
-		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
+		this.hiddenThinkingLabelOverride = label;
 		for (const child of chatComponents(this.chatContainer)) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
@@ -2570,7 +2605,10 @@ export class InteractiveMode {
 		this.setWorkingIndicator();
 		if (this.activeStatusIndicator?.kind === "working") {
 			this.activeStatusIndicator.setMessage(
-				`${this.defaultWorkingMessage} (${keyText("app.interrupt")} to interrupt)`,
+				t("status.workingWithInterrupt", {
+					message: this.defaultWorkingMessage,
+					key: keyText("app.interrupt"),
+				}),
 			);
 		}
 		this.setHiddenThinkingLabel();
@@ -2880,7 +2918,7 @@ export class InteractiveMode {
 
 	private async promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined> {
 		const confirmed = await this.showExtensionConfirm(
-			"Session cwd not found",
+			t("dialog.sessionCwdNotFound"),
 			formatMissingSessionCwdPrompt(error.issue),
 		);
 		return confirmed ? error.issue.fallbackCwd : undefined;
@@ -3264,13 +3302,13 @@ export class InteractiveMode {
 				this.ui.requestRender();
 			}
 		} catch (error) {
-			this.showError(`Failed to paste from clipboard: ${error instanceof Error ? error.message : String(error)}`);
+			this.showError(t("error.pasteFailed", { error: error instanceof Error ? error.message : String(error) }));
 		}
 	}
 
 	private handleStartupSubmit(text: string): void {
 		this.editor.setText(text);
-		this.showStatus("Startup is still in progress");
+		this.showStatus(t("status.startupInProgress"));
 	}
 
 	/** The sidebar shows when the user has not dismissed it and the terminal is wide enough for both panes. */
@@ -3476,7 +3514,7 @@ export class InteractiveMode {
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
 					if (this.session.isBashRunning) {
-						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
+						this.showWarning(t("warning.bashAlreadyRunning"));
 						this.editor.setText(text);
 						return;
 					}
@@ -3704,8 +3742,8 @@ export class InteractiveMode {
 						const retryAttempt = this.session.retryAttempt;
 						errorMessage =
 							retryAttempt > 0
-								? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-								: "Operation aborted";
+								? tPlural(retryAttempt, "status.abortedAfterOne", "status.abortedAfterMany")
+								: t("status.operationAborted");
 						this.streamingMessage.errorMessage = errorMessage;
 					}
 					this.streamingComponent.updateContent(this.streamingMessage, false);
@@ -3839,14 +3877,14 @@ export class InteractiveMode {
 				this.clearStatusIndicator("compaction");
 				if (event.aborted) {
 					if (event.reason === "manual") {
-						this.showError("Compaction cancelled");
+						this.showError(t("status.compactionCancelled"));
 					} else {
-						this.showStatus("Auto-compaction cancelled");
+						this.showStatus(t("status.autoCompactionCancelled"));
 					}
 				} else if (event.result) {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.type !== "compaction") {
-						throw new Error("Completed compaction is missing from the session context");
+						throw new Error(t("error.compactionMissing"));
 					}
 					this.chatContainer.clear();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
@@ -3902,7 +3940,12 @@ export class InteractiveMode {
 				this.clearStatusIndicator("retry");
 				// Show error only on final failure (success shows normal response)
 				if (!event.success) {
-					this.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
+					this.showError(
+						t("error.retryFailed", {
+							count: event.attempt,
+							error: event.finalError || t("common.unknownError"),
+						}),
+					);
 				}
 				this.ui.requestRender();
 				break;
@@ -4254,10 +4297,10 @@ export class InteractiveMode {
 								const retryAttempt = this.session.retryAttempt;
 								errorMessage =
 									retryAttempt > 0
-										? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-										: "Operation aborted";
+										? tPlural(retryAttempt, "status.abortedAfterOne", "status.abortedAfterMany")
+										: t("status.operationAborted");
 							} else {
-								errorMessage = message.errorMessage || "Error";
+								errorMessage = message.errorMessage || t("error.error");
 							}
 							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
 						} else {
@@ -4339,10 +4382,14 @@ export class InteractiveMode {
 		const { usage } = notice;
 		const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 		const cost = usage.cost.total >= 0.01 ? ` (~$${usage.cost.total.toFixed(2)})` : "";
-		const label = notice.kind === "compaction" ? "Compaction" : "Branch summary";
+		const label = notice.kind === "compaction" ? t("notice.compaction") : t("notice.branchSummary");
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
-			new ThemedText(() => theme.fg("warning", `${label}: ${formatTokens(tokens)} tokens billed${cost}`), 1, 0),
+			new ThemedText(
+				() => theme.fg("warning", t("notice.tokensBilled", { label, tokens: formatTokens(tokens) }) + cost),
+				1,
+				0,
+			),
 		);
 	}
 
@@ -4381,15 +4428,9 @@ export class InteractiveMode {
 		}
 		if (droppedCount <= previousDroppedCount) return;
 
-		const noun = droppedCount === 1 ? "thinking block" : "thinking blocks";
+		const notice = tPlural(droppedCount, "notice.thinkingDroppedOne", "notice.thinkingDroppedMany");
 		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(
-			new ThemedText(
-				() => theme.fg("warning", `Anthropic dropped ${droppedCount} ${noun} (details in session)`),
-				1,
-				0,
-			),
-		);
+		this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", notice), 1, 0));
 	}
 
 	/**
@@ -4409,12 +4450,12 @@ export class InteractiveMode {
 		if (miss.missedTokens < 20_000 && miss.missedCost < 0.1) return;
 
 		const cost = miss.missedCost >= 0.01 ? ` (~$${miss.missedCost.toFixed(2)})` : "";
-		const reBilled = `${formatTokens(miss.missedTokens)} tokens re-billed${cost}`;
-		let label = "Cache miss";
+		const reBilled = t("notice.tokensRebilled", { tokens: formatTokens(miss.missedTokens) }) + cost;
+		let label = t("notice.cacheMiss");
 		if (miss.modelChanged) {
-			label = "Cache miss after model switch";
+			label = t("notice.cacheMissAfterModelSwitch");
 		} else if (miss.idleMs >= CACHE_TTL_MS) {
-			label = `Cache miss after ${Math.round(miss.idleMs / 60_000)}m idle`;
+			label = t("notice.cacheMissAfterIdle", { minutes: Math.round(miss.idleMs / 60_000) });
 		}
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
@@ -4432,8 +4473,8 @@ export class InteractiveMode {
 		const allEntries = this.sessionManager.getEntries();
 		const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
 		if (compactionCount > 0) {
-			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-			this.showStatus(`Session compacted ${times}`);
+			const times = compactionCount === 1 ? t("status.timesOne") : t("status.timesMany", { count: compactionCount });
+			this.showStatus(t("status.sessionCompacted", { times }));
 		}
 	}
 
@@ -4540,7 +4581,7 @@ export class InteractiveMode {
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+			process.stdout.write(`${chalk.dim(t("resume.exitHint"))} ${resumeCommand}\n`);
 		}
 
 		process.exit(0);
@@ -4654,7 +4695,7 @@ export class InteractiveMode {
 
 	private handleCtrlZ(): void {
 		if (process.platform === "win32") {
-			this.showStatus("Suspend to background is not supported on Windows");
+			this.showStatus(t("status.suspendUnsupported"));
 			return;
 		}
 
@@ -4724,9 +4765,13 @@ export class InteractiveMode {
 	private handleDequeue(): void {
 		const restored = this.restoreQueuedMessagesToEditor();
 		if (restored === 0) {
-			this.showStatus("No queued messages to restore");
+			this.showStatus(t("status.noQueuedMessages"));
 		} else {
-			this.showStatus(`Restored ${restored} queued message${restored > 1 ? "s" : ""} to editor`);
+			this.showStatus(
+				tPlural(restored, "status.restoredQueuedOne", "status.restoredQueuedMany", {
+					count: restored,
+				}),
+			);
 		}
 	}
 
@@ -4744,11 +4789,11 @@ export class InteractiveMode {
 	private cycleThinkingLevel(): void {
 		const newLevel = this.session.cycleThinkingLevel();
 		if (newLevel === undefined) {
-			this.showStatus("Current model does not support thinking");
+			this.showStatus(t("status.modelNoThinking"));
 		} else {
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
-			this.showStatus(`Thinking level: ${newLevel}`);
+			this.showStatus(t("status.thinkingLevel", { level: newLevel }));
 		}
 	}
 
@@ -4756,14 +4801,24 @@ export class InteractiveMode {
 		try {
 			const result = await this.session.cycleModel(direction);
 			if (result === undefined) {
-				const msg = this.session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available";
+				const msg =
+					this.session.scopedModels.length > 0
+						? t("status.onlyOneModelInScope")
+						: t("status.onlyOneModelAvailable");
 				this.showStatus(msg);
 			} else {
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
 				const thinkingStr =
-					result.model.reasoning && result.thinkingLevel !== "off" ? ` (thinking: ${result.thinkingLevel})` : "";
-				this.showStatus(`Switched to ${result.model.name || result.model.id}${thinkingStr}`);
+					result.model.reasoning && result.thinkingLevel !== "off"
+						? t("status.thinkingSuffix", { level: result.thinkingLevel })
+						: "";
+				this.showStatus(
+					t("status.switchedTo", {
+						model: result.model.name || result.model.id,
+						thinking: thinkingStr,
+					}),
+				);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(result.model);
 			}
 		} catch (error) {
@@ -4795,7 +4850,7 @@ export class InteractiveMode {
 				child.setExpanded(expanded);
 			}
 		}
-		this.showStatus(`Tool output: ${expanded ? "expanded" : "collapsed"}`);
+		this.showStatus(t("status.toolOutput", { state: expanded ? t("status.expanded") : t("status.collapsed") }));
 	}
 
 	/** Update rendered assistant messages without rebuilding live tool components. */
@@ -4812,7 +4867,9 @@ export class InteractiveMode {
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
 		this.updateThinkingBlockVisibility();
-		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
+		this.showStatus(
+			t("status.thinkingBlocks", { state: this.hideThinkingBlock ? t("status.hidden") : t("status.visible") }),
+		);
 	}
 
 	private async handleOpenExternalEditor(): Promise<void> {
@@ -4856,21 +4913,25 @@ export class InteractiveMode {
 
 	showNewVersionNotification(release: LatestVanoraRelease): void {
 		const updateInstruction = () =>
-			theme.fg("muted", `New version ${release.version} is available. Run `) +
+			theme.fg("muted", t("update.newVersion", { version: release.version })) +
 			theme.fg("accent", `${APP_NAME} update`);
 		const changelogUrl = "https://pi.dev/changelog";
 		const changelogLine = () => {
 			const changelogLink = getCapabilities().hyperlinks
 				? hyperlink(theme.fg("accent", changelogUrl), changelogUrl)
 				: theme.fg("accent", changelogUrl);
-			return theme.fg("muted", "Changelog: ") + changelogLink;
+			return theme.fg("muted", t("update.changelog")) + changelogLink;
 		};
 		const note = release.note?.trim();
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
 		this.chatContainer.addChild(
-			new ThemedText(() => `${theme.bold(theme.fg("warning", "Update Available"))}\n${updateInstruction()}`, 1, 0),
+			new ThemedText(
+				() => `${theme.bold(theme.fg("warning", t("update.available")))}\n${updateInstruction()}`,
+				1,
+				0,
+			),
 		);
 		if (note) {
 			this.chatContainer.addChild(new Spacer(1));
@@ -4888,8 +4949,7 @@ export class InteractiveMode {
 
 	showPackageUpdateNotification(packages: string[]): void {
 		const updateInstruction = () =>
-			theme.fg("muted", "Package updates are available. Run ") +
-			theme.fg("accent", `${APP_NAME} update --extensions`);
+			theme.fg("muted", t("update.packageInstruction")) + theme.fg("accent", `${APP_NAME} update --extensions`);
 		const packageLines = packages.map((pkg) => `- ${pkg}`).join("\n");
 
 		this.chatContainer.addChild(new Spacer(1));
@@ -4897,7 +4957,7 @@ export class InteractiveMode {
 		this.chatContainer.addChild(
 			new ThemedText(
 				() =>
-					`${theme.bold(theme.fg("warning", "Package Updates Available"))}\n${updateInstruction()}\n${theme.fg("muted", "Packages:")}\n${packageLines}`,
+					`${theme.bold(theme.fg("warning", t("update.packagesAvailable")))}\n${updateInstruction()}\n${theme.fg("muted", t("update.packages"))}\n${packageLines}`,
 				1,
 				0,
 			),
@@ -4987,7 +5047,7 @@ export class InteractiveMode {
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		this.updatePendingMessagesDisplay();
-		this.showStatus("Queued message for after compaction");
+		this.showStatus(t("status.queuedAfterCompaction"));
 	}
 
 	private isExtensionCommand(text: string): boolean {
@@ -5014,9 +5074,9 @@ export class InteractiveMode {
 			this.compactionQueuedMessages = queuedMessages;
 			this.updatePendingMessagesDisplay();
 			this.showError(
-				`Failed to send queued message${queuedMessages.length > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
+				tPlural(queuedMessages.length, "error.sendQueuedOne", "error.sendQueuedMany", {
+					error: error instanceof Error ? error.message : String(error),
+				}),
 			);
 		};
 
@@ -5133,7 +5193,8 @@ export class InteractiveMode {
 			let selector: SettingsSelectorComponent | undefined;
 			const defaultProvider = this.settingsManager.getDefaultProvider();
 			const defaultModelId = this.settingsManager.getDefaultModel();
-			const defaultModel = defaultProvider && defaultModelId ? `${defaultProvider}/${defaultModelId}` : "not set";
+			const defaultModel =
+				defaultProvider && defaultModelId ? `${defaultProvider}/${defaultModelId}` : t("common.notSet");
 			selector = new SettingsSelectorComponent(
 				{
 					autoCompact: this.session.autoCompactionEnabled,
@@ -5178,6 +5239,7 @@ export class InteractiveMode {
 					fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 					fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 					warnings: this.settingsManager.getWarnings(),
+					language: this.settingsManager.getLanguage(),
 				},
 				{
 					onAutoCompactChange: (enabled) => {
@@ -5226,11 +5288,11 @@ export class InteractiveMode {
 					onHttpIdleTimeoutMsChange: (timeoutMs) => {
 						this.settingsManager.setHttpIdleTimeoutMs(timeoutMs);
 						configureHttpDispatcher(timeoutMs);
-						this.showStatus(`HTTP idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`);
+						this.showStatus(t("status.httpIdleTimeout", { timeout: formatHttpIdleTimeoutMs(timeoutMs) }));
 					},
 					onCacheWarmingModeChange: (mode) => {
 						this.session.setCacheWarmingMode(mode);
-						this.showStatus(`Cache warming: ${mode}`);
+						this.showStatus(t("status.cacheWarming", { mode }));
 					},
 					onModelThinkingLevelChange: (provider, modelId, level) => {
 						this.settingsManager.setModelThinkingLevel(provider, modelId, level);
@@ -5336,12 +5398,12 @@ export class InteractiveMode {
 					onTuiModeChange: (mode) => {
 						if (!this.switchTuiMode(mode)) {
 							selector?.getSettingsList().updateValue("tui-mode", this.ui.mode);
-							this.showStatus("Close active overlays before changing TUI mode");
+							this.showStatus(t("status.closeOverlaysForTuiMode"));
 							return;
 						}
 						this.settingsManager.setTuiMode(mode);
 						if (!this.activeStatusIndicator) this.statusContainer.clear();
-						this.showStatus(`TUI mode: ${mode}`);
+						this.showStatus(t("status.tuiMode", { mode }));
 					},
 					onFullscreenExitOutputChange: (output) => {
 						this.settingsManager.setFullscreenExitOutput(output);
@@ -5360,6 +5422,22 @@ export class InteractiveMode {
 					},
 					onWarningsChange: (warnings) => {
 						this.settingsManager.setWarnings(warnings);
+					},
+					onLanguageChange: (language) => {
+						this.settingsManager.setLanguage(language);
+						applyLanguageSetting(language);
+						this.rebuildChatFromMessages();
+						this.showLoadedResources({ showDiagnosticsWhenQuiet: true });
+						this.setupAutocompleteProvider();
+						this.footer.invalidate();
+						this.updateEditorBorderColor();
+						this.showStatus(
+							t("language.changed", {
+								language: language === "auto" ? t("language.auto") : t(`language.${language}`),
+							}),
+						);
+						// Reopen so the settings labels are re-rendered in the new language.
+						this.showSettingsSelector();
 					},
 					onCancel: () => {
 						done();
@@ -5381,7 +5459,7 @@ export class InteractiveMode {
 		const normalized = searchTerm.trim().toLowerCase();
 		const level = availableLevels.find((candidate) => candidate.toLowerCase() === normalized);
 		if (!level) {
-			this.showError(`Unknown thinking level "${searchTerm}". Available levels: ${availableLevels.join(", ")}.`);
+			this.showError(t("error.unknownThinkingLevel", { level: searchTerm, levels: availableLevels.join(", ") }));
 			return;
 		}
 
@@ -5393,7 +5471,7 @@ export class InteractiveMode {
 			this.session.setThinkingLevel(level, { persist });
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
-			this.showStatus(persist ? `Default thinking level: ${level}` : `Thinking level: ${level}`);
+			this.showStatus(persist ? t("status.defaultThinkingLevel", { level }) : t("status.thinkingLevel", { level }));
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -5432,7 +5510,7 @@ export class InteractiveMode {
 				await this.session.setModel(model, { persist: false });
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
-				this.showStatus(`Model: ${model.id}`);
+				this.showStatus(t("status.model", { model: model.id }));
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));
@@ -5451,7 +5529,7 @@ export class InteractiveMode {
 		const cachedMatch = findExactModelReferenceMatch(searchTerm, cachedModels);
 		if (cachedMatch || this.session.scopedModels.length > 0) return cachedMatch;
 
-		this.showStatus("Refreshing model catalogs…");
+		this.showStatus(t("status.refreshingModelCatalogs"));
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
@@ -5461,15 +5539,17 @@ export class InteractiveMode {
 		try {
 			const result = await refreshModelCatalogs(this.session.modelRuntime, controller.signal);
 			if (result.aborted && timedOut) {
-				this.showWarning("Model refresh timed out; searching cached models.");
+				this.showWarning(t("warning.refreshTimeoutSearching"));
 			} else if (result.errors.size > 0) {
-				this.showWarning(`Could not refresh ${[...result.errors.keys()].join(", ")}; searching cached models.`);
+				this.showWarning(t("warning.refreshErrorsSearching", { providers: [...result.errors.keys()].join(", ") }));
 			}
 		} catch (error) {
 			this.showWarning(
 				timedOut
-					? "Model refresh timed out; searching cached models."
-					: `Could not refresh model catalogs: ${error instanceof Error ? error.message : String(error)}`,
+					? t("warning.refreshTimeoutSearching")
+					: t("warning.refreshFailedSearching", {
+							error: error instanceof Error ? error.message : String(error),
+						}),
 			);
 		} finally {
 			clearTimeout(timeout);
@@ -5503,7 +5583,7 @@ export class InteractiveMode {
 		try {
 			if ((await this.session.modelRuntime.checkAuth("anthropic"))?.type === "oauth") {
 				this.anthropicSubscriptionWarningShown = true;
-				this.showWarning(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING);
+				this.showWarning(t("warning.anthropicSubscriptionAuth"));
 				return;
 			}
 			const apiKey = (await this.session.modelRuntime.getAuth(model.provider))?.auth.apiKey;
@@ -5511,7 +5591,7 @@ export class InteractiveMode {
 				return;
 			}
 			this.anthropicSubscriptionWarningShown = true;
-			this.showWarning(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING);
+			this.showWarning(t("warning.anthropicSubscriptionAuth"));
 		} catch {
 			// Ignore auth lookup failures for warning-only checks.
 		}
@@ -5556,7 +5636,10 @@ export class InteractiveMode {
 					trustStore.setMany(selection.updates);
 					done();
 					this.showStatus(
-						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. Restart ${APP_NAME} for this to take effect.`,
+						t("status.trustSaved", {
+							state: selection.trusted ? t("status.trusted") : t("status.untrusted"),
+							app: APP_NAME,
+						}),
 					);
 				},
 				onCancel: () => {
@@ -5577,7 +5660,11 @@ export class InteractiveMode {
 					this.footer.invalidate();
 					this.updateEditorBorderColor();
 					done();
-					this.showStatus(persist ? `Default model: ${model.provider}/${model.id}` : `Model: ${model.id}`);
+					this.showStatus(
+						persist
+							? t("status.defaultModel", { model: `${model.provider}/${model.id}` })
+							: t("status.model", { model: model.id }),
+					);
 					void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
 				} catch (error) {
 					done();
@@ -5657,7 +5744,7 @@ export class InteractiveMode {
 				{
 					allModels: availableModels,
 					enabledModelIds: currentEnabledIds,
-					refreshStatus: "Refreshing model catalogs…",
+					refreshStatus: t("status.refreshingModelCatalogs"),
 				},
 				{
 					onChange: (enabledIds) => {
@@ -5671,7 +5758,7 @@ export class InteractiveMode {
 							enabledIds.every((id) => availableModelIds.has(id));
 						const newPatterns = enabledIds === null || allEnabled ? undefined : enabledIds;
 						this.settingsManager.setEnabledModels(newPatterns ? [...newPatterns] : undefined);
-						this.showStatus("Model selection saved to settings");
+						this.showStatus(t("status.modelSelectionSaved"));
 					},
 					onCancel: () => {
 						done();
@@ -5692,14 +5779,14 @@ export class InteractiveMode {
 					}
 					if (currentEnabledIds !== null) updateSessionModels(currentEnabledIds);
 					if (result.aborted && timedOut) {
-						selector.setRefreshStatus("Model refresh timed out; showing cached models.", "warning");
+						selector.setRefreshStatus(t("warning.refreshTimeoutShowing"), "warning");
 					} else if (result.errors.size > 0) {
 						selector.setRefreshStatus(
-							`Could not refresh ${[...result.errors.keys()].join(", ")}; showing cached models.`,
+							t("warning.refreshErrorsShowing", { providers: [...result.errors.keys()].join(", ") }),
 							"warning",
 						);
 					} else {
-						selector.setRefreshStatus("Model catalogs refreshed.", "success");
+						selector.setRefreshStatus(t("status.modelCatalogsRefreshed"), "success");
 					}
 					this.ui.requestRender();
 				})
@@ -5707,8 +5794,10 @@ export class InteractiveMode {
 					if (disposed) return;
 					selector.setRefreshStatus(
 						timedOut
-							? "Model refresh timed out; showing cached models."
-							: `Could not refresh model catalogs: ${error instanceof Error ? error.message : String(error)}`,
+							? t("warning.refreshTimeoutShowing")
+							: t("warning.refreshFailedShowing", {
+									error: error instanceof Error ? error.message : String(error),
+								}),
 						"warning",
 					);
 					this.ui.requestRender();
@@ -5730,7 +5819,7 @@ export class InteractiveMode {
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
-			this.showStatus("No messages to fork from");
+			this.showStatus(t("status.noMessagesToFork"));
 			return;
 		}
 
@@ -5749,7 +5838,7 @@ export class InteractiveMode {
 						}
 
 						this.editor.setText(result.selectedText ?? "");
-						this.showStatus("Forked to new session");
+						this.showStatus(t("status.forked"));
 					} catch (error: unknown) {
 						this.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -5767,7 +5856,7 @@ export class InteractiveMode {
 	private async handleCloneCommand(): Promise<void> {
 		const leafId = this.sessionManager.getLeafId();
 		if (!leafId) {
-			this.showStatus("Nothing to clone yet");
+			this.showStatus(t("status.nothingToClone"));
 			return;
 		}
 
@@ -5779,7 +5868,7 @@ export class InteractiveMode {
 			}
 
 			this.editor.setText("");
-			this.showStatus("Cloned to new session");
+			this.showStatus(t("status.cloned"));
 		} catch (error: unknown) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -5791,7 +5880,7 @@ export class InteractiveMode {
 		const initialFilterMode = this.settingsManager.getTreeFilterMode();
 
 		if (tree.length === 0) {
-			this.showStatus("No entries in session");
+			this.showStatus(t("status.noEntriesInSession"));
 			return;
 		}
 
@@ -5804,7 +5893,7 @@ export class InteractiveMode {
 					// Selecting the current leaf is a no-op (already there)
 					if (entryId === this.sessionManager.getLeafId()) {
 						done();
-						this.showStatus("Already at this point");
+						this.showStatus(t("status.alreadyAtPoint"));
 						return;
 					}
 
@@ -5817,11 +5906,13 @@ export class InteractiveMode {
 
 					// Check if we should skip the prompt (user preference to always default to no summary)
 					if (!this.settingsManager.getBranchSummarySkipPrompt()) {
+						const noSummary = t("dialog.noSummary");
+						const summarizeCustom = t("dialog.summarizeCustom");
 						while (true) {
-							const summaryChoice = await this.showExtensionSelector("Summarize branch?", [
-								"No summary",
-								"Summarize",
-								"Summarize with custom prompt",
+							const summaryChoice = await this.showExtensionSelector(t("dialog.summarizeBranch"), [
+								noSummary,
+								t("dialog.summarize"),
+								summarizeCustom,
 							]);
 
 							if (summaryChoice === undefined) {
@@ -5830,10 +5921,10 @@ export class InteractiveMode {
 								return;
 							}
 
-							wantsSummary = summaryChoice !== "No summary";
+							wantsSummary = summaryChoice !== noSummary;
 
-							if (summaryChoice === "Summarize with custom prompt") {
-								customInstructions = await this.showExtensionEditor("Custom summarization instructions");
+							if (summaryChoice === summarizeCustom) {
+								customInstructions = await this.showExtensionEditor(t("dialog.customInstructions"));
 								if (customInstructions === undefined) {
 									// User cancelled - loop back to summary selector
 									continue;
@@ -5853,9 +5944,7 @@ export class InteractiveMode {
 
 					// Recheck after the dialogs and streaming abort, before replacing another operation's UI.
 					if (this.session.isCompacting) {
-						this.showError(
-							"Wait for the current compaction or tree navigation to finish before navigating the session tree.",
-						);
+						this.showError(t("warning.waitForCompactionNavigate"));
 						return;
 					}
 
@@ -5881,12 +5970,12 @@ export class InteractiveMode {
 
 						if (result.aborted) {
 							// Summarization aborted - re-show tree selector with same selection
-							this.showStatus("Branch summarization cancelled");
+							this.showStatus(t("status.branchSummaryCancelled"));
 							this.showTreeSelector(entryId);
 							return;
 						}
 						if (result.cancelled) {
-							this.showStatus("Navigation cancelled");
+							this.showStatus(t("status.navigationCancelled"));
 							return;
 						}
 
@@ -5896,7 +5985,7 @@ export class InteractiveMode {
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
 						}
-						this.showStatus("Navigated to selected point");
+						this.showStatus(t("status.navigated"));
 						void this.flushCompactionQueue({ willRetry: false });
 					} catch (error) {
 						this.showError(error instanceof Error ? error.message : String(error));
@@ -5920,12 +6009,12 @@ export class InteractiveMode {
 			);
 			selector.onCopy = async (text) => {
 				if (!text) {
-					this.showError("Selected entry has no text to copy");
+					this.showError(t("status.noTextToCopy"));
 					return;
 				}
 				try {
 					await copyToClipboard(text);
-					this.showStatus("Copied selected message to clipboard");
+					this.showStatus(t("status.copiedSelected"));
 				} catch (error) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
@@ -5990,13 +6079,13 @@ export class InteractiveMode {
 			if (result.cancelled) {
 				return result;
 			}
-			this.showStatus("Resumed session");
+			this.showStatus(t("status.resumedSession"));
 			return result;
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
 				const selectedCwd = await this.promptForMissingSessionCwd(error);
 				if (!selectedCwd) {
-					this.showStatus("Resume cancelled");
+					this.showStatus(t("status.resumeCancelled"));
 					return { cancelled: true };
 				}
 				const result = await this.runtimeHost.switchSession(sessionPath, {
@@ -6007,10 +6096,10 @@ export class InteractiveMode {
 				if (result.cancelled) {
 					return result;
 				}
-				this.showStatus("Resumed session in current cwd");
+				this.showStatus(t("status.resumedInCwd"));
 				return result;
 			}
-			return this.handleFatalRuntimeError("Failed to resume session", error);
+			return this.handleFatalRuntimeError(t("error.resumeSession"), error);
 		}
 	}
 
@@ -6116,13 +6205,13 @@ export class InteractiveMode {
 		const radiusOption = providerOptions
 			? undefined
 			: this.getLoginProviderOptions("oauth").find((provider) => provider.id === RADIUS_PROVIDER_ID);
-		const radiusText = radiusOption ? `Sign in with ${radiusOption.name}` : undefined;
+		const radiusText = radiusOption ? t("auth.signInWith", { provider: radiusOption.name }) : undefined;
 		const radiusLabel = radiusOption ? `${radiusText}${formatAuthSelectorProviderStatus(radiusOption)}` : undefined;
 		const oauthProvider = providerOptions?.find((provider) => provider.authType === "oauth");
 		const oauthLoginLabel =
 			oauthProvider?.method && "loginLabel" in oauthProvider.method ? oauthProvider.method.loginLabel : undefined;
-		const subscriptionLabel = oauthLoginLabel ?? "Sign in with an account";
-		const apiKeyLabel = "Sign in with an API key";
+		const subscriptionLabel = oauthLoginLabel ?? t("auth.signInWithAccount");
+		const apiKeyLabel = t("auth.signInWithApiKey");
 		const availableAuthTypes = providerOptions
 			? new Set(providerOptions.map((provider) => provider.authType))
 			: new Set<AuthSelectorProvider["authType"]>(["oauth", "api_key"]);
@@ -6136,7 +6225,7 @@ export class InteractiveMode {
 		if (radiusLabel) options.push(radiusLabel);
 
 		if (options.length === 0) {
-			this.showStatus("No login methods available.");
+			this.showStatus(t("auth.noLoginMethods"));
 			return;
 		}
 
@@ -6149,8 +6238,8 @@ export class InteractiveMode {
 		}
 
 		const title = providerOptions?.[0]
-			? `Select authentication method for ${providerOptions[0].name}:`
-			: "Select authentication method:";
+			? t("auth.selectMethodFor", { provider: providerOptions[0].name })
+			: t("auth.selectMethod");
 		this.showSelector((done) => {
 			const onSelect = (option: string) => {
 				done();
@@ -6192,10 +6281,10 @@ export class InteractiveMode {
 		if (providerOptions.length === 0) {
 			const message =
 				authType === "oauth"
-					? "No account providers available."
+					? t("auth.noAccountProviders")
 					: authType === "api_key"
-						? "No API key providers available."
-						: "No login providers available.";
+						? t("auth.noApiKeyProviders")
+						: t("auth.noLoginProviders");
 			this.showStatus(message);
 			return;
 		}
@@ -6242,13 +6331,15 @@ export class InteractiveMode {
 		try {
 			providerOptions = await this.getLogoutProviderOptions();
 		} catch (error) {
-			this.showError(`Could not read stored credentials: ${error instanceof Error ? error.message : String(error)}`);
+			this.showError(
+				t("auth.couldNotReadCredentials", {
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
 			return;
 		}
 		if (providerOptions.length === 0) {
-			this.showStatus(
-				"No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged.",
-			);
+			this.showStatus(t("auth.noStoredCredentials"));
 			return;
 		}
 
@@ -6271,15 +6362,18 @@ export class InteractiveMode {
 						await this.updateAvailableProviderCount();
 						const message =
 							providerOption.authType === "oauth"
-								? `Logged out of ${providerOption.name}`
-								: `Removed stored API key for ${providerOption.name}. Environment variables and models.json config are unchanged.`;
+								? t("auth.loggedOut", { provider: providerOption.name })
+								: t("auth.removedApiKey", { provider: providerOption.name });
 						this.showStatus(message);
 					} catch (error: unknown) {
 						const message = error instanceof Error ? error.message : String(error);
 						this.showError(
 							error instanceof CredentialSynchronizationError
-								? `Credentials removed for ${providerOption.name}, but local model state could not be synchronized: ${message}`
-								: `Logout failed: ${message}`,
+								? t("auth.credentialsSyncRemoved", {
+										provider: providerOption.name,
+										error: message,
+									})
+								: t("auth.logoutFailed", { error: message }),
 						);
 					}
 				},
@@ -6298,7 +6392,10 @@ export class InteractiveMode {
 		authType: "oauth" | "api_key",
 		previousModel: Model<any> | undefined,
 	): Promise<void> {
-		const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
+		const actionLabel =
+			authType === "oauth"
+				? t("auth.loggedInTo", { provider: providerName })
+				: t("auth.savedApiKey", { provider: providerName });
 
 		const session = this.session;
 		// Dynamic catalogs may be empty until the first authenticated network refresh.
@@ -6318,9 +6415,9 @@ export class InteractiveMode {
 				if (providerId === "llama.cpp") {
 					selectionError = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
 				} else if (!hasDefaultModelProvider(providerId)) {
-					selectionError = `${actionLabel}, but no default model is configured for provider "${providerId}". Use /model to select a model.`;
+					selectionError = t("auth.noDefaultModel", { action: actionLabel, provider: providerId });
 				} else if (providerModels.length === 0) {
-					selectionError = `${actionLabel}, but no models are available for that provider. Use /model to select a model.`;
+					selectionError = t("auth.noProviderModels", { action: actionLabel });
 				} else {
 					const defaultModelId = defaultModelPerProvider[providerId];
 					// Radius catalogs vary by account; prefer balanced, then use catalog order.
@@ -6328,14 +6425,17 @@ export class InteractiveMode {
 						providerModels.find((model) => model.id === defaultModelId) ??
 						(providerId === "radius" ? providerModels[0] : undefined);
 					if (!selectedModel) {
-						selectionError = `${actionLabel}, but its default model "${defaultModelId}" is not available. Use /model to select a model.`;
+						selectionError = t("auth.defaultModelUnavailable", {
+							action: actionLabel,
+							model: String(defaultModelId),
+						});
 					} else {
 						try {
 							await this.session.setModel(selectedModel, { persist: true });
 						} catch (error: unknown) {
 							selectedModel = undefined;
 							const errorMessage = error instanceof Error ? error.message : String(error);
-							selectionError = `${actionLabel}, but selecting its default model failed: ${errorMessage}. Use /model to select a model.`;
+							selectionError = t("auth.selectDefaultFailed", { action: actionLabel, error: errorMessage });
 						}
 					}
 				}
@@ -6345,10 +6445,16 @@ export class InteractiveMode {
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
 			if (selectedModel) {
-				this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
+				this.showStatus(
+					t("auth.credentialsSavedSelected", {
+						action: actionLabel,
+						model: selectedModel.id,
+						path: getAuthPath(),
+					}),
+				);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
 			} else {
-				this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}`);
+				this.showStatus(t("auth.credentialsSaved", { action: actionLabel, path: getAuthPath() }));
 				if (selectionError) {
 					this.showError(selectionError);
 				} else {
@@ -6357,7 +6463,7 @@ export class InteractiveMode {
 			}
 		};
 		if (deferSelection) {
-			this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}. Refreshing model catalog…`);
+			this.showStatus(t("auth.credentialsSavedRefreshing", { action: actionLabel, path: getAuthPath() }));
 		} else {
 			await finishAuthentication();
 		}
@@ -6368,9 +6474,9 @@ export class InteractiveMode {
 			.refresh({ providers: [providerId], signal: controller.signal })
 			.then(async (result) => {
 				if (result.aborted) {
-					this.showWarning(`${actionLabel}, but its model catalog refresh timed out; using cached models.`);
+					this.showWarning(t("auth.refreshTimedOut", { action: actionLabel }));
 				} else if (result.errors.size > 0) {
-					this.showWarning(`${actionLabel}, but its model catalog could not be refreshed; using cached models.`);
+					this.showWarning(t("auth.refreshErrors", { action: actionLabel }));
 				}
 				// Do not replace a model or session selected while the refresh was running.
 				if (deferSelection && this.session === session && session.model === previousModel) {
@@ -6382,7 +6488,10 @@ export class InteractiveMode {
 			})
 			.catch((error: unknown) => {
 				this.showWarning(
-					`${actionLabel}, but its model catalog could not be refreshed: ${error instanceof Error ? error.message : String(error)}`,
+					t("auth.refreshFailed", {
+						action: actionLabel,
+						error: error instanceof Error ? error.message : String(error),
+					}),
 				);
 			})
 			.finally(() => clearTimeout(timeout));
@@ -6404,10 +6513,13 @@ export class InteractiveMode {
 				onBack?.();
 			},
 			providerOption.name,
-			`${providerOption.name} setup`,
+			t("auth.providerSetup", { provider: providerOption.name }),
 		);
 		dialog.showInfo(
-			`${providerOption.method?.name ?? "Authentication"} is configured outside ${APP_NAME}.`,
+			t("auth.configuredOutside", {
+				method: providerOption.method?.name ?? t("auth.authentication"),
+				app: APP_NAME,
+			}),
 			[],
 			true,
 		);
@@ -6432,8 +6544,8 @@ export class InteractiveMode {
 
 		if (providerId === "amazon-bedrock") {
 			dialog.showDetails([
-				theme.fg("text", "You can also use an AWS profile, IAM keys, or role-based credentials."),
-				theme.fg("muted", "See:"),
+				theme.fg("text", t("auth.bedrockHint")),
+				theme.fg("muted", t("auth.docsSee")),
 				theme.fg("accent", `  ${path.join(getDocsPath(), "providers.md")}`),
 			]);
 		}
@@ -6459,12 +6571,15 @@ export class InteractiveMode {
 			const errorMsg = error instanceof Error ? error.message : String(error);
 			if (error instanceof CredentialSynchronizationError) {
 				this.showError(
-					`Saved API key for ${providerName}, but local model state could not be synchronized: ${errorMsg}`,
+					t("auth.savedKeySyncFailed", {
+						provider: providerName,
+						error: errorMsg,
+					}),
 				);
 			} else if (errorMsg === "Login cancelled") {
 				onBack?.();
 			} else {
-				this.showError(`Failed to save API key for ${providerName}: ${errorMsg}`);
+				this.showError(t("auth.failedSaveApiKey", { provider: providerName, error: errorMsg }));
 			}
 		}
 	}
@@ -6495,7 +6610,7 @@ export class InteractiveMode {
 					restoreDialog();
 					reject(new Error("Login cancelled"));
 				},
-				{ description: providerId === RADIUS_PROVIDER_ID ? RADIUS_LOGIN_INTRO : undefined },
+				{ description: providerId === RADIUS_PROVIDER_ID ? t("auth.radiusIntro") : undefined },
 			);
 			this.editorContainer.clear();
 			this.editorContainer.addChild(selector);
@@ -6533,7 +6648,7 @@ export class InteractiveMode {
 			dialog.showAuth(event.url, event.instructions);
 		} else if (event.type === "device_code") {
 			dialog.showDeviceCode(event);
-			dialog.showWaiting("Waiting for authentication...");
+			dialog.showWaiting(t("auth.waiting"));
 		} else if (event.type === "info") {
 			dialog.showInfo(event.message, event.links);
 		} else {
@@ -6547,7 +6662,7 @@ export class InteractiveMode {
 		providerName: string,
 		method: "api_key" | "oauth",
 	): Promise<void> {
-		this.programStatus.setBlocked("login", { kind: "auth", message: `Log in to ${providerName}` });
+		this.programStatus.setBlocked("login", { kind: "auth", message: t("auth.logInTo", { provider: providerName }) });
 		try {
 			await this.session.modelRuntime.login(
 				providerId,
@@ -6594,7 +6709,7 @@ export class InteractiveMode {
 			} else if (errorMsg === "Login cancelled") {
 				onBack?.();
 			} else {
-				this.showError(`Failed to login to ${providerName}: ${errorMsg}`);
+				this.showError(t("auth.failedLogin", { provider: providerName, error: errorMsg }));
 			}
 		}
 	}
@@ -6627,7 +6742,7 @@ export class InteractiveMode {
 
 		this.showSelector((done) => {
 			const selector = new ExtensionSelectorComponent(
-				`Configure ${providerName} MCP in ${mcpPath}?`,
+				t("dialog.configureMcp", { provider: providerName, path: mcpPath }),
 				["Yes", "No"],
 				(option) => {
 					done();
@@ -6636,7 +6751,10 @@ export class InteractiveMode {
 						addMcpServerConfig(mcpPath, name, config);
 					} catch (error: unknown) {
 						this.showError(
-							`Could not update ${mcpPath}: ${error instanceof Error ? error.message : String(error)}`,
+							t("auth.couldNotUpdateMcp", {
+								path: mcpPath,
+								error: error instanceof Error ? error.message : String(error),
+							}),
 						);
 						return;
 					}
@@ -6658,11 +6776,11 @@ export class InteractiveMode {
 
 	private async handleReloadCommand(): Promise<void> {
 		if (this.session.isStreaming) {
-			this.showWarning("Wait for the current response to finish before reloading.");
+			this.showWarning(t("warning.waitResponseBeforeReload"));
 			return;
 		}
 		if (this.session.isCompacting) {
-			this.showWarning("Wait for compaction to finish before reloading.");
+			this.showWarning(t("warning.waitCompactionBeforeReload"));
 			return;
 		}
 
@@ -6672,13 +6790,7 @@ export class InteractiveMode {
 		const borderColor = (s: string) => theme.fg("border", s);
 		reloadBox.addChild(new DynamicBorder(borderColor));
 		reloadBox.addChild(new Spacer(1));
-		reloadBox.addChild(
-			new ThemedText(
-				() => theme.fg("muted", "Reloading keybindings, extensions, skills, prompts, themes, and context files..."),
-				1,
-				0,
-			),
-		);
+		reloadBox.addChild(new ThemedText(() => theme.fg("muted", t("status.reloadingResources")), 1, 0));
 		reloadBox.addChild(new Spacer(1));
 		reloadBox.addChild(new DynamicBorder(borderColor));
 
@@ -6729,12 +6841,10 @@ export class InteractiveMode {
 			const savedImplicitProjectTrust = this.maybeSaveImplicitProjectTrustAfterReload();
 			const modelsJsonError = this.session.modelRuntime.getError();
 			if (modelsJsonError) {
-				this.showError(`models.json error: ${modelsJsonError}`);
+				this.showError(t("error.modelsJson", { error: modelsJsonError }));
 			}
 			this.showStatus(
-				savedImplicitProjectTrust
-					? "Reloaded keybindings, extensions, skills, prompts, themes, and context files; saved project trust"
-					: "Reloaded keybindings, extensions, skills, prompts, themes, and context files",
+				savedImplicitProjectTrust ? t("status.reloadedResourcesTrust") : t("status.reloadedResources"),
 			);
 			dismissReloadBox(this.editor as Component);
 			reloadBoxDismissed = true;
@@ -6742,7 +6852,7 @@ export class InteractiveMode {
 			if (!reloadBoxDismissed) {
 				dismissReloadBox(previousEditor as Component);
 			}
-			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
+			this.showError(t("error.reloadFailed", { error: error instanceof Error ? error.message : String(error) }));
 		}
 	}
 
@@ -6752,15 +6862,17 @@ export class InteractiveMode {
 		try {
 			if (outputPath?.endsWith(".jsonl")) {
 				const filePath = this.session.exportToJsonl(outputPath);
-				this.showStatus(`Session exported to: ${filePath}`);
+				this.showStatus(t("status.sessionExported", { path: filePath }));
 			} else {
 				const filePath = await this.session.exportToHtml(outputPath, {
 					themeName: theme.name,
 				});
-				this.showStatus(`Session exported to: ${filePath}`);
+				this.showStatus(t("status.sessionExported", { path: filePath }));
 			}
 		} catch (error: unknown) {
-			this.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
+			this.showError(
+				`${t("error.exportSession")}: ${error instanceof Error ? error.message : t("common.unknownError")}`,
+			);
 		}
 	}
 
@@ -6796,13 +6908,16 @@ export class InteractiveMode {
 	private async handleImportCommand(text: string): Promise<void> {
 		const inputPath = this.getPathCommandArgument(text, "/import");
 		if (!inputPath) {
-			this.showError("Usage: /import <path.jsonl>");
+			this.showError(t("error.importUsage"));
 			return;
 		}
 
-		const confirmed = await this.showExtensionConfirm("Import session", `Replace current session with ${inputPath}?`);
+		const confirmed = await this.showExtensionConfirm(
+			t("dialog.importSession"),
+			t("dialog.importSessionMessage", { path: inputPath }),
+		);
 		if (!confirmed) {
-			this.showStatus("Import cancelled");
+			this.showStatus(t("status.importCancelled"));
 			return;
 		}
 
@@ -6810,30 +6925,30 @@ export class InteractiveMode {
 			this.clearStatusIndicator();
 			const result = await this.runtimeHost.importFromJsonl(inputPath);
 			if (result.cancelled) {
-				this.showStatus("Import cancelled");
+				this.showStatus(t("status.importCancelled"));
 				return;
 			}
-			this.showStatus(`Session imported from: ${inputPath}`);
+			this.showStatus(t("status.sessionImported", { path: inputPath }));
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
 				const selectedCwd = await this.promptForMissingSessionCwd(error);
 				if (!selectedCwd) {
-					this.showStatus("Import cancelled");
+					this.showStatus(t("status.importCancelled"));
 					return;
 				}
 				const result = await this.runtimeHost.importFromJsonl(inputPath, selectedCwd);
 				if (result.cancelled) {
-					this.showStatus("Import cancelled");
+					this.showStatus(t("status.importCancelled"));
 					return;
 				}
-				this.showStatus(`Session imported from: ${inputPath}`);
+				this.showStatus(t("status.sessionImported", { path: inputPath }));
 				return;
 			}
 			if (error instanceof SessionImportFileNotFoundError) {
-				this.showError(`Failed to import session: ${error.message}`);
+				this.showError(`${t("error.importSession")}: ${error.message}`);
 				return;
 			}
-			await this.handleFatalRuntimeError("Failed to import session", error);
+			await this.handleFatalRuntimeError(t("error.importSession"), error);
 		}
 	}
 
@@ -6878,16 +6993,16 @@ export class InteractiveMode {
 
 		const text = this.session.getLastAssistantText();
 		if (!text) {
-			this.showError("No agent messages to copy yet.");
+			this.showError(t("status.noAgentMessages"));
 			return;
 		}
 
 		try {
 			await copyToClipboard(text);
 			if (options.flashConfirmation && this.ui instanceof TuiAltScreen) {
-				this.ui.flash("Copied!");
+				this.ui.flash(t("status.copied"));
 			} else {
-				this.showStatus("Copied last agent message to clipboard");
+				this.showStatus(t("status.copiedLastMessage"));
 			}
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
@@ -6900,9 +7015,11 @@ export class InteractiveMode {
 			const currentName = this.sessionManager.getSessionName();
 			if (currentName) {
 				this.chatContainer.addChild(new Spacer(1));
-				this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", `Session name: ${currentName}`), 1, 0));
+				this.chatContainer.addChild(
+					new ThemedText(() => theme.fg("dim", t("status.sessionName", { name: currentName })), 1, 0),
+				);
 			} else {
-				this.showWarning("Usage: /name <name>");
+				this.showWarning(t("warning.usageName"));
 			}
 			this.ui.requestRender();
 			return;
@@ -6911,11 +7028,18 @@ export class InteractiveMode {
 		this.session.setSessionName(name);
 		const sessionName = this.sessionManager.getSessionName();
 		if (sessionName !== name) {
-			this.showWarning(`Session name was normalized from ${JSON.stringify(name)} to ${JSON.stringify(sessionName)}`);
+			this.showWarning(
+				t("warning.sessionNameNormalized", {
+					from: JSON.stringify(name),
+					to: JSON.stringify(sessionName),
+				}),
+			);
 		}
 		this.chatContainer.addChild(new Spacer(1));
 		const displayName = sessionName ?? name;
-		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", `Session name set: ${displayName}`), 1, 0));
+		this.chatContainer.addChild(
+			new ThemedText(() => theme.fg("dim", t("status.sessionNameSet", { name: displayName })), 1, 0),
+		);
 		this.ui.requestRender();
 	}
 
@@ -6936,60 +7060,68 @@ export class InteractiveMode {
 		const model = this.session.model;
 		const selectedModelKey = `${model?.provider}/${model?.id}`;
 		const renderInfo = (): string => {
-			let info = `${theme.bold("Session Info")}\n\n`;
+			let info = `${theme.bold(t("sessionInfo.title"))}\n\n`;
 			if (sessionName) {
-				info += `${theme.fg("dim", "Name:")} ${sessionName}\n`;
+				info += `${theme.fg("dim", t("sessionInfo.name"))} ${sessionName}\n`;
 			}
-			info += `${theme.fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
-			info += `${theme.fg("dim", "ID:")} ${stats.sessionId}\n\n`;
-			info += `${theme.bold("Messages")}\n`;
-			info += `${theme.fg("dim", "Total:")} ${stats.totalMessages}\n`;
-			info += `${theme.fg("dim", "User:")} ${stats.userMessages}\n`;
-			info += `${theme.fg("dim", "Assistant:")} ${stats.assistantMessages}\n`;
-			info += `${theme.fg("dim", "Tools:")} ${stats.toolCalls} calls, ${stats.toolResults} results\n\n`;
-			info += `${theme.bold("Tokens")}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.file"))} ${stats.sessionFile ?? t("sessionInfo.inMemory")}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.id"))} ${stats.sessionId}\n\n`;
+			info += `${theme.bold(t("sessionInfo.messages"))}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.total"))} ${stats.totalMessages}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.user"))} ${stats.userMessages}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.assistant"))} ${stats.assistantMessages}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.tools"))} ${t("sessionInfo.toolsCount", { calls: stats.toolCalls, results: stats.toolResults })}\n\n`;
+			info += `${theme.bold(t("sessionInfo.tokens"))}\n`;
 			// "Input" is the full prompt volume. With cache activity, split it into
 			// cached (served from cache) vs uncached (everything else) - the only
 			// provider-independent split. Cache writes, where reported, are a detail
 			// of the uncached portion.
 			const { input, cacheRead, cacheWrite } = stats.tokens;
 			const promptTokens = input + cacheRead + cacheWrite;
-			info += `${theme.fg("dim", "Input:")} ${promptTokens.toLocaleString()}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.input"))} ${promptTokens.toLocaleString()}\n`;
 			if (promptTokens > 0 && (cacheRead > 0 || cacheWrite > 0)) {
 				const hitRate = theme.fg("dim", `(${((cacheRead / promptTokens) * 100).toFixed(1)}%)`);
-				info += `  ${theme.fg("dim", "Cached:")} ${cacheRead.toLocaleString()} ${hitRate}\n`;
+				info += `  ${theme.fg("dim", t("sessionInfo.cached"))} ${cacheRead.toLocaleString()} ${hitRate}\n`;
 				const written =
-					cacheWrite > 0 ? ` ${theme.fg("dim", `(${cacheWrite.toLocaleString()} written to cache)`)}` : "";
-				info += `  ${theme.fg("dim", "Uncached:")} ${(input + cacheWrite).toLocaleString()}${written}\n`;
+					cacheWrite > 0
+						? ` ${theme.fg("dim", t("sessionInfo.writtenToCache", { count: cacheWrite.toLocaleString() }))}`
+						: "";
+				info += `  ${theme.fg("dim", t("sessionInfo.uncached"))} ${(input + cacheWrite).toLocaleString()}${written}\n`;
 			}
-			info += `${theme.fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
-			info += `${theme.fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.output"))} ${stats.tokens.output.toLocaleString()}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.total"))} ${stats.tokens.total.toLocaleString()}\n`;
 
-			info += `\n${theme.bold("Cache Warming")}\n`;
-			info += `${theme.fg("dim", "Mode:")} ${cacheWarmingMode}\n`;
-			info += `${theme.fg("dim", "Status:")} ${cacheWarmingStatus ? formatCacheWarmingStatus(cacheWarmingStatus) : "Inactive (cache warming unavailable)"}\n`;
+			info += `\n${theme.bold(t("sessionInfo.cacheWarming"))}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.mode"))} ${cacheWarmingMode}\n`;
+			info += `${theme.fg("dim", t("sessionInfo.status"))} ${cacheWarmingStatus ? formatCacheWarmingStatus(cacheWarmingStatus) : t("sessionInfo.cacheWarmingInactive")}\n`;
 			const decision = cacheWarmingStatus?.decision;
 			if (decision?.economicsAvailable) {
-				info += `${theme.fg("dim", "Cache miss penalty:")} $${decision.missCost.toFixed(3)}\n`;
-				info += `${theme.fg("dim", "Refresh cost:")} $${decision.warmCost.toFixed(3)}\n`;
+				info += `${theme.fg("dim", t("sessionInfo.cacheMissPenalty"))} $${decision.missCost.toFixed(3)}\n`;
+				info += `${theme.fg("dim", t("sessionInfo.refreshCost"))} $${decision.warmCost.toFixed(3)}\n`;
 			}
 
 			if (stats.cost > 0 || cacheWaste.missedTokens > 0) {
-				info += `\n${theme.bold("Cost")}\n`;
-				info += `${theme.fg("dim", "Total:")} $${stats.cost.toFixed(3)}`;
+				info += `\n${theme.bold(t("sessionInfo.cost"))}\n`;
+				info += `${theme.fg("dim", t("sessionInfo.total"))} $${stats.cost.toFixed(3)}`;
 				// A single entry repeats the total, unless it names a model other than the selected one.
 				if (usageBreakdown.length > 1 || usageBreakdown[0]?.key !== selectedModelKey) {
 					for (const entry of usageBreakdown) {
-						info += `\n  ${theme.fg("dim", `${entry.key}:`)} $${entry.cost.toFixed(3)} ${theme.fg("dim", `(${formatTokens(entry.tokens)} tokens)`)}`;
+						info += `\n  ${theme.fg("dim", `${entry.key}:`)} $${entry.cost.toFixed(3)} ${theme.fg("dim", t("sessionInfo.tokensDetail", { count: formatTokens(entry.tokens) }))}`;
 					}
 				}
 				if (cacheWaste.missedTokens > 0) {
-					const missLabel = cacheWaste.missCount === 1 ? "1 miss" : `${cacheWaste.missCount} misses`;
-					const detail = `${cacheWaste.missedTokens.toLocaleString()} tokens, ${missLabel}`;
+					const missLabel =
+						cacheWaste.missCount === 1
+							? t("sessionInfo.missOne", { count: cacheWaste.missCount })
+							: t("sessionInfo.missMany", { count: cacheWaste.missCount });
+					const detail = t("sessionInfo.missDetail", {
+						tokens: cacheWaste.missedTokens.toLocaleString(),
+						misses: missLabel,
+					});
 					info +=
 						cacheWaste.missedCost >= 0.0001
-							? `\n${theme.fg("dim", "Cache Re-billed:")} $${cacheWaste.missedCost.toFixed(3)} ${theme.fg("dim", `(${detail})`)}`
-							: `\n${theme.fg("dim", "Cache Re-billed:")} ${detail}`;
+							? `\n${theme.fg("dim", t("sessionInfo.cacheRebilled"))} $${cacheWaste.missedCost.toFixed(3)} ${theme.fg("dim", `(${detail})`)}`
+							: `\n${theme.fg("dim", t("sessionInfo.cacheRebilled"))} ${detail}`;
 				}
 			}
 			return info;
@@ -7010,11 +7142,11 @@ export class InteractiveMode {
 						.reverse()
 						.map((e) => normalizeChangelogLinks(e.content, e))
 						.join("\n\n")
-				: "No changelog entries found.";
+				: t("changelog.empty");
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new DynamicBorder());
-		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
+		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", t("changelog.title"))), 1, 0));
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new Markdown(changelogMarkdown, 1, 1, this.getMarkdownThemeWithSettings()));
 		this.chatContainer.addChild(new DynamicBorder());
@@ -7079,52 +7211,50 @@ export class InteractiveMode {
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 
+		const tableHeader = t("help.tableHeader");
 		let hotkeys = `
-**Navigation**
-| Key | Action |
-|-----|--------|
-| \`${cursorUp}\` / \`${cursorDown}\` / \`${cursorLeft}\` / \`${cursorRight}\` | Move cursor / browse history |
-| \`${cursorWordLeft}\` / \`${cursorWordRight}\` | Move by word |
-| \`${cursorLineStart}\` | Start of line |
-| \`${cursorLineEnd}\` | End of line |
-| \`${jumpForward}\` | Jump forward to character |
-| \`${jumpBackward}\` | Jump backward to character |
-| \`${pageUp}\` / \`${pageDown}\` | Scroll by page |
+**${t("help.navigation")}**
+${tableHeader}
+| \`${cursorUp}\` / \`${cursorDown}\` / \`${cursorLeft}\` / \`${cursorRight}\` | ${t("help.moveCursor")} |
+| \`${cursorWordLeft}\` / \`${cursorWordRight}\` | ${t("help.moveByWord")} |
+| \`${cursorLineStart}\` | ${t("help.lineStart")} |
+| \`${cursorLineEnd}\` | ${t("help.lineEnd")} |
+| \`${jumpForward}\` | ${t("help.jumpForward")} |
+| \`${jumpBackward}\` | ${t("help.jumpBackward")} |
+| \`${pageUp}\` / \`${pageDown}\` | ${t("help.scrollPage")} |
 
-**Editing**
-| Key | Action |
-|-----|--------|
-| \`${submit}\` | Send message |
-| \`${newLine}\` | New line${process.platform === "win32" ? " (Ctrl+Enter on Windows Terminal)" : ""} |
-| \`${deleteWordBackward}\` | Delete word backwards |
-| \`${deleteWordForward}\` | Delete word forwards |
-| \`${deleteToLineStart}\` | Delete to start of line |
-| \`${deleteToLineEnd}\` | Delete to end of line |
-| \`${yank}\` | Paste the most-recently-deleted text |
-| \`${yankPop}\` | Cycle through the deleted text after pasting |
-| \`${undo}\` | Undo |
+**${t("help.editing")}**
+${tableHeader}
+| \`${submit}\` | ${t("help.sendMessage")} |
+| \`${newLine}\` | ${process.platform === "win32" ? t("help.newLineWindows") : t("help.newLine")} |
+| \`${deleteWordBackward}\` | ${t("help.deleteWordBackward")} |
+| \`${deleteWordForward}\` | ${t("help.deleteWordForward")} |
+| \`${deleteToLineStart}\` | ${t("help.deleteToLineStart")} |
+| \`${deleteToLineEnd}\` | ${t("help.deleteToLineEnd")} |
+| \`${yank}\` | ${t("help.yank")} |
+| \`${yankPop}\` | ${t("help.yankPop")} |
+| \`${undo}\` | ${t("help.undo")} |
 
-**Other**
-| Key | Action |
-|-----|--------|
-| \`${tab}\` | Path completion / accept autocomplete |
-| \`${interrupt}\` | Cancel autocomplete / abort streaming |
-| \`${clear}\` | Clear editor (first) / exit (second) |
-| \`${exit}\` | Exit (when editor is empty) |
-| \`${suspend}\` | Suspend to background |
-| \`${cycleThinkingLevel}\` | Cycle thinking level |
-| \`${cycleModelForward}\` / \`${cycleModelBackward}\` | Cycle models |
-| \`${selectModel}\` | Open model selector |
-| \`${expandTools}\` | Toggle tool output expansion |
-| \`${toggleThinking}\` | Toggle thinking block visibility |
-| \`${externalEditor}\` | Edit message in external editor |
-| \`${copyMessage}\` | Copy selection or last assistant message |
-| \`${followUp}\` | Queue follow-up message |
-| \`${dequeue}\` | Restore queued messages |
-| \`${pasteImage}\` | Paste files on macOS, images, or text from clipboard |
-| \`/\` | Slash commands |
-| \`!\` | Run bash command |
-| \`!!\` | Run bash command (excluded from context) |
+**${t("help.other")}**
+${tableHeader}
+| \`${tab}\` | ${t("help.pathCompletion")} |
+| \`${interrupt}\` | ${t("help.cancelOrAbort")} |
+| \`${clear}\` | ${t("help.clearOrExit")} |
+| \`${exit}\` | ${t("help.exitEmpty")} |
+| \`${suspend}\` | ${t("help.suspend")} |
+| \`${cycleThinkingLevel}\` | ${t("help.cycleThinking")} |
+| \`${cycleModelForward}\` / \`${cycleModelBackward}\` | ${t("help.cycleModels")} |
+| \`${selectModel}\` | ${t("help.selectModel")} |
+| \`${expandTools}\` | ${t("help.toggleTools")} |
+| \`${toggleThinking}\` | ${t("help.toggleThinking")} |
+| \`${externalEditor}\` | ${t("help.externalEditor")} |
+| \`${copyMessage}\` | ${t("help.copyMessage")} |
+| \`${followUp}\` | ${t("help.queueFollowUp")} |
+| \`${dequeue}\` | ${t("help.restoreQueued")} |
+| \`${pasteImage}\` | ${t("help.pasteClipboard")} |
+| \`/\` | ${t("help.slashCommands")} |
+| \`!\` | ${t("help.runBash")} |
+| \`!!\` | ${t("help.runBashNoContext")} |
 `;
 
 		// Add extension-registered shortcuts
@@ -7132,9 +7262,8 @@ export class InteractiveMode {
 		const shortcuts = extensionRunner.getShortcuts(this.keybindings.getEffectiveConfig());
 		if (shortcuts.size > 0) {
 			hotkeys += `
-**Extensions**
-| Key | Action |
-|-----|--------|
+**${t("help.extensions")}**
+${tableHeader}
 `;
 			for (const [key, shortcut] of shortcuts) {
 				const description = shortcut.description ?? shortcut.extensionPath;
@@ -7145,7 +7274,7 @@ export class InteractiveMode {
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new DynamicBorder());
-		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "Keyboard Shortcuts")), 1, 0));
+		this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", t("help.title"))), 1, 0));
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new Markdown(hotkeys.trim(), 1, 1, this.getMarkdownThemeWithSettings()));
 		this.chatContainer.addChild(new DynamicBorder());
@@ -7161,7 +7290,7 @@ export class InteractiveMode {
 			}
 			this.ui.requestRender();
 		} catch (error: unknown) {
-			await this.handleFatalRuntimeError("Failed to create session", error);
+			await this.handleFatalRuntimeError(t("error.createSession"), error);
 		}
 	}
 
@@ -7193,7 +7322,11 @@ export class InteractiveMode {
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
-			new ThemedText(() => `${theme.fg("accent", "✓ Debug log written")}\n${theme.fg("muted", debugLogPath)}`, 1, 1),
+			new ThemedText(
+				() => `${theme.fg("accent", t("status.debugLogWritten"))}\n${theme.fg("muted", debugLogPath)}`,
+				1,
+				1,
+			),
 		);
 		this.ui.requestRender();
 	}
@@ -7297,7 +7430,9 @@ export class InteractiveMode {
 			if (this.bashComponent) {
 				this.bashComponent.setComplete(undefined, false);
 			}
-			this.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			this.showError(
+				t("error.bashFailed", { error: error instanceof Error ? error.message : t("common.unknownError") }),
+			);
 		}
 
 		this.bashComponent = undefined;

@@ -1,4 +1,5 @@
 import { type Component, Container, compositeTuiLine, Spacer, truncateToWidth, visibleWidth } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 
@@ -15,9 +16,9 @@ export class PromptInput extends Container {
 			invalidate: () => {},
 			render: (width) => {
 				const key = keyDisplayText("tui.input.submit");
-				const hint = truncateToWidth(key ? `${key} to send` : "", width, "");
+				const hint = truncateToWidth(key ? `${key} ${t("promptInput.toSend")}` : "", width, "");
 				const model = truncateToWidth(
-					`Model: ${getModel() ?? "Not selected"}`,
+					t("promptInput.model", { model: getModel() ?? t("promptInput.notSelected") }),
 					Math.max(0, width - visibleWidth(hint) - 2),
 					"…",
 				);
@@ -37,7 +38,7 @@ export class PromptInput extends Container {
 			// Leave the editor's cursor cell intact, including its hardware cursor marker.
 			lines[0] = compositeTuiLine(
 				lines[0] ?? "",
-				theme.fg("dim", "What would you like to do?"),
+				theme.fg("dim", t("promptInput.placeholder")),
 				1,
 				width - 1,
 				width,

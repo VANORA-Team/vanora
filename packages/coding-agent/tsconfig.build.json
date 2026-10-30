@@ -10,7 +10,9 @@
 			"@vanora/tui": ["../tui/dist/index.d.ts"],
 			"@vanora/tui/*": ["../tui/dist/*.d.ts", "../tui/dist/components/*.d.ts"]
 		},
-		"rootDir": "./src"
+		"rootDir": "./src",
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext"
 	},
 	"include": ["src/**/*.ts", "src/**/*.d.ts"],
 	"exclude": ["node_modules", "dist", "src/experimental"]

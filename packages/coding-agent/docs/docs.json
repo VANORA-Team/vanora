@@ -153,6 +153,10 @@
           "path": "settings.md"
         },
         {
+          "title": "Interface Language",
+          "path": "i18n.md"
+        },
+        {
           "title": "Models Configuration",
           "path": "models-configuration.md"
         },

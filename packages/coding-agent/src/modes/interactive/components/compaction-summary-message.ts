@@ -1,4 +1,5 @@
 import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import type { CompactionSummaryMessage } from "../../../core/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
@@ -43,7 +44,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		content.addChild(new Spacer(1));
 
 		if (this.expanded) {
-			const header = `**Compacted from ${tokenStr} tokens**\n\n`;
+			const header = t("compaction.expandedHeader", { tokens: tokenStr });
 			content.addChild(
 				new Markdown(header + this.message.summary, 0, 0, this.markdownTheme, {
 					color: (text: string) => theme.fg("customMessageText", text),
@@ -52,9 +53,10 @@ export class CompactionSummaryMessageComponent extends Box {
 		} else {
 			content.addChild(
 				new Text(
-					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
-						theme.fg("dim", keyText("app.tools.expand")) +
-						theme.fg("customMessageText", " to expand)"),
+					theme.fg(
+						"customMessageText",
+						t("compaction.collapsed", { tokens: tokenStr, key: keyText("app.tools.expand") }),
+					),
 					0,
 					0,
 				),

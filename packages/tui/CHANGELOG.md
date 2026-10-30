@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added optional label overrides for built-in chrome so hosts can localize it: `SettingsListOptions.hints` for the footer hint, and `TuiAltScreenOptions.searchLabels`, `copySuccessLabel`, and `copyFailureLabel` for the transcript search overlay and copy feedback. Defaults stay English.
+
 - Added `replaceControlCharacters()` to replace runs of C0 and C1 control characters with a space
 - Added `SelectList`'s `wrapDescriptions` layout option, with aligned continuation rows and mouse selection across wrapped descriptions.
 

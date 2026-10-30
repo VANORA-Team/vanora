@@ -7,6 +7,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.ts";
 import { canonicalizePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";
@@ -179,7 +180,9 @@ export class SessionSidebarComponent implements Component, Focusable {
 				const isCurrent = samePath(session.path, this.currentPath);
 				const isSelected = this._focused && index === this.selectedIndex;
 				const cursor = isCurrent ? theme.fg("accent", " ›") : "  ";
-				const title = (session.name ?? session.firstMessage).replace(/[\x00-\x1f\x7f]/g, " ").trim() || "Untitled";
+				const title =
+					(session.name ?? session.firstMessage).replace(/[\x00-\x1f\x7f]/g, " ").trim() ||
+					t("sessionSidebar.untitled");
 				const right = `${session.messageCount} ${formatSessionDate(session.modified)}`;
 				const available = Math.max(4, inner - visibleWidth(cursor) - visibleWidth(right) - 2);
 				const truncated = truncateToWidth(title, available, "…");

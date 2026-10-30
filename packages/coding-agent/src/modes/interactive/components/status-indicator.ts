@@ -1,5 +1,6 @@
 import { type Component, Loader, type TUI, truncateToWidth } from "@vanora/tui";
 import type { WorkingIndicatorOptions } from "../../../core/extensions/index.ts";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { keyText } from "./keybinding-hints.ts";
@@ -84,11 +85,11 @@ export type CompactionStatusReason = "manual" | "threshold" | "overflow";
 
 export class CompactionStatusIndicator extends StatusIndicator {
 	constructor(ui: TUI, reason: CompactionStatusReason, colorFn?: (text: string) => string) {
-		const cancelHint = `(${keyText("app.interrupt")} to cancel)`;
+		const cancelHint = t("status.cancelHint", { key: keyText("app.interrupt") });
 		const label =
 			reason === "manual"
-				? `Compacting context... ${cancelHint}`
-				: `${reason === "overflow" ? "Context overflow detected, " : ""}Auto-compacting... ${cancelHint}`;
+				? t("status.compacting", { cancel: cancelHint })
+				: `${reason === "overflow" ? t("status.contextOverflow") : ""}${t("status.autoCompacting", { cancel: cancelHint })}`;
 		super(
 			"compaction",
 			ui,
@@ -106,7 +107,7 @@ export class BranchSummaryStatusIndicator extends StatusIndicator {
 			ui,
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
-			`Summarizing branch... (${keyText("app.interrupt")} to cancel)`,
+			t("status.summarizingBranch", { key: keyText("app.interrupt") }),
 		);
 	}
 }

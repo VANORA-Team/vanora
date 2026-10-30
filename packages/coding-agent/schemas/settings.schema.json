@@ -229,6 +229,24 @@
       "description": "When true, hide all startup output. When \"header\", keep only the startup header.",
       "default": false
     },
+    "language": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "type": "string",
+          "const": "en"
+        },
+        {
+          "type": "string",
+          "const": "zh"
+        }
+      ],
+      "description": "UI language. Use \"auto\" to follow the terminal locale. Global setting only.",
+      "default": "auto"
+    },
     "defaultProjectTrust": {
       "anyOf": [
         {

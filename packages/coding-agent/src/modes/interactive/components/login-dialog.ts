@@ -11,6 +11,7 @@ import {
 	TruncatedText,
 	type TUI,
 } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { copyToClipboard } from "../../../utils/clipboard.ts";
 import { openBrowser } from "../../../utils/open-browser.ts";
 import { theme } from "../theme/theme.ts";
@@ -177,17 +178,17 @@ export class LoginDialogComponent extends Container implements Focusable {
 		const shownUrl = displayUrl(info.verificationUri);
 		this.contentContainer.addChild(new Text(theme.fg("accent", webLink(shownUrl, shownUrl)), 1, 0));
 
-		const clickHint = process.platform === "darwin" ? "Cmd+click to open" : "Ctrl+click to open";
+		const clickHint = process.platform === "darwin" ? t("authUrl.cmdClick") : t("authUrl.ctrlClick");
 		this.contentContainer.addChild(new Text(theme.fg("dim", webLink(clickHint, info.verificationUri)), 1, 0));
 		this.contentContainer.addChild(new Spacer(1));
-		this.contentContainer.addChild(new Text(theme.fg("warning", `Enter code: ${info.userCode}`), 1, 0));
+		this.contentContainer.addChild(new Text(theme.fg("warning", t("auth.enterCode", { code: info.userCode })), 1, 0));
 
 		if (!this.signal.aborted && (info.openBrowserOnConfirm || info.copyCodeOnConfirm)) {
 			const actionLabel = info.openBrowserOnConfirm
 				? info.copyCodeOnConfirm
-					? "to open browser and copy code"
-					: "to open browser"
-				: "to copy code";
+					? t("auth.openBrowserAndCopyCode")
+					: t("auth.openBrowser")
+				: t("auth.copyCode");
 			// Reuse this single row for progress/result text, including in narrow terminals.
 			const hint = new Container();
 			hint.addChild(new TruncatedText(`(${keyHint("tui.select.confirm", actionLabel)})`, 1, 0));
@@ -205,12 +206,12 @@ export class LoginDialogComponent extends Container implements Focusable {
 	}
 
 	private activateDeviceCode(info: OAuthDeviceCodeInfo, hint: Container): void {
-		this.setDeviceCodeStatus(hint, info.copyCodeOnConfirm ? "Copying code..." : "Browser open requested");
+		this.setDeviceCodeStatus(hint, info.copyCodeOnConfirm ? t("auth.copyingCode") : t("auth.browserOpenRequested"));
 		if (info.copyCodeOnConfirm) {
 			// Do not delay polling or browser opening while clipboard tools are running.
 			void copyToClipboard(info.userCode)
-				.then(() => this.setDeviceCodeStatus(hint, "Code copied to clipboard"))
-				.catch(() => this.setDeviceCodeStatus(hint, "Copy code manually"));
+				.then(() => this.setDeviceCodeStatus(hint, t("auth.codeCopied")))
+				.catch(() => this.setDeviceCodeStatus(hint, t("auth.copyCodeManually")));
 		}
 		if (info.openBrowserOnConfirm) {
 			try {
@@ -231,7 +232,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(new Text(theme.fg("dim", prompt), 1, 0));
 		this.contentContainer.addChild(this.input);
-		this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", "to cancel")})`, 1, 0));
+		this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", t("common.toCancel"))})`, 1, 0));
 		this.tui.requestRender();
 
 		return new Promise((resolve, reject) => {
@@ -249,12 +250,12 @@ export class LoginDialogComponent extends Container implements Focusable {
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(new Text(theme.fg("text", message), 1, 0));
 		if (placeholder) {
-			this.contentContainer.addChild(new Text(theme.fg("dim", `e.g., ${placeholder}`), 1, 0));
+			this.contentContainer.addChild(new Text(theme.fg("dim", t("auth.example", { placeholder })), 1, 0));
 		}
 		this.contentContainer.addChild(this.input);
 		this.contentContainer.addChild(
 			new Text(
-				`(${keyHint("tui.select.cancel", "to cancel,")} ${keyHint("tui.select.confirm", "to submit")})`,
+				`(${keyHint("tui.select.cancel", `${t("common.toCancel")},`)} ${keyHint("tui.select.confirm", t("common.toSubmit"))})`,
 				1,
 				0,
 			),
@@ -292,7 +293,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 		}
 		if (showCloseHint) {
 			this.contentContainer.addChild(new Spacer(1));
-			this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", "to close")})`, 1, 0));
+			this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", t("common.toClose"))})`, 1, 0));
 		}
 		this.tui.requestRender();
 	}
@@ -303,7 +304,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 	showWaiting(message: string): void {
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(new Text(theme.fg("dim", message), 1, 0));
-		this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", "to cancel")})`, 1, 0));
+		this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", t("common.toCancel"))})`, 1, 0));
 		this.tui.requestRender();
 	}
 

@@ -82,6 +82,7 @@ These variables are read by Vanora itself:
 | `VANORA_SESSION_DIR` | Override session storage; overridden by `--session-dir` |
 | `VANORA_PACKAGE_DIR` | Override the package directory, useful for Nix/Guix store paths |
 | `VANORA_OFFLINE` | Disable automatic network activity, including model catalog refreshes |
+| `VANORA_LANGUAGE` | Override the interface language for this process: `en` or `zh`. See [Interface Language](i18n.md) |
 | `VANORA_SKIP_VERSION_CHECK` | Disable the request to the explicitly configured `VANORA_UPDATE_URL` |
 | `VANORA_TELEMETRY` | Override install/update telemetry and provider attribution headers: `1`/`true`/`yes` or `0`/`false`/`no` |
 | `VANORA_CODEMODE_MAX_WORKERS` | Maximum codemode workers alive at once across all sessions in the process; default `2`. Each worker's script may use up to 256 MB. Raise it when one process runs several sessions, such as in-process subagents. Further scripts wait for a free worker. See [Codemode](codemode.md) |

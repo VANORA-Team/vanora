@@ -1,4 +1,5 @@
 import { Container, getKeybindings, Spacer, Text } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import {
 	getProjectTrustOptions,
 	type ProjectTrustOption,
@@ -20,13 +21,13 @@ export interface TrustSelectorOptions {
 
 function formatDecision(trustPath: string | undefined, decision: ProjectTrustStoreEntry | null): string {
 	if (decision === null) {
-		return "none";
+		return t("trust.none");
 	}
-	const label = decision.decision ? "trusted" : "untrusted";
+	const label = decision.decision ? t("status.trusted") : t("status.untrusted");
 	if (trustPath !== undefined && decision.path !== trustPath) {
-		return `${label} (inherited from ${decision.path})`;
+		return t("trust.inherited", { state: label, path: decision.path });
 	}
-	return `${label} (${decision.path})`;
+	return t("trust.withPath", { state: label, path: decision.path });
 }
 
 export class TrustSelectorComponent extends Container {
@@ -51,21 +52,32 @@ export class TrustSelectorComponent extends Container {
 
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("accent", theme.bold("Project trust")), 1, 0));
+		this.addChild(new Text(theme.fg("accent", theme.bold(t("trust.title"))), 1, 0));
 		this.addChild(new Text(theme.fg("muted", options.cwd), 1, 0));
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
 				theme.fg(
 					"muted",
-					`Saved decision: ${formatDecision(this.trustOptions[0]?.savedPath, options.savedDecision)}`,
+					t("trust.savedDecision", {
+						decision: formatDecision(this.trustOptions[0]?.savedPath, options.savedDecision),
+					}),
 				),
 				1,
 				0,
 			),
 		);
 		this.addChild(
-			new Text(theme.fg("muted", `Current session: ${options.projectTrusted ? "trusted" : "untrusted"}`), 1, 0),
+			new Text(
+				theme.fg(
+					"muted",
+					t("trust.currentSession", {
+						state: options.projectTrusted ? t("status.trusted") : t("status.untrusted"),
+					}),
+				),
+				1,
+				0,
+			),
 		);
 		this.addChild(new Spacer(1));
 
@@ -74,11 +86,11 @@ export class TrustSelectorComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
-				rawKeyHint("↑↓", "navigate") +
+				rawKeyHint("↑↓", t("trust.navigate")) +
 					"  " +
-					keyHint("tui.select.confirm", "save") +
+					keyHint("tui.select.confirm", t("trust.save")) +
 					"  " +
-					keyHint("tui.select.cancel", "cancel"),
+					keyHint("tui.select.cancel", t("trust.cancel")),
 				1,
 				0,
 			),

@@ -33,7 +33,12 @@ export interface SettingsListTheme {
 
 export interface SettingsListOptions {
 	enableSearch?: boolean;
+	/** Override the footer hint. `search` is used when search is enabled. */
+	hints?: { search?: string; plain?: string };
 }
+
+const DEFAULT_SEARCH_HINT = "  Type to search · Enter/Space to change · Esc to cancel";
+const DEFAULT_PLAIN_HINT = "  Enter/Space to change · Esc to cancel";
 
 export class SettingsList implements Component {
 	private items: SettingItem[];
@@ -46,6 +51,7 @@ export class SettingsList implements Component {
 	private onCancel: () => void;
 	private searchInput?: Input;
 	private searchEnabled: boolean;
+	private readonly hints: { search: string; plain: string };
 
 	// Submenu state
 	private submenuComponent: Component | null = null;
@@ -67,6 +73,10 @@ export class SettingsList implements Component {
 		this.onChange = onChange;
 		this.onCancel = onCancel;
 		this.searchEnabled = options.enableSearch ?? false;
+		this.hints = {
+			search: options.hints?.search ?? DEFAULT_SEARCH_HINT,
+			plain: options.hints?.plain ?? DEFAULT_PLAIN_HINT,
+		};
 		if (this.searchEnabled) {
 			this.searchInput = new Input();
 		}
@@ -314,15 +324,6 @@ export class SettingsList implements Component {
 
 	private addHintLine(lines: string[], width: number): void {
 		lines.push("");
-		lines.push(
-			truncateToWidth(
-				this.theme.hint(
-					this.searchEnabled
-						? "  Type to search · Enter/Space to change · Esc to cancel"
-						: "  Enter/Space to change · Esc to cancel",
-				),
-				width,
-			),
-		);
+		lines.push(truncateToWidth(this.theme.hint(this.searchEnabled ? this.hints.search : this.hints.plain), width));
 	}
 }

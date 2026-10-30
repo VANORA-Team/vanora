@@ -5,6 +5,7 @@
 
 import { type Component, Key, matchesKey, type TUI, visibleWidth, wrapTextWithAnsi } from "@vanora/tui";
 import type { AskQuestion } from "../../../core/extensions/types.ts";
+import { t } from "../../../core/i18n/index.ts";
 import type { Theme } from "../theme/theme.ts";
 
 export interface AskPromptOptions {
@@ -200,12 +201,12 @@ export function createAskPrompt(
 		}
 
 		if (currentTab === submitTab) {
-			addWrappedWithPrefix(" ", theme.fg("accent", theme.bold("Ready to submit")));
+			addWrappedWithPrefix(" ", theme.fg("accent", theme.bold(t("ask.readyToSubmit"))));
 			lines.push("");
 			const answers = selectedAnswers(questions, selection);
 			for (const [index, question] of questions.entries()) {
 				const labels = answers[index] ?? [];
-				const answer = labels.length > 0 ? labels.join(", ") : "Unanswered";
+				const answer = labels.length > 0 ? labels.join(", ") : t("ask.unanswered");
 				addWrappedWithPrefix(
 					" ",
 					`${theme.fg("muted", `${headerOf(question, index)}: `)}${theme.fg(labels.length > 0 ? "text" : "warning", answer)}`,
@@ -214,9 +215,7 @@ export function createAskPrompt(
 			lines.push("");
 			addWrappedWithPrefix(
 				" ",
-				allAnswered()
-					? theme.fg("success", "Press Enter to submit")
-					: theme.fg("warning", "Answer every question before submitting"),
+				allAnswered() ? theme.fg("success", t("ask.pressEnter")) : theme.fg("warning", t("ask.answerAll")),
 			);
 		} else {
 			const question = currentQuestion();

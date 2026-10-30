@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import type { ProjectTrustContext } from "../core/extensions/types.ts";
+import { t } from "../core/i18n/index.ts";
 import type { AppMode } from "../core/project-trust.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
 import { showStartupInput, showStartupSelector } from "./startup-ui.ts";
@@ -37,8 +38,8 @@ export function createProjectTrustContext(options: {
 				}
 				return (
 					(await showStartupSelector(options.settingsManager, `${title}\n${message}`, [
-						{ label: "Yes", value: true },
-						{ label: "No", value: false },
+						{ label: t("common.yes"), value: true },
+						{ label: t("common.no"), value: false },
 					])) ?? false
 				);
 			},

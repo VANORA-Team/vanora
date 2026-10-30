@@ -1,6 +1,7 @@
 // Core TUI interfaces and classes
 
 export { Marked, type Token, type Tokens } from "marked";
+export type { AltScreenSearchLabels } from "./alt-screen-search.ts";
 // Autocomplete support
 export {
 	type AutocompleteItem,
@@ -66,7 +67,12 @@ export {
 	type SelectListTheme,
 	type SelectListTruncatePrimaryContext,
 } from "./components/select-list.ts";
-export { type SettingItem, SettingsList, type SettingsListTheme } from "./components/settings-list.ts";
+export {
+	type SettingItem,
+	SettingsList,
+	type SettingsListOptions,
+	type SettingsListTheme,
+} from "./components/settings-list.ts";
 export { Spacer } from "./components/spacer.ts";
 export { Text } from "./components/text.ts";
 export { TruncatedText } from "./components/truncated-text.ts";

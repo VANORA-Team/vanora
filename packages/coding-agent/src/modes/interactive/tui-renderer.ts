@@ -1,5 +1,6 @@
 import type { Terminal, WheelScrollLines } from "@vanora/tui";
 import { ProcessTerminal, type TUI, TuiAltScreen, TuiMainScreen } from "@vanora/tui";
+import { t } from "../../core/i18n/index.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { keyDisplayText } from "./components/keybinding-hints.ts";
@@ -27,9 +28,16 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 			searchMatchStyle: (text) => theme.underline(styleSearchMatch(text)),
 			searchCurrentMatchStyle: (text) => theme.bold(theme.inverse(styleSearchMatch(text))),
 			searchNavigationButtonStyle: (text, hovered) => (hovered ? theme.underline(text) : text),
+			searchLabels: {
+				placeholder: t("tui.findInTranscript"),
+				noMatches: t("tui.noMatches"),
+				unboundKey: t("tui.unboundKey"),
+			},
+			copySuccessLabel: t("tui.copied"),
+			copyFailureLabel: t("tui.copyFailed"),
 			scrollToEndIndicator: () => {
 				const shortcut = keyDisplayText("tui.altScreen.bottom");
-				const label = ` ↓ Jump to latest message${shortcut ? ` · ${shortcut}` : ""} `;
+				const label = `${t("tui.jumpToLatest")}${shortcut ? ` · ${shortcut}` : ""} `;
 				return theme.bg("selectedBg", theme.fg("text", label));
 			},
 			openUrl: openBrowser,

@@ -194,12 +194,15 @@ export function getAltScreenSearchMatchKey(match: AltScreenSearchMatch): string 
 	return first && last ? `${first.row}:${first.startCol}:${last.row}:${last.endCol}` : "";
 }
 
+export interface AltScreenSearchLabels {
+	placeholder?: string;
+	noMatches?: string;
+	unboundKey?: string;
+}
+
 export class AltScreenSearchComponent implements Component, Focusable {
-	private readonly input = new Input({
-		prompt: " ",
-		placeholder: "Find in transcript",
-		placeholderStyle: (text) => `\x1b[2m${text}\x1b[22m`,
-	});
+	private readonly input: Input;
+	private readonly labels: Required<AltScreenSearchLabels>;
 	private readonly onQueryChange: (query: string) => void;
 	private readonly navigationButtonStyle: (text: string, hovered: boolean) => string;
 	private resultCount = 0;
@@ -214,9 +217,20 @@ export class AltScreenSearchComponent implements Component, Focusable {
 	constructor(
 		onQueryChange: (query: string) => void,
 		navigationButtonStyle: (text: string, hovered: boolean) => string = (text) => text,
+		labels: AltScreenSearchLabels = {},
 	) {
 		this.onQueryChange = onQueryChange;
 		this.navigationButtonStyle = navigationButtonStyle;
+		this.labels = {
+			placeholder: labels.placeholder ?? "Find in transcript",
+			noMatches: labels.noMatches ?? "No matches",
+			unboundKey: labels.unboundKey ?? "Unbound",
+		};
+		this.input = new Input({
+			prompt: " ",
+			placeholder: this.labels.placeholder,
+			placeholderStyle: (text) => `\x1b[2m${text}\x1b[22m`,
+		});
 	}
 
 	get focused(): boolean {
@@ -269,7 +283,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 							return part.charAt(0).toUpperCase() + part.slice(1);
 						})
 						.join("+")
-				: "Unbound";
+				: this.labels.unboundKey;
 		const keybindings = getKeybindings();
 		const previousKey = formatKey(keybindings.getKeys("tui.altScreen.searchPrevious")[0]);
 		const nextKey = formatKey(keybindings.getKeys("tui.altScreen.searchNext")[0]);
@@ -277,7 +291,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		const result = !query
 			? ""
 			: this.resultCount === 0
-				? "No matches"
+				? this.labels.noMatches
 				: `${this.resultIndex + 1}/${this.resultCount}`;
 		const resultSpace = Math.max(0, innerWidth - 3);
 		const visibleResult = truncateToWidth(result, resultSpace, "");
