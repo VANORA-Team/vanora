@@ -1,5 +1,5 @@
 import type { AgentMessage } from "vanora/agent";
-import type { AssistantMessage, UserMessage } from "vanora/ai";
+import type { AssistantMessage } from "vanora/ai";
 import { Container, type MarkdownTheme, stripTerminalSequences } from "vanora/tui";
 import { beforeEach, describe, expect, it } from "vitest";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
@@ -19,7 +19,6 @@ type ChatContext = {
 	messageTerminalColumns: () => number;
 	getMarkdownThemeWithSettings: () => MarkdownTheme;
 	getMarkdownTransformers: () => [];
-	getUserMessageText(this: ChatContext, message: UserMessage): string;
 	startConversation(this: ChatContext, text?: string): void;
 	addMessageToChat(this: ChatContext, message: AgentMessage): AssistantMessageComponent | undefined;
 };
@@ -40,7 +39,6 @@ function createContext(): ChatContext {
 		messageTerminalColumns: () => 120,
 		getMarkdownThemeWithSettings: getMarkdownTheme,
 		getMarkdownTransformers: () => [],
-		getUserMessageText: prototype.getUserMessageText,
 		startConversation: prototype.startConversation,
 		addMessageToChat: prototype.addMessageToChat,
 	};
@@ -66,43 +64,37 @@ function assistantMessage(text: string): AssistantMessage {
 	};
 }
 
-function userMessage(text: string): UserMessage {
-	return { role: "user", content: text, timestamp: 0 };
-}
-
-describe("InteractiveMode assistant turn blocks", () => {
+describe("InteractiveMode assistant message blocks", () => {
 	beforeEach(() => initTheme("dark", false));
 
-	it("reuses one block across the assistant messages of a turn and starts a new one after a user message", () => {
+	it("gives each assistant message its own block, separated by an unshaded row", () => {
 		const context = createContext();
 		const add = (message: AgentMessage) => context.addMessageToChat.call(context, message);
 
 		const first = add(assistantMessage("First."));
 		const second = add(assistantMessage("Second."));
 
-		expect(second).toBe(first);
+		expect(second).not.toBe(first);
 		expect(context.chatContainer.children.filter((child) => child instanceof AssistantMessageComponent)).toHaveLength(
-			1,
+			2,
 		);
 		const lines = context.chatContainer.render(60).map(stripTerminalSequences);
 		expect(lines.join("\n")).toContain("First.");
 		expect(lines.join("\n")).toContain("Second.");
 		expect(lines.filter((line) => line.trim()).every((line) => line.startsWith("▌"))).toBe(true);
-
-		add(userMessage("Next question."));
-		const third = add(assistantMessage("Third."));
-
-		expect(third).not.toBe(first);
-		expect(context.chatContainer.children.filter((child) => child instanceof AssistantMessageComponent)).toHaveLength(
-			2,
-		);
+		expect(lines.some((line) => line === "" || line.trim() === "")).toBe(true);
 	});
 
-	it("keeps the turn block active for tools until the turn ends", () => {
+	it("keeps tool rows with the assistant message that requested them", () => {
 		const context = createContext();
-		const block = context.addMessageToChat.call(context, assistantMessage("Reading."));
+		const first = context.addMessageToChat.call(context, assistantMessage("First."));
+		const tool = { render: () => ["tool row"], invalidate: () => {} };
+		first?.addTool(tool);
 
-		expect(context.activeAssistantBlock).toBe(block);
-		expect(block?.toolComponents).toHaveLength(0);
+		const second = context.addMessageToChat.call(context, assistantMessage("Second."));
+
+		expect(first?.toolComponents).toEqual([tool]);
+		expect(second?.toolComponents).toHaveLength(0);
+		expect(context.activeAssistantBlock).toBe(second);
 	});
 });

@@ -262,44 +262,6 @@ test("keeps tool rows inside the assistant block while leaving their own shade v
 	}
 });
 
-test("keeps one continuous bar across assistant messages and tool rows in a turn", async () => {
-	setCapabilities({ images: null, trueColor: true, hyperlinks: false });
-	initTheme("dark", false);
-	const reply = assistant();
-	reply.updateContent(message([{ type: "text", text: "First." }]), false);
-	reply.addTool(
-		new ToolExecutionComponent(
-			"bash",
-			"bash-1",
-			{ command: "exit 3" },
-			{ outputPad: 1 },
-			undefined,
-			fakeTui(),
-			process.cwd(),
-		),
-	);
-	reply.startSection();
-	reply.updateContent(message([{ type: "text", text: "Second." }]), false);
-
-	const lines = reply.render(60);
-	const plain = lines.map(stripTerminalSequences);
-	expect(plain.every((line) => line.startsWith("▌"))).toBe(true);
-	expect(plain.join("\n").indexOf("First.")).toBeLessThan(plain.join("\n").indexOf("bash"));
-	expect(plain.join("\n").indexOf("bash")).toBeLessThan(plain.join("\n").indexOf("Second."));
-
-	const terminal = await renderTerminal(lines, 60);
-	try {
-		const buffer = terminal.buffer.active;
-		for (let row = 0; row < lines.length; row++) {
-			const cell = buffer.getLine(row)!.getCell(0)!;
-			expect(cell.isBgRGB()).toBe(true);
-			expect(cell.getFgColor()).toBe(buffer.getLine(0)!.getCell(0)!.getFgColor());
-		}
-	} finally {
-		terminal.dispose();
-	}
-});
-
 test("does not add a bar or spacing for an empty or hidden assistant message", () => {
 	expect(assistant(message([])).render(50)).toEqual([]);
 	expect(assistant(message([{ type: "thinking", thinking: "Inspect credentials." }]), true, "").render(50)).toEqual(

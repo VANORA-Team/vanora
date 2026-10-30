@@ -9,50 +9,20 @@ const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
-interface MessageSection {
-	readonly container: Container;
-	/** Blank row that separates this section from the content above it. */
-	readonly separator?: Spacer;
-	message: AssistantMessage;
-	streaming: boolean;
-}
-
-const emptyMessage: AssistantMessage = {
-	role: "assistant",
-	content: [],
-	api: "unknown",
-	provider: "unknown",
-	model: "unknown",
-	timestamp: 0,
-	stopReason: "stop",
-	usage: {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	},
-};
-
-function hasToolCalls(message: AssistantMessage): boolean {
-	return message.content.some((content) => content.type === "toolCall");
-}
-
 /**
- * Component that renders a complete assistant turn: every assistant message and the tool calls it
- * made share one speaker block, so the bar and background run through the whole turn.
+ * Component that renders one assistant message together with the tool calls it made.
  */
 export class AssistantMessageComponent extends MessageBlock {
-	/** Assistant messages and tool rows in the order they arrived. */
-	private readonly body = new Container();
-	private readonly sections: MessageSection[] = [];
-	private readonly tools: Component[] = [];
+	private readonly contentContainer = new Container();
+	private readonly toolContainer = new Container();
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
 	private hiddenThinkingLabel: string;
 	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
+	private lastMessage?: AssistantMessage;
+	private isStreaming = false;
+	private contentDirty = false;
 	private messageId?: string;
 	private timestamp?: string;
 	private readonly showSenderBar: () => boolean;
@@ -79,68 +49,48 @@ export class AssistantMessageComponent extends MessageBlock {
 		this.messageId = messageId;
 		this.timestamp = timestamp;
 		this.showSenderBar = showSenderBar;
-		this.addChild(this.body);
+		this.addChild(this.contentContainer);
+		this.addChild(this.toolContainer);
 
 		if (message) {
 			this.updateContent(message);
 		}
 	}
 
-	/** Start a new assistant message inside the same turn, after any tool rows already shown. */
-	startSection(): void {
-		const container = new Container();
-		const separator = this.body.children.length > 0 ? new Spacer(1) : undefined;
-		if (separator) this.body.addChild(separator);
-		this.body.addChild(container);
-		this.sections.push({ container, separator, message: emptyMessage, streaming: false });
-	}
-
-	/** Drop the message that was still streaming when the turn ended, keeping earlier content. */
-	discardSection(): void {
-		const section = this.sections.pop();
-		if (!section) return;
-		if (section.separator) this.body.removeChild(section.separator);
-		this.body.removeChild(section.container);
-	}
-
-	get isEmpty(): boolean {
-		return this.body.children.length === 0;
-	}
-
-	/** Tool calls and their output belong to the assistant turn that requested them. */
+	/** Tool calls and their output belong to the assistant message that requested them. */
 	addTool(component: Component): void {
-		this.tools.push(component);
-		this.body.addChild(component);
+		this.toolContainer.addChild(component);
 	}
 
 	get toolComponents(): readonly Component[] {
-		return this.tools;
+		return this.toolContainer.children;
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.rebuildSections();
+		this.contentDirty = true;
 	}
 
 	setHideThinkingBlock(hide: boolean): void {
 		this.hideThinkingBlock = hide;
 		this.thinkingVisibilityOverrides.clear();
-		this.rebuildSections();
+		this.contentDirty = true;
 	}
 
 	setHiddenThinkingLabel(label: string): void {
 		this.hiddenThinkingLabel = label;
-		this.rebuildSections();
+		this.contentDirty = true;
 	}
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
-		this.rebuildSections();
+		this.contentDirty = true;
 	}
 
 	override render(width: number): string[] {
+		if (this.contentDirty) this.renderContent();
 		const lines = super.render(width);
-		if (this.sections.some((section) => hasToolCalls(section.message)) || lines.length === 0) {
+		if (!this.lastMessage || hasToolCalls(this.lastMessage) || lines.length === 0) {
 			return lines;
 		}
 
@@ -150,22 +100,19 @@ export class AssistantMessageComponent extends MessageBlock {
 	}
 
 	updateContent(message: AssistantMessage, isStreaming = false): void {
-		let section = this.sections[this.sections.length - 1];
-		if (!section) {
-			this.startSection();
-			section = this.sections[this.sections.length - 1]!;
+		this.lastMessage = message;
+		this.isStreaming = isStreaming;
+		this.contentDirty = true;
+	}
+
+	private renderContent(): void {
+		const message = this.lastMessage;
+		if (!message) {
+			this.contentContainer.clear();
+			this.contentDirty = false;
+			return;
 		}
-		section.message = message;
-		section.streaming = isStreaming;
-		this.renderSection(section);
-	}
-
-	private rebuildSections(): void {
-		for (const section of this.sections) this.renderSection(section);
-	}
-
-	private renderSection(section: MessageSection): void {
-		const { message, streaming, container } = section;
+		const container = this.contentContainer;
 		container.clear();
 
 		// Spacers are added lazily, right before the next visible content block. This puts a blank
@@ -185,18 +132,20 @@ export class AssistantMessageComponent extends MessageBlock {
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
 			if (content.type === "text" && content.text.trim()) {
-				// Assistant text messages with no background - trim the text
-				// Set paddingY=0 to avoid extra spacing before tool executions
+				// Avoid parsing the growing response as Markdown until streaming completes.
+				const text = content.text.trim();
 				addVisibleChild(
-					new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
-						transform: createMarkdownTransform(
-							"assistant",
-							streaming,
-							this.markdownTransformers,
-							this.messageId,
-							this.timestamp,
-						),
-					}),
+					this.isStreaming
+						? new Text(text, this.outputPad, 0)
+						: new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
+								transform: createMarkdownTransform(
+									"assistant",
+									false,
+									this.markdownTransformers,
+									this.messageId,
+									this.timestamp,
+								),
+							}),
 				);
 			} else if (content.type === "thinking") {
 				const thinkingBlocks: string[] = [];
@@ -222,32 +171,38 @@ export class AssistantMessageComponent extends MessageBlock {
 				if (hidden && !this.hiddenThinkingLabel.trim()) {
 					continue;
 				}
-				const thinkingComponent = hidden
-					? new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0)
-					: new Markdown(
-							thinkingBlocks.join("\n\n"),
-							this.outputPad,
-							0,
-							this.markdownTheme,
-							{
-								color: (text: string) => theme.fg("thinkingText", text),
-								italic: true,
-							},
-							{
-								transform: createMarkdownTransform(
-									"assistant-thinking",
-									streaming,
-									this.markdownTransformers,
-									this.messageId,
-									this.timestamp,
-								),
-							},
-						);
+				const thinkingText = thinkingBlocks.join("\n\n");
+				const thinkingComponent =
+					hidden || this.isStreaming
+						? new Text(
+								theme.italic(theme.fg("thinkingText", hidden ? this.hiddenThinkingLabel : thinkingText)),
+								this.outputPad,
+								0,
+							)
+						: new Markdown(
+								thinkingText,
+								this.outputPad,
+								0,
+								this.markdownTheme,
+								{
+									color: (text: string) => theme.fg("thinkingText", text),
+									italic: true,
+								},
+								{
+									transform: createMarkdownTransform(
+										"assistant-thinking",
+										false,
+										this.markdownTransformers,
+										this.messageId,
+										this.timestamp,
+									),
+								},
+							);
 				addVisibleChild(
 					new MouseRegion(thinkingComponent, (event) => {
 						if (event.type !== "click" || event.button !== "left") return undefined;
 						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
-						this.rebuildSections();
+						this.contentDirty = true;
 						return { handled: true };
 					}),
 				);
@@ -279,5 +234,10 @@ export class AssistantMessageComponent extends MessageBlock {
 				container.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
 			}
 		}
+		this.contentDirty = false;
 	}
+}
+
+function hasToolCalls(message: AssistantMessage): boolean {
+	return message.content.some((content) => content.type === "toolCall");
 }

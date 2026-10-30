@@ -1018,7 +1018,9 @@ export class InteractiveMode {
 		this.welcomeScreen = new WelcomeScreen(prompt, () => this.ui.terminal.rows, this.version);
 		this.sessionSidebar = new SessionSidebarComponent(
 			(onProgress, signal) =>
-				SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal),
+				SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal, {
+					includeMessagesText: false,
+				}),
 			this.sessionManager.getSessionFile(),
 		);
 		this.sessionSidebar.onSelect = (sessionPath) => {
@@ -3604,26 +3606,20 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					const block = this.activeAssistantBlock;
-					if (block) {
-						block.startSection();
-						this.streamingComponent = block;
-					} else {
-						this.streamingComponent = new AssistantMessageComponent(
-							undefined,
-							this.hideThinkingBlock,
-							this.getMarkdownThemeWithSettings(),
-							this.hiddenThinkingLabel,
-							this.outputPad,
-							this.getMarkdownTransformers(),
-							undefined,
-							undefined,
-							this.showMessageBlock,
-						);
-						this.activeAssistantBlock = this.streamingComponent;
-						if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
-						this.chatContainer.addChild(this.streamingComponent);
-					}
+					this.streamingComponent = new AssistantMessageComponent(
+						undefined,
+						this.hideThinkingBlock,
+						this.getMarkdownThemeWithSettings(),
+						this.hiddenThinkingLabel,
+						this.outputPad,
+						this.getMarkdownTransformers(),
+						undefined,
+						undefined,
+						this.showMessageBlock,
+					);
+					this.activeAssistantBlock = this.streamingComponent;
+					if (this.chatContainer.children.length > 0) this.chatContainer.addChild(new Spacer(1));
+					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingMessage = event.message;
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 					this.ui.requestRender();
@@ -3765,13 +3761,7 @@ export class InteractiveMode {
 				}
 				this.clearStatusIndicator("working");
 				if (this.streamingComponent) {
-					this.streamingComponent.discardSection();
-					if (this.streamingComponent.isEmpty) {
-						this.chatContainer.removeChild(this.streamingComponent);
-						if (this.activeAssistantBlock === this.streamingComponent) {
-							this.activeAssistantBlock = undefined;
-						}
-					}
+					this.chatContainer.removeChild(this.streamingComponent);
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 				}
@@ -4131,12 +4121,6 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
-				const existing = this.activeAssistantBlock;
-				if (existing) {
-					existing.startSection();
-					existing.updateContent(message);
-					return existing;
-				}
 				const assistantComponent = new AssistantMessageComponent(
 					message,
 					this.hideThinkingBlock,

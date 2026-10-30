@@ -213,23 +213,18 @@ describe("AssistantMessageComponent", () => {
 		expect(calls).toEqual(["formula", "suffix"]);
 	});
 
-	test("identifies partial assistant Markdown as streaming", () => {
+	test("renders streaming assistant text plainly and applies Markdown after completion", () => {
 		initTheme("dark");
-		const streamingStates: boolean[] = [];
-		const message = createAssistantMessage([{ type: "text", text: "partial" }]);
+		const message = createAssistantMessage([{ type: "text", text: "partial **text**" }]);
 		const component = new AssistantMessageComponent(undefined, false, undefined, "Thinking...", 1, [
-			(markdown, context) => {
-				streamingStates.push(context.isStreaming);
-				return context.isStreaming ? markdown : `${markdown} transformed`;
-			},
+			(markdown) => `${markdown} transformed`,
 		]);
 
 		component.updateContent(message, true);
-		expect(stripAnsi(component.render(80).join("\n"))).not.toContain("transformed");
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("partial **text**");
 
 		component.updateContent(message, false);
-		expect(stripAnsi(component.render(80).join("\n"))).toContain("partial transformed");
-		expect(streamingStates).toEqual([true, false]);
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("partial text transformed");
 	});
 
 	test("reapplies Markdown transformers when available width changes", () => {
