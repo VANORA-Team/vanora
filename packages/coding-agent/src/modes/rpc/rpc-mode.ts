@@ -166,6 +166,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				"cancelled" in r && r.cancelled ? undefined : "value" in r ? r.value : undefined,
 			),
 
+		ask: (questions, opts) =>
+			createDialogPromise<string[][] | undefined>(
+				opts,
+				undefined,
+				{ method: "ask", questions, timeout: opts?.timeout },
+				(r) => ("cancelled" in r && r.cancelled ? undefined : "answers" in r ? r.answers : undefined),
+			),
+
 		notify(message: string, type?: "info" | "warning" | "error"): void {
 			// Fire and forget - no response needed
 			output({

@@ -79,6 +79,7 @@ import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/ca
 import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
 import type {
+	AskQuestion,
 	AutocompleteProviderFactory,
 	EditorFactory,
 	ExtensionCommandContext,
@@ -136,6 +137,7 @@ import { checkForNewVanoraVersion, type LatestVanoraRelease } from "../../utils/
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
+import { createAskPrompt } from "./components/ask-prompt.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
@@ -2728,6 +2730,7 @@ export class InteractiveMode {
 			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
 			confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
 			input: (title, placeholder, opts) => this.showExtensionInput(title, placeholder, opts),
+			ask: (questions, opts) => this.showExtensionAsk(questions, opts),
 			notify: (message, type) => this.showExtensionNotify(message, type),
 			onTerminalInput: (handler) => this.addExtensionTerminalInputListener(handler),
 			setStatus: (key, text) => this.setExtensionStatus(key, text),
@@ -2775,6 +2778,19 @@ export class InteractiveMode {
 			getToolsExpanded: () => this.toolOutputExpanded,
 			setToolsExpanded: (expanded) => this.setToolsExpanded(expanded),
 		};
+	}
+
+	/**
+	 * Show the question prompt for `ctx.ui.ask()`.
+	 */
+	private showExtensionAsk(
+		questions: AskQuestion[],
+		opts?: ExtensionUIDialogOptions,
+	): Promise<string[][] | undefined> {
+		return this.showExtensionCustom<string[][] | undefined>(
+			(tui, theme, _keybindings, done) => createAskPrompt(tui, theme, questions, done, opts),
+			{ blocked: { kind: "question", message: questions[0]?.question ?? "Question" } },
+		);
 	}
 
 	/**

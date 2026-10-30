@@ -8,6 +8,8 @@
 
 ### Added
 
+- Added the core `ask` tool, enabled by default next to `read`, `bash`, `edit`, and `write`. The model asks a question with concrete options and receives the selected labels: no free-text prompt, and a question can allow multiple selections. Interactive mode shows one tab per question with a submit step. `ctx.ui.ask()` exposes the same interaction to extensions, and RPC mode sends the whole question set as one `ask` request and receives the selected labels as `answers`.
+
 - Device-code login (for example GitHub Copilot) now opens the verification page and copies the code when you press Enter. Providers can turn either action off with `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` ([#9282](https://github.com/earendil-works/pi/issues/9282), [#9301](https://github.com/earendil-works/pi/pull/9301))
 - Added the built-in `goal` extension with persistent `/goal` commands, automatic continuation, token budgets, session-branch state, goal tools, and compact TUI status rendering
 

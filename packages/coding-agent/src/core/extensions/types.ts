@@ -119,6 +119,26 @@ export interface ExtensionUIDialogOptions {
 	timeout?: number;
 }
 
+/** One choice offered by an `ask` question. */
+export interface AskOption {
+	/** Short display text for the choice. */
+	label: string;
+	/** Explanation of what the choice means. */
+	description?: string;
+}
+
+/** A question with fixed choices, asked through `ctx.ui.ask()`. */
+export interface AskQuestion {
+	/** The complete question to ask the user. */
+	question: string;
+	/** Very short label for the question tab. Defaults to `Q<number>`. */
+	header?: string;
+	/** Choices the user can select. */
+	options: AskOption[];
+	/** Allow selecting more than one choice. */
+	multiple?: boolean;
+}
+
 /** Placement for extension widgets. */
 export type WidgetPlacement = "aboveEditor" | "belowEditor";
 
@@ -156,6 +176,12 @@ export interface ExtensionUIContext {
 
 	/** Show a text input dialog. */
 	input(title: string, placeholder?: string, opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
+
+	/**
+	 * Ask one or more questions, each answered by selecting from fixed choices.
+	 * Returns the selected labels for each question, in order, or `undefined` when the user dismisses them.
+	 */
+	ask(questions: AskQuestion[], opts?: ExtensionUIDialogOptions): Promise<string[][] | undefined>;
 
 	/** Show a notification to the user. */
 	notify(message: string, type?: "info" | "warning" | "error"): void;

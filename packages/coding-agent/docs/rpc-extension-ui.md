@@ -78,6 +78,34 @@ Prompt the user for free-form text.
 
 Expected response: `extension_ui_response` with `value` (the entered text) or `cancelled: true`.
 
+### ask
+
+Ask one or more questions, each answered by selecting from fixed options. The `ask` tool sends the whole question set as one request, so a client can render it as a single form. `header` labels the question tab, `multiple` allows more than one selection, and each option's `description` is optional.
+
+```json
+{
+  "type": "extension_ui_request",
+  "id": "uuid-4",
+  "method": "ask",
+  "questions": [
+    {
+      "question": "Which database should we use?",
+      "header": "Database",
+      "options": [
+        { "label": "SQLite", "description": "Local file, no server" },
+        { "label": "Postgres", "description": "Shared server" }
+      ]
+    }
+  ]
+}
+```
+
+Expected response: `extension_ui_response` with `answers`, an array holding the selected `label` strings for each question in order, or `cancelled: true`:
+
+```json
+{ "type": "extension_ui_response", "id": "uuid-4", "answers": [["Postgres"]] }
+```
+
 ### editor
 
 Open a multi-line text editor with optional prefilled content.
@@ -85,7 +113,7 @@ Open a multi-line text editor with optional prefilled content.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-4",
+  "id": "uuid-5",
   "method": "editor",
   "title": "Edit some text",
   "prefill": "Line 1\nLine 2\nLine 3"
@@ -101,7 +129,7 @@ Display a notification. Fire-and-forget, no response expected.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-5",
+  "id": "uuid-6",
   "method": "notify",
   "message": "Command blocked by user",
   "notifyType": "warning"
@@ -117,7 +145,7 @@ Set or clear a status entry in the footer/status bar. Fire-and-forget.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-6",
+  "id": "uuid-7",
   "method": "setStatus",
   "statusKey": "my-ext",
   "statusText": "Turn 3 running..."
@@ -133,7 +161,7 @@ Set or clear a widget (block of text lines) displayed above or below the editor.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-7",
+  "id": "uuid-8",
   "method": "setWidget",
   "widgetKey": "my-ext",
   "widgetLines": ["--- My Widget ---", "Line 1", "Line 2"],
@@ -150,7 +178,7 @@ Set the terminal window/tab title. Fire-and-forget.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-8",
+  "id": "uuid-9",
   "method": "setTitle",
   "title": "vanora - my project"
 }
@@ -163,7 +191,7 @@ Set the text in the input editor. Fire-and-forget.
 ```json
 {
   "type": "extension_ui_request",
-  "id": "uuid-9",
+  "id": "uuid-10",
   "method": "set_editor_text",
   "text": "prefilled text for the user"
 }

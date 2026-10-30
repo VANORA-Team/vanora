@@ -18,6 +18,10 @@ To include files or images:
 - Press `Tab` to complete a path.
 - Paste an image or drag it into a compatible terminal.
 
+## Answer a question
+
+When Vanora needs a decision, preference, or clarification, it can ask with a list of options instead of guessing or asking you to write a reply. Use `Up` and `Down` to move, `Enter` to select, and `Escape` to dismiss the question. When a question allows several choices, press `Space` to toggle each one before pressing `Enter`. Questions with several parts have a tab bar; switch parts with `Tab` or `Left`/`Right`, then submit the completed set. The options come from the model, and the answer is always one or more of them; you do not type a free-form answer.
+
 ## Follow Vanora's work
 
 Vanora shows each tool call and result while it works. Press `Ctrl+O` to expand or collapse tool output. Press `Ctrl+T` to show or hide thinking blocks.

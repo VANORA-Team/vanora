@@ -26,6 +26,7 @@ import {
 } from "./settings-manager.ts";
 import { time } from "./timings.ts";
 import {
+	createAskTool,
 	createBashTool,
 	createCodingTools,
 	createEditTool,
@@ -137,6 +138,7 @@ export type { Tool } from "./tools/index.ts";
 export {
 	withFileMutationQueue,
 	// Tool factories (for custom cwd)
+	createAskTool,
 	createCodingTools,
 	createReadOnlyTools,
 	createReadTool,
