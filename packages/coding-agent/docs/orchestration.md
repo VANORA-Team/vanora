@@ -52,7 +52,7 @@ A proposed plan enters `pending_approval`, which blocks write work until the use
 
 A submitted result enters `awaiting_acceptance`. The same UI shows the goal, summary, evidence, and open items. Accepting calls `acceptResult`. Rework calls `rejectResult` with the typed feedback, keeps the same main task and its worker conversations, and sends that feedback to the root as a user message, which returns the main task to `running`. Abandoning calls `rejectResult` without feedback and reports that the main task was abandoned.
 
-Each state prompts once per task and timestamp, so repeated scheduler snapshots never reopen the question. The panel's root row shows the current state and refreshes when it changes.
+Each state prompts once per task and timestamp, so repeated scheduler snapshots never reopen the question. Dismissing a question with Escape leaves the state waiting: pressing Enter on the panel's root row asks again from the current snapshot, and resuming a session whose main task is still `pending_approval` or `awaiting_acceptance` asks once. The panel's root row also shows the current state and refreshes when it changes.
 
 ## Child sessions and lifecycle
 

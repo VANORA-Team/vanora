@@ -383,6 +383,16 @@ function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
 }
 
+/** The two main-task states that block work until the user decides. */
+function isMainTaskAwaitingDecision(status: MainTask["status"]): boolean {
+	return status === "pending_approval" || status === "awaiting_acceptance";
+}
+
+/** Identifies one promptable state, so repeated snapshots of the same state stay quiet. */
+function mainTaskPromptKey(task: MainTask): string {
+	return `${task.id}:${task.status}:${task.updatedAt}`;
+}
+
 /** Resolve a task's child session, tolerating tasks the scheduler has already dropped. */
 function findTaskSession(orchestrator: Orchestrator | undefined, taskId: string): AgentSession | undefined {
 	if (!orchestrator) return undefined;
@@ -673,6 +683,8 @@ export class InteractiveMode {
 	private sidebarEnabled = true;
 	/** Main-task states that already showed a decision prompt, so repeated snapshots stay quiet. */
 	private readonly mainTaskPrompts = new Set<string>();
+	/** True while a main-task question owns the editor slot, so Enter cannot stack a second one. */
+	private mainTaskPromptOpen = false;
 	/** The panel is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
 
@@ -1089,7 +1101,7 @@ export class InteractiveMode {
 			this.ui.requestRender();
 		};
 		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
-		this.orchestratorPanel.onOpenMain = () => this.openMainSession();
+		this.orchestratorPanel.onOpenMain = () => this.handleMainRowAction();
 		this.orchestratorPanel.onCancelAgent = (taskId) => {
 			const scheduler = this.runtimeHost.orchestrator?.scheduler;
 			if (!scheduler) return;
@@ -2290,6 +2302,8 @@ export class InteractiveMode {
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
+		// A restored main task may be waiting for a decision that the user never answered.
+		this.promptPendingMainTask();
 	}
 
 	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
@@ -3555,16 +3569,57 @@ export class InteractiveMode {
 
 	/**
 	 * Ask the user about a main-task state. The scheduler repeats snapshots of the same state, so the
-	 * prompt key (task, state, timestamp) makes each state ask at most once.
+	 * prompt key (task, state, timestamp) makes each state ask at most once; a dismissed question is
+	 * reopened explicitly from the panel or on resume.
 	 */
 	private handleMainTaskChanged(task: MainTask): void {
-		if (task.status !== "pending_approval" && task.status !== "awaiting_acceptance") return;
-		const key = `${task.id}:${task.status}:${task.updatedAt}`;
+		if (!isMainTaskAwaitingDecision(task.status)) return;
+		const key = mainTaskPromptKey(task);
 		if (this.mainTaskPrompts.has(key)) return;
 		this.mainTaskPrompts.add(key);
-		void this.promptMainTask(task).catch((error: unknown) =>
-			this.showError(error instanceof Error ? error.message : String(error)),
-		);
+		this.showMainTaskPrompt(task);
+	}
+
+	/** One question at a time; a second Enter or a repeated snapshot must not stack another dialog. */
+	private showMainTaskPrompt(task: MainTask): void {
+		if (this.mainTaskPromptOpen) return;
+		this.mainTaskPromptOpen = true;
+		void this.promptMainTask(task)
+			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)))
+			.finally(() => {
+				this.mainTaskPromptOpen = false;
+			});
+	}
+
+	/**
+	 * Ask about a main task restored from disk, once per state. A dismissed question stays reopenable
+	 * from the panel's root row.
+	 */
+	private promptPendingMainTask(): void {
+		const task = this.runtimeHost.orchestrator?.scheduler.getMainTask();
+		if (!task || !isMainTaskAwaitingDecision(task.status)) return;
+		const key = mainTaskPromptKey(task);
+		if (this.mainTaskPrompts.has(key)) return;
+		this.mainTaskPrompts.add(key);
+		this.showMainTaskPrompt(task);
+	}
+
+	/**
+	 * Reopen the waiting question after a dismissal, reading the current snapshot so goal, plan,
+	 * evidence, and summary are never stale. Returns false when nothing is waiting for a decision.
+	 */
+	private reopenMainTaskPrompt(): boolean {
+		const task = this.runtimeHost.orchestrator?.scheduler.getMainTask();
+		if (!task || !isMainTaskAwaitingDecision(task.status)) return false;
+		this.mainTaskPrompts.add(mainTaskPromptKey(task));
+		this.showMainTaskPrompt(task);
+		return true;
+	}
+
+	/** Enter on the panel's root row answers a pending decision, or leaves the read-only view. */
+	private handleMainRowAction(): void {
+		if (this.reopenMainTaskPrompt()) return;
+		this.openMainSession();
 	}
 
 	/** Both prompts use the `ask` question UI; the runtime applies the transition the answer picks. */

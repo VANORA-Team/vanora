@@ -16,10 +16,12 @@ type SchedulerStub = {
 	rejectPlan(): unknown;
 	acceptResult(): unknown;
 	rejectResult(message?: string): { task: unknown; feedback: string };
+	getMainTask(): MainTask | undefined;
 };
 
 type MainTaskContext = {
 	mainTaskPrompts: Set<string>;
+	mainTaskPromptOpen: boolean;
 	showExtensionAsk(questions: AskQuestion[]): Promise<string[][] | undefined>;
 	runtimeHost: { orchestrator: { scheduler: SchedulerStub } };
 	session: {
@@ -31,12 +33,21 @@ type MainTaskContext = {
 	};
 	showStatus(message: string): void;
 	showError(message: string): void;
+	openMainSession(this: MainTaskContext): void;
 	promptMainTask(this: MainTaskContext, task: MainTask): Promise<void>;
+	showMainTaskPrompt(this: MainTaskContext, task: MainTask): void;
+	promptPendingMainTask(this: MainTaskContext): void;
+	reopenMainTaskPrompt(this: MainTaskContext): boolean;
+	handleMainRowAction(this: MainTaskContext): void;
 };
 
 type MainTaskPrototype = {
 	handleMainTaskChanged(this: MainTaskContext, task: MainTask): void;
 	promptMainTask(this: MainTaskContext, task: MainTask): Promise<void>;
+	showMainTaskPrompt(this: MainTaskContext, task: MainTask): void;
+	promptPendingMainTask(this: MainTaskContext): void;
+	reopenMainTaskPrompt(this: MainTaskContext): boolean;
+	handleMainRowAction(this: MainTaskContext): void;
 };
 
 const modePrototype = InteractiveMode.prototype as unknown as MainTaskPrototype;
@@ -58,16 +69,22 @@ function flush(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function createContext(answer: (questions: AskQuestion[]) => string[][] | undefined | Promise<string[][] | undefined>) {
+function createContext(
+	answer: (questions: AskQuestion[]) => string[][] | undefined | Promise<string[][] | undefined>,
+	options: { task?: MainTask } = {},
+) {
+	let currentTask = options.task;
 	const scheduler: SchedulerStub = {
 		approvePlan: vi.fn(() => ({})),
 		rejectPlan: vi.fn(() => ({})),
 		acceptResult: vi.fn(() => ({})),
 		rejectResult: vi.fn((message?: string) => ({ task: {}, feedback: message?.trim() ?? "feedback" })),
+		getMainTask: () => currentTask,
 	};
 	const asked: AskQuestion[][] = [];
 	const context: MainTaskContext = {
 		mainTaskPrompts: new Set<string>(),
+		mainTaskPromptOpen: false,
 		showExtensionAsk: vi.fn(async (questions: AskQuestion[]) => {
 			asked.push(questions);
 			return await answer(questions);
@@ -76,9 +93,21 @@ function createContext(answer: (questions: AskQuestion[]) => string[][] | undefi
 		session: { sendCustomMessage: vi.fn(async () => {}), sendUserMessage: vi.fn(async () => {}) },
 		showStatus: vi.fn(),
 		showError: vi.fn(),
+		openMainSession: vi.fn(),
 		promptMainTask: modePrototype.promptMainTask,
+		showMainTaskPrompt: modePrototype.showMainTaskPrompt,
+		promptPendingMainTask: modePrototype.promptPendingMainTask,
+		reopenMainTaskPrompt: modePrototype.reopenMainTaskPrompt,
+		handleMainRowAction: modePrototype.handleMainRowAction,
 	};
-	return { context, scheduler, asked };
+	return {
+		context,
+		scheduler,
+		asked,
+		setTask: (task: MainTask | undefined) => {
+			currentTask = task;
+		},
+	};
 }
 
 describe("main-task questions", () => {
@@ -291,5 +320,88 @@ describe("InteractiveMode main-task prompts", () => {
 		expect(scheduler.rejectResult).not.toHaveBeenCalled();
 		expect(context.session.sendCustomMessage).not.toHaveBeenCalled();
 		expect(context.session.sendUserMessage).not.toHaveBeenCalled();
+	});
+});
+
+describe("reopening main-task prompts", () => {
+	beforeEach(() => {
+		setLocale("en");
+	});
+
+	test("reopens the dismissed plan question from the panel's root row", async () => {
+		const { context, asked, setTask } = createContext(() => undefined, { task: mainTask() });
+		modePrototype.handleMainTaskChanged.call(context, mainTask());
+		await flush();
+		expect(asked).toHaveLength(1);
+
+		setTask(mainTask({ plan: "revised plan after review", updatedAt: 9 }));
+		modePrototype.handleMainRowAction.call(context);
+		await flush();
+
+		expect(asked).toHaveLength(2);
+		expect(context.openMainSession).not.toHaveBeenCalled();
+		// The second question is built from the current snapshot, not the event that opened the first.
+		expect(asked[1]?.[0]?.question).toContain("revised plan after review");
+	});
+
+	test("reopens the dismissed acceptance question from the panel's root row", async () => {
+		const task = mainTask({
+			status: "awaiting_acceptance",
+			updatedAt: 4,
+			result: { summary: "parser fixed", evidence: ["tests pass"] },
+		});
+		const { context, asked } = createContext(() => undefined, { task });
+		modePrototype.handleMainTaskChanged.call(context, task);
+		await flush();
+
+		modePrototype.handleMainRowAction.call(context);
+		await flush();
+
+		expect(asked).toHaveLength(2);
+		expect(asked[1]?.[0]?.options).toHaveLength(3);
+		expect(asked[1]?.[0]?.question).toContain("parser fixed");
+	});
+
+	test("prompts a restored pending state once on resume", async () => {
+		const { context, asked } = createContext(() => undefined, { task: mainTask() });
+
+		modePrototype.promptPendingMainTask.call(context);
+		await flush();
+		expect(asked).toHaveLength(1);
+
+		// A repeated resume or the matching scheduler snapshot does not ask twice.
+		modePrototype.promptPendingMainTask.call(context);
+		modePrototype.handleMainTaskChanged.call(context, mainTask());
+		await flush();
+		expect(asked).toHaveLength(1);
+
+		// Esc already dismissed it, so the panel row is the escape hatch.
+		modePrototype.handleMainRowAction.call(context);
+		await flush();
+		expect(asked).toHaveLength(2);
+	});
+
+	test("keeps the root row returning to the main view when nothing waits for a decision", async () => {
+		const running = createContext(() => undefined, { task: mainTask({ status: "running" }) });
+		modePrototype.handleMainRowAction.call(running.context);
+		expect(running.asked).toHaveLength(0);
+		expect(running.context.openMainSession).toHaveBeenCalledTimes(1);
+
+		const none = createContext(() => undefined);
+		modePrototype.handleMainRowAction.call(none.context);
+		expect(none.asked).toHaveLength(0);
+		expect(none.context.openMainSession).toHaveBeenCalledTimes(1);
+	});
+
+	test("does not stack a second question while one is open", async () => {
+		const { context, asked } = createContext(() => new Promise<string[][] | undefined>(() => {}), {
+			task: mainTask(),
+		});
+
+		modePrototype.handleMainTaskChanged.call(context, mainTask());
+		modePrototype.handleMainRowAction.call(context);
+		await flush();
+
+		expect(asked).toHaveLength(1);
 	});
 });
