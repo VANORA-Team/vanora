@@ -9,6 +9,7 @@ import {
 	truncateToWidth,
 	VStack,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
 import type { ScheduledTask } from "../../../core/task-scheduler.ts";
@@ -41,6 +42,11 @@ export interface OrchestratorPanelInput {
 export interface OrchestratorPanelRow {
 	kind: "main" | "agent" | "todo" | "empty";
 	text: string;
+	/**
+	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
+	 * continuous when a row needs more than one line.
+	 */
+	prefix: string;
 	taskId?: string;
 	agentIndex?: number;
 	selected?: boolean;
@@ -54,8 +60,13 @@ const DEFAULT_MAX_TODOS = 4;
 const BRANCH = "├";
 const LAST_BRANCH = "└";
 const TRUNK = "│";
-/** Todo rows sit one level below the agent row's status marker. */
-const TODO_INDENT = "   ";
+/** The branch connector sits in the second column, one column right of the cursor column. */
+const CURSOR_COLUMN = " ";
+/**
+ * Todo rows sit one level below the agent row's status marker. The leading space keeps the trunk in
+ * the same column as the agent's branch connector, so the tree stays connected.
+ */
+const TODO_INDENT = "  ";
 
 function cleanText(value: string): string {
 	return value
@@ -145,12 +156,13 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 		{
 			kind: "main",
 			selected: input.mainSelected === true,
+			prefix: "  ",
 			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.root")}`,
 		},
 	];
 	if (input.agents.length === 0) {
-		rows.push({ kind: "empty", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
-		rows.push({ kind: "empty", text: `  ${panelHint()}` });
+		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
+		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 		return rows;
 	}
 
@@ -161,23 +173,28 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 		const last = index === input.agents.length - 1;
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = input.mainSelected !== true && index === selectedIndex;
-		const cursor = selected ? "›" : " ";
+		const cursor = selected ? "›" : CURSOR_COLUMN;
+		// The state stays a single colored character: the word would eat the width the task needs.
+		const agentPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK} `;
 		rows.push({
 			kind: "agent",
 			taskId: agent.taskId,
 			agentIndex: index,
 			selected,
 			status: agent.status,
-			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${formatTaskStatus(agent.status)} · ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
+			prefix: agentPrefix,
+			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
 		});
-		// Todos hang off their agent's branch, so they stay aligned under the agent row.
-		const childPrefix = `${last ? " " : TRUNK}${TODO_INDENT}`;
+		// Todos hang off their agent's branch, so they stay aligned under the agent row. The trunk is
+		// only drawn while the agent has a following sibling; a closing branch aligns with spaces.
+		const childPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK}${TODO_INDENT}`;
 		const visibleTodos = agent.todos.slice(0, maxTodos);
 		for (const todo of visibleTodos) {
 			rows.push({
 				kind: "todo",
 				taskId: agent.taskId,
 				agentIndex: index,
+				prefix: childPrefix,
 				text: `${childPrefix}${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
 			});
 		}
@@ -186,12 +203,34 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 				kind: "todo",
 				taskId: agent.taskId,
 				agentIndex: index,
+				prefix: childPrefix,
 				text: `${childPrefix}${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
 			});
 		}
 	}
-	rows.push({ kind: "empty", text: `  ${panelHint()}` });
+	rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 	return rows;
+}
+
+/**
+ * Wrap one row to the panel width while repeating its tree prefix, so a wrapped row keeps drawing
+ * the same connector column instead of truncating the task text with an ellipsis. The prefix holds
+ * the columns of every continuation line; it differs from the row's own leading cells only where the
+ * cursor and the branch connector sit, and both are one cell wide.
+ */
+export function wrapRowText(row: OrchestratorPanelRow, width: number): string[] {
+	const lineWidth = Math.max(1, Math.floor(width));
+	const prefix = row.prefix;
+	const prefixWidth = visibleWidth(prefix);
+	const available = lineWidth - prefixWidth;
+	// A panel narrower than the tree prefix cannot show the tree at all, so it only shows text.
+	if (available < 1) return [truncateToWidth(row.text, lineWidth, "")];
+	// Hint rows already carry ANSI styled key names.
+	const wrapped = wrapTextWithAnsi(row.text.slice(prefix.length), available);
+	// The first line keeps the row's own leading cells (cursor, branch connector); every continuation
+	// line only repeats the connector column.
+	const firstPrefix = row.text.slice(0, prefix.length);
+	return wrapped.map((line, index) => `${index === 0 ? firstPrefix : prefix}${line}`);
 }
 
 /** Map a viewport click row to the content row, using the same list the keyboard and renderer use. */
@@ -233,7 +272,7 @@ export function buildMetricsCells(metrics: OrchestratorPanelMetrics | undefined)
 }
 
 /**
- * The sidebar is 28 columns wide, so the footer drops the context cell before it cuts a value in
+ * The sidebar is 40 columns wide, so the footer drops the context cell before it cuts a value in
  * half: a truncated reading such as `TTFT 150…` is worse than a missing one.
  */
 function renderMetricsLine(metrics: OrchestratorPanelMetrics | undefined, width: number): string {
@@ -295,6 +334,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private readonly rowsView: ScrollView;
 	private readonly metricsView: OrchestratorMetricsComponent;
 	private pressedRow: OrchestratorPanelRow | undefined;
+	/** Width of the last rows render, used to map a click line back to its (possibly wrapped) row. */
+	private renderedWidth = 0;
 
 	onUpdate?: () => void;
 	onOpenAgent?: (taskId: string) => void;
@@ -459,7 +500,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			selectedIndex: this.selectedIndex,
 			mainSelected: this.mainSelected,
 		});
-		const index = rowIndexAt(rows, y, this.rowsView.scrollTop);
+		const index = this.rowIndexAtLine(rows, Math.floor(y) + Math.max(0, Math.trunc(this.rowsView.scrollTop)));
 		const row = index === undefined ? undefined : rows[index];
 		return row?.kind === "empty" ? undefined : row;
 	}
@@ -478,36 +519,65 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return true;
 	}
 
+	/**
+	 * Rows can wrap onto several lines, so the click target is the row that owns the clicked line. The
+	 * line map comes from the last render; before the first render every row is one line.
+	 */
+	private rowIndexAtLine(rows: readonly OrchestratorPanelRow[], line: number): number | undefined {
+		if (line < 0) return undefined;
+		if (this.renderedWidth <= 0) return rowIndexAt(rows, line);
+		let rowIndex = 0;
+		let firstLine = 0;
+		for (const row of rows) {
+			const next = firstLine + wrapRowText(row, this.renderedWidth).length;
+			if (line < next) return rowIndex;
+			firstLine = next;
+			rowIndex += 1;
+		}
+		return undefined;
+	}
+
 	private renderRows(width: number): string[] {
 		const lineWidth = Math.max(1, width);
-		return buildAgentRows({
+		this.renderedWidth = lineWidth;
+		const lines: string[] = [];
+		for (const row of buildAgentRows({
 			agents: this.agents,
 			selectedIndex: this.selectedIndex,
 			mainSelected: this.mainSelected,
-		}).map((row) => {
-			if (row.kind === "agent" && row.status) return this.renderAgentRow(row, row.status, lineWidth);
-			if (row.kind === "main") return this.renderMainRow(row, lineWidth);
-			const text = truncateToWidth(row.text, lineWidth, "…");
-			if (row.kind === "empty") return theme.fg("muted", text);
-			if (row.kind === "todo") return theme.fg("dim", text);
-			return theme.fg("text", text);
+		})) {
+			if (row.kind === "agent" && row.status) {
+				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
+				continue;
+			}
+			if (row.kind === "main") {
+				lines.push(...this.renderMainRow(row, lineWidth));
+				continue;
+			}
+			const color: ThemeColor = row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : "text";
+			for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg(color, line));
+		}
+		return lines;
+	}
+
+	private renderMainRow(row: OrchestratorPanelRow, width: number): string[] {
+		return wrapRowText(row, width).map((line) => {
+			const text = theme.fg(row.selected ? "accent" : "text", line);
+			return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
 		});
 	}
 
-	private renderMainRow(row: OrchestratorPanelRow, width: number): string {
-		const text = truncateToWidth(theme.fg(row.selected ? "accent" : "text", row.text), width, "…");
-		return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
-	}
-
-	private renderAgentRow(row: OrchestratorPanelRow, status: ScheduledTask["status"], width: number): string {
+	private renderAgentRow(row: OrchestratorPanelRow, status: ScheduledTask["status"], width: number): string[] {
 		const baseColor: ThemeColor = row.selected ? "accent" : "text";
 		const marker = statusMarker(status);
-		const markerIndex = row.text.indexOf(marker);
-		const styled =
-			markerIndex < 0
-				? theme.fg(baseColor, row.text)
-				: `${theme.fg(baseColor, row.text.slice(0, markerIndex))}${theme.fg(statusColor(status), marker)}${theme.fg(baseColor, row.text.slice(markerIndex + marker.length))}`;
-		const text = truncateToWidth(styled, width, "…");
-		return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
+		return wrapRowText(row, width).map((line, index) => {
+			// Only the first line starts with the marker; continuation lines carry the tree prefix.
+			const markerIndex = index === 0 ? line.indexOf(marker) : -1;
+			const styled =
+				markerIndex < 0
+					? theme.fg(baseColor, line)
+					: `${theme.fg(baseColor, line.slice(0, markerIndex))}${theme.fg(statusColor(status), marker)}${theme.fg(baseColor, line.slice(markerIndex + marker.length))}`;
+			return row.selected && this._focused ? theme.bg("selectedBg", styled) : styled;
+		});
 	}
 }

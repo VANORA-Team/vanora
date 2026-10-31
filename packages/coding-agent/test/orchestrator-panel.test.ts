@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@vanora/agent";
-import { setKeybindings, stripTerminalSequences, type TuiMouseEvent } from "@vanora/tui";
+import { setKeybindings, stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@vanora/tui";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
 import { setLocale, t } from "../src/core/i18n/index.ts";
@@ -9,7 +9,6 @@ import {
 	buildAgentRows,
 	buildMetricsCells,
 	formatContextPercent,
-	formatTaskStatus,
 	formatTokensPerSecond,
 	formatTtft,
 	type OrchestratorPanelAgent,
@@ -17,6 +16,7 @@ import {
 	rowIndexAt,
 	statusColor,
 	statusMarker,
+	wrapRowText,
 } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -128,8 +128,29 @@ describe("orchestrator panel", () => {
 		expect(agentRows[0]?.text.indexOf(statusMarker("running"))).toBe(3);
 
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
-		expect(todos).toEqual(["│   [x] read the failure", "    [ ] apply the fix"]);
+		// The trunk stays in the branch column, so the todo rows hang off the agent's connector.
+		expect(todos).toEqual([" │  [x] read the failure", "    [ ] apply the fix"]);
 		expect(todos[0]?.indexOf("[x]")).toBe(4);
+		expect(todos[0]?.indexOf("│")).toBe(agentRows[0]?.text.indexOf("├"));
+	});
+
+	test("draws a continuous trunk for todos and closes it on the last agent", () => {
+		const rows = buildAgentRows({
+			agents: [
+				agent({ taskId: "task-1", todos: [{ content: "first", status: "pending" }] }),
+				agent({ taskId: "task-2", todos: [{ content: "second", status: "pending" }] }),
+			],
+			selectedIndex: 0,
+		});
+		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
+		// Every todo of a non-last agent keeps the vertical line; the last agent closes the tree.
+		expect(todos[0]?.startsWith(" │ ")).toBe(true);
+		expect(todos[1]?.startsWith("    ")).toBe(true);
+		expect(todos[1]).not.toContain("│");
+		// Each todo line also repeats the prefix, so the marker column matches the agent marker column.
+		for (const row of rows.filter((candidate) => candidate.kind === "todo")) {
+			expect(row.text.startsWith(row.prefix)).toBe(true);
+		}
 	});
 
 	test("keeps zh panel text free of English words", () => {
@@ -143,7 +164,7 @@ describe("orchestrator panel", () => {
 				.filter((row) => row.kind !== "empty")
 				.map((row) => row.text)
 				.join("\n");
-			expect(text).toContain("运行中");
+			expect(text).toContain(statusMarker("running"));
 			expect(text).toContain("编排者");
 			expect(text).not.toMatch(/orchestrator/i);
 			expect(text).not.toMatch(/[A-Za-z]/);
@@ -166,17 +187,35 @@ describe("orchestrator panel", () => {
 		const line = rows.find((row) => row.kind === "agent")!.text;
 		expect(line).toContain("worker");
 		expect(line).toContain("fix the parser");
-		expect(line).toContain("Running");
 	});
 
-	test("keeps the state marker and word before the task text", () => {
+	test("shows the state as a single character and never as a word", () => {
+		const statuses = ["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"] as const;
+		const rows = buildAgentRows({
+			agents: statuses.map((status, index) => agent({ taskId: `task-${index}`, status })),
+			selectedIndex: 0,
+		});
+		const agentRows = rows.filter((row) => row.kind === "agent");
+		expect(agentRows).toHaveLength(statuses.length);
+		for (const [index, status] of statuses.entries()) {
+			const line = agentRows[index]!.text;
+			expect(line).toContain(statusMarker(status));
+			for (const word of ["Queued", "Running", "Completed", "Failed", "Cancelled", "Interrupted", "Blocked"]) {
+				expect(line).not.toContain(word);
+			}
+			// The state character keeps its own slot between the connector and the role.
+			expect(line.indexOf(statusMarker(status))).toBe(3);
+		}
+	});
+
+	test("keeps the state character before the role and the task text", () => {
 		const rows = buildAgentRows({
 			agents: [agent({ taskId: "task-1", task: "a task that is much longer than the task budget" })],
 			selectedIndex: 0,
 		});
 		const line = rows.find((row) => row.kind === "agent")!.text;
-		expect(line.indexOf(statusMarker("running"))).toBeLessThan(line.indexOf("Running"));
-		expect(line.indexOf("Running")).toBeLessThan(line.indexOf("a task"));
+		expect(line.indexOf(statusMarker("running"))).toBeLessThan(line.indexOf("worker"));
+		expect(line.indexOf("worker")).toBeLessThan(line.indexOf("a task"));
 	});
 
 	test("maps markers and colors to every task state", () => {
@@ -192,22 +231,58 @@ describe("orchestrator panel", () => {
 		).toEqual(["dim", "accent", "success", "error", "muted", "warning", "warning"]);
 	});
 
-	test("keeps state markers and words visible in a narrow panel", () => {
+	test("keeps the state characters visible in a narrow panel", () => {
 		const statuses = ["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"] as const;
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(
 			statuses.map((status, index) => agent({ taskId: `task-${index}`, status, task: "x".repeat(80) })),
 		);
-		const lines = renderPanel(panel)
+		// Wrapping makes every row taller, so the frame has to be tall enough for all seven agents.
+		const lines = renderPanel(panel, 30, 60)
 			.map(stripTerminalSequences)
 			.filter((line) => line.includes("worker"));
 		expect(lines).toHaveLength(statuses.length);
 		for (const [index, status] of statuses.entries()) {
 			expect(lines[index]).toContain(statusMarker(status));
-			expect(lines[index]).toContain(formatTaskStatus(status));
-			expect(lines[index]).toContain("…");
 			expect(lines[index]).not.toContain("x".repeat(80));
 		}
+	});
+
+	test("wraps long rows onto several lines instead of cutting them off", () => {
+		const task = "fix the parser in the tree code";
+		const row = buildAgentRows({ agents: [agent({ taskId: "task-1", task })], selectedIndex: 0 })[1]!;
+		const wrapped = wrapRowText(row, 20);
+
+		expect(wrapped.length).toBeGreaterThan(1);
+		expect(wrapped.join(" ")).not.toContain("…");
+		for (const word of task.split(" ")) expect(wrapped.join(" ")).toContain(word);
+		// The first line keeps the cursor and branch cells, continuation lines keep the connector column.
+		expect(wrapped[0]?.startsWith(row.text.slice(0, row.prefix.length))).toBe(true);
+		for (const continuation of wrapped.slice(1)) {
+			expect(continuation.startsWith(row.prefix)).toBe(true);
+		}
+		for (const line of wrapped) expect(visibleWidth(line)).toBeLessThanOrEqual(20);
+	});
+
+	test("keeps wrapped todo lines inside the panel width and below their agent", () => {
+		const width = 24;
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([
+			agent({
+				taskId: "task-1",
+				task: "wrapping work that does not fit on one panel line",
+				todos: [{ content: "a todo entry that is much too long for the panel width", status: "pending" }],
+			}),
+			agent({ taskId: "task-2" }),
+		]);
+		const lines = renderPanel(panel, width, 20).map(stripTerminalSequences);
+		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		// The todo row and its wrapped continuation keep the agent's trunk in the branch column.
+		const todoLines = lines.filter((line) => line.includes("[ ]"));
+		expect(todoLines.length).toBeGreaterThan(0);
+		expect(todoLines[0]?.indexOf("│")).toBe(1);
+		const wrappedTodo = lines.filter((line) => line.startsWith(" │  ") && !line.includes("[ ]"));
+		expect(wrappedTodo.length).toBeGreaterThan(0);
 	});
 
 	test("nests each agent's todo list below its row", () => {
@@ -363,6 +438,24 @@ describe("orchestrator panel", () => {
 		expect(open).not.toHaveBeenCalled();
 	});
 
+	test("maps a click on a wrapped line to the row that owns it", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([
+			agent({ taskId: "task-1", task: "a task long enough to wrap inside the panel width" }),
+			agent({ taskId: "task-2" }),
+		]);
+		const open = vi.fn();
+		panel.onOpenAgent = open;
+		renderPanel(panel, 20, 20);
+		expect(panel.getSelectedTaskId()).toBe("task-1");
+
+		// Line 0 is the root row, so line 2 is a continuation line of the wrapped first agent.
+		const result = panel.handleMouse(mouseEvent(2));
+
+		expect(result?.handled).toBe(true);
+		expect(open).toHaveBeenCalledWith("task-1");
+	});
+
 	test("maps clicks through the scroll offset", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(Array.from({ length: 12 }, (_, index) => agent({ taskId: `task-${index}` })));
@@ -445,8 +538,8 @@ describe("orchestrator panel", () => {
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9 });
 
-		// The sidebar is 30 columns wide, so the panel renders at 28.
-		const footer = stripTerminalSequences(renderPanel(panel, 28).at(-1) ?? "");
+		// The sidebar is 40 columns wide, so the panel renders at 38.
+		const footer = stripTerminalSequences(renderPanel(panel, 38, 20).at(-1) ?? "");
 		expect(footer).toContain("TTFT 1.5s");
 		expect(footer).toContain("CTX 12%");
 		expect(footer).toContain("TPS 186.9");
@@ -458,12 +551,12 @@ describe("orchestrator panel", () => {
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9 });
 
-		const narrow = stripTerminalSequences(renderPanel(panel, 20).at(-1) ?? "");
+		const narrow = stripTerminalSequences(renderPanel(panel, 20, 20).at(-1) ?? "");
 		expect(narrow).toContain("TTFT 1.5s");
 		expect(narrow).toContain("TPS 186.9");
 		expect(narrow).not.toContain("…");
 
-		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14).at(-1) ?? "");
+		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14, 20).at(-1) ?? "");
 		expect(valuesOnly).toContain("1.5s");
 		expect(valuesOnly).toContain("186.9");
 	});
@@ -473,7 +566,7 @@ describe("orchestrator panel", () => {
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		panel.setMetrics({ ttftMs: 900, contextPercent: 12, tokensPerSecond: 0 });
 
-		const footer = stripTerminalSequences(renderPanel(panel, 28).at(-1) ?? "");
+		const footer = stripTerminalSequences(renderPanel(panel, 38, 20).at(-1) ?? "");
 		expect(footer).toContain("TPS —");
 		expect(footer).not.toContain("0.0");
 	});

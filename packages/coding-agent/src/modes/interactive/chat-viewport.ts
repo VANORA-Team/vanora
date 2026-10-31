@@ -50,6 +50,8 @@ interface ChatViewportOptions {
 	readonly footer: Component;
 	/** Persistent sidebar, rendered to the right of the transcript. */
 	readonly sidebar?: Component;
+	/** Width of the right column in columns. Defaults to {@link DEFAULT_SIDEBAR_WIDTH}. */
+	readonly sidebarWidth?: number;
 	/** Frame title for the right column. */
 	readonly sidebarTitle?: string;
 	/** Set to false when the sidebar already owns its scrolling and fixed footer. */
@@ -73,6 +75,13 @@ interface ChatViewport {
 	readonly root: Component;
 	readonly transcript: FocusableTranscriptScrollView;
 }
+
+/**
+ * The right column is fixed at a readable width: the orchestration panel wraps its agent and todo
+ * rows, so it needs more than the old 30 columns to keep a role, a state, and a task on one line.
+ * The host hides the column below its minimum terminal width instead of shrinking it.
+ */
+export const DEFAULT_SIDEBAR_WIDTH = 40;
 
 /** Fullscreen workspace: conversation above input on the left, sessions filling the right column. */
 export function createChatViewport(options: ChatViewportOptions): ChatViewport {
@@ -120,7 +129,7 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 								borderStyle: borderStyle(options.isSidebarFocused),
 							},
 						),
-						basis: 30,
+						basis: options.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
 						grow: 0,
 						shrink: 0,
 						visible: () => options.sidebarVisible?.() ?? true,

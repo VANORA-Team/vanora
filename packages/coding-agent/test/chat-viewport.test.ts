@@ -2,7 +2,7 @@ import { type Component, Container, CURSOR_MARKER, Text } from "vanora/tui";
 import { describe, expect, test } from "vitest";
 import { type LayoutBox, renderLayoutFrame } from "../../tui/src/layout.ts";
 import { setLocale, t } from "../src/core/i18n/index.ts";
-import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
+import { createChatViewport, DEFAULT_SIDEBAR_WIDTH } from "../src/modes/interactive/chat-viewport.ts";
 
 function baseViewport(overrides: Partial<Parameters<typeof createChatViewport>[0]> = {}) {
 	return createChatViewport({
@@ -55,6 +55,20 @@ describe("chat viewport", () => {
 		}
 	});
 
+	test("gives the right column a wide, readable width", () => {
+		const sidebar = new Text("sessions", 0, 0);
+		const viewport = baseViewport({ sidebar });
+		const layout = render(viewport.root);
+		const sidebarBox = findBox(layout.root, sidebar);
+		// The frame keeps the configured width; its two border cells are the difference.
+		expect(sidebarBox?.parent?.rect.width).toBe(DEFAULT_SIDEBAR_WIDTH - 2);
+		expect(sidebarBox?.clip.width).toBe(DEFAULT_SIDEBAR_WIDTH - 2);
+		expect(DEFAULT_SIDEBAR_WIDTH).toBeGreaterThan(30);
+
+		const narrowColumn = baseViewport({ sidebar, sidebarWidth: 32 });
+		expect(findBox(render(narrowColumn.root).root, sidebar)?.parent?.rect.width).toBe(30);
+	});
+
 	test("keeps the caller's sidebar title for the right frame", () => {
 		const viewport = baseViewport({
 			sidebar: new Text("side", 0, 0),
@@ -85,7 +99,8 @@ describe("chat viewport", () => {
 		expect(workspace.lines.join("\n")).toContain("Error:");
 		const messages = findBox(workspace.root, document);
 		expect(messages?.clip.x).toBe(1);
-		expect(messages?.clip.width).toBe(87);
+		// 120 columns minus the right column and the gap, minus this pane's two border cells.
+		expect(messages?.clip.width).toBe(120 - DEFAULT_SIDEBAR_WIDTH - 1 - 2);
 	});
 
 	test("places the input below the conversation on the left and keeps the session frame full-height", () => {
