@@ -14,7 +14,7 @@ import { parseArgs } from "node:util";
 import { execNpmSync } from "./npm-command.mjs";
 import { getPublicWorkspacePackages } from "./release-packages.mjs";
 
-const BASE_URL = "https://pkg.earendil.com";
+const BASE_URL = process.env.PREVIEW_PACKAGES_URL || "https://pkg.earendil.com";
 const FULL_SHA = /^[0-9a-f]{40}$/;
 // Its daemon binaries are cross-compiled only by the release workflow; previews would ship without them.
 const EXCLUDED = new Set(["@vanora/env"]);

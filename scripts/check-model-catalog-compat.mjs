@@ -31,7 +31,7 @@ import { parseArgs } from "node:util";
 import { MINIMUM_PI_VERSION } from "./model-catalog-minimum-version.mjs";
 import { compareModelCatalogPiVersions } from "./model-catalog-protocol.ts";
 
-const PI_AI_PACKAGE = "@vanora/ai";
+const RELEASE_PACKAGE = "vanora";
 
 /** Read a release's built-in model data (`dist/providers/data`) as model lists by provider. */
 function readBuiltinModels(dataDir) {
@@ -71,15 +71,33 @@ function run(command, args, cwd) {
 	return result.stdout;
 }
 
+/** The latest published release, or undefined when the package has no release yet. */
+function latestRelease(root) {
+	const result = spawnSync("npm", ["view", RELEASE_PACKAGE, "version"], {
+		cwd: root,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	if (result.error) throw result.error;
+	if (result.status === 0) return result.stdout.trim();
+	const output = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
+	if (/E404|404 Not Found/.test(output)) return undefined;
+	throw new Error(`Command failed: npm view ${RELEASE_PACKAGE} version\n${output}`);
+}
+
 function main() {
 	const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 	const { values } = parseArgs({ options: { catalog: { type: "string" } } });
 	const catalogPath = resolve(values.catalog ?? join(root, ".artifacts/model-catalog/models.all.json"));
 
-	const release = run("npm", ["view", PI_AI_PACKAGE, "version"], root).trim();
+	const release = latestRelease(root);
+	if (release === undefined) {
+		console.log(`Skipped: ${RELEASE_PACKAGE} has no published release, so no released client receives this catalog.`);
+		return;
+	}
 	if (compareModelCatalogPiVersions(release, MINIMUM_PI_VERSION) < 0) {
 		console.log(
-			`Skipped: the latest release ${release} is older than MINIMUM_PI_VERSION ${MINIMUM_PI_VERSION}, so no released pi receives this catalog.`,
+			`Skipped: the latest release ${release} is older than MINIMUM_PI_VERSION ${MINIMUM_PI_VERSION}, so no released client receives this catalog.`,
 		);
 		return;
 	}
@@ -87,7 +105,7 @@ function main() {
 	const temporaryDir = mkdtempSync(join(tmpdir(), "pi-model-catalog-compat-"));
 	const releaseDir = join(temporaryDir, "release");
 	try {
-		console.log(`Checking the model catalog against pi ${release}...`);
+		console.log(`Checking the model catalog against Vanora ${release}...`);
 		// The release's source code.
 		const archive = join(temporaryDir, "release.tar");
 		run("git", ["archive", "--prefix=release/", "--output", archive, `v${release}`], root);
@@ -95,19 +113,20 @@ function main() {
 
 		// The built-in models users have: the data shipped in the published package.
 		const [{ filename }] = JSON.parse(
-			run("npm", ["pack", `${PI_AI_PACKAGE}@${release}`, "--pack-destination", temporaryDir, "--json"], root),
+			run("npm", ["pack", `${RELEASE_PACKAGE}@${release}`, "--pack-destination", temporaryDir, "--json"], root),
 		);
-		run("tar", ["xzf", join(temporaryDir, filename), "-C", temporaryDir, "package/dist/providers/data"], root);
-		const builtin = readBuiltinModels(join(temporaryDir, "package/dist/providers/data"));
+		const dataPath = "package/dist/modules/ai/dist/providers/data";
+		run("tar", ["xzf", join(temporaryDir, filename), "-C", temporaryDir, dataPath], root);
+		const builtin = readBuiltinModels(join(temporaryDir, dataPath));
 		const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
 		const mergedPath = join(temporaryDir, "models.all.json");
 		writeFileSync(mergedPath, JSON.stringify(mergeReleaseCatalog(builtin, catalog)));
 
 		console.log("Installing the release's dependencies...");
 		run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], releaseDir);
-		// pi-ai's types depend on the declarations of its workspace dependencies.
+		// The release's workspace dependencies provide declarations for pi-ai's types.
 		const { dependencies } = JSON.parse(readFileSync(join(releaseDir, "packages/ai/package.json"), "utf8"));
-		for (const name of Object.keys(dependencies).filter((name) => name.startsWith("@earendil-works/"))) {
+		for (const name of Object.keys(dependencies).filter((name) => name.startsWith("@vanora/"))) {
 			run("npm", ["run", "build", "--workspace", name], releaseDir);
 		}
 
@@ -120,15 +139,15 @@ function main() {
 				[
 					error.message,
 					"",
-					`The model catalog does not type-check against pi ${release}'s pi-ai (errors above).`,
-					`pi.dev serves it to released pi >= ${MINIMUM_PI_VERSION}, so those clients would receive models`,
+					`The model catalog does not type-check against Vanora ${release}'s pi-ai (errors above).`,
+					`vanora.dev serves it to released Vanora >= ${MINIMUM_PI_VERSION}, so those clients would receive models`,
 					"their code cannot handle, e.g. a model whose api its provider does not implement.",
 					"If the change is intended, set MINIMUM_PI_VERSION in scripts/model-catalog-minimum-version.mjs",
 					"to the next release in the same commit.",
 				].join("\n"),
 			);
 		}
-		console.log(`The model catalog is compatible with pi ${release}.`);
+		console.log(`The model catalog is compatible with Vanora ${release}.`);
 	} finally {
 		rmSync(temporaryDir, { recursive: true, force: true });
 	}

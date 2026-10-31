@@ -80,9 +80,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  check-upload-credentials:
+    runs-on: ubuntu-latest
+    environment: pi-model-upload
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check upload credentials
+        id: check
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.PI_ARTIFACTS_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PI_ARTIFACTS_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Model catalog publication is disabled because the R2 credentials are not configured."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
   publish:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
-    needs: generate
+    if: ${{ needs.check-upload-credentials.outputs.configured == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    needs: [generate, check-upload-credentials]
     runs-on: ubuntu-latest
     environment: pi-model-upload
     concurrency:
