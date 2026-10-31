@@ -729,16 +729,28 @@ describe("orchestrator task scheduling", () => {
 		},
 	);
 
-	it("enforces the cumulative creation limit without preventing continuation of an existing agent", async () => {
-		const { scheduler, children } = await setup({ limits: { maxAgents: 1 } });
-		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
-		await finished(scheduler, task.id);
-		const next = await scheduler.delegate({ role: "scout", task: "unrelated inspection" });
-		await finished(scheduler, next.id, "blocked");
-		children[0].appendResponses([fauxAssistantMessage("more evidence")]);
-		await scheduler.continue(task.id, "inspect the error path too");
-		await finished(scheduler, task.id);
-		expect(children).toHaveLength(1);
+	it("creates more than 32 agents without a cumulative quota while respecting concurrency", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ limits: { maxConcurrent: 2 }, response: () => [gate.response] });
+		const tasks = await Promise.all(
+			Array.from({ length: 33 }, () =>
+				scheduler.delegate({ role: "scout", task: "independent inspection", independent: true }),
+			),
+		);
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(2);
+		expect(scheduler.list().filter((task) => task.status === "queued")).toHaveLength(31);
+		gate.release();
+		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "completed")).toHaveLength(33), {
+			timeout: 10_000,
+		});
+		expect(children).toHaveLength(33);
+		const first = scheduler.host.session(scheduler.inspect(tasks[0].id).agentId!);
+		const original = children.find((child) => child.session === first)!;
+		original.appendResponses([fauxAssistantMessage("more evidence")]);
+		await scheduler.continue(tasks[0].id, "inspect the error path too");
+		await finished(scheduler, tasks[0].id);
+		expect(children).toHaveLength(33);
 	});
 
 	it("dispatches and continues workers without a per-worker confirmation flow", async () => {
@@ -782,14 +794,14 @@ describe("orchestrator task scheduling", () => {
 		const storage = await createHarness();
 		harnesses.push(storage);
 		const manager = SessionManager.create(storage.tempDir, join(storage.tempDir, "sessions"));
-		const original = await setup({ manager, limits: { maxAgents: 1 } });
+		const original = await setup({ manager, limits: { maxDispatches: 2 } });
 		const task = await original.scheduler.delegate({ role: "worker", task: "inspect parser" });
 		const first = await finished(original.scheduler, task.id);
 		await original.root.session.waitForIdle();
 		await original.orchestrator.dispose();
 		const recovered = await setup({
 			manager: SessionManager.open(manager.getSessionFile()!),
-			limits: { maxAgents: 1 },
+			limits: { maxDispatches: 2 },
 		});
 		expect(recovered.scheduler.inspect(task.id).agentId).toBe(first.agentId);
 		expect(recovered.children[0].faux.state.callCount).toBe(0);
@@ -797,8 +809,9 @@ describe("orchestrator task scheduling", () => {
 		await recovered.scheduler.continue(task.id, "inspect the empty path");
 		await finished(recovered.scheduler, task.id);
 		expect(recovered.children).toHaveLength(1);
-		const next = await recovered.scheduler.delegate({ role: "scout", task: "new unrelated work" });
-		expect(recovered.scheduler.inspect(next.id).status).toBe("blocked");
+		await expect(recovered.scheduler.delegate({ role: "scout", task: "new unrelated work" })).rejects.toThrow(
+			"Dispatch safety limit reached",
+		);
 	});
 
 	it("does not expose tasks or child sessions copied from another root by a fork", async () => {

@@ -32,6 +32,7 @@
 - Child-agent sessions now live under `<sessionDir>/<parent session id>/children/` and no longer appear in the session list or `/resume`. Deleting a parent session removes them too.
 - Interactive mode now runs as the orchestrator by default, and the root session holds no write tools. When `--tools`/`--exclude-tools` filtering drops `delegate`, it falls back to a regular agent.
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
+- Removed the cumulative child-agent creation quota; agent creation is governed by concurrency queuing, with the dispatch safety fuse unchanged.
 
 ### Fixed
 

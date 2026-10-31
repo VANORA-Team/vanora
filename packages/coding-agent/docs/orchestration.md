@@ -74,7 +74,7 @@ If both a task's starting-state write and its failure-state write fail, the curr
 
 Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are persistent conversations, so navigating a root branch does not rewind an existing child's history.
 
-Infrastructure limits are enforced in the runtime, not described to the model as a budget to optimize. Defaults are two concurrent tasks, 32 cumulative agent creations, 256 task dispatches/continuations, and 256 peer messages per root conversation. Closing an agent, restarting, or moving to an earlier branch does not refund consumed limits. Reusing a task does not consume another creation slot. If a limit is reached, the task is blocked or the operation fails explicitly; it is never silently dropped or reported as successful.
+Task scheduling has no cumulative agent-creation quota. It uses a concurrency queue (two running tasks by default) and a dispatch safety fuse (256 task dispatches/continuations per root conversation). Excess concurrent work waits in the queue; reaching the dispatch fuse rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These safeguards are enforced in the runtime, not described to the model as a budget to optimize.
 
 ## SDK
 
@@ -84,7 +84,7 @@ import { createAgentSession, createOrchestrator } from "vanora";
 const { session } = await createAgentSession();
 const orchestrator = await createOrchestrator({
   session,
-  limits: { maxConcurrent: 2, maxAgents: 32 },
+  limits: { maxConcurrent: 2 },
 });
 
 try {

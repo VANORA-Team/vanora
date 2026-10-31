@@ -9,7 +9,6 @@ import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 export const TASK_ENTRY = "vanora.orchestrator.task";
 export const TASK_REPORT = "vanora.orchestrator.report";
 const TASK_DISPATCH = "vanora.orchestrator.dispatch";
-const TASK_AGENT = "vanora.orchestrator.agent";
 export const AGENT_MESSAGE = "vanora.orchestrator.message";
 
 export const TaskRoleSchema = Type.Union([
@@ -50,7 +49,6 @@ export interface TaskSchedulerOptions {
 	root: AgentSession;
 	/** Infrastructure limits, deliberately not included in model-facing tool descriptions. */
 	maxConcurrent?: number;
-	maxAgents?: number;
 	maxDispatches?: number;
 	maxMessages?: number;
 	/** Called for newly created and restored children, before any work is scheduled. */
@@ -132,9 +130,7 @@ export class TaskScheduler {
 	private disposal?: Promise<void>;
 	private messageCount = 0;
 	private dispatchCount = 0;
-	private agentCount = 0;
 	private readonly maxConcurrent: number;
-	private readonly maxAgents: number;
 	private readonly maxDispatches: number;
 	private readonly maxMessages: number;
 
@@ -143,10 +139,9 @@ export class TaskScheduler {
 		this.host = options.host;
 		this.root = options.root;
 		this.maxConcurrent = options.maxConcurrent ?? 2;
-		this.maxAgents = options.maxAgents ?? 32;
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
-		for (const limit of [this.maxConcurrent, this.maxAgents, this.maxDispatches, this.maxMessages]) {
+		for (const limit of [this.maxConcurrent, this.maxDispatches, this.maxMessages]) {
 			if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Scheduler limits must be positive integers");
 		}
 		for (const entry of this.root.sessionManager.getEntries()) {
@@ -163,7 +158,6 @@ export class TaskScheduler {
 			) {
 				if (entry.customType === AGENT_MESSAGE) this.messageCount++;
 				if (entry.customType === TASK_DISPATCH) this.dispatchCount++;
-				if (entry.customType === TASK_AGENT) this.agentCount++;
 			}
 		}
 		this.unsubscribe = this.root.subscribe((event) => {
@@ -393,16 +387,6 @@ export class TaskScheduler {
 				continue;
 			}
 			if (dependencies.some((dependency) => dependency.status !== "completed")) continue;
-			if (!task.agentId && this.agentCount >= this.maxAgents) {
-				const blocked: ScheduledTask = {
-					...task,
-					status: "blocked",
-					error: "Agent safety limit reached; reuse an existing task or ask the user how to proceed.",
-				};
-				this.save(blocked);
-				this.notify(blocked);
-				continue;
-			}
 			let persisted = false;
 			const run = Promise.resolve()
 				.then(() => {
@@ -416,13 +400,6 @@ export class TaskScheduler {
 			// Reserve a waitable slot before storage or listeners can reenter.
 			this.active.set(task.id, run);
 			try {
-				if (!task.agentId) {
-					this.root.sessionManager.appendCustomEntry(TASK_AGENT, {
-						taskId: task.id,
-						ownerId: this.root.sessionId,
-					});
-					this.agentCount++;
-				}
 				this.save({ ...task, status: "running" });
 				persisted = true;
 			} catch (error) {

@@ -33,7 +33,7 @@ export interface OrchestratorOptions {
 	agentDir?: string;
 	childResources?: CreateSessionHostOptions["childResources"];
 	createChildSession?: CreateSessionHostOptions["createChildSession"];
-	limits?: Pick<TaskSchedulerOptions, "maxConcurrent" | "maxAgents" | "maxDispatches" | "maxMessages">;
+	limits?: Pick<TaskSchedulerOptions, "maxConcurrent" | "maxDispatches" | "maxMessages">;
 }
 
 export interface Orchestrator {
