@@ -11,12 +11,12 @@ const severities = ["info", "low", "moderate", "high", "critical"];
 
 /** @type {Record<string, { package: string; reason: string }>} */
 const acceptedAdvisories = {
-	"GHSA-86w9-cpqp-85rv": {
-		package: "node-forge",
+	"GHSA-mrhx-c7xc-m3w5": {
+		package: "zod",
 		reason:
-			"No fixed node-forge release exists. It is only reachable through @earendil-works/gondolin in the private, " +
-			"unpublished gondolin example extension. Gondolin only verifies leaf certificates against its own locally " +
-			"generated CA (public exponent 65537), so the low-exponent signature forgery does not apply.",
+			"No fixed Zod 3 release exists. The vulnerable handleArrayResult path is Zod 4's core array parser; no first-party " +
+			"package imports zod, and the installed copy is only used by the private sandbox example extension and optional SDK " +
+			"schemas.",
 	},
 };
 

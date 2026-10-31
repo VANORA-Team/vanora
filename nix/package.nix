@@ -8,6 +8,7 @@
   makeWrapper,
   nodejs_22,
   ripgrep,
+  rustPlatform,
   source,
   stdenv,
   wl-clipboard,
@@ -17,6 +18,20 @@
 let
   nodejs = nodejs_22;
   packageJson = lib.importJSON (source + "/packages/coding-agent/package.json");
+  envPackageJson = lib.importJSON (source + "/packages/env/package.json");
+  # The sandbox has no network, so build the daemon with Nix's vendored cargo
+  # dependencies instead of letting prepare-env-daemon.mjs run `cargo build`.
+  envDaemon = rustPlatform.buildRustPackage {
+    pname = "vanora-env";
+    inherit (envPackageJson) version;
+    src = source + "/packages/env";
+    cargoRoot = "daemon";
+    buildAndTestSubdir = "daemon";
+    cargoLock.lockFile = source + "/packages/env/daemon/Cargo.lock";
+    doCheck = false;
+  };
+  daemonPlatform = if stdenv.hostPlatform.isDarwin then "darwin" else "linux";
+  daemonArch = if stdenv.hostPlatform.isAarch64 then "arm64" else "x64";
   # Lockfile root used by the Vanora package build. It pins the coding agent's
   # runtime dependency tree and is kept in sync with package-lock.json by
   # `npm run check`.
@@ -44,8 +59,13 @@ let
 
     buildPhase = ''
       runHook preBuild
+      mkdir -p packages/env/bin/vanora-env-${daemonPlatform}-${daemonArch}
+      cp ${envDaemon}/bin/vanora-env packages/env/bin/vanora-env-${daemonPlatform}-${daemonArch}/vanora-env
+      chmod +x packages/env/bin/vanora-env-${daemonPlatform}-${daemonArch}/vanora-env
       node packages/ai/scripts/hydrate-model-catalog.ts ${modelCatalog}
-      npm run build:offline
+      # CI makes prepare-env-daemon.mjs reuse the daemon copied above instead of
+      # invoking cargo in the network-less sandbox.
+      CI=1 npm run build:offline
       runHook postBuild
     '';
 

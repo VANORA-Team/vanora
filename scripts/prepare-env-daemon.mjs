@@ -18,7 +18,7 @@ try {
 
 // Release CI supplies all platforms. Local builds compile the host program from the same source tree.
 if (!process.env.CI || !existsSync(destination)) {
-	execFileSync("cargo", ["build", "--manifest-path", join(root, "daemon/Cargo.toml"), "--release", "--locked", "--offline"], {
+	execFileSync("cargo", ["build", "--manifest-path", join(root, "daemon/Cargo.toml"), "--release", "--locked"], {
 		stdio: "inherit",
 	});
 	mkdirSync(dirname(destination), { recursive: true });
