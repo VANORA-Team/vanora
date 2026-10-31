@@ -1,6 +1,7 @@
 import { type Component, Container, CURSOR_MARKER, Text } from "vanora/tui";
 import { describe, expect, test } from "vitest";
 import { type LayoutBox, renderLayoutFrame } from "../../tui/src/layout.ts";
+import { setLocale, t } from "../src/core/i18n/index.ts";
 import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
 
 function baseViewport(overrides: Partial<Parameters<typeof createChatViewport>[0]> = {}) {
@@ -34,6 +35,32 @@ describe("chat viewport", () => {
 	test("does not add a default sidebar title", () => {
 		const viewport = baseViewport({ sidebar: new Text("side", 0, 0) });
 		expect(render(viewport.root).lines.join("\n")).not.toContain("Sessions");
+	});
+
+	test("titles the conversation and input frames from the i18n catalog", () => {
+		const english = render(baseViewport().root).lines;
+		expect(english[0]).toContain(` ${t("tui.frame.chat")} `);
+		expect(english.some((line) => line.includes(` ${t("tui.frame.input")} `))).toBe(true);
+
+		setLocale("zh");
+		try {
+			const chinese = render(baseViewport().root).lines;
+			expect(chinese[0]).toContain(` ${t("tui.frame.chat")} `);
+			expect(chinese.some((line) => line.includes(` ${t("tui.frame.input")} `))).toBe(true);
+			const text = chinese.join("\n");
+			expect(text).not.toContain("Chat");
+			expect(text).not.toContain("Input");
+		} finally {
+			setLocale("en");
+		}
+	});
+
+	test("keeps the caller's sidebar title for the right frame", () => {
+		const viewport = baseViewport({
+			sidebar: new Text("side", 0, 0),
+			sidebarTitle: t("orchestrator.panel.sidebarTitle"),
+		});
+		expect(render(viewport.root).lines[0]).toContain(t("orchestrator.panel.sidebarTitle"));
 	});
 
 	test("keeps warnings off the landing page and shows warnings and errors after submission", () => {

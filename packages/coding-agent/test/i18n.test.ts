@@ -58,9 +58,13 @@ describe("catalogs", () => {
 
 	test("never exposes the internal orchestrator name in user-facing text", () => {
 		for (const key of getMessageKeys()) {
+			// The panel root row names the orchestrator on purpose, so it is the one exception.
+			if (key === "orchestrator.panel.root") continue;
 			expect(en[key], `English text for ${key}`).not.toMatch(/orchestrator/i);
 			expect(zh[key], `Chinese text for ${key}`).not.toMatch(/orchestrator|编排者/i);
 		}
+		expect(en["orchestrator.panel.root"]).toBe("Orchestrator");
+		expect(zh["orchestrator.panel.root"]).toBe("编排者");
 	});
 
 	test("Chinese only uses placeholders defined by English", () => {

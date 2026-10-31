@@ -61,19 +61,22 @@ describe("orchestrator panel", () => {
 		setLocale("en");
 	});
 
-	test("shows an empty state that keeps the main session entry", () => {
+	test("shows an empty state that keeps the root entry", () => {
 		const rows = buildAgentRows({ agents: [], selectedIndex: 0, mainSelected: true });
 		expect(rows.filter((row) => row.kind !== "main").every((row) => row.kind === "empty")).toBe(true);
 		expect(rows[0]?.kind).toBe("main");
-		expect(rows[0]?.text).toContain(t("orchestrator.panel.mainSession"));
-		expect(rows.map((row) => row.text).join("\n")).toContain(t("orchestrator.panel.empty"));
-		expect(rows.map((row) => row.text).join("\n")).not.toMatch(/orchestrator/i);
+		expect(rows[0]?.text).toContain(t("orchestrator.panel.root"));
+		// The empty state hangs off the root row, so the panel still reads as one tree.
+		expect(rows[1]?.text.startsWith(" └ ")).toBe(true);
+		expect(rows[1]?.text).toContain(t("orchestrator.panel.empty"));
+		// The root row names the orchestrator on purpose; no raw message key may leak into the rows.
+		expect(rows.map((row) => row.text).join("\n")).not.toMatch(/orchestrator\./i);
 	});
 
-	test("keeps the main session row above the agents", () => {
+	test("keeps the root row above the agents", () => {
 		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 });
 		expect(rows[0]).toMatchObject({ kind: "main", selected: false });
-		expect(rows[0]?.text).toBe(`  ${t("orchestrator.panel.mainSession")}`);
+		expect(rows[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
 		expect(rows[1]).toMatchObject({ kind: "agent", taskId: "task-1" });
 
 		const selected = buildAgentRows({
@@ -88,19 +91,45 @@ describe("orchestrator panel", () => {
 		expect(selected[1]?.text.startsWith("›")).toBe(false);
 	});
 
-	test("names the main session row in zh without internal wording", () => {
+	test("names the root row Orchestrator in en and 编排者 in zh", () => {
+		expect(buildAgentRows({ agents: [], selectedIndex: 0 })[0]?.text).toContain("Orchestrator");
 		setLocale("zh");
 		try {
 			const row = buildAgentRows({
 				agents: [agent({ taskId: "task-1", role: "执行者", task: "修复解析器" })],
 				selectedIndex: 0,
 			})[0];
-			expect(row?.text).toContain("主会话");
+			expect(row?.text).toContain("编排者");
 			expect(row?.text).not.toMatch(/[A-Za-z]/);
-			expect(row?.text).not.toContain("编排者");
 		} finally {
 			setLocale("en");
 		}
+	});
+
+	test("draws the agents and their todos one level below the root row", () => {
+		const rows = buildAgentRows({
+			agents: [
+				agent({ taskId: "task-1", todos: [{ content: "read the failure", status: "completed" }] }),
+				agent({
+					taskId: "task-2",
+					role: "reviewer",
+					status: "queued",
+					todos: [{ content: "apply the fix", status: "pending" }],
+				}),
+			],
+			selectedIndex: 1,
+		});
+
+		// The root label sits left of the agent markers, which sit left of the todo markers.
+		expect(rows[0]?.text.indexOf(t("orchestrator.panel.root"))).toBe(2);
+		const agentRows = rows.filter((row) => row.kind === "agent");
+		expect(agentRows[0]?.text.startsWith(" ├ ")).toBe(true);
+		expect(agentRows[1]?.text.startsWith("›└ ")).toBe(true);
+		expect(agentRows[0]?.text.indexOf(statusMarker("running"))).toBe(3);
+
+		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
+		expect(todos).toEqual(["│   [x] read the failure", "    [ ] apply the fix"]);
+		expect(todos[0]?.indexOf("[x]")).toBe(4);
 	});
 
 	test("keeps zh panel text free of English words", () => {
@@ -115,7 +144,7 @@ describe("orchestrator panel", () => {
 				.map((row) => row.text)
 				.join("\n");
 			expect(text).toContain("运行中");
-			expect(text).not.toContain("编排者");
+			expect(text).toContain("编排者");
 			expect(text).not.toMatch(/orchestrator/i);
 			expect(text).not.toMatch(/[A-Za-z]/);
 		} finally {
@@ -248,7 +277,7 @@ describe("orchestrator panel", () => {
 		panel.onOpenAgent = open;
 		renderPanel(panel);
 
-		// Row 0 is the main session entry, so the second agent sits on row 2.
+		// Row 0 is the root entry, so the second agent sits on row 2.
 		const result = panel.handleMouse(mouseEvent(2));
 
 		expect(result?.handled).toBe(true);
@@ -256,7 +285,7 @@ describe("orchestrator panel", () => {
 		expect(open).toHaveBeenCalledWith("task-2");
 	});
 
-	test("returns to the main session when its row is clicked", () => {
+	test("returns to the root view when its row is clicked", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		const open = vi.fn();
@@ -273,7 +302,7 @@ describe("orchestrator panel", () => {
 		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
-	test("reaches the main session row with the keyboard and leaves it again", () => {
+	test("reaches the root row with the keyboard and leaves it again", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" }), agent({ taskId: "task-2" })]);
 		const open = vi.fn();
@@ -294,19 +323,24 @@ describe("orchestrator panel", () => {
 		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
-	test("does not treat the main session row as a task", () => {
+	test("does not treat the root row as a task", () => {
 		const panel = new OrchestratorPanelComponent();
-		panel.setAgents([]);
+		panel.setAgents([agent({ taskId: "task-1" })]);
 		const cancel = vi.fn();
 		const open = vi.fn();
+		const openMain = vi.fn();
 		panel.onCancelAgent = cancel;
 		panel.onOpenAgent = open;
+		panel.onOpenMain = openMain;
 
+		// Move the cursor onto the root row, then try the task actions.
+		panel.handleInput("\x1b[A");
 		panel.handleInput("x");
 		panel.handleInput("\r");
 
 		expect(cancel).not.toHaveBeenCalled();
 		expect(open).not.toHaveBeenCalled();
+		expect(openMain).toHaveBeenCalledOnce();
 	});
 
 	test("selects the agent when its todo row is clicked without opening it", () => {
@@ -339,7 +373,7 @@ describe("orchestrator panel", () => {
 
 		panel.handleMouse(mouseEvent(0));
 
-		// Row 0 is the main entry, so row 5 of the list is agent task-4.
+		// Row 0 is the root entry, so row 5 of the list is agent task-4.
 		expect(open).toHaveBeenCalledWith("task-4");
 	});
 

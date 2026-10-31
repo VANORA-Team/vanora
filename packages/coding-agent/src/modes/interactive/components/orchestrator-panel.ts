@@ -50,6 +50,12 @@ export interface OrchestratorPanelRow {
 const MAX_TASK_LENGTH = 48;
 const MAX_TODO_LENGTH = 56;
 const DEFAULT_MAX_TODOS = 4;
+/** Tree connectors, so the root row reads as the parent of the agents below it. */
+const BRANCH = "├";
+const LAST_BRANCH = "└";
+const TRUNK = "│";
+/** Todo rows sit one level below the agent row's status marker. */
+const TODO_INDENT = "   ";
 
 function cleanText(value: string): string {
 	return value
@@ -139,11 +145,11 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 		{
 			kind: "main",
 			selected: input.mainSelected === true,
-			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.mainSession")}`,
+			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.root")}`,
 		},
 	];
 	if (input.agents.length === 0) {
-		rows.push({ kind: "empty", text: `    ${t("orchestrator.panel.empty")}` });
+		rows.push({ kind: "empty", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
 		rows.push({ kind: "empty", text: `  ${panelHint()}` });
 		return rows;
 	}
@@ -151,6 +157,8 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
 	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
 	for (const [index, agent] of input.agents.entries()) {
+		// The last agent closes the tree, so its branch ends instead of continuing downwards.
+		const last = index === input.agents.length - 1;
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = input.mainSelected !== true && index === selectedIndex;
 		const cursor = selected ? "›" : " ";
@@ -160,15 +168,17 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 			agentIndex: index,
 			selected,
 			status: agent.status,
-			text: `${cursor} ${statusMarker(agent.status)} ${formatTaskStatus(agent.status)} · ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
+			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${formatTaskStatus(agent.status)} · ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
 		});
+		// Todos hang off their agent's branch, so they stay aligned under the agent row.
+		const childPrefix = `${last ? " " : TRUNK}${TODO_INDENT}`;
 		const visibleTodos = agent.todos.slice(0, maxTodos);
 		for (const todo of visibleTodos) {
 			rows.push({
 				kind: "todo",
 				taskId: agent.taskId,
 				agentIndex: index,
-				text: `    ${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
+				text: `${childPrefix}${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
 			});
 		}
 		if (agent.todos.length > visibleTodos.length) {
@@ -176,7 +186,7 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 				kind: "todo",
 				taskId: agent.taskId,
 				agentIndex: index,
-				text: `    ${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
+				text: `${childPrefix}${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
 			});
 		}
 	}

@@ -10,6 +10,7 @@ import {
 	type TuiMouseEvent,
 	VStack,
 } from "@vanora/tui";
+import { t } from "../../core/i18n/index.ts";
 
 /** Scroll view that owns keyboard focus for the conversation pane and focuses itself on click. */
 export class FocusableTranscriptScrollView extends ScrollView implements Focusable {
@@ -97,10 +98,10 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		{ component: options.footer, shrink: 1, minSize: 0 },
 	]);
 	const conversation = new Frame(transcript, {
-		title: "Chat",
+		title: t("tui.frame.chat"),
 		borderStyle: borderStyle(options.isConversationFocused),
 	});
-	const input = new Frame(dock, { title: "Input", borderStyle: borderStyle(options.isInputFocused) });
+	const input = new Frame(dock, { title: t("tui.frame.input"), borderStyle: borderStyle(options.isInputFocused) });
 	const left = new VStack([
 		{ component: conversation, basis: 0, grow: 1, shrink: 1, minSize: 3 },
 		{ component: input, basis: "auto", grow: 0, shrink: 1, minSize: 3 },
