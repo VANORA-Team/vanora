@@ -14,7 +14,13 @@ import {
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
+import {
+	deleteSessionFile,
+	findMostRecentSession,
+	getSessionChildrenDir,
+	loadEntriesFromFile,
+	SessionManager,
+} from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
@@ -470,5 +476,166 @@ describe("SessionManager session file creation", () => {
 		session.appendMessage(assistantMsg("first answer"));
 
 		expect(readSessionFileRoles(session.getSessionFile()!)).toEqual(["session", "user", "custom", "assistant"]);
+	});
+});
+
+describe("getSessionChildrenDir", () => {
+	it("maps a session file to the children directory named after its session id", () => {
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "abc")).toBe(join("/sessions", "abc", "children"));
+		expect(getSessionChildrenDir(join("/sessions", "2025-01-01T00-00-00_abc.jsonl"), "abc")).toBe(
+			join("/sessions", "abc", "children"),
+		);
+	});
+
+	it("rejects session ids that do not belong to the file or are not plain directory names", () => {
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "other")).toBeNull();
+		expect(getSessionChildrenDir(join("/sessions", "abc.txt"), "abc")).toBeNull();
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "..")).toBeNull();
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "../abc")).toBeNull();
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "..evil.")).toBeNull();
+		expect(getSessionChildrenDir(join("/sessions", "abc.jsonl"), "")).toBeNull();
+	});
+});
+
+describe("deleteSessionFile", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "pi-session-delete-"));
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	function writeSessionFile(id: string): string {
+		const file = join(tempDir, `${id}.jsonl`);
+		writeFileSync(
+			file,
+			`${JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" })}\n`,
+		);
+		return file;
+	}
+
+	function writeChildren(id: string, childId: string): string {
+		const childrenDir = join(tempDir, id, "children");
+		const grandchildDir = join(childrenDir, childId, "children");
+		mkdirSync(grandchildDir, { recursive: true });
+		writeFileSync(join(childrenDir, `${childId}.jsonl`), "{}\n");
+		writeFileSync(join(grandchildDir, "grandchild.jsonl"), "{}\n");
+		return childrenDir;
+	}
+
+	it("moves the session and its children directory to the trash", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const childrenDir = writeChildren("root-session", "child-session");
+		const siblingPath = writeSessionFile("sibling-session");
+		const siblingChildrenDir = writeChildren("sibling-session", "sibling-child");
+
+		const trashed: string[] = [];
+		const result = await deleteSessionFile(sessionPath, "root-session", {
+			trash: (path) => {
+				trashed.push(path);
+				rmSync(path, { recursive: true, force: true });
+				return { ok: true };
+			},
+		});
+
+		expect(result).toEqual({ ok: true, method: "trash" });
+		expect(trashed).toEqual([sessionPath, childrenDir]);
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(existsSync(childrenDir)).toBe(false);
+		expect(existsSync(join(tempDir, "root-session"))).toBe(false);
+		// A sibling session's directory is never touched.
+		expect(existsSync(siblingPath)).toBe(true);
+		expect(existsSync(siblingChildrenDir)).toBe(true);
+	});
+
+	it("recursively removes nested child files when trash is unavailable", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const childrenDir = writeChildren("root-session", "child-session");
+
+		const result = await deleteSessionFile(sessionPath, "root-session", {
+			trash: () => ({ ok: false, hint: "trash: not found" }),
+		});
+
+		expect(result).toEqual({ ok: true, method: "unlink" });
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(existsSync(childrenDir)).toBe(false);
+		expect(existsSync(join(tempDir, "root-session"))).toBe(false);
+	});
+
+	it("removes an empty identity directory when the children directory is already gone", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const identityDir = join(tempDir, "root-session");
+		mkdirSync(identityDir);
+
+		const result = await deleteSessionFile(sessionPath, "root-session", { trash: () => ({ ok: false }) });
+
+		expect(result).toEqual({ ok: true, method: "unlink" });
+		expect(existsSync(identityDir)).toBe(false);
+	});
+
+	it("keeps a non-empty identity directory", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const identityDir = join(tempDir, "root-session");
+		mkdirSync(identityDir);
+		writeFileSync(join(identityDir, "keep.txt"), "keep\n");
+
+		const result = await deleteSessionFile(sessionPath, "root-session", { trash: () => ({ ok: false }) });
+
+		expect(result).toEqual({ ok: true, method: "unlink" });
+		expect(existsSync(join(identityDir, "keep.txt"))).toBe(true);
+	});
+
+	it("deletes the session file when the trash hook throws", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const childrenDir = writeChildren("root-session", "child-session");
+
+		const result = await deleteSessionFile(sessionPath, "root-session", {
+			trash: () => {
+				throw new Error("trash exploded");
+			},
+		});
+
+		expect(result).toEqual({ ok: true, method: "unlink" });
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(existsSync(childrenDir)).toBe(false);
+	});
+
+	it("keeps the children directory when the session file itself cannot be deleted", async () => {
+		// A directory cannot be unlinked, so the fallback fails after the trash attempt.
+		const sessionPath = join(tempDir, "broken.jsonl");
+		mkdirSync(sessionPath, { recursive: true });
+		const childrenDir = writeChildren("broken", "child-session");
+
+		const result = await deleteSessionFile(sessionPath, "broken", {
+			trash: () => ({ ok: false, hint: "trash: not found" }),
+		});
+
+		expect(result.ok).toBe(false);
+		expect(result.method).toBe("unlink");
+		expect(result.error).toContain("trash: not found");
+		expect(existsSync(childrenDir)).toBe(true);
+	});
+
+	it("only cleans up the directory named after the session id", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const lookalikeChildrenDir = writeChildren("root-session-backup", "child-session");
+
+		await deleteSessionFile(sessionPath, "root-session", { trash: () => ({ ok: false }) });
+
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(existsSync(lookalikeChildrenDir)).toBe(true);
+	});
+
+	it("leaves sibling directories alone when the session id does not match the file", async () => {
+		const sessionPath = writeSessionFile("root-session");
+		const otherChildrenDir = writeChildren("other-session", "child-session");
+
+		await deleteSessionFile(sessionPath, "other-session", { trash: () => ({ ok: false }) });
+
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(existsSync(otherChildrenDir)).toBe(true);
 	});
 });

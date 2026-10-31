@@ -11,6 +11,7 @@ import {
 	type UserMessage,
 	uuidv7,
 } from "@vanora/ai";
+import { spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import {
 	appendFileSync,
@@ -25,8 +26,8 @@ import {
 	statSync,
 	writeFileSync,
 } from "fs";
-import { readdir, stat } from "fs/promises";
-import { basename, join, resolve } from "path";
+import { readdir, rm, rmdir, stat, unlink } from "fs/promises";
+import { basename, dirname, join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -240,11 +241,6 @@ export interface SessionInfo {
 	messageCount: number;
 	firstMessage: string;
 	allMessagesText: string;
-}
-
-export interface SessionListOptions {
-	/** Include searchable user/assistant text in allMessagesText. Defaults to true. */
-	includeMessagesText?: boolean;
 }
 
 export type ReadonlySessionManager = Pick<
@@ -772,6 +768,125 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string 
 	}
 }
 
+export interface TrashOutcome {
+	/** Whether the path is gone after the trash attempt. */
+	ok: boolean;
+	/** Diagnostic detail shown when the fallback also fails. */
+	hint?: string;
+}
+
+export interface DeleteSessionFileOptions {
+	/**
+	 * Moves a path to the OS trash. Injected by tests so they do not depend on the `trash` CLI.
+	 * Defaults to running `trash <path>`.
+	 */
+	trash?: (path: string) => TrashOutcome;
+}
+
+export interface DeleteSessionFileResult {
+	ok: boolean;
+	method: "trash" | "unlink";
+	error?: string;
+}
+
+function runTrashCommand(path: string): TrashOutcome {
+	const args = path.startsWith("-") ? ["--", path] : [path];
+	const result = spawnSync("trash", args, { encoding: "utf-8" });
+	const parts: string[] = [];
+	if (result.error) parts.push(result.error.message);
+	const stderr = result.stderr?.trim();
+	if (stderr) parts.push(stderr.split("\n")[0] ?? stderr);
+	return {
+		ok: result.status === 0 || !existsSync(path),
+		hint: parts.length > 0 ? `trash: ${parts.join(" · ").slice(0, 200)}` : undefined,
+	};
+}
+
+/**
+ * Directory holding the subagent sessions of a session file: `<session dir>/<session id>/children`.
+ * The session file lives next to that directory as `<timestamp>_<session id>.jsonl`.
+ * Returns null unless the directory name is exactly `sessionId`, sits directly next to the
+ * session file, and the session file name carries the same id. That keeps the computed path
+ * inside the session file's own directory, so cleanup can never reach a sibling session.
+ */
+export function getSessionChildrenDir(sessionPath: string, sessionId: string): string | null {
+	if (!isSafeSessionDirName(sessionId)) return null;
+	const fileName = basename(sessionPath);
+	if (fileName !== `${sessionId}.jsonl` && !fileName.endsWith(`_${sessionId}.jsonl`)) return null;
+	const sessionDir = resolve(dirname(sessionPath));
+	const identityDir = resolve(sessionDir, sessionId);
+	if (dirname(identityDir) !== sessionDir || basename(identityDir) !== sessionId) return null;
+	return join(identityDir, "children");
+}
+
+/** Same id charset as `assertValidSessionId`; rejects path separators and dot-only names. */
+function isSafeSessionDirName(name: string): boolean {
+	return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(name);
+}
+
+async function deleteSessionChildrenDir(
+	sessionPath: string,
+	sessionId: string,
+	options: DeleteSessionFileOptions,
+): Promise<void> {
+	const childrenDir = getSessionChildrenDir(sessionPath, sessionId);
+	if (!childrenDir) return;
+	try {
+		if (existsSync(childrenDir)) {
+			if (!attemptTrash(options.trash ?? runTrashCommand, childrenDir).ok || existsSync(childrenDir)) {
+				await rm(childrenDir, { recursive: true, force: true });
+			}
+		}
+	} catch {
+		// Child cleanup is best effort: it must never change the parent deletion result.
+	}
+	try {
+		// Remove the `<sessionId>/` directory only when child cleanup left it empty.
+		await rmdir(dirname(childrenDir));
+	} catch {
+		// A missing or non-empty identity directory is fine.
+	}
+}
+
+/** Run the trash hook without letting it throw into the deletion result. */
+function attemptTrash(trash: (path: string) => TrashOutcome, path: string): TrashOutcome {
+	try {
+		return trash(path);
+	} catch (err) {
+		return { ok: false, hint: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+/**
+ * Delete a session file, trying the `trash` CLI first, then falling back to unlink.
+ * On success, also removes the session's `<session id>/children` directory so subagent
+ * transcripts do not stay on disk as unreachable files, plus the `<session id>/` directory
+ * when the cleanup leaves it empty.
+ */
+export async function deleteSessionFile(
+	sessionPath: string,
+	sessionId: string,
+	options: DeleteSessionFileOptions = {},
+): Promise<DeleteSessionFileResult> {
+	const trash = options.trash ?? runTrashCommand;
+	const trashOutcome = attemptTrash(trash, sessionPath);
+	if (trashOutcome.ok || !existsSync(sessionPath)) {
+		await deleteSessionChildrenDir(sessionPath, sessionId, { trash });
+		return { ok: true, method: "trash" };
+	}
+
+	try {
+		await unlink(sessionPath);
+	} catch (err) {
+		const unlinkError = err instanceof Error ? err.message : String(err);
+		const error = trashOutcome.hint ? `${unlinkError} (${trashOutcome.hint})` : unlinkError;
+		return { ok: false, method: "unlink", error };
+	}
+
+	await deleteSessionChildrenDir(sessionPath, sessionId, { trash });
+	return { ok: true, method: "unlink" };
+}
+
 function isMessageWithContent(message: AgentMessage): message is Message {
 	return typeof (message as Message).role === "string" && "content" in message;
 }
@@ -801,29 +916,13 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
-// Only cache metadata-only listings; searchable transcript text can be very large.
-const MAX_CACHED_SESSION_INFOS = 256;
-const sessionInfoCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; info: SessionInfo }>();
-
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
 	fileStats?: Stats,
-	options: SessionListOptions = {},
 ): Promise<SessionInfo | null> {
-	const includeMessagesText = options.includeMessagesText ?? true;
 	try {
 		const stats = fileStats ?? (await stat(filePath));
-		const cached = !includeMessagesText ? sessionInfoCache.get(filePath) : undefined;
-		if (
-			cached &&
-			cached.mtimeMs === stats.mtimeMs &&
-			cached.ctimeMs === stats.ctimeMs &&
-			cached.size === stats.size
-		) {
-			signal?.throwIfAborted();
-			return structuredClone(cached.info);
-		}
 		let header: SessionHeader | null = null;
 		let messageCount = 0;
 		let firstMessage = "";
@@ -862,13 +961,11 @@ async function buildSessionInfo(
 			const message = entry.message;
 			if (!isMessageWithContent(message)) continue;
 			if (message.role !== "user" && message.role !== "assistant") continue;
-			// Metadata-only callers still need the first user message as a title fallback.
-			if (!includeMessagesText && (firstMessage || message.role !== "user")) continue;
 
 			const textContent = extractTextContent(message);
 			if (!textContent) continue;
 
-			if (includeMessagesText) allMessages.push(textContent);
+			allMessages.push(textContent);
 			if (!firstMessage && message.role === "user") {
 				firstMessage = textContent;
 			}
@@ -898,19 +995,6 @@ async function buildSessionInfo(
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.join(" "),
 		};
-		if (!includeMessagesText) {
-			sessionInfoCache.delete(filePath);
-			sessionInfoCache.set(filePath, {
-				mtimeMs: stats.mtimeMs,
-				ctimeMs: stats.ctimeMs,
-				size: stats.size,
-				info: structuredClone(info),
-			});
-			if (sessionInfoCache.size > MAX_CACHED_SESSION_INFOS) {
-				const oldest = sessionInfoCache.keys().next().value;
-				if (oldest !== undefined) sessionInfoCache.delete(oldest);
-			}
-		}
 		return info;
 	} catch {
 		signal?.throwIfAborted();
@@ -962,13 +1046,12 @@ function buildSessionInfosWithConcurrency(
 	files: SessionFileCandidate[],
 	onLoaded: (info: SessionInfo | null, index: number) => void,
 	signal?: AbortSignal,
-	options?: SessionListOptions,
 ): Promise<(SessionInfo | null)[]> {
 	return mapWithConcurrency(
 		files,
 		MAX_CONCURRENT_SESSION_INFO_LOADS,
 		async (file, index) => {
-			const info = await buildSessionInfo(file.path, signal, file.stats, options);
+			const info = await buildSessionInfo(file.path, signal, file.stats);
 			onLoaded(info, index);
 			return info;
 		},
@@ -980,7 +1063,6 @@ async function listSessionsFromDir(
 	dir: string,
 	onProgress?: SessionListProgress,
 	signal?: AbortSignal,
-	options?: SessionListOptions,
 ): Promise<SessionInfo[]> {
 	signal?.throwIfAborted();
 	if (!existsSync(dir)) return [];
@@ -1004,7 +1086,6 @@ async function listSessionsFromDir(
 				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
 			},
 			signal,
-			options,
 		);
 		signal?.throwIfAborted();
 		return results.filter((info): info is SessionInfo => info !== null);
@@ -1993,7 +2074,6 @@ export class SessionManager {
 		sessionDir?: string,
 		onProgress?: SessionListProgress,
 		signal?: AbortSignal,
-		options?: SessionListOptions,
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
@@ -2002,7 +2082,7 @@ export class SessionManager {
 		const progress: SessionListProgress | undefined = onProgress
 			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
 			: undefined;
-		const sessions = (await listSessionsFromDir(dir, progress, signal, options)).filter(includeSession);
+		const sessions = (await listSessionsFromDir(dir, progress, signal)).filter(includeSession);
 		return sortSessionInfos(sessions);
 	}
 

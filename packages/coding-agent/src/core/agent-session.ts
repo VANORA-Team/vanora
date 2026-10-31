@@ -22,12 +22,15 @@ import {
 	type AgentContext,
 	type AgentEvent,
 	type AgentMessage,
+	type AgentRequestUpdate,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	type PrepareNextTurnContext,
+	type PrepareRequest,
+	type PrepareRequestContext,
 	runToolCall,
 	type ThinkingLevel,
 } from "@vanora/agent";
@@ -119,6 +122,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import { computeRequestMetrics, type RequestMetrics } from "./request-metrics.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -301,6 +305,9 @@ export interface AgentSessionConfig {
 	sessionStartEvent?: SessionStartEvent;
 }
 
+/** Returns a block reason for a tool call, or undefined to allow it. */
+export type ToolCallGuard = (toolName: string, args: unknown) => string | undefined;
+
 export interface ExtensionBindings {
 	uiContext?: ExtensionUIContext;
 	mode?: ExtensionMode;
@@ -340,6 +347,9 @@ export interface ModelCycleResult {
 	/** Whether cycling through scoped models (--models flag) or all available */
 	isScoped: boolean;
 }
+
+/** Timing and token metrics of the most recent successful provider request. */
+export type { RequestMetrics } from "./request-metrics.ts";
 
 /** Session statistics for /session command */
 export interface SessionStats {
@@ -470,10 +480,21 @@ export class AgentSession {
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 
+	// Request metrics state
+	private _requestMetrics?: RequestMetrics;
+	/** Monotonic timestamp of when the current request was handed to the provider. */
+	private _requestStartedAt?: number;
+	/** Monotonic timestamp of the first streamed content block of the current request. */
+	private _firstTokenAt?: number;
+	/** Monotonic timestamp of when the provider started answering, for requests that stream no blocks. */
+	private _responseStartedAt?: number;
+
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
 	/** Created on the first `ctx.executeTool()` call. */
 	private _nestedToolCalls: NestedToolCallRunner | undefined;
+	/** Guards consulted before every tool call, including nested `ctx.executeTool()` calls. */
+	private readonly _toolCallGuards = new Set<ToolCallGuard>();
 	/** Declared tools whose declarations requests leave out, from `prepareLoadout` hooks. */
 	private _hiddenDeclarations: ReadonlySet<string> = new Set();
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
@@ -663,6 +684,10 @@ export class AgentSession {
 		{ toolCall, args }: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
+		for (const guard of this._toolCallGuards) {
+			const reason = guard(toolCall.name, args);
+			if (reason) return { block: true, reason };
+		}
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -791,60 +816,75 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
-			const failed = this._failedResponse;
-			this._failedResponse = undefined;
-			const prepare = async () => {
-				const projection = this.sessionManager.buildSessionProjection();
-				const canonicalContext = {
-					...request.context,
-					messages: projection.messages,
-					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
-					tools: this.agent.state.tools.slice(),
-				};
-				const previous = await previousPrepareRequest?.(
-					{
-						...request,
-						context: canonicalContext,
-						model: this.agent.state.model,
-						thinkingLevel: this.agent.state.thinkingLevel,
-					},
-					signal,
-				);
-				return { previous, context: previous?.context ?? canonicalContext, projection };
-			};
-			let { previous, context, projection } = await prepare();
-			const model = previous?.model ?? this.agent.state.model;
-			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
-
-			// The selection stays in agent state; only this request uses the routed model. A routing
-			// failure rejects, which ends the run with an error response. Only messages the user wrote
-			// start a turn; extension messages can follow them, e.g. from before_agent_start.
-			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
-			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
-			const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
-			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
-				reason: failed ? "retry" : userTurn ? "user" : "continuation",
-				thinkingLevel,
-				signal,
-				failed,
-				state,
-			});
-			if (route.state !== undefined && route.state !== state) {
-				const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
-				const entry = this.sessionManager.getEntry(
-					this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
-				);
-				if (entry) this._emit({ type: "entry_appended", entry });
+			try {
+				return await this._prepareProjectedRequest(previousPrepareRequest, request, signal);
+			} finally {
+				// The provider request is dispatched right after preparation, so this is its send time.
+				this._requestStartedAt = performance.now();
+				this._firstTokenAt = undefined;
+				this._responseStartedAt = undefined;
 			}
-			// The route stands: the router already decided this request. The state entry does not change
-			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
-				await this._runAutoCompaction("threshold", false);
-				({ previous, context } = await prepare());
-			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
 		};
+	}
+
+	private async _prepareProjectedRequest(
+		previousPrepareRequest: PrepareRequest | undefined,
+		request: PrepareRequestContext,
+		signal: AbortSignal | undefined,
+	): Promise<AgentRequestUpdate | undefined> {
+		const failed = this._failedResponse;
+		this._failedResponse = undefined;
+		const prepare = async () => {
+			const projection = this.sessionManager.buildSessionProjection();
+			const canonicalContext = {
+				...request.context,
+				messages: projection.messages,
+				// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
+				tools: this.agent.state.tools.slice(),
+			};
+			const previous = await previousPrepareRequest?.(
+				{
+					...request,
+					context: canonicalContext,
+					model: this.agent.state.model,
+					thinkingLevel: this.agent.state.thinkingLevel,
+				},
+				signal,
+			);
+			return { previous, context: previous?.context ?? canonicalContext, projection };
+		};
+		let { previous, context, projection } = await prepare();
+		const model = previous?.model ?? this.agent.state.model;
+		const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
+		if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+
+		// The selection stays in agent state; only this request uses the routed model. A routing
+		// failure rejects, which ends the run with an error response. Only messages the user wrote
+		// start a turn; extension messages can follow them, e.g. from before_agent_start.
+		const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
+		const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
+		const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
+		const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
+			reason: failed ? "retry" : userTurn ? "user" : "continuation",
+			thinkingLevel,
+			signal,
+			failed,
+			state,
+		});
+		if (route.state !== undefined && route.state !== state) {
+			const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
+			const entry = this.sessionManager.getEntry(
+				this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
+			);
+			if (entry) this._emit({ type: "entry_appended", entry });
+		}
+		// The route stands: the router already decided this request. The state entry does not change
+		// the projection.
+		if (this._exceedsCompactionThreshold(route.model, projection)) {
+			await this._runAutoCompaction("threshold", false);
+			({ previous, context } = await prepare());
+		}
+		return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
 	}
 
 	private async _dispatchTurnEndBoundary(
@@ -1108,6 +1148,27 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+		// Every request starts with the response of its assistant message; providers that stream no
+		// content blocks answer only once, so this timestamp is their slowest possible first token.
+		if (
+			event.type === "message_start" &&
+			event.message.role === "assistant" &&
+			this._requestStartedAt !== undefined &&
+			this._responseStartedAt === undefined
+		) {
+			this._responseStartedAt = performance.now();
+		}
+		// The first streamed content block ends the time to first token.
+		if (event.type === "message_update" && this._firstTokenAt === undefined && this._requestStartedAt !== undefined) {
+			const streamEvent = event.assistantMessageEvent.type;
+			if (
+				streamEvent.startsWith("text_") ||
+				streamEvent.startsWith("thinking_") ||
+				streamEvent.startsWith("toolcall_")
+			) {
+				this._firstTokenAt = performance.now();
+			}
+		}
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -1145,6 +1206,9 @@ export class AgentSession {
 
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			this._recordRequestMetrics(event.message);
+		}
 		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 
 		// Handle session persistence
@@ -1200,6 +1264,25 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 		}
 	};
+
+	/**
+	 * Record the metrics of a finished assistant response. Failed and aborted requests keep the
+	 * previous values, and the next request resets the timers.
+	 */
+	private _recordRequestMetrics(message: AssistantMessage): void {
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+
+		this._requestMetrics = computeRequestMetrics({
+			requestSentAt: this._requestStartedAt,
+			responseStartedAt: this._responseStartedAt,
+			firstContentAt: this._firstTokenAt,
+			completedAt: performance.now(),
+			outputTokens: message.usage.output,
+		});
+		this._requestStartedAt = undefined;
+		this._firstTokenAt = undefined;
+		this._responseStartedAt = undefined;
+	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
@@ -1531,6 +1614,22 @@ export class AgentSession {
 
 	getToolDefinition(name: string): ToolDefinition | undefined {
 		return this._toolDefinitions.get(name)?.definition;
+	}
+
+	/**
+	 * Add a guard that runs before every tool call, including calls a tool makes through
+	 * `ctx.executeTool()`. Returning a reason blocks the call. Returns a function that removes it.
+	 */
+	addToolCallGuard(guard: ToolCallGuard): () => void {
+		this._toolCallGuards.add(guard);
+		return () => {
+			this._toolCallGuards.delete(guard);
+		};
+	}
+
+	/** Whether the session's `--tools`, `--exclude-tools`, and `--no-tools` selection keeps the tool. */
+	isToolAllowed(name: string): boolean {
+		return this._isAllowedTool(name);
 	}
 
 	/** Register a session-bound tool supplied by the native host. */
@@ -4303,6 +4402,17 @@ export class AgentSession {
 			cost: usageTotals.cost,
 			contextUsage: this.getContextUsage(),
 		};
+	}
+
+	/**
+	 * Metrics of the most recent successful request, or undefined when no request has completed yet.
+	 * Context usage is resolved on each call, so it reflects compaction and new messages.
+	 */
+	getRequestMetrics(): RequestMetrics | undefined {
+		const metrics = this._requestMetrics;
+		if (!metrics) return undefined;
+		const percent = this.getContextUsage()?.percent;
+		return typeof percent === "number" ? { ...metrics, contextPercent: percent } : metrics;
 	}
 
 	getContextUsage(): ContextUsage | undefined {

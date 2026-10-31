@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { Value } from "typebox/value";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
@@ -218,8 +219,11 @@ export class SessionHost {
 		if (parentEntry.closing) throw new Error("Parent session is closing");
 		const parent = parentEntry.session;
 		const cwd = options.cwd ?? parent.sessionManager.getCwd();
+		// Child sessions live under the parent session's own directory so listings stay one level deep.
 		const manager = parent.sessionManager.isPersisted()
-			? SessionManager.create(cwd, parent.sessionManager.getSessionDir(), { parentSession: parent.sessionFile })
+			? SessionManager.create(cwd, join(parent.sessionManager.getSessionDir(), parent.sessionId, "children"), {
+					parentSession: parent.sessionFile,
+				})
 			: SessionManager.inMemory(cwd);
 		if (options.entryId !== undefined) {
 			const branch = parent.sessionManager.getBranch(options.entryId);

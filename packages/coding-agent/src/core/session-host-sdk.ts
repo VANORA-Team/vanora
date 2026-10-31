@@ -16,6 +16,12 @@ export interface CreateSessionHostOptions extends CreateAgentSessionOptions {
 	createChildSession?: SessionHostOptions["createSession"];
 	/** Defer restoring children until the caller has installed its bindings and event listeners. */
 	restore?: boolean;
+	/** Task schedulers provide their own model-facing adapter instead of exposing raw creation. */
+	registerSubagentTool?: boolean;
+	/** Host-owned child capabilities when the root itself only exposes orchestration tools. */
+	childToolNames?: () => string[];
+	/** Host-owned tools installed in children, such as authenticated peer messaging. */
+	childCustomTools?: (sessionId: string) => NonNullable<CreateAgentSessionOptions["customTools"]>;
 }
 
 /** Create the native multi-session host and its root conversation. */
@@ -50,6 +56,7 @@ export async function createSessionHost(
 				const modelRuntime = await (parent?.modelRuntime ?? options.modelRuntime)?.fork();
 				const activeTools = new Set(parent?.getActiveToolNames());
 				const availableTools =
+					options.childToolNames?.() ??
 					parent
 						?.getAllTools()
 						.filter(
@@ -57,8 +64,10 @@ export async function createSessionHost(
 								tool.name !== "subagent" &&
 								(activeTools.has(tool.name) || tool.exposure === "codemode" || tool.exposure === "deferred"),
 						)
-						.map((tool) => tool.name) ?? [];
+						.map((tool) => tool.name) ??
+					[];
 				const requested = tools ? createToolNameMatcher(tools) : undefined;
+				const customTools = options.childCustomTools?.(sessionManager.getSessionId()) ?? [];
 				const child = (
 					await createAgentSession({
 						cwd,
@@ -69,7 +78,11 @@ export async function createSessionHost(
 						modelRuntime,
 						model: sessionManager.buildSessionContext().messages.length === 0 ? parent?.model : undefined,
 						thinkingLevel: parent?.thinkingLevel,
-						tools: availableTools.filter((name) => !requested || requested(name)),
+						tools: [
+							...availableTools.filter((name) => !requested || requested(name)),
+							...customTools.map((tool) => tool.name),
+						],
+						customTools,
 						excludeTools,
 						strictToolAllowlist: true,
 					})
@@ -85,7 +98,7 @@ export async function createSessionHost(
 	});
 	try {
 		host.attach(root, { owned: options.session === undefined });
-		root.registerCustomTool(createSubagentTool(host, root.sessionId));
+		if (options.registerSubagentTool !== false) root.registerCustomTool(createSubagentTool(host, root.sessionId));
 		if (options.session === undefined) await root.bindExtensions({ mode: "print" });
 		if (options.restore !== false) await host.restore(root.sessionId);
 		return { host, session: root };

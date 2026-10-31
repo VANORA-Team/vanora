@@ -235,6 +235,7 @@ export {
 	ModelRuntime,
 	type ModelRuntimeAuthOverrides,
 } from "./core/model-runtime.ts";
+export { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "./core/orchestrator.ts";
 export type {
 	PackageInstallFailure,
 	PackageManager,
@@ -344,6 +345,15 @@ export {
 	type SkillFrontmatter,
 } from "./core/skills.ts";
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
+export {
+	type ScheduledTask,
+	type TaskRequest,
+	type TaskRole,
+	TaskScheduler,
+	type TaskSchedulerEvent,
+	type TaskSchedulerOptions,
+} from "./core/task-scheduler.ts";
+export { createAgentMessageTool, createDelegateTool, createTasksTool } from "./core/tools/delegate.ts";
 export { type EditDiffResult, generateDiffString, generateUnifiedPatch } from "./core/tools/edit-diff.ts";
 // Tools
 export {
