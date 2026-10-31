@@ -1,0 +1,101 @@
+# Orchestrator scheduling
+
+Interactive Vanora uses the root conversation as the user-facing orchestrator. It delegates work to independent, persistent child conversations. Print and RPC mode keep their existing behavior; SDK callers can opt in with `createOrchestrator()`.
+
+This is the scheduling layer only. A main-task layer with user confirmation of the **main task's start and final acceptance**, and coordination across multiple root conversations or workspaces, are not implemented yet. Worker dispatch and continuation do not require individual user confirmations. A delegated task reaching `completed` means its agent execution finished, not that the user accepted the main task.
+
+## Interactive behavior
+
+The orchestrator has inspection, `todo`, `ask`, `delegate`, `tasks`, and `agent_message` tools. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `delegate`. If `delegate` is filtered out (for example with `--tools read` or `--exclude-tools delegate`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
+
+The orchestrator delegates code changes and command execution rather than running them itself.
+
+A delegation supplies a role, task, relevant context, and acceptance conditions:
+
+```json
+{
+  "role": "worker",
+  "task": "Fix empty-input handling in src/parser.ts",
+  "context": ["Preserve the existing public API"],
+  "acceptance": ["Add a regression test and run the parser tests"]
+}
+```
+
+The scheduler assigns an agent and returns immediately. Independent tasks run concurrently; excess work waits in a queue. Optional `dependsOn` task IDs delay execution until all dependencies finish successfully. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence.
+
+Roles specify tool access, not a mandatory workflow:
+
+- `scout` and `reviewer`: file inspection tools and peer messaging; no shell or write tools.
+- `planner`: file inspection tools, `todo`, and peer messaging; no shell or write tools. A planner produces the approach and the order of changes; it does not implement them.
+- `worker`: the configured worker tools, excluding user-interaction and delegation tools, plus peer messaging. Workers run tests and other verification commands.
+
+Planning is a delegation choice, not a phase or a mode of the root conversation. The orchestrator picks a role from what the task needs: a worker when the task can be written without design decisions inside the child, a scout when facts are missing, a planner when the work needs trade-offs or an ordering of changes. Simple edits, a handful of one-line changes, and implementing a design the user has already given go straight to a worker; no planner, dialog, or approval step is involved. A planner that returns an approach leaves implementation to a separately delegated worker.
+
+Only the orchestrator can delegate. Children cannot recursively create agents or ask the user directly. They report decisions and blockers to the orchestrator.
+
+`/tasks` displays task IDs, roles, statuses, and errors. `/tasks stop` cancels running and queued work. Aborting an active orchestrator run also stops its children; if the root is already idle while children work, use `/tasks stop`.
+
+Completion reports wake the orchestrator automatically. The model should finish its turn after dispatch rather than poll. Results include the task ID and agent ID. A large report is capped in the model-facing notification; the original result and child transcript remain available.
+
+## Panel and transcript
+
+The right sidebar shows the orchestration tree: an orchestrator row with the number of delegated tasks, one row per task with its role, truncated task text, and status, and that task's todo list (up to four items, followed by an `… N more` row). The footer is a fixed three-cell line for the session you are currently viewing: `TTFT` in milliseconds, context usage as `CTX` percent, and output speed as `TPS`. In the main view the footer follows the root conversation; while a child's read-only transcript is open it follows that child. Moving the panel selection alone does not change the footer. An unavailable value renders as `—`.
+
+Switch focus between the input, the panel, and the conversation with `app.focus.next` (`ctrl+shift+b` by default) and `app.focus.previous` (`ctrl+shift+m` by default). Focus cycles input → panel → conversation → input, skips a hidden panel, and highlights the focused pane's border. Clicking a pane also moves focus there. Escape from the panel or conversation returns to the input without closing anything; use `app.session.toggleSidebar` (`ctrl+shift+h` by default) to show or hide the panel. Below 100 terminal columns that binding opens the session selector instead. In the panel, up/down selects an agent, Enter (`tui.select.confirm`) opens its child conversation read-only, `app.orchestrator.cancelAgent` (`x` by default) cancels the selected task, and Ctrl+C (`tui.select.cancel`) closes the panel. The read-only transcript accepts only the back binding (`app.orchestrator.agentView.back`) and the standard cancel binding (`tui.select.cancel`, Escape or Ctrl+C by default); every other key is swallowed there, so it cannot submit prompts, abort work, or start model runs. If the back binding is unbound, the cancel binding still closes the view and returns focus to the input.
+
+Root chat hides orchestration plumbing: `delegate`, `tasks`, and `todo` tool rows and delegated task reports do not appear; the panel shows each task's status instead. Peer agent messages are compressed to one line, for example `Agent 11111111 → 22222222: parser edge case confirmed`. Other tool calls, user messages, and assistant output render normally. Child transcripts apply the same tool and message rules.
+
+## Child sessions and lifecycle
+
+Child conversations are stored under the parent session's directory: `<sessionDir>/<parentSessionId>/children/`, with the child file named `<timestamp>_<childSessionId>.jsonl`. Hosted sessions that create their own children use the same layout one level deeper: `<sessionDir>/<parentSessionId>/children/<childSessionId>/children/`. Session listings scan only the top level, so child sessions do not appear in the session list. A fork is written to the session directory of the session it branches from: forking a root session produces a top-level file and appears in listings, while forking inside a child session writes into that `children/` directory and stays hidden.
+
+Task status describes one execution, not the agent's lifetime. Finishing, failing, cancelling, interrupting, or blocking a task does not close its agent; the child conversation and its history stay intact, and `continue` reuses them. The host closes its owned child conversations when the root session ends: session replacement, shutdown, or `orchestrator.dispose()` stops outstanding work and disposes the children. Closing an agent after user acceptance and an explicit close-agent action in the panel are not implemented yet; the panel's cancel key cancels the task and keeps the conversation available for continuation.
+
+Deleting a parent session file also removes `<sessionDir>/<parentSessionId>/children/` (trash first, then recursive removal) after the session file is deleted. If that leaves `<sessionDir>/<parentSessionId>/` empty, the directory is removed too. Cleanup is best effort and does not change the deletion result; a non-empty identity directory stays in place.
+
+## Conversation reuse and context
+
+A task owns its child conversation. To give review feedback or retry work, use `tasks` with `action: "continue"`, the existing `taskId`, and a message. The assigned agent ID and its history are preserved. Unrelated tasks are not merged merely because they use the same role.
+
+Children receive only the explicit task packet, dependency reports, applicable project resources, and their own history. They do not inherit the full user conversation. Extensions and model runtimes are recreated independently for each child.
+
+Agents can list peers and send direct messages with `agent_message`. The runtime binds the sender identity and restricts recipients to the same root conversation's visible tasks. Messages are persisted and enter the recipient's context without starting a model run. A running agent reads them at its next turn; an idle agent reads them when the orchestrator continues its task. Messages cannot create agents or grant permissions. This avoids an automatic message/reply wake-up loop.
+
+## Persistence and stopping
+
+Task snapshots and child references are stored in session entries. Resuming restores agent identities and histories, but never automatically repeats queued or interrupted work. Continue the task explicitly to resume. The task list follows the root's active branch. A fork does not adopt the original root's tasks or agents.
+
+If both a task's starting-state write and its failure-state write fail, the current scheduler closes dispatch. Further `delegate` and `continue` calls reject with `Scheduler storage failure; restore storage and recreate the runtime before dispatching work`. Restoring storage or cancelling tasks does not reopen dispatch. After storage is writable, dispose the old runtime and recreate it with the saved root session; restored work never runs automatically and requires an explicit continuation. If cancellation or disposal cannot persist state, their promises reject; await or catch them before recreating the runtime.
+
+Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are persistent conversations, so navigating a root branch does not rewind an existing child's history.
+
+Infrastructure limits are enforced in the runtime, not described to the model as a budget to optimize. Defaults are two concurrent tasks, 32 cumulative agent creations, 256 task dispatches/continuations, and 256 peer messages per root conversation. Closing an agent, restarting, or moving to an earlier branch does not refund consumed limits. Reusing a task does not consume another creation slot. If a limit is reached, the task is blocked or the operation fails explicitly; it is never silently dropped or reported as successful.
+
+## SDK
+
+```typescript
+import { createAgentSession, createOrchestrator } from "vanora";
+
+const { session } = await createAgentSession();
+const orchestrator = await createOrchestrator({
+  session,
+  limits: { maxConcurrent: 2, maxAgents: 32 },
+});
+
+try {
+  await session.bindExtensions({ mode: "print" });
+  await session.prompt("Inspect the parser and report its edge cases.");
+  // Reports can continue the root after this run; keep the host alive while tasks are active.
+} finally {
+  await orchestrator.dispose();
+  session.dispose();
+}
+```
+
+The scheduler also exposes `delegate`, `continue`, `inspect`, `list`, `cancel`, `message`, `stopAll`, and `subscribe` for host-owned integrations. `createOrchestrator()` requires the session's tool selection to keep `delegate`. `AgentSessionRuntime` accepts an optional `orchestrator` in its factory result and disposes it when replacing the root or shutting down. CLI UI bindings are separate from the SDK scheduler.
+
+## Security boundary
+
+Tool selection and authenticated message routing prevent ordinary model calls from changing roles or creating recursive agents. They are **not an operating-system sandbox**. Trusted extensions and host-owned tool implementations execute in-process; workers with shell access have the environment's normal permissions. OS filesystem/network isolation and the main-task authorization workflow are separate work, not guarantees of this scheduler.
+
+See [SDK](sdk.md), [Extensions](extensions.md), and [Session Format](session-format.md) for the underlying lifecycle and persistence APIs.

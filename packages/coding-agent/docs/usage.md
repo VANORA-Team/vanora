@@ -26,6 +26,8 @@ When Vanora needs a decision, preference, or clarification, it can ask with a li
 
 Vanora shows each tool call and result while it works. Press `Ctrl+O` to expand or collapse tool output. Press `Ctrl+T` to show or hide thinking blocks.
 
+Orchestration round trips are the exception: `delegate`, `tasks`, and `todo` tool rows and delegated task reports stay out of the transcript, and peer agent messages collapse to one line. The sidebar shows task status instead. Other tool calls, your prompts, and assistant output render as usual. See [Orchestrator scheduling](orchestration.md).
+
 The startup header lists the instructions and resources Vanora loaded. The editor border indicates the current thinking level. The footer updates as the model uses context and reports usage.
 
 Vanora does not ask before every tool call. Review commands and changed files, and use a sandbox for untrusted or unattended work. See [Security](security.md).

@@ -15,6 +15,7 @@ If Vanora is already installed, choose what you want to do:
 - [Continue or branch a session](sessions.md) to resume work or explore another approach without losing history.
 - [Configure Vanora](configuration.md) for your preferences, working folders, instructions, and reusable resources.
 - [Understand how Vanora works](how-vanora-works.md), including tools, context, sessions, and the agent loop.
+- [Delegate work through the orchestrator](orchestration.md) to schedule work across persistent child agents.
 
 ## Customize Vanora
 

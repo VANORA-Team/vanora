@@ -127,8 +127,12 @@ In fullscreen mode, these actions control the transcript and take precedence ove
 | `app.suspend` | `ctrl+z` (None on Windows) | Suspend to background |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`externalEditor`, `$VISUAL`, `$EDITOR`, Notepad on Windows, or `nano` elsewhere) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows and WSL) | Paste files on macOS, images, or text from clipboard |
+| `app.focus.next` | `ctrl+shift+b` | Focus the next area: input, orchestration panel, conversation |
+| `app.focus.previous` | `ctrl+shift+m` | Focus the previous area: input, orchestration panel, conversation |
 
 On native Windows, `app.suspend` has no default because Windows terminals do not support Unix job control. If you assign it manually, Vanora shows a status message instead of suspending. WSL uses the normal `ctrl+z` and `fg` behavior.
+
+In fullscreen mode, the focus shortcuts cycle through the input, the orchestration panel, and the conversation. A hidden panel is skipped, and the focused pane's border is highlighted. `app.interrupt` (`escape` by default) returns to the input from the panel or conversation; mouse clicks on any of the three regions also move focus there.
 
 ### Sessions
 
@@ -144,6 +148,23 @@ On native Windows, `app.suspend` has no default because Windows terminals do not
 | `app.session.rename` | `ctrl+r` | Rename session |
 | `app.session.delete` | `ctrl+d` | Delete session |
 | `app.session.deleteNoninvasive` | `ctrl+backspace` | Delete session when query is empty |
+| `app.session.toggleSidebar` | `ctrl+shift+h` | Toggle the orchestration sidebar (below 100 columns the same key opens the session selector) |
+
+### Orchestration sidebar
+
+Used while the orchestration sidebar has focus.
+
+| Keybinding id | Default | Description |
+|---|---|---|
+| `app.orchestrator.cancelAgent` | `x` | Cancel the selected task and keep its conversation for continuation |
+
+### Agent transcript
+
+Used while the read-only agent transcript has focus.
+
+| Keybinding id | Default | Description |
+|---|---|---|
+| `app.orchestrator.agentView.back` | `escape` | Leave the read-only transcript and return to the input |
 
 ### Models and Thinking
 

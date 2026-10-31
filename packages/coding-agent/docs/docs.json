@@ -36,6 +36,10 @@
               "path": "sessions.md"
             },
             {
+              "title": "Orchestrate Work Across Agents",
+              "path": "orchestration.md"
+            },
+            {
               "title": "Run Vanora Safely",
               "path": "security.md"
             },
