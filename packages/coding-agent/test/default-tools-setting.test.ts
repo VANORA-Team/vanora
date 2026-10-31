@@ -63,7 +63,7 @@ describe("defaultTools setting", () => {
 				.getAllTools()
 				.map((tool) => tool.name)
 				.sort(),
-		).toEqual(["ask", "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"]);
+		).toEqual(["ask", "bash", "edit", "find", "grep", "ls", "powershell", "read", "todo", "write"]);
 		expect(session.getActiveToolNames()).toEqual(["grep", "find"]);
 		expect(session.systemPrompt).toContain("- grep:");
 		expect(session.systemPrompt).not.toContain("- read:");
@@ -93,7 +93,7 @@ describe("defaultTools setting", () => {
 			},
 		]);
 
-		expect(session.getActiveToolNames().sort()).toEqual(["ask", "bash", "edit", "inactive_tool", "read"]);
+		expect(session.getActiveToolNames().sort()).toEqual(["ask", "bash", "edit", "inactive_tool", "read", "todo"]);
 		session.dispose();
 	});
 
@@ -184,6 +184,7 @@ describe("defaultTools setting", () => {
 			"grep",
 			"inactive_tool",
 			"read",
+			"todo",
 		]);
 		session.dispose();
 
@@ -241,7 +242,7 @@ describe("defaultTools setting", () => {
 		// #10245
 		it("activates only tools newly added to defaultTools", async () => {
 			const session = await createFileSession();
-			expect(session.getActiveToolNames()).toEqual(["read", "bash", "edit", "write", "ask"]);
+			expect(session.getActiveToolNames()).toEqual(["read", "bash", "edit", "write", "todo", "ask"]);
 			session.setActiveToolsByName(["read", "edit", "write"]);
 
 			writeSettings({ defaultTools: ["+inactive_tool", "+grep"] });
@@ -291,6 +292,7 @@ describe("defaultTools setting", () => {
 				"edit",
 				"inactive_tool",
 				"read",
+				"todo",
 				"write",
 			]);
 			excluded.dispose();
@@ -458,7 +460,15 @@ describe("defaultTools setting", () => {
 			const sessionManager = SessionManager.inMemory(tempDir);
 			sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
 			const session = await resume(sessionManager);
-			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "ask", "bash", "edit", "read", "write"]);
+			expect(session.getActiveToolNames().sort()).toEqual([
+				"active_tool",
+				"ask",
+				"bash",
+				"edit",
+				"read",
+				"todo",
+				"write",
+			]);
 			session.dispose();
 		});
 	});
@@ -477,7 +487,7 @@ describe("defaultTools setting", () => {
 				.getAllTools()
 				.map((tool) => tool.name)
 				.sort(),
-		).toEqual(["ask", "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"]);
+		).toEqual(["ask", "bash", "edit", "find", "grep", "ls", "powershell", "read", "todo", "write"]);
 		expect(session.getActiveToolNames()).toEqual(["ls"]);
 		session.dispose();
 	});

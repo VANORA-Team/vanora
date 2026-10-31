@@ -120,6 +120,7 @@ import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.
 import { getBuiltinSlashCommands } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
+import { latestTodos } from "../../core/todo.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -181,6 +182,7 @@ import {
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
+import { todoPanelLines } from "./components/todo-panel.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -2433,6 +2435,12 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	/** Keep the pinned todo panel in sync with the list on the current branch. */
+	private syncTodoPanel(): void {
+		const todos = latestTodos(this.sessionManager.getBranch());
+		this.setExtensionWidget("todo", todos.length > 0 ? todoPanelLines(todos, theme) : undefined);
+	}
+
 	private setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean {
 		this.defaultEditor.setWorkingStatusIndicator(undefined);
 		if (!isEmbeddedStatus(this.editor)) return false;
@@ -3823,6 +3831,7 @@ export class InteractiveMode {
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
+				if (event.toolName === "todo") this.syncTodoPanel();
 				break;
 			}
 
@@ -4333,6 +4342,7 @@ export class InteractiveMode {
 		for (const [toolCallId, component] of renderedPendingTools) {
 			this.pendingTools.set(toolCallId, component);
 		}
+		if (options.updateFooter) this.syncTodoPanel();
 		this.ui.requestRender();
 	}
 
@@ -6823,6 +6833,7 @@ export class InteractiveMode {
 		try {
 			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
 			restoreChatBeforeSessionStart();
+			this.syncTodoPanel();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;
 			if (isExpandable(activeHeader)) {

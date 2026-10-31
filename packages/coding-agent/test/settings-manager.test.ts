@@ -652,6 +652,7 @@ describe("SettingsManager", () => {
 				"read",
 				"bash",
 				"edit",
+				"todo",
 				"ask",
 				"codemode",
 			]);
@@ -686,6 +687,7 @@ describe("SettingsManager", () => {
 				"bash",
 				"edit",
 				"write",
+				"todo",
 				"ask",
 				"codemode",
 			]);
