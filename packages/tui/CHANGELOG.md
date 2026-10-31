@@ -8,6 +8,7 @@
 
 - Added `replaceControlCharacters()` to replace runs of C0 and C1 control characters with a space
 - Added `SelectList`'s `wrapDescriptions` layout option, with aligned continuation rows and mouse selection across wrapped descriptions.
+- Exported the `TuiMouseDispatchResult` type.
 
 ### Fixed
 

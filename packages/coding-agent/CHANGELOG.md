@@ -17,11 +17,20 @@
 - Added the built-in `goal` extension with persistent `/goal` commands, automatic continuation, token budgets, session-branch state, goal tools, and compact TUI status rendering
 - Added the core `todo` tool, enabled by default next to `read`, `bash`, `edit`, and `write`. The model keeps the whole list per call, at most one item can be `in_progress`, and the footer shows progress. The list lives in the tool results, so resume, branching, and compaction keep it correct without extra state
 
+- Added orchestration: the root session acts as the orchestrator and hands work to persistent child agents with the `delegate`, `tasks`, and `agent_message` tools. Tasks queue, wait on dependencies, cancel, and resume, and child agents can message each other directly.
+- Added an orchestration panel in place of the session list: a tree of the orchestrator, the child agents, and their todos, with the current session's time to first token, context usage, and tokens per second at the bottom. The panel takes mouse clicks and keys.
+- Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
+- Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
+- Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
+
 ### Changed
 
 - Updated the welcome-screen wordmark to uppercase, hand-composed terminal lettering with close double-line details and a theme-aware magenta-to-cyan gradient. Rendering uses text characters only; product names and interface text remain unchanged.
 - `pi update` for installs from the pi.dev installer no longer passes `--min-release-age=0` to `npm ci`. The release lockfile pins every package, so the flag had no effect, and security scanners that block it stopped the update ([#11262](https://github.com/earendil-works/pi/issues/11262))
 - `/model` and `/scoped-models` now show a model's name next to its ID when the name adds words the ID lacks, such as a renamed `models.json` override ([#5916](https://github.com/earendil-works/pi/issues/5916), [#11347](https://github.com/earendil-works/pi/pull/11347))
+- Child-agent sessions now live under `<sessionDir>/<parent session id>/children/` and no longer appear in the session list or `/resume`. Deleting a parent session removes them too.
+- Interactive mode now runs as the orchestrator by default, and the root session holds no write tools. When `--tools`/`--exclude-tools` filtering drops `delegate`, it falls back to a regular agent.
+- The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
 
 ### Fixed
 
@@ -40,6 +49,7 @@
 - Fixed aborting a bash command on macOS sometimes running the next command of a list such as `long_step; next_step`. pi now stops the process group before killing it ([#11252](https://github.com/earendil-works/pi/issues/11252), [#11289](https://github.com/earendil-works/pi/pull/11289))
 - Fixed streamed tool calls re-running their call renderer on every argument delta; the interactive mode now renders the latest arguments once per frame, so a large streamed `write` no longer re-highlights its whole content per delta ([#9265](https://github.com/earendil-works/pi/issues/9265))
 - Fixed the login dialog opening sign-in URLs that are not web URLs, and printing control characters from sign-in, device-code, and info URLs, which could end a terminal hyperlink and send escape sequences to the terminal
+- Orchestration traffic no longer floods the chat: `delegate`, `tasks`, and `todo` calls and task reports stay hidden, and messages between agents collapse to one line. The task and todo panels no longer sit above the input.
 
 ## [1.4.0] - 2026-10-21
 
