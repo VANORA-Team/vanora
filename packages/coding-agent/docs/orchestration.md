@@ -2,7 +2,7 @@
 
 Interactive Vanora uses the root conversation as the user-facing orchestrator. It delegates work to independent, persistent child conversations. Print and RPC mode keep their existing behavior; SDK callers can opt in with `createOrchestrator()`.
 
-This is the scheduling layer only. A main-task layer with user confirmation of the **main task's start and final acceptance**, and coordination across multiple root conversations or workspaces, are not implemented yet. Worker dispatch and continuation do not require individual user confirmations. A delegated task reaching `completed` means its agent execution finished, not that the user accepted the main task.
+This covers scheduling and the main task's user confirmation. Coordination across multiple root conversations or workspaces is not implemented yet. Worker dispatch and continuation do not require individual user confirmations. A delegated task reaching `completed` means its agent execution finished, not that the user accepted the main task.
 
 ## Interactive behavior
 
@@ -38,11 +38,21 @@ Completion reports wake the orchestrator automatically. The model should finish 
 
 ## Panel and transcript
 
-The right sidebar shows the orchestration tree: an orchestrator row with the number of delegated tasks, one row per task with its role, truncated task text, and status, and that task's todo list (up to four items, followed by an `… N more` row). The footer is a fixed three-cell line for the session you are currently viewing: `TTFT` in milliseconds, context usage as `CTX` percent, and output speed as `TPS`. In the main view the footer follows the root conversation; while a child's read-only transcript is open it follows that child. Moving the panel selection alone does not change the footer. An unavailable value renders as `—`.
+The right sidebar shows the orchestration tree: an orchestrator row with the main task's state (pending approval, in progress, awaiting acceptance, accepted, or abandoned, localized in both languages), one row per task with its role, truncated task text, and status, and that task's todo list (up to four items, followed by an `… N more` row). The footer is a fixed three-cell line for the session you are currently viewing: `TTFT` in milliseconds, context usage as `CTX` percent, and output speed as `TPS`. In the main view the footer follows the root conversation; while a child's read-only transcript is open it follows that child. Moving the panel selection alone does not change the footer. An unavailable value renders as `—`.
 
 Switch focus between the input, the panel, and the conversation with `app.focus.next` (`ctrl+shift+b` by default) and `app.focus.previous` (`ctrl+shift+m` by default). Focus cycles input → panel → conversation → input, skips a hidden panel, and highlights the focused pane's border. Clicking a pane also moves focus there. Escape from the panel or conversation returns to the input without closing anything; use `app.session.toggleSidebar` (`ctrl+shift+h` by default) to show or hide the panel. Below 100 terminal columns that binding opens the session selector instead. In the panel, up/down selects an agent, Enter (`tui.select.confirm`) opens its child conversation read-only, `app.orchestrator.cancelAgent` (`x` by default) cancels the selected task, and Ctrl+C (`tui.select.cancel`) closes the panel. The read-only transcript accepts only the back binding (`app.orchestrator.agentView.back`) and the standard cancel binding (`tui.select.cancel`, Escape or Ctrl+C by default); every other key is swallowed there, so it cannot submit prompts, abort work, or start model runs. If the back binding is unbound, the cancel binding still closes the view and returns focus to the input.
 
 Root chat hides orchestration plumbing: `delegate`, `tasks`, and `todo` tool rows and delegated task reports do not appear; the panel shows each task's status instead. Peer agent messages are compressed to one line, for example `Agent 11111111 → 22222222: parser edge case confirmed`. Other tool calls, user messages, and assistant output render normally. Child transcripts apply the same tool and message rules.
+
+## Main task confirmation
+
+The main task is the user's goal as the root conversation understands it, and it advances through `pending_approval`, `running`, `awaiting_acceptance`, `accepted`, and `rejected`. Only the runtime applies these transitions; the UI collects the decision and calls `approvePlan`, `rejectPlan`, `acceptResult`, or `rejectResult`.
+
+A proposed plan enters `pending_approval`, which blocks write work until the user answers. Interactive mode asks with the same question UI as the `ask` tool, showing the goal, the plan, and the planner's evidence. Approving calls `approvePlan` and work continues. Rejecting calls `rejectPlan` and writes a `vanora.main-task.decision` message back to the root with the reason (the custom answer, or a note that none was given), so the root can revise the plan instead of waiting.
+
+A submitted result enters `awaiting_acceptance`. The same UI shows the goal, summary, evidence, and open items. Accepting calls `acceptResult`. Rework calls `rejectResult` with the typed feedback, keeps the same main task and its worker conversations, and sends that feedback to the root as a user message, which returns the main task to `running`. Abandoning calls `rejectResult` without feedback and reports that the main task was abandoned.
+
+Each state prompts once per task and timestamp, so repeated scheduler snapshots never reopen the question. The panel's root row shows the current state and refreshes when it changes.
 
 ## Child sessions and lifecycle
 

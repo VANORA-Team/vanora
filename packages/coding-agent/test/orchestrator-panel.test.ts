@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
 import { setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import type { MainTaskStatus } from "../src/core/main-task.ts";
 import { AgentTranscriptView, planAgentTranscript } from "../src/modes/interactive/components/agent-transcript.ts";
 import {
 	buildAgentRows,
@@ -89,6 +90,37 @@ describe("orchestrator panel", () => {
 		// Only one row carries the cursor.
 		expect(selected[1]).toMatchObject({ kind: "agent", selected: false });
 		expect(selected[1]?.text.startsWith("›")).toBe(false);
+	});
+
+	test("shows the main-task status on the root row", () => {
+		const base = { agents: [agent({ taskId: "task-1" })], selectedIndex: 0 };
+		expect(buildAgentRows({ ...base, mainTaskStatus: "pending_approval" })[0]?.text).toBe(
+			`  ${t("orchestrator.panel.root")} · ${t("orchestrator.mainTask.status.pendingApproval")}`,
+		);
+		expect(buildAgentRows({ ...base, mainTaskStatus: "accepted" })[0]?.text).toContain(
+			t("orchestrator.mainTask.status.accepted"),
+		);
+		// `off` and a missing main task keep the bare root label.
+		expect(buildAgentRows({ ...base, mainTaskStatus: "off" })[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
+		expect(buildAgentRows(base)[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
+	});
+
+	test("refreshes the root-row status from the main-task provider", () => {
+		let status: MainTaskStatus | undefined = "awaiting_acceptance";
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([]);
+		panel.setMainTaskProvider(() => status);
+		panel.refresh();
+		const rootLine = () => stripTerminalSequences(renderPanel(panel, 60)[0] ?? "");
+
+		expect(rootLine()).toContain(t("orchestrator.mainTask.status.awaitingAcceptance"));
+		status = "rejected";
+		panel.refresh();
+		expect(rootLine()).toContain(t("orchestrator.mainTask.status.rejected"));
+		status = undefined;
+		panel.refresh();
+		expect(rootLine()).toContain(t("orchestrator.panel.root"));
+		expect(rootLine()).not.toContain("·");
 	});
 
 	test("names the root row Orchestrator in en and 编排者 in zh", () => {

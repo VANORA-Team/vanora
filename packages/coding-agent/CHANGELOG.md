@@ -23,6 +23,7 @@
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
 - Added automatic reuse of overlapping queued or running delegations in the same read/write role class, with `independent: true` for tasks that need a separate conversation. Scouts, planners, and reviewers share inspection tools and `todo`.
+- Added main-task confirmation in interactive mode. A proposed plan asks for approval or a rejection reason, and a submitted result asks to accept, rework with feedback, or abandon, using the same question UI as `ask`. The panel's root row shows the main-task state.
 
 ### Changed
 

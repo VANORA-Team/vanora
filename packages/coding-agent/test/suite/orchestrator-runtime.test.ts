@@ -100,7 +100,7 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("lifecycle confirmation is not implemented yet");
+		expect(sections).toContain("confirmed by the user in the UI");
 	});
 
 	it("keeps the orchestrator loadout after newly registered tools activate", async () => {

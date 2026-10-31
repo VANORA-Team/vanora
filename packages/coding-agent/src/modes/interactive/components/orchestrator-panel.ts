@@ -12,6 +12,7 @@ import {
 	wrapTextWithAnsi,
 } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
+import type { MainTaskStatus } from "../../../core/main-task.ts";
 import type { ScheduledTask } from "../../../core/task-scheduler.ts";
 import { type TodoItem, todoMarker } from "../../../core/todo.ts";
 import { type ThemeColor, theme } from "../theme/theme.ts";
@@ -36,6 +37,8 @@ export interface OrchestratorPanelInput {
 	selectedIndex: number;
 	/** Whether the main session row, not an agent, is the highlighted entry. */
 	mainSelected?: boolean;
+	/** Main-task state shown on the root row; absent before the first goal. */
+	mainTaskStatus?: MainTaskStatus;
 	maxTodosPerAgent?: number;
 }
 
@@ -137,6 +140,24 @@ export function formatTaskStatus(status: ScheduledTask["status"]): string {
 	}
 }
 
+/** Main-task states that own the conversation; `off` has no row label. */
+export function formatMainTaskStatus(status: MainTaskStatus): string | undefined {
+	switch (status) {
+		case "off":
+			return undefined;
+		case "pending_approval":
+			return t("orchestrator.mainTask.status.pendingApproval");
+		case "running":
+			return t("orchestrator.mainTask.status.running");
+		case "awaiting_acceptance":
+			return t("orchestrator.mainTask.status.awaitingAcceptance");
+		case "accepted":
+			return t("orchestrator.mainTask.status.accepted");
+		case "rejected":
+			return t("orchestrator.mainTask.status.rejected");
+	}
+}
+
 /** Panel footer hints. Key names come from the keybinding table, never from literals. */
 function panelHint(): string {
 	const separator = theme.fg("dim", " · ");
@@ -151,13 +172,14 @@ function panelHint(): string {
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
 export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanelRow[] {
 	// The first row always returns to the main conversation, so the panel is never a dead end while
-	// a child transcript is open.
+	// a child transcript is open. Its trailing status describes the main task, when there is one.
+	const mainStatus = input.mainTaskStatus ? formatMainTaskStatus(input.mainTaskStatus) : undefined;
 	const rows: OrchestratorPanelRow[] = [
 		{
 			kind: "main",
 			selected: input.mainSelected === true,
 			prefix: "  ",
-			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.root")}`,
+			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.root")}${mainStatus ? ` · ${mainStatus}` : ""}`,
 		},
 	];
 	if (input.agents.length === 0) {
@@ -329,8 +351,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private mainSelected = false;
 	private _focused = false;
 	private metrics: OrchestratorPanelMetrics | undefined;
+	private mainTaskStatus: MainTaskStatus | undefined;
 	private dataProvider?: () => OrchestratorPanelAgent[];
 	private metricsProvider?: () => OrchestratorPanelMetrics | undefined;
+	private mainTaskProvider?: () => MainTaskStatus | undefined;
 	private readonly rowsView: ScrollView;
 	private readonly metricsView: OrchestratorMetricsComponent;
 	private pressedRow: OrchestratorPanelRow | undefined;
@@ -374,6 +398,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.metricsProvider = provider;
 	}
 
+	/** The host owns the main-task lifecycle, so the row only pulls its state on refresh. */
+	setMainTaskProvider(provider: (() => MainTaskStatus | undefined) | undefined): void {
+		this.mainTaskProvider = provider;
+	}
+
 	setAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		this.applyAgents(agents);
 		this.invalidate();
@@ -389,6 +418,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	refresh(): void {
 		if (this.dataProvider) this.applyAgents(this.dataProvider());
 		if (this.metricsProvider) this.metrics = this.metricsProvider();
+		if (this.mainTaskProvider) this.mainTaskStatus = this.mainTaskProvider();
 		this.invalidate();
 		this.onUpdate?.();
 	}
@@ -499,6 +529,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			agents: this.agents,
 			selectedIndex: this.selectedIndex,
 			mainSelected: this.mainSelected,
+			mainTaskStatus: this.mainTaskStatus,
 		});
 		const index = this.rowIndexAtLine(rows, Math.floor(y) + Math.max(0, Math.trunc(this.rowsView.scrollTop)));
 		const row = index === undefined ? undefined : rows[index];
@@ -545,6 +576,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			agents: this.agents,
 			selectedIndex: this.selectedIndex,
 			mainSelected: this.mainSelected,
+			mainTaskStatus: this.mainTaskStatus,
 		})) {
 			if (row.kind === "agent" && row.status) {
 				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
