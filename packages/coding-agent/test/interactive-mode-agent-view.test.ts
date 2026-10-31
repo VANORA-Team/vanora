@@ -13,7 +13,7 @@ interface FocusUi {
 }
 
 type AgentViewSlotContext = {
-	agentView: { taskId: string; sessionId?: string; view: Component; hint: Component } | undefined;
+	agentView: { taskId: string; sessionId?: string; view: Component } | undefined;
 	extensionDialogs: Array<{ component: Component; blocked?: unknown }>;
 	activeSelectorToken: object | undefined;
 	activeSelectorDispose: (() => void) | undefined;
@@ -37,6 +37,7 @@ type AgentViewSlotContext = {
 	setEditorSlot(this: AgentViewSlotContext, component: Component, focus?: Component): void;
 	restoreEditorSlot(this: AgentViewSlotContext, editor?: Component): void;
 	showAgentViewSlot(this: AgentViewSlotContext): void;
+	isInputFrameVisible(this: AgentViewSlotContext): boolean;
 	refreshAgentView(this: AgentViewSlotContext): void;
 	rebindCurrentSession(this: AgentViewSlotContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
 	applyRuntimeSettings(this: AgentViewSlotContext): void;
@@ -168,6 +169,7 @@ function createContext(): AgentViewSlotContext {
 		setEditorSlot: prototype.setEditorSlot,
 		restoreEditorSlot: prototype.restoreEditorSlot,
 		showAgentViewSlot: prototype.showAgentViewSlot,
+		isInputFrameVisible: prototype.isInputFrameVisible,
 		refreshAgentView: prototype.refreshAgentView,
 		rebindCurrentSession: prototype.rebindCurrentSession,
 		applyRuntimeSettings: vi.fn(),
@@ -237,8 +239,8 @@ describe("InteractiveMode read-only agent view slot", () => {
 		modePrototype.setCustomEditorComponent.call(context, () => customEditor);
 
 		expect(context.editorContainer.children).not.toContain(customEditor);
-		expect(context.agentView?.hint).toBeDefined();
-		expect(context.editorContainer.children).toContain(context.agentView?.hint);
+		expect(context.editorContainer.children).toHaveLength(0);
+		expect(context.isInputFrameVisible.call(context)).toBe(false);
 		expect(context.ui.getFocusedComponent()).toBe(view);
 	});
 
@@ -278,7 +280,8 @@ describe("InteractiveMode read-only agent view slot", () => {
 		const view = context.agentView?.view;
 		expect(view).toBeDefined();
 		expect(context.editorContainer.children).not.toContain(context.editor);
-		expect(context.editorContainer.children).toContain(context.agentView?.hint);
+		expect(context.editorContainer.children).toHaveLength(0);
+		expect(context.isInputFrameVisible.call(context)).toBe(false);
 		expect(context.ui.getFocusedComponent()).toBe(view);
 	});
 
@@ -305,6 +308,32 @@ describe("InteractiveMode read-only agent view slot", () => {
 		expect(context.transcriptHost.show).toHaveBeenCalledWith(context.chatContainer);
 		expect(context.editorContainer.children.at(-1)).toBe(context.editor);
 		expect(context.ui.getFocusedComponent()).toBe(context.editor);
+	});
+
+	it("hides the input frame while the read-only view is open and restores it on the way back", () => {
+		const context = createContext();
+		expect(context.isInputFrameVisible.call(context)).toBe(true);
+
+		context.openAgentView.call(context, "task-1");
+		expect(context.isInputFrameVisible.call(context)).toBe(false);
+
+		const requestRender = vi.fn();
+		context.ui.requestRender = requestRender;
+		context.closeAgentView.call(context);
+
+		expect(context.isInputFrameVisible.call(context)).toBe(true);
+		expect(requestRender).toHaveBeenCalled();
+	});
+
+	it("keeps the input frame while a dialog borrows the editor slot", () => {
+		const context = createContext();
+		context.openAgentView.call(context, "task-1");
+		context.extensionDialogs.push({ component: new Text("dialog", 0, 0) });
+
+		expect(context.isInputFrameVisible.call(context)).toBe(true);
+
+		context.extensionDialogs.length = 0;
+		expect(context.isInputFrameVisible.call(context)).toBe(false);
 	});
 
 	it("keeps the main conversation untouched when no child view is open", () => {

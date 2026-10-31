@@ -48,6 +48,11 @@ interface ChatViewportOptions {
 	readonly status: Component;
 	readonly editor: Component;
 	readonly footer: Component;
+	/**
+	 * Whether the input frame is rendered. The host hides it while a read-only transcript owns the
+	 * pane, so the conversation takes the freed rows instead of leaving an empty box behind.
+	 */
+	readonly inputVisible?: () => boolean;
 	/** Persistent sidebar, rendered to the right of the transcript. */
 	readonly sidebar?: Component;
 	/** Width of the right column in columns. Defaults to {@link DEFAULT_SIDEBAR_WIDTH}. */
@@ -113,7 +118,14 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 	const input = new Frame(dock, { title: t("tui.frame.input"), borderStyle: borderStyle(options.isInputFocused) });
 	const left = new VStack([
 		{ component: conversation, basis: 0, grow: 1, shrink: 1, minSize: 3 },
-		{ component: input, basis: "auto", grow: 0, shrink: 1, minSize: 3 },
+		{
+			component: input,
+			basis: "auto",
+			grow: 0,
+			shrink: 1,
+			minSize: 3,
+			visible: () => options.inputVisible?.() ?? true,
+		},
 	]);
 	const workspace = options.sidebar
 		? new HStack(

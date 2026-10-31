@@ -655,7 +655,7 @@ export class InteractiveMode {
 	// Landing page and orchestration side panel
 	private welcomeScreen: WelcomeScreen | undefined;
 	private orchestratorPanel: OrchestratorPanelComponent | undefined;
-	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView; hint: Component } | undefined;
+	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView } | undefined;
 	private orchestratorPanelUnsubscribes: Array<() => void> = [];
 	/** Set once a conversation message is rendered; the landing page is shown until then. */
 	private conversationStarted = false;
@@ -1097,6 +1097,7 @@ export class InteractiveMode {
 			widgetsAbove: this.widgetContainerAbove,
 			editor: prompt,
 			widgetsBelow: this.widgetContainerBelow,
+			inputVisible: () => this.isInputFrameVisible(),
 			footer: {
 				render: (width) => (this.customFooter ? this.footerContainer.render(width) : []),
 				invalidate: () => this.footerContainer.invalidate(),
@@ -3359,6 +3360,17 @@ export class InteractiveMode {
 		return this.conversationStarted || this.agentView !== undefined;
 	}
 
+	/**
+	 * The read-only child transcript replaces the input frame instead of sitting above it: the whole
+	 * frame (border, title, editor slot, status line, footer) is not rendered while it owns the pane,
+	 * so the conversation takes its rows. Dialogs and selectors borrow the editor slot, so the frame
+	 * comes back whenever one of them is open.
+	 */
+	private isInputFrameVisible(): boolean {
+		if (!this.agentView) return true;
+		return this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
+	}
+
 	private isConversationFocusAvailable(): boolean {
 		return this.ui.mode === "fullscreen" && this.isWorkspaceVisible() && this.transcriptScrollView !== undefined;
 	}
@@ -3565,15 +3577,16 @@ export class InteractiveMode {
 		this.setEditorSlot(editor);
 	}
 
-	/** Show the read-only marker in the editor slot while the transcript view owns the keyboard. */
+	/** Show the read-only transcript full-pane and keep the keyboard on it. */
 	private showAgentViewSlot(): void {
 		const active = this.agentView;
 		if (!active) {
 			this.setEditorSlot(this.editor as Component);
 			return;
 		}
+		// The view hides the whole input frame, so the slot stays empty: no submittable editor can sit
+		// behind the transcript while the read-only view owns the keyboard.
 		this.editorContainer.clear();
-		this.editorContainer.addChild(active.hint);
 		this.ui.setFocus(active.view);
 		this.ui.requestRender();
 	}
@@ -3588,13 +3601,7 @@ export class InteractiveMode {
 		}
 		const view = new AgentTranscriptView();
 		view.onBack = () => this.closeAgentView();
-		const hint = new ThemedText(
-			() =>
-				`${theme.fg("muted", t("orchestrator.agentView.readOnly"))} ${theme.fg("dim", "·")} ${keyHint("app.orchestrator.agentView.back", t("orchestrator.agentView.backHint"))}`,
-			1,
-			0,
-		);
-		this.agentView = { taskId, view, hint };
+		this.agentView = { taskId, view };
 		this.transcriptHost.show(view);
 		this.showAgentViewSlot();
 		this.refreshAgentView();

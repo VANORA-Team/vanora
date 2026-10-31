@@ -141,6 +141,36 @@ describe("chat viewport", () => {
 		expect((inputBox?.rect.x ?? 0) + (inputBox?.rect.width ?? 0)).toBeLessThan(sidebarBox?.rect.x ?? 0);
 	});
 
+	test("hides the whole input frame while the read-only view owns the pane", () => {
+		let inputVisible = true;
+		const sidebar = new Text("sessions", 0, 0);
+		const viewport = baseViewport({ sidebar, inputVisible: () => inputVisible });
+		const shown = render(viewport.root);
+		const inputTitle = ` ${t("tui.frame.input")} `;
+		const corners = (lines: readonly string[]) => lines.join("\n").split("┌").length - 1;
+		expect(shown.lines.some((line) => line.includes(inputTitle))).toBe(true);
+		expect(shown.lines.join("\n")).toContain("input");
+		// The conversation and the session panes own the only top borders when the input is shown.
+		expect(corners(shown.lines)).toBe(3);
+
+		inputVisible = false;
+		const hidden = render(viewport.root);
+		const text = hidden.lines.join("\n");
+		// No frame title, no border row, and none of the dock content (editor, status, footer).
+		expect(text).not.toContain(inputTitle);
+		expect(text).not.toContain("input");
+		expect(corners(hidden.lines)).toBe(2);
+		// The conversation takes the freed rows instead of leaving an empty box behind.
+		const conversationShown = findBox(shown.root, viewport.transcript)?.parent;
+		const conversationHidden = findBox(hidden.root, viewport.transcript)?.parent;
+		expect(conversationShown?.rect.height).toBeLessThan(24);
+		expect(conversationHidden?.rect.height).toBe(24);
+		expect((conversationHidden?.rect.height ?? 0) > (conversationShown?.rect.height ?? 0)).toBe(true);
+
+		inputVisible = true;
+		expect(render(viewport.root).lines.join("\n")).toContain(inputTitle);
+	});
+
 	test("gives both left panes the full width when the sidebar is hidden and restores it after resizing", () => {
 		let width = 120;
 		const editor = new Text("input", 0, 0);
