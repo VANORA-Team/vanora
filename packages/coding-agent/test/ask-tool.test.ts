@@ -70,6 +70,14 @@ describe("ask tool", () => {
 		});
 	});
 
+	test("returns custom answer text alongside selected labels", async () => {
+		const ctx = createContext({ ui: uiWithAsk(() => [["SQLite", "也需要 MySQL"]]) });
+		const result = await execute(ctx);
+		expect(result.details?.answers[0].labels).toEqual(["SQLite", "也需要 MySQL"]);
+		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("SQLite, 也需要 MySQL") });
+		expect(result.details?.cancelled).toBe(false);
+	});
+
 	test("keeps multiple selections in option order", async () => {
 		const ctx = createContext({
 			ui: uiWithAsk(() => [["Read", "Write"]]),

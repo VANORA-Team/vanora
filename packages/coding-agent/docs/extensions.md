@@ -357,7 +357,7 @@ Register an entry or message renderer when custom stored content should appear i
 ### UI and modes
 
 `ctx.ui` provides dialogs, notifications, status text, widgets, titles, editor access, and custom components.
-`ctx.ui.ask()` shows one or more questions with fixed options and returns the selected labels; the built-in `ask` tool uses it.
+`ctx.ui.ask()` shows one or more questions with options and a built-in custom answer input. It returns the selected labels and/or custom text per question; the built-in `ask` tool uses it.
 Use `ctx.ui.custom()` only when the interaction needs its own rendering and input.
 See [Terminal UI](tui.md) for component, focus, overlay, theme, and performance guidance.
 

@@ -52,13 +52,13 @@ export interface AskDetails {
 }
 
 export const askToolSystemPromptContribution = {
-	snippet: "Ask the user a question and return the selected option",
+	snippet: "Ask the user a question and return their answer",
 	guidelines: [
 		"Use ask only when user input changes what you do next.",
 		"Give each question concise options with a short label and, when useful, a description.",
 		"Put the recommended option first and mark its label with (Recommended).",
 		"Set multiple only when more than one choice can apply.",
-		"Do not include a free-text option; the user answers by selecting from the options.",
+		"Do not include a free-text option; the UI provides a built-in custom answer input.",
 	],
 } as const;
 
@@ -113,7 +113,7 @@ export function createAskToolDefinition(): ToolDefinition<typeof askSchema, AskD
 		name: "ask",
 		label: "Ask",
 		description:
-			"Ask the user one or more questions and return their selected answers. Use this instead of free text when a decision, preference, or clarification is needed. Each question lists concrete options; the user selects one, or several when multiple is true. Do not add an option for free-form text.",
+			"Ask the user one or more questions and return their selected answers. Use this instead of free text when a decision, preference, or clarification is needed. Each question lists concrete options; the user selects one, or several when multiple is true, or enters a custom answer through the UI. Do not add an option for free-form text.",
 		promptSnippet: askToolSystemPromptContribution.snippet,
 		promptGuidelines: [...askToolSystemPromptContribution.guidelines],
 		parameters: askSchema,

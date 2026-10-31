@@ -1,12 +1,22 @@
 /**
  * Question prompt used by `ctx.ui.ask()`: one tab per question plus a submit tab, with optional
- * multi-select choices.
+ * multi-select choices and a built-in custom answer input.
  */
 
-import { type Component, Key, matchesKey, type TUI, visibleWidth, wrapTextWithAnsi } from "@vanora/tui";
+import {
+	type Component,
+	type Focusable,
+	Input,
+	Key,
+	matchesKey,
+	type TUI,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@vanora/tui";
 import type { AskQuestion } from "../../../core/extensions/types.ts";
 import { t } from "../../../core/i18n/index.ts";
 import type { Theme } from "../theme/theme.ts";
+import { keyHint } from "./keybinding-hints.ts";
 
 export interface AskPromptOptions {
 	signal?: AbortSignal;
@@ -17,17 +27,23 @@ function headerOf(question: AskQuestion, index: number): string {
 	return question.header?.trim() || `Q${index + 1}`;
 }
 
-function selectedAnswers(questions: AskQuestion[], selection: ReadonlyArray<ReadonlySet<number>>): string[][] {
+function selectedAnswers(
+	questions: AskQuestion[],
+	selection: ReadonlyArray<ReadonlySet<number>>,
+	customAnswers: readonly string[],
+): string[][] {
 	return questions.map((question, index) =>
 		[...(selection[index] ?? [])]
 			.sort((left, right) => left - right)
-			.map((optionIndex) => question.options[optionIndex]?.label)
+			.map((optionIndex) =>
+				optionIndex === question.options.length ? customAnswers[index] : question.options[optionIndex]?.label,
+			)
 			.filter((label): label is string => label !== undefined),
 	);
 }
 
 /**
- * Render questions in the editor slot and resolve with the selected labels per question, or
+ * Render questions in the editor slot and resolve with selected labels and custom text per question, or
  * `undefined` when the user dismisses the prompt, the signal aborts, or the timeout expires.
  */
 export function createAskPrompt(
@@ -36,14 +52,19 @@ export function createAskPrompt(
 	questions: AskQuestion[],
 	done: (answers: string[][] | undefined) => void,
 	options?: AskPromptOptions,
-): Component & { dispose(): void } {
+): Component & Focusable & { dispose(): void } {
 	const isMultiQuestion = questions.length > 1;
 	const submitTab = questions.length;
 	const totalTabs = isMultiQuestion ? questions.length + 1 : 1;
 	let currentTab = 0;
 	let optionIndex = 0;
 	let cachedLines: string[] | undefined;
+	let cachedWidth: number | undefined;
 	const selection: Set<number>[] = questions.map(() => new Set<number>());
+	const customAnswers = questions.map(() => "");
+	const inputs = questions.map(() => new Input());
+	let editing = false;
+	let focused = false;
 	let finished = false;
 	let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
@@ -61,6 +82,9 @@ export function createAskPrompt(
 	if (options?.signal?.aborted) queueMicrotask(() => finish(undefined));
 
 	function refresh(): void {
+		for (const [index, input] of inputs.entries()) {
+			input.focused = focused && editing && index === currentTab;
+		}
 		cachedLines = undefined;
 		tui.requestRender();
 	}
@@ -75,7 +99,7 @@ export function createAskPrompt(
 
 	function advanceAfterAnswer(): void {
 		if (!isMultiQuestion) {
-			finish(selectedAnswers(questions, selection));
+			finish(selectedAnswers(questions, selection, customAnswers));
 			return;
 		}
 		currentTab = Math.min(currentTab + 1, submitTab);
@@ -83,9 +107,33 @@ export function createAskPrompt(
 		refresh();
 	}
 
+	function editCustomAnswer(): void {
+		editing = true;
+		const input = inputs[currentTab];
+		input.setValue(customAnswers[currentTab]);
+		input.onSubmit = (value) => {
+			const answer = value.trim();
+			if (!answer) return;
+			customAnswers[currentTab] = answer;
+			if (currentQuestion()?.multiple !== true) selection[currentTab].clear();
+			selection[currentTab].add(questions[currentTab].options.length);
+			editing = false;
+			advanceAfterAnswer();
+		};
+		input.onEscape = () => {
+			editing = false;
+			refresh();
+		};
+		refresh();
+	}
+
 	function confirmCurrentOption(): void {
 		const question = currentQuestion();
 		if (!question) return;
+		if (optionIndex === question.options.length) {
+			editCustomAnswer();
+			return;
+		}
 		if (question.multiple === true) {
 			if (selection[currentTab].size === 0) selection[currentTab].add(optionIndex);
 			advanceAfterAnswer();
@@ -98,6 +146,10 @@ export function createAskPrompt(
 	function toggleCurrentOption(): void {
 		const question = currentQuestion();
 		if (!question) return;
+		if (optionIndex === question.options.length && !customAnswers[currentTab]) {
+			editCustomAnswer();
+			return;
+		}
 		if (question.multiple !== true) {
 			selection[currentTab] = new Set([optionIndex]);
 		} else if (selection[currentTab].has(optionIndex)) {
@@ -109,6 +161,12 @@ export function createAskPrompt(
 	}
 
 	function handleInput(data: string): void {
+		if (finished) return;
+		if (editing) {
+			inputs[currentTab].handleInput(data);
+			refresh();
+			return;
+		}
 		if (matchesKey(data, Key.escape)) {
 			finish(undefined);
 			return;
@@ -130,7 +188,7 @@ export function createAskPrompt(
 		}
 
 		if (currentTab === submitTab) {
-			if (matchesKey(data, Key.enter) && allAnswered()) finish(selectedAnswers(questions, selection));
+			if (matchesKey(data, Key.enter) && allAnswered()) finish(selectedAnswers(questions, selection, customAnswers));
 			return;
 		}
 
@@ -143,7 +201,7 @@ export function createAskPrompt(
 			return;
 		}
 		if (matchesKey(data, Key.down)) {
-			optionIndex = Math.min(question.options.length - 1, optionIndex + 1);
+			optionIndex = Math.min(question.options.length, optionIndex + 1);
 			refresh();
 			return;
 		}
@@ -157,7 +215,7 @@ export function createAskPrompt(
 	}
 
 	function render(width: number): string[] {
-		if (cachedLines) return cachedLines;
+		if (cachedLines && cachedWidth === width) return cachedLines;
 
 		const lines: string[] = [];
 		const renderWidth = Math.max(1, width);
@@ -203,7 +261,7 @@ export function createAskPrompt(
 		if (currentTab === submitTab) {
 			addWrappedWithPrefix(" ", theme.fg("accent", theme.bold(t("ask.readyToSubmit"))));
 			lines.push("");
-			const answers = selectedAnswers(questions, selection);
+			const answers = selectedAnswers(questions, selection, customAnswers);
 			for (const [index, question] of questions.entries()) {
 				const labels = answers[index] ?? [];
 				const answer = labels.length > 0 ? labels.join(", ") : t("ask.unanswered");
@@ -222,8 +280,11 @@ export function createAskPrompt(
 			if (question) {
 				addWrappedWithPrefix(" ", theme.fg("text", question.question));
 				lines.push("");
-				for (let index = 0; index < question.options.length; index++) {
-					const option = question.options[index];
+				for (let index = 0; index <= question.options.length; index++) {
+					const option = question.options[index] ?? {
+						label: t("ask.customAnswer"),
+						description: customAnswers[currentTab] || t("ask.customAnswerDescription"),
+					};
 					const chosen = selection[currentTab].has(index);
 					const cursor = index === optionIndex;
 					const marker = question.multiple === true ? (chosen ? "◉" : "○") : chosen ? "●" : "○";
@@ -234,11 +295,20 @@ export function createAskPrompt(
 						addWrappedWithPrefix("     ", theme.fg("muted", option.description));
 					}
 				}
+				if (editing) {
+					lines.push("");
+					lines.push(...inputs[currentTab].render(renderWidth));
+				}
 			}
 		}
 
 		lines.push("");
-		if (currentTab !== submitTab) {
+		if (editing) {
+			addWrappedWithPrefix(
+				" ",
+				`${keyHint("tui.input.submit", t("common.confirm"))} • ${keyHint("tui.select.cancel", t("ask.backToOptions"))}`,
+			);
+		} else if (currentTab !== submitTab) {
 			const multiple = currentQuestion()?.multiple === true;
 			const help = isMultiQuestion
 				? `Tab/←→ navigate • ↑↓ select${multiple ? " • Space toggle" : ""} • Enter confirm • Esc cancel`
@@ -247,11 +317,19 @@ export function createAskPrompt(
 		}
 		lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
+		cachedWidth = width;
 		cachedLines = lines;
 		return lines;
 	}
 
 	return {
+		get focused() {
+			return focused;
+		},
+		set focused(value: boolean) {
+			focused = value;
+			refresh();
+		},
 		render,
 		invalidate: () => {
 			cachedLines = undefined;

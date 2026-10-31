@@ -80,7 +80,7 @@ Expected response: `extension_ui_response` with `value` (the entered text) or `c
 
 ### ask
 
-Ask one or more questions, each answered by selecting from fixed options. The `ask` tool sends the whole question set as one request, so a client can render it as a single form. `header` labels the question tab, `multiple` allows more than one selection, and each option's `description` is optional.
+Ask one or more questions, each answered by selecting options or entering custom text. Clients should provide a built-in custom answer input alongside the supplied options. The `ask` tool sends the whole question set as one request, so a client can render it as a single form. `header` labels the question tab, `multiple` allows more than one selection, and each option's `description` is optional.
 
 ```json
 {
@@ -100,7 +100,7 @@ Ask one or more questions, each answered by selecting from fixed options. The `a
 }
 ```
 
-Expected response: `extension_ui_response` with `answers`, an array holding the selected `label` strings for each question in order, or `cancelled: true`:
+Expected response: `extension_ui_response` with `answers`, an array holding the selected `label` strings and/or custom answer text for each question in order, or `cancelled: true`:
 
 ```json
 { "type": "extension_ui_response", "id": "uuid-4", "answers": [["Postgres"]] }

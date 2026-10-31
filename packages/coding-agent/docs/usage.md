@@ -20,7 +20,7 @@ To include files or images:
 
 ## Answer a question
 
-When Vanora needs a decision, preference, or clarification, it can ask with a list of options instead of guessing or asking you to write a reply. Use `Up` and `Down` to move, `Enter` to select, and `Escape` to dismiss the question. When a question allows several choices, press `Space` to toggle each one before pressing `Enter`. Questions with several parts have a tab bar; switch parts with `Tab` or `Left`/`Right`, then submit the completed set. The options come from the model, and the answer is always one or more of them; you do not type a free-form answer.
+When Vanora needs a decision, preference, or clarification, it can ask with a list of options instead of guessing or asking you to write a reply. Use `Up` and `Down` to move, `Enter` to select, and `Escape` to dismiss the question. When a question allows several choices, press `Space` to toggle each one before pressing `Enter`. Questions with several parts have a tab bar; switch parts with `Tab` or `Left`/`Right`, then submit the completed set. To write your own reply, select the built-in **Custom answer** option and press `Enter`. Type your answer, then press `Enter` to confirm; `Escape` returns to the options without saving the edit. Empty replies are not accepted. For multi-select questions, custom text can be combined with selected options.
 
 ## Follow Vanora's work
 
