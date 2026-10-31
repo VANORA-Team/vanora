@@ -3,6 +3,18 @@ import { StringEnum } from "@vanora/ai";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AgentSession } from "./agent-session.ts";
+import {
+	acceptResult,
+	approvePlan,
+	MAIN_TASK_ENTRY,
+	type MainTask,
+	type MainTaskResult,
+	proposePlan,
+	readMainTask,
+	rejectPlan,
+	rejectResult,
+	submitResult,
+} from "./main-task.ts";
 import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 
@@ -58,6 +70,7 @@ export interface TaskSchedulerOptions {
 
 export type TaskSchedulerEvent =
 	| { type: "task"; task: ScheduledTask }
+	| { type: "main_task_changed"; task: MainTask }
 	| { type: "message"; from: string; to: string; id: string }
 	| { type: "error"; error: string };
 
@@ -210,11 +223,41 @@ export class TaskScheduler {
 		return task;
 	}
 
+	getMainTask(): MainTask | undefined {
+		return readMainTask(this.root.sessionManager.getBranch());
+	}
+
+	proposePlan(goal: string, plan: string): MainTask {
+		return this.saveMainTask(proposePlan(this.getMainTask(), goal, plan, { id: randomUUID(), now: Date.now() }));
+	}
+
+	approvePlan(): MainTask {
+		return this.saveMainTask(approvePlan(this.getMainTask(), Date.now()));
+	}
+
+	rejectPlan(): MainTask {
+		return this.saveMainTask(rejectPlan(this.getMainTask(), Date.now()));
+	}
+
+	submitResult(result: MainTaskResult = {}): MainTask {
+		return this.saveMainTask(submitResult(this.getMainTask(), result, Date.now()));
+	}
+
+	acceptResult(): MainTask {
+		return this.saveMainTask(acceptResult(this.getMainTask(), Date.now()));
+	}
+
+	rejectResult(message?: string): { task: MainTask; feedback: string } {
+		const task = this.saveMainTask(rejectResult(this.getMainTask(), Date.now()));
+		return { task, feedback: message?.trim() || "请根据验收反馈返修。" };
+	}
+
 	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<TaskDelegationResult> {
 		if (!Value.Check(TaskRequestSchema, request) || !request.task.trim()) throw new Error("Invalid task request");
 		for (const dependency of request.dependsOn ?? []) this.inspect(dependency);
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
+		this.assertWriteAllowed(request.role);
 		if (!request.independent) {
 			const duplicate = this.list().find(
 				(task) =>
@@ -246,6 +289,7 @@ export class TaskScheduler {
 		if (!message.trim() || message.length > 16000) throw new Error("Continuation must contain 1 to 16000 characters");
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
+		this.assertWriteAllowed(task.request.role);
 		if (task.status === "running" || task.status === "queued") throw new Error("Task is already active");
 		const current = task;
 		this.recordDispatch(id);
@@ -342,6 +386,21 @@ export class TaskScheduler {
 			}
 		})();
 		return this.disposal;
+	}
+
+	private saveMainTask(task: MainTask): MainTask {
+		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
+		const snapshot = structuredClone(task);
+		this.root.sessionManager.appendCustomEntry(MAIN_TASK_ENTRY, snapshot);
+		this.emit({ type: "main_task_changed", task: structuredClone(snapshot) });
+		return structuredClone(snapshot);
+	}
+
+	private assertWriteAllowed(role: TaskRole): void {
+		if (roleClass(role) !== "write") return;
+		const status = this.getMainTask()?.status;
+		if (status === "pending_approval") throw new Error("方案待用户确认，暂不能派发写任务");
+		if (status === "awaiting_acceptance") throw new Error("请先验收或返修，再派发写任务");
 	}
 
 	private assertDispatchAllowed(): void {

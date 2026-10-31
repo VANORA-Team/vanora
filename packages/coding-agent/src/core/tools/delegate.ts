@@ -1,7 +1,8 @@
 import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
-import { defineTool } from "../extensions/types.ts";
-import { TaskRequestSchema, type TaskScheduler } from "../task-scheduler.ts";
+import { type AgentToolResult, defineTool } from "../extensions/types.ts";
+import type { MainTask } from "../main-task.ts";
+import { type ScheduledTask, TaskRequestSchema, type TaskScheduler } from "../task-scheduler.ts";
 
 /** The model submits work; only the scheduler creates or assigns persistent agents. */
 export function createDelegateTool(getScheduler: () => TaskScheduler) {
@@ -45,16 +46,32 @@ export function createTasksTool(getScheduler: () => TaskScheduler) {
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Inspect delegated tasks, continue the same task conversation with feedback, or cancel work. Use list to recover task identities after context compaction, not for polling. A continuation preserves the assigned agent and its history.",
+			"Inspect delegated tasks, continue the same conversation with feedback, or cancel work. Use propose with goal and plan to request user approval of a main-task plan, and submit with optional summary, evidence, and open issues to request user acceptance of its result. Main-task actions automatically use the current branch's main task; no ID is needed. Approval and acceptance are host-owned, not granted by this tool. Use list to recover child task identities, not for polling. A continuation preserves its agent and history.",
 		exposure: "model-only",
 		parameters: Type.Object({
-			action: StringEnum(["list", "inspect", "continue", "cancel"] as const),
+			action: StringEnum(["list", "inspect", "continue", "cancel", "propose", "submit"] as const),
+			goal: Type.Optional(Type.String({ minLength: 1 })),
+			plan: Type.Optional(Type.String({ minLength: 1 })),
+			summary: Type.Optional(Type.String()),
+			evidence: Type.Optional(Type.Array(Type.String())),
+			open: Type.Optional(Type.Array(Type.String())),
 			taskId: Type.Optional(Type.String()),
 			message: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal): Promise<AgentToolResult<MainTask | ScheduledTask[]>> {
 			signal?.throwIfAborted();
 			const scheduler = getScheduler();
+			if (params.action === "propose" || params.action === "submit") {
+				const task =
+					params.action === "propose"
+						? scheduler.proposePlan(params.goal ?? "", params.plan ?? "")
+						: scheduler.submitResult({
+								summary: params.summary ?? undefined,
+								evidence: params.evidence ?? undefined,
+								open: params.open ?? undefined,
+							});
+				return { content: [{ type: "text", text: JSON.stringify(task) }], details: task };
+			}
 			if (params.action === "list") {
 				const tasks = scheduler.list();
 				return { content: [{ type: "text", text: JSON.stringify(tasks) }], details: tasks };
