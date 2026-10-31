@@ -92,6 +92,132 @@ describe("orchestrator task scheduling", () => {
 		},
 	);
 
+	it.each(["scout", "planner", "reviewer", "worker"] as const)(
+		"reuses identical running tasks for %s",
+		async (role) => {
+			const gate = barrier();
+			const { scheduler, children } = await setup({ response: () => [gate.response] });
+			const first = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
+			const duplicate = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
+			expect(duplicate).toMatchObject({
+				id: first.id,
+				reused: true,
+				duplicateOf: first.id,
+				note: "已有同类任务在运行，已复用",
+			});
+			expect(scheduler.list()).toHaveLength(1);
+			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+			expect(children).toHaveLength(1);
+			duplicate.request.task = "mutated result";
+			expect(scheduler.inspect(first.id).request.task).toBe("Inspect parser edge cases");
+			expect(scheduler.inspect(first.id)).not.toHaveProperty("reused");
+			gate.release();
+			await finished(scheduler, first.id);
+		},
+	);
+
+	it.each([
+		["Inspect parser, cache!", "CACHE parser inspect."],
+		["inspect parser", "inspect parser cache failures"],
+		["inspect parser cache failures", "inspect parser"],
+		["inspect parser cache paths", "cache parser errors inspect"],
+		["检查解析器，边界情况！", "检查解析器 边界情况"],
+	])("reuses overlapping read-class work: %s / %s", async (firstText, secondText) => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: firstText });
+		const second = await scheduler.delegate({ role: "reviewer", task: secondText });
+		expect(second).toMatchObject({ id: first.id, reused: true, duplicateOf: first.id });
+		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		expect(children).toHaveLength(1);
+		gate.release();
+		await finished(scheduler, first.id);
+	});
+
+	it("reuses queued tasks before they have an agent", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ limits: { maxConcurrent: 1 }, response: () => [gate.response] });
+		const occupying = await scheduler.delegate({ role: "worker", task: "implement database migration" });
+		const queued = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		const duplicate = await scheduler.delegate({ role: "planner", task: "inspect parser" });
+		expect(duplicate).toMatchObject({ id: queued.id, status: "queued", reused: true, duplicateOf: queued.id });
+		expect(duplicate.agentId).toBeUndefined();
+		expect(scheduler.list()).toHaveLength(2);
+		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		expect(children).toHaveLength(1);
+		gate.release();
+		await Promise.all([finished(scheduler, occupying.id), finished(scheduler, queued.id)]);
+		expect(children).toHaveLength(2);
+	});
+
+	it.each([
+		["inspect parser", "investigate database schema"],
+		["inspect parser cache", "parser cache errors"],
+		["!!!", "inspect parser"],
+	])("keeps distinct targets independent: %s / %s", async (firstText, secondText) => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: firstText });
+		const second = await scheduler.delegate({ role: "scout", task: secondText });
+		expect(second.id).not.toBe(first.id);
+		expect(second.reused).toBeUndefined();
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		gate.release();
+		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
+	});
+
+	it("keeps read and write tasks separate even for identical text", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		const second = await scheduler.delegate({ role: "worker", task: "inspect parser" });
+		expect(second.id).not.toBe(first.id);
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		gate.release();
+		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
+	});
+
+	it("creates independent contexts when explicitly requested", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		const second = await scheduler.delegate({ role: "scout", task: "inspect parser", independent: true });
+		expect(second.id).not.toBe(first.id);
+		expect(second.reused).toBeUndefined();
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		gate.release();
+		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
+	});
+
+	it.each(["completed", "failed", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({
+			response: (index) =>
+				index === 0
+					? [
+							status === "cancelled"
+								? gate.response
+								: fauxAssistantMessage("first result", {
+										stopReason: status === "failed" ? "error" : "stop",
+										errorMessage: status === "failed" ? "invalid input" : undefined,
+									}),
+						]
+					: [fauxAssistantMessage("new result")],
+		});
+		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		if (status === "cancelled") {
+			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+			await scheduler.cancel(first.id);
+		}
+		await finished(scheduler, first.id, status);
+		const second = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		expect(second.id).not.toBe(first.id);
+		expect(second.reused).toBeUndefined();
+		await finished(scheduler, second.id);
+		expect(children).toHaveLength(2);
+		gate.release();
+	});
+
 	it("queues work behind reserved slots, then launches it without model polling", async () => {
 		const gate = barrier();
 		const { scheduler, children } = await setup({ response: () => [gate.response] });
@@ -561,42 +687,47 @@ describe("orchestrator task scheduling", () => {
 		}
 	});
 
-	it("gives planners inspection tools, todo, and peer messaging without write or delegation tools", async () => {
-		const root = await createHarness();
-		harnesses.push(root);
-		const orchestrator = await createOrchestrator({
-			session: root.session,
-			agentDir: join(root.tempDir, "agent"),
-			childResources: {
-				noExtensions: true,
-				noSkills: true,
-				noContextFiles: true,
-				noThemes: true,
-				noPromptTemplates: true,
-			},
-		});
-		orchestrators.push(orchestrator);
-		root.setResponses([
-			fauxAssistantMessage("plan: change the parser first, then the tests"),
-			fauxAssistantMessage("report accepted"),
-			fauxAssistantMessage("worker result"),
-			fauxAssistantMessage("report accepted"),
-		]);
-		const plannerTask = await orchestrator.scheduler.delegate({ role: "planner", task: "decide the change order" });
-		const planner = await finished(orchestrator.scheduler, plannerTask.id);
-		await root.session.waitForIdle();
-		const plannerTools = orchestrator.scheduler.host.session(planner.agentId!).getActiveToolNames();
-		expect(plannerTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "agent_message"]));
-		for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
-			expect(plannerTools).not.toContain(name);
+	it.each(["scout", "planner", "reviewer"] as const)(
+		"gives read-class %s inspection tools, todo, and peer messaging without write or delegation tools",
+		async (role) => {
+			const root = await createHarness();
+			harnesses.push(root);
+			const orchestrator = await createOrchestrator({
+				session: root.session,
+				agentDir: join(root.tempDir, "agent"),
+				childResources: {
+					noExtensions: true,
+					noSkills: true,
+					noContextFiles: true,
+					noThemes: true,
+					noPromptTemplates: true,
+				},
+			});
+			orchestrators.push(orchestrator);
+			root.setResponses([
+				fauxAssistantMessage("plan: change the parser first, then the tests"),
+				fauxAssistantMessage("report accepted"),
+				fauxAssistantMessage("worker result"),
+				fauxAssistantMessage("report accepted"),
+			]);
+			const readTask = await orchestrator.scheduler.delegate({ role, task: "decide the change order" });
+			const reader = await finished(orchestrator.scheduler, readTask.id);
+			await root.session.waitForIdle();
+			const readTools = orchestrator.scheduler.host.session(reader.agentId!).getActiveToolNames();
+			expect(readTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "agent_message"]));
+			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
+				expect(readTools).not.toContain(name);
 
-		const workerTask = await orchestrator.scheduler.delegate({ role: "worker", task: "implement the change" });
-		const worker = await finished(orchestrator.scheduler, workerTask.id);
-		const workerTools = orchestrator.scheduler.host.session(worker.agentId!).getActiveToolNames();
-		expect(workerTools).toEqual(expect.arrayContaining(["read", "todo", "edit", "write", "bash", "agent_message"]));
-		for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal"])
-			expect(workerTools).not.toContain(name);
-	});
+			const workerTask = await orchestrator.scheduler.delegate({ role: "worker", task: "implement the change" });
+			const worker = await finished(orchestrator.scheduler, workerTask.id);
+			const workerTools = orchestrator.scheduler.host.session(worker.agentId!).getActiveToolNames();
+			expect(workerTools).toEqual(
+				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "agent_message"]),
+			);
+			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal"])
+				expect(workerTools).not.toContain(name);
+		},
+	);
 
 	it("enforces the cumulative creation limit without preventing continuation of an existing agent", async () => {
 		const { scheduler, children } = await setup({ limits: { maxAgents: 1 } });

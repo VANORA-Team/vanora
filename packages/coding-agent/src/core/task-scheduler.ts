@@ -26,6 +26,7 @@ export const TaskRequestSchema = Type.Object({
 	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	independent: Type.Optional(Type.Boolean()),
 });
 export type TaskRequest = Static<typeof TaskRequestSchema>;
 
@@ -42,6 +43,7 @@ const TaskSchema = Type.Object({
 	error: Type.Optional(Type.String()),
 });
 export type ScheduledTask = Static<typeof TaskSchema>;
+export type TaskDelegationResult = ScheduledTask & { reused?: true; duplicateOf?: string; note?: string };
 
 export interface TaskSchedulerOptions {
 	host: SessionHost;
@@ -73,18 +75,36 @@ const ROOT_TOOLS = new Set([
 	"tasks",
 	"agent_message",
 ]);
-const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
-const PLANNER_TOOLS = [...READ_ONLY_TOOLS, "todo"];
+const READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "todo"];
 /** Tools no child role may use: delegation would recurse, user interaction bypasses the orchestrator. */
 export const CHILD_EXCLUDED_TOOLS = ["subagent", "delegate", "tasks", "ask", "create_goal"];
 
+function roleClass(role: TaskRole): "read" | "write" {
+	return role === "worker" ? "write" : "read";
+}
+
+function tasksOverlap(left: string, right: string): boolean {
+	const [a, b] = [left, right].map((text) =>
+		text
+			.toLowerCase()
+			.replace(/[^\p{L}\p{N}\s]/gu, " ")
+			.replace(/\s+/gu, " ")
+			.trim(),
+	);
+	if (!a || !b) return false;
+	if (a.includes(b) || b.includes(a)) return true;
+	const first = new Set(a.split(" "));
+	const second = new Set(b.split(" "));
+	const shared = [...first].filter((word) => second.has(word)).length;
+	return shared / (first.size + second.size - shared) >= 0.6;
+}
+
 /**
- * The single child role loadout. Roles differ only in tool access: scouts and reviewers inspect,
- * planners additionally keep a todo list, workers implement and verify. Peer messaging is installed
- * separately by the host, and every role loses delegation and user-interaction tools.
+ * Read-class roles inspect and maintain todos; workers implement and verify. Peer messaging is
+ * installed separately by the host, and every role loses delegation and user-interaction tools.
  */
 export function childRoleTools(role: TaskRole, getWorkerTools: () => string[]): string[] {
-	const base = role === "worker" ? getWorkerTools() : role === "planner" ? PLANNER_TOOLS : READ_ONLY_TOOLS;
+	const base = roleClass(role) === "write" ? getWorkerTools() : READ_ONLY_TOOLS;
 	return [...new Set(base)].filter((name) => !CHILD_EXCLUDED_TOOLS.includes(name));
 }
 
@@ -196,11 +216,22 @@ export class TaskScheduler {
 		return task;
 	}
 
-	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<ScheduledTask> {
+	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<TaskDelegationResult> {
 		if (!Value.Check(TaskRequestSchema, request) || !request.task.trim()) throw new Error("Invalid task request");
 		for (const dependency of request.dependsOn ?? []) this.inspect(dependency);
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
+		if (!request.independent) {
+			const duplicate = this.list().find(
+				(task) =>
+					(task.status === "queued" || task.status === "running") &&
+					roleClass(task.request.role) === roleClass(request.role) &&
+					tasksOverlap(task.request.task, request.task),
+			);
+			if (duplicate) {
+				return { ...duplicate, reused: true, duplicateOf: duplicate.id, note: "已有同类任务在运行，已复用" };
+			}
+		}
 		const task: ScheduledTask = {
 			id: randomUUID(),
 			ownerId: this.root.sessionId,
