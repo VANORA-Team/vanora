@@ -50,6 +50,8 @@
 - Fixed streamed tool calls re-running their call renderer on every argument delta; the interactive mode now renders the latest arguments once per frame, so a large streamed `write` no longer re-highlights its whole content per delta ([#9265](https://github.com/earendil-works/pi/issues/9265))
 - Fixed the login dialog opening sign-in URLs that are not web URLs, and printing control characters from sign-in, device-code, and info URLs, which could end a terminal hyperlink and send escape sequences to the terminal
 - Orchestration traffic no longer floods the chat: `delegate`, `tasks`, and `todo` calls and task reports stay hidden, and messages between agents collapse to one line. The task and todo panels no longer sit above the input.
+- Fixed the read-only child-agent view leaving the input frame on screen. Opening the view hides the whole input box, border and title included, and the conversation fills the pane; leaving the view restores the input.
+- Fixed the orchestration panel truncating long rows. Rows now wrap at the panel width, a child agent's todo keeps its tree connectors across wrapped lines, and agent rows show state with a single status character (`▶`, `⏸`, `✓`, `✕`, `⊘`, `⋯`, `!`).
 
 ## [1.4.0] - 2026-10-21
 
