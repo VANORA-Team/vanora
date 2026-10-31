@@ -228,7 +228,26 @@ export class TaskScheduler {
 	}
 
 	proposePlan(goal: string, plan: string): MainTask {
-		return this.saveMainTask(proposePlan(this.getMainTask(), goal, plan, { id: randomUUID(), now: Date.now() }));
+		const main = proposePlan(this.getMainTask(), goal, plan, { id: randomUUID(), now: Date.now() });
+		const branch = this.root.sessionManager.getBranch();
+		const requestStart = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "user");
+		// Completion and continuation snapshots must not move an old task into the new request.
+		const firstCreatedIndex = new Map<string, number>();
+		for (const [index, entry] of branch.entries()) {
+			if (entry.type !== "custom" || entry.customType !== TASK_ENTRY || !Value.Check(TaskSchema, entry.data))
+				continue;
+			if (entry.data.ownerId === this.root.sessionId && !firstCreatedIndex.has(entry.data.id))
+				firstCreatedIndex.set(entry.data.id, index);
+		}
+		const planner = this.list().findLast(
+			(task) =>
+				task.request.role === "planner" &&
+				task.status === "completed" &&
+				(firstCreatedIndex.get(task.id) ?? -1) > requestStart,
+		);
+		if (!planner) throw new Error("需要先派 planner 为当前用户请求产出方案，待 planner 完成后再提交确认");
+		const summary = (planner.result ?? "").split(/\r?\n/).slice(0, 8).join("\n").slice(0, 2000);
+		return this.saveMainTask({ ...main, planEvidence: [`planner: ${summary}`] });
 	}
 
 	approvePlan(): MainTask {

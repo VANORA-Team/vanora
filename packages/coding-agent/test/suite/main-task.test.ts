@@ -1,4 +1,5 @@
-import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
+import { join } from "node:path";
+import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	acceptResult,
@@ -77,7 +78,12 @@ describe("pure main task transitions", () => {
 	});
 
 	it.each(transitions)("$name preserves identity and does not mutate its input", ({ from, to, apply }) => {
-		const task: MainTask = { ...pending, status: from, result: { evidence: ["test passed"] } };
+		const task: MainTask = {
+			...pending,
+			status: from,
+			planEvidence: ["planner: test plan"],
+			result: { evidence: ["test passed"] },
+		};
 		const before = structuredClone(task);
 		const next = apply(task);
 		expect(next).toMatchObject({
@@ -89,6 +95,8 @@ describe("pure main task transitions", () => {
 			updatedAt: 200,
 		});
 		expect(task).toEqual(before);
+		expect(next.planEvidence).toEqual(task.planEvidence);
+		next.planEvidence?.push("changed source");
 		next.result?.evidence?.push("changed snapshot");
 		expect(task).toEqual(before);
 	});
@@ -143,17 +151,18 @@ afterEach(async () => {
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 });
 
-async function setup(manager?: SessionManager) {
+async function setup(manager?: SessionManager, options: { maxConcurrent?: number; response?: FauxResponseStep } = {}) {
 	const root = await createHarness({ sessionManager: manager });
 	harnesses.push(root);
 	root.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("report received")));
 	const children: Harness[] = [];
 	const orchestrator = await createOrchestrator({
 		session: root.session,
+		limits: { maxConcurrent: options.maxConcurrent ?? 2 },
 		createChildSession: async ({ sessionManager }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
-			child.setResponses([fauxAssistantMessage("evidence ready")]);
+			child.setResponses([options.response ?? fauxAssistantMessage("evidence ready")]);
 			children.push(child);
 			return child.session;
 		},
@@ -166,9 +175,119 @@ async function completed(scheduler: Orchestrator["scheduler"], task: ScheduledTa
 	await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("completed"));
 }
 
+async function planned(scheduler: Orchestrator["scheduler"]) {
+	const task = await scheduler.delegate({ role: "planner", task: "plan the current request", independent: true });
+	await completed(scheduler, task);
+	await scheduler.root.waitForIdle();
+	return scheduler.inspect(task.id);
+}
+
+function startRequest(root: Harness, content: string) {
+	root.sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
+	root.session.refreshContext();
+}
+
+function plannerBarrier() {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const response: FauxResponseStep = async (_context, options) => {
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				options?.signal?.removeEventListener("abort", done);
+				resolve();
+			};
+			if (options?.signal?.aborted) return done();
+			options?.signal?.addEventListener("abort", done, { once: true });
+			void gate.then(done);
+		});
+		return fauxAssistantMessage("planner finished");
+	};
+	return { release, response };
+}
+
+describe("planner evidence for the current request", () => {
+	it("rejects proposals without a completed planner but leaves direct worker dispatch unchanged", async () => {
+		const { scheduler, root } = await setup();
+		startRequest(root, "apply the supplied change directly");
+		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+		expect(scheduler.getMainTask()).toBeUndefined();
+		await completed(scheduler, await scheduler.delegate({ role: "worker", task: "apply the supplied change" }));
+		await completed(scheduler, await scheduler.delegate({ role: "scout", task: "inspect the result" }));
+		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+	});
+
+	it("persists the completed current-request planner's output as plan evidence", async () => {
+		const { scheduler, root } = await setup();
+		startRequest(root, "design the parser change");
+		const planner = await planned(scheduler);
+		const main = scheduler.proposePlan("parser change", "implement the approach");
+		expect(main.planEvidence).toEqual([`planner: ${planner.result}`]);
+		expect(readMainTask(root.sessionManager.getBranch())?.planEvidence).toEqual(main.planEvidence);
+		scheduler.approvePlan();
+		scheduler.submitResult();
+		expect(scheduler.acceptResult().planEvidence).toEqual(main.planEvidence);
+	});
+
+	it("does not count a previous request's planner, even after continuing it in the new request", async () => {
+		const { scheduler, root, children } = await setup();
+		startRequest(root, "previous goal");
+		const planner = await planned(scheduler);
+		startRequest(root, "different goal");
+		expect(() => scheduler.proposePlan("new goal", "new plan")).toThrow("当前用户请求");
+		children
+			.find((child) => child.session.sessionId === planner.agentId)!
+			.appendResponses([fauxAssistantMessage("updated old plan")]);
+		await scheduler.continue(planner.id, "check more details");
+		await completed(scheduler, planner);
+		expect(() => scheduler.proposePlan("new goal", "new plan")).toThrow("当前用户请求");
+	});
+
+	it.each(["queued", "running"] as const)("does not count a %s planner before completion", async (status) => {
+		const gate = plannerBarrier();
+		const { scheduler, root, children } = await setup(undefined, { maxConcurrent: 1, response: gate.response });
+		startRequest(root, "plan the current goal");
+		if (status === "queued") {
+			await scheduler.delegate({ role: "worker", task: "occupy the only slot" });
+			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		}
+		const planner = await scheduler.delegate({ role: "planner", task: "design the approach" });
+		expect(scheduler.inspect(planner.id).status).toBe(status);
+		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("待 planner 完成");
+		expect(scheduler.getMainTask()).toBeUndefined();
+		gate.release();
+		await completed(scheduler, planner);
+		expect(scheduler.proposePlan("goal", "plan").planEvidence).toEqual(["planner: planner finished"]);
+	});
+
+	it("excludes a planner created before the latest user message even if it finishes afterward", async () => {
+		const gate = plannerBarrier();
+		const { scheduler, root, children } = await setup(undefined, { response: gate.response });
+		startRequest(root, "old request");
+		const planner = await scheduler.delegate({ role: "planner", task: "old investigation" });
+		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		startRequest(root, "new request");
+		gate.release();
+		await completed(scheduler, planner);
+		expect(() => scheduler.proposePlan("new request", "plan")).toThrow("当前用户请求");
+	});
+
+	it("ignores completed planner work on an abandoned branch", async () => {
+		const { scheduler, root } = await setup();
+		startRequest(root, "current goal");
+		const beforePlanner = root.sessionManager.getLeafId()!;
+		await planned(scheduler);
+		root.sessionManager.branch(beforePlanner);
+		root.session.refreshContext();
+		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+	});
+});
+
 describe("main task persistence and write gate", () => {
 	it("gates writes until approval and acceptance, and continues the same agent after rework", async () => {
 		const { scheduler, children, root } = await setup();
+		await planned(scheduler);
 		const states: MainTaskStatus[] = [];
 		scheduler.subscribe((event) => {
 			if (event.type === "main_task_changed") states.push(event.task.status);
@@ -178,7 +297,7 @@ describe("main task persistence and write gate", () => {
 		await expect(scheduler.delegate({ role: "worker", task: "implement parser", independent: true })).rejects.toThrow(
 			"方案待用户确认",
 		);
-		expect(children).toHaveLength(0);
+		expect(children).toHaveLength(1);
 		for (const role of ["scout", "planner", "reviewer"] as const) {
 			await completed(scheduler, await scheduler.delegate({ role, task: `inspect ${role}`, independent: true }));
 		}
@@ -218,6 +337,7 @@ describe("main task persistence and write gate", () => {
 		"rejects model proposals during an active %s main task",
 		async (status) => {
 			const { scheduler, root } = await setup();
+			await planned(scheduler);
 			const main = scheduler.proposePlan("Existing parser goal", "existing plan");
 			if (status !== "pending_approval") scheduler.approvePlan();
 			if (status === "awaiting_acceptance") scheduler.submitResult();
@@ -241,6 +361,7 @@ describe("main task persistence and write gate", () => {
 
 	it("rejects a plan without creating a new main task and permits a later proposal", async () => {
 		const { scheduler } = await setup();
+		await planned(scheduler);
 		const main = scheduler.proposePlan("goal", "plan");
 		expect(scheduler.rejectPlan()).toMatchObject({ id: main.id, status: "rejected" });
 		expect(scheduler.proposePlan("revised goal", "new plan").id).not.toBe(main.id);
@@ -248,6 +369,7 @@ describe("main task persistence and write gate", () => {
 
 	it("uses the current branch rather than a newer approval on an abandoned branch", async () => {
 		const { scheduler, root } = await setup();
+		await planned(scheduler);
 		scheduler.proposePlan("goal", "plan");
 		const beforeApproval = root.sessionManager.getLeafId()!;
 		scheduler.approvePlan();
@@ -257,7 +379,10 @@ describe("main task persistence and write gate", () => {
 	});
 
 	it("restores the latest main task without automatically approving or starting work", async () => {
-		const original = await setup();
+		const directory = await createHarness();
+		harnesses.push(directory);
+		const original = await setup(SessionManager.create(directory.tempDir, join(directory.tempDir, "sessions")));
+		await planned(original.scheduler);
 		const main = original.scheduler.proposePlan("goal", "plan");
 		const manager = SessionManager.inMemory(
 			original.root.tempDir,
@@ -266,7 +391,8 @@ describe("main task persistence and write gate", () => {
 		);
 		const restored = await setup(manager);
 		expect(restored.scheduler.getMainTask()).toEqual(main);
-		expect(restored.children).toHaveLength(0);
+		expect(restored.children).toHaveLength(1);
+		expect(restored.children[0].faux.state.callCount).toBe(0);
 		await expect(restored.scheduler.delegate({ role: "worker", task: "must wait" })).rejects.toThrow(
 			"方案待用户确认",
 		);
@@ -276,6 +402,7 @@ describe("main task persistence and write gate", () => {
 
 	it("does not publish or apply a transition whose persistence fails", async () => {
 		const { scheduler, root } = await setup();
+		await planned(scheduler);
 		const main = scheduler.proposePlan("goal", "plan");
 		const events = vi.fn();
 		scheduler.subscribe(events);
@@ -293,6 +420,7 @@ describe("main task persistence and write gate", () => {
 
 	it("isolates returned and event snapshots from persisted state", async () => {
 		const { scheduler } = await setup();
+		await planned(scheduler);
 		scheduler.subscribe((event) => {
 			if (event.type === "main_task_changed") event.task.goal = "listener mutation";
 		});
@@ -304,11 +432,18 @@ describe("main task persistence and write gate", () => {
 	it("exposes propose and submit to the model without exposing approval or requiring IDs", async () => {
 		const { root, scheduler } = await setup();
 		root.setResponses([
-			fauxAssistantMessage(
-				[fauxToolCall("tasks", { action: "propose", goal: "Fix parser", plan: "Test empty input" })],
-				{ stopReason: "toolUse" },
-			),
+			fauxAssistantMessage([fauxToolCall("delegate", { role: "planner", task: "plan parser changes" })], {
+				stopReason: "toolUse",
+			}),
+			async () => {
+				await completed(scheduler, scheduler.list().find((task) => task.request.role === "planner")!);
+				return fauxAssistantMessage(
+					[fauxToolCall("tasks", { action: "propose", goal: "Fix parser", plan: "Test empty input" })],
+					{ stopReason: "toolUse" },
+				);
+			},
 			fauxAssistantMessage("waiting for approval"),
+			fauxAssistantMessage("planner report received"),
 		]);
 		await root.session.prompt("propose a plan");
 		expect(getToolResult(root, "tasks")).toMatchObject({ details: { status: "pending_approval" } });

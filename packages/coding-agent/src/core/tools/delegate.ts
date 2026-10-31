@@ -46,7 +46,7 @@ export function createTasksTool(getScheduler: () => TaskScheduler) {
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Inspect delegated tasks, continue the same conversation with feedback, or cancel work. Use propose with goal and plan to request user approval of a main-task plan, and submit with optional summary, evidence, and open issues to request user acceptance of its result. Main-task actions automatically use the current branch's main task; no ID is needed. Approval and acceptance are host-owned, not granted by this tool. Use list to recover child task identities, not for polling. A continuation preserves its agent and history.",
+			"Inspect delegated tasks, continue the same conversation with feedback, or cancel work. Before using propose, delegate a planner and wait for it to complete within the current user request (created after the latest user message). Then use propose with goal and plan to request user approval of the main-task plan; the completed planner's output is recorded as plan evidence, and submit with optional summary, evidence, and open issues to request user acceptance of its result. Main-task actions automatically use the current branch's main task; no ID is needed. Approval and acceptance are host-owned, not granted by this tool. Use list to recover child task identities, not for polling. A continuation preserves its agent and history.",
 		exposure: "model-only",
 		parameters: Type.Object({
 			action: StringEnum(["list", "inspect", "continue", "cancel", "propose", "submit"] as const),

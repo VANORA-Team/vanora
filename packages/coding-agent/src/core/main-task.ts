@@ -26,6 +26,7 @@ const MainTaskSchema = Type.Object({
 	goal: Type.String({ minLength: 1 }),
 	status: MainTaskStatusSchema,
 	plan: Type.Optional(Type.String()),
+	planEvidence: Type.Optional(Type.Array(Type.String())),
 	result: Type.Optional(MainTaskResultSchema),
 	createdAt: Type.Number({ minimum: 0 }),
 	updatedAt: Type.Number({ minimum: 0 }),
