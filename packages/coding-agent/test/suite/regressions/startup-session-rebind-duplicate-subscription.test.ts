@@ -14,6 +14,7 @@ type RebindContext = {
 	updateTerminalTitle: () => void;
 	closeAgentView: () => void;
 	bindOrchestratorPanel: () => void;
+	promptPendingMainTask: () => void;
 };
 
 type InteractiveModePrototype = {
@@ -55,6 +56,7 @@ describe("overlapping startup and replacement session rebinds", () => {
 			updateTerminalTitle,
 			closeAgentView: () => {},
 			bindOrchestratorPanel: () => {},
+			promptPendingMainTask: () => {},
 		};
 
 		const startupRebind = interactiveModePrototype.rebindCurrentSession.call(context);
