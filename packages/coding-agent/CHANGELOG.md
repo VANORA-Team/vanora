@@ -22,6 +22,7 @@
 - Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
+- Added automatic reuse of overlapping queued or running delegations in the same read/write role class, with `independent: true` for tasks that need a separate conversation. Scouts, planners, and reviewers share inspection tools and `todo`.
 
 ### Changed
 

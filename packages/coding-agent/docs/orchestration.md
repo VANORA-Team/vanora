@@ -25,8 +25,7 @@ The scheduler assigns an agent and returns immediately. Independent tasks run co
 
 Roles specify tool access, not a mandatory workflow:
 
-- `scout` and `reviewer`: file inspection tools and peer messaging; no shell or write tools.
-- `planner`: file inspection tools, `todo`, and peer messaging; no shell or write tools. A planner produces the approach and the order of changes; it does not implement them.
+- `scout`, `planner`, and `reviewer` share the read class: `read`, `grep`, `find`, `ls`, `todo`, and peer messaging; no shell or write tools. Role names retain their purpose: a planner produces the approach and the order of changes, not the implementation.
 - `worker`: the configured worker tools, excluding user-interaction and delegation tools, plus peer messaging. Workers run tests and other verification commands.
 
 Planning is a delegation choice, not a phase or a mode of the root conversation. The orchestrator picks a role from what the task needs: a worker when the task can be written without design decisions inside the child, a scout when facts are missing, a planner when the work needs trade-offs or an ordering of changes. Simple edits, a handful of one-line changes, and implementing a design the user has already given go straight to a worker; no planner, dialog, or approval step is involved. A planner that returns an approach leaves implementation to a separately delegated worker.
@@ -55,7 +54,13 @@ Deleting a parent session file also removes `<sessionDir>/<parentSessionId>/chil
 
 ## Conversation reuse and context
 
-A task owns its child conversation. To give review feedback or retry work, use `tasks` with `action: "continue"`, the existing `taskId`, and a message. The assigned agent ID and its history are preserved. Unrelated tasks are not merged merely because they use the same role.
+A task owns its child conversation. `delegate` automatically reuses an overlapping **queued or running** task in the same root's current branch and role class: `scout`, `planner`, and `reviewer` are read-class roles; `worker` is write-class. It returns the existing task snapshot with `reused: true`, `duplicateOf` set to that task's ID, and a reuse note. No new task or agent is created, and the model does not need to maintain IDs for deduplication. Completed, failed, cancelled, interrupted, and blocked tasks are not candidates, so the same goal can be delegated again after an execution ends.
+
+Matching uses only the role class and task text. Text is lowercased, punctuation and symbols become spaces, and whitespace is collapsed. Non-empty normalized texts overlap if either contains the other, or their word sets have a Jaccard similarity of at least 0.6 (shared words divided by all distinct words). Word order does not affect that score. Context, acceptance conditions, and dependencies are not merged into a reused task.
+
+Pass `independent: true` when work genuinely needs its own conversation, such as independent investigations of the same target or different context, constraints, or dependencies. This bypasses deduplication for that request; it does not change concurrency limits or tool access. Different targets and different read/write classes remain separate without this flag.
+
+To give review feedback or retry a particular conversation, use `tasks` with `action: "continue"`, the existing `taskId`, and a message. The assigned agent ID and its history are preserved.
 
 Children receive only the explicit task packet, dependency reports, applicable project resources, and their own history. They do not inherit the full user conversation. Extensions and model runtimes are recreated independently for each child.
 
