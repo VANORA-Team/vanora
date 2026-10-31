@@ -1,0 +1,448 @@
+import { type Component, Container, setKeybindings, Text } from "@vanora/tui";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../src/core/i18n/index.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import type { OrchestratorPanelMetrics } from "../src/modes/interactive/components/orchestrator-panel.ts";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+
+interface FocusUi {
+	setFocus(component: Component): void;
+	getFocusedComponent(): Component | undefined;
+	requestRender(): void;
+}
+
+type AgentViewSlotContext = {
+	agentView: { taskId: string; sessionId?: string; view: Component; hint: Component } | undefined;
+	extensionDialogs: Array<{ component: Component; blocked?: unknown }>;
+	activeSelectorToken: object | undefined;
+	activeSelectorDispose: (() => void) | undefined;
+	unsubscribe: (() => void) | undefined;
+	editor: Component & { getText(): string; setText(text: string): void };
+	editorContainer: Container;
+	chatContainer: Container;
+	transcriptHost: { show(component: Component): void };
+	programStatus: { reset(): void; setBlocked(id: string, blocked?: unknown): void };
+	runtimeHost: { orchestrator?: undefined };
+	sessionManager: { getCwd(): string };
+	session: { sessionManager: { getCwd(): string } };
+	orchestratorPanel: undefined;
+	ui: FocusUi;
+	showStatus: (message: string) => void;
+	disposeActiveSelector: () => void;
+	openAgentView(this: AgentViewSlotContext, taskId: string): void;
+	closeAgentView(this: AgentViewSlotContext): void;
+	openMainSession(this: AgentViewSlotContext): void;
+	showTopExtensionDialog(this: AgentViewSlotContext): void;
+	setEditorSlot(this: AgentViewSlotContext, component: Component, focus?: Component): void;
+	restoreEditorSlot(this: AgentViewSlotContext, editor?: Component): void;
+	showAgentViewSlot(this: AgentViewSlotContext): void;
+	refreshAgentView(this: AgentViewSlotContext): void;
+	rebindCurrentSession(this: AgentViewSlotContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
+	applyRuntimeSettings(this: AgentViewSlotContext): void;
+	bindOrchestratorPanel(this: AgentViewSlotContext): void;
+	bindCurrentSessionExtensions(this: AgentViewSlotContext): Promise<void>;
+	updateAvailableProviderCount(this: AgentViewSlotContext): void;
+	updateEditorBorderColor(this: AgentViewSlotContext): void;
+	updateTerminalTitle(this: AgentViewSlotContext): void;
+	subscribeToAgent(this: AgentViewSlotContext): void;
+};
+
+const prototype = InteractiveMode.prototype as unknown as AgentViewSlotContext;
+
+type CustomEditorSlotContext = AgentViewSlotContext & {
+	editorComponentFactory: unknown;
+	defaultEditor: AgentViewSlotContext["editor"] & {
+		getPaddingX(): number;
+		getAutocompleteMaxVisible(): number;
+		borderColor?: string;
+	};
+	keybindings: KeybindingsManager;
+	autocompleteProvider: undefined;
+	activeStatusIndicator: undefined;
+	statusContainer: Container;
+};
+
+type ReloadSlotContext = AgentViewSlotContext & {
+	hideThinkingBlock: boolean;
+	outputPad: number;
+	settingsManager: { getHideThinkingBlock(): boolean; getOutputPad(): 0 | 1 };
+	rebuildChatFromMessages(): void;
+	customHeader?: unknown;
+	builtInHeader?: unknown;
+	toolOutputExpanded: boolean;
+	applyRuntimeSettings(): void;
+	themeController: { applyFromSettings(): Promise<void> };
+	setupAutocompleteProvider(): void;
+	setupExtensionShortcuts(runner: unknown): void;
+	showLoadedResources(options: unknown): void;
+	maybeSaveImplicitProjectTrustAfterReload(): boolean;
+	resetExtensionUI(): void;
+	showError(message: string): void;
+	session: AgentViewSlotContext["session"] & {
+		isStreaming: boolean;
+		isCompacting: boolean;
+		reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void>;
+		resourceLoader: { getThemes(): { themes: [] } };
+		extensionRunner: unknown;
+		modelRuntime: { getError(): string | undefined };
+	};
+};
+
+type MetricsSession = {
+	getRequestMetrics():
+		| { ttftMs?: number; contextPercent?: number; tokensPerSecond?: number; outputTokens: number }
+		| undefined;
+	getContextUsage(): { percent: number | null } | undefined;
+	sessionManager: { getBranch(): [] };
+};
+
+type MetricsContext = {
+	agentView: { taskId: string } | undefined;
+	readonly session: MetricsSession;
+	runtimeHost: {
+		session: MetricsSession;
+		orchestrator: {
+			scheduler: {
+				list(): Array<{
+					id: string;
+					agentId?: string;
+					request: { role: string; task: string };
+					status: "running";
+				}>;
+				host: { session(agentId: string): MetricsSession };
+			};
+		};
+	};
+};
+
+type InteractiveModePrototype = AgentViewSlotContext & {
+	setCustomEditorComponent(this: CustomEditorSlotContext, factory: unknown): void;
+	handleReloadCommand(this: ReloadSlotContext): Promise<void>;
+	currentSessionMetrics(this: MetricsContext): OrchestratorPanelMetrics | undefined;
+};
+
+const modePrototype = InteractiveMode.prototype as unknown as InteractiveModePrototype;
+
+function createUi(): FocusUi {
+	let focused: Component | undefined;
+	return {
+		setFocus: (component) => {
+			focused = component;
+		},
+		getFocusedComponent: () => focused,
+		requestRender: () => {},
+	};
+}
+
+function createContext(): AgentViewSlotContext {
+	const editorContainer = new Container();
+	const editor = Object.assign(new Text("editor", 0, 0), {
+		getText: () => "",
+		setText: () => {},
+	});
+	editorContainer.addChild(editor);
+	const session = { sessionManager: { getCwd: () => "/tmp" } };
+	return {
+		agentView: undefined,
+		extensionDialogs: [],
+		activeSelectorToken: undefined,
+		activeSelectorDispose: undefined,
+		unsubscribe: undefined,
+		editor,
+		editorContainer,
+		chatContainer: new Container(),
+		transcriptHost: { show: vi.fn() },
+		programStatus: { reset: vi.fn(), setBlocked: vi.fn() },
+		runtimeHost: { orchestrator: undefined },
+		sessionManager: session.sessionManager,
+		session,
+		orchestratorPanel: undefined,
+		ui: createUi(),
+		showStatus: vi.fn(),
+		disposeActiveSelector: vi.fn(),
+		openAgentView: prototype.openAgentView,
+		closeAgentView: prototype.closeAgentView,
+		openMainSession: prototype.openMainSession,
+		showTopExtensionDialog: prototype.showTopExtensionDialog,
+		setEditorSlot: prototype.setEditorSlot,
+		restoreEditorSlot: prototype.restoreEditorSlot,
+		showAgentViewSlot: prototype.showAgentViewSlot,
+		refreshAgentView: prototype.refreshAgentView,
+		rebindCurrentSession: prototype.rebindCurrentSession,
+		applyRuntimeSettings: vi.fn(),
+		bindOrchestratorPanel: vi.fn(),
+		bindCurrentSessionExtensions: async () => {},
+		updateAvailableProviderCount: vi.fn(),
+		updateEditorBorderColor: vi.fn(),
+		updateTerminalTitle: vi.fn(),
+		subscribeToAgent: vi.fn(),
+	};
+}
+
+describe("InteractiveMode read-only agent view slot", () => {
+	beforeEach(() => {
+		initTheme("dark", false);
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("keeps the read-only slot when an extension dialog closes while the view is open", () => {
+		const context = createContext();
+		context.openAgentView.call(context, "task-1");
+		const view = context.agentView?.view;
+		expect(view).toBeDefined();
+
+		const dialog = new Text("dialog", 0, 0);
+		context.extensionDialogs.push({ component: dialog });
+		context.showTopExtensionDialog.call(context);
+		expect(context.editorContainer.children.at(-1)).toBe(dialog);
+
+		context.extensionDialogs.length = 0;
+		context.showTopExtensionDialog.call(context);
+
+		expect(context.editorContainer.children).not.toContain(context.editor);
+		expect(context.agentView?.view).toBe(view);
+		expect(context.ui.getFocusedComponent()).toBe(view);
+	});
+
+	it("refuses to open while a selector owns the editor slot", () => {
+		const context = createContext();
+		context.activeSelectorToken = {};
+
+		context.openAgentView.call(context, "task-1");
+
+		expect(context.agentView).toBeUndefined();
+		expect(context.showStatus).toHaveBeenCalledWith(t("orchestrator.agentView.busy"));
+	});
+
+	it("keeps the read-only slot when a custom editor is installed", () => {
+		const context = createContext() as CustomEditorSlotContext;
+		context.editorComponentFactory = undefined;
+		context.defaultEditor = Object.assign(context.editor, {
+			getPaddingX: () => 1,
+			getAutocompleteMaxVisible: () => 10,
+			borderColor: undefined,
+		});
+		context.keybindings = new KeybindingsManager();
+		context.autocompleteProvider = undefined;
+		context.activeStatusIndicator = undefined;
+		context.statusContainer = new Container();
+		context.openAgentView.call(context, "task-1");
+		const view = context.agentView?.view;
+
+		const customEditor = Object.assign(new Text("custom", 0, 0), {
+			getText: () => "",
+			setText: () => {},
+		});
+		modePrototype.setCustomEditorComponent.call(context, () => customEditor);
+
+		expect(context.editorContainer.children).not.toContain(customEditor);
+		expect(context.agentView?.hint).toBeDefined();
+		expect(context.editorContainer.children).toContain(context.agentView?.hint);
+		expect(context.ui.getFocusedComponent()).toBe(view);
+	});
+
+	it("keeps the read-only slot when the reload box is dismissed", async () => {
+		const context = createContext() as ReloadSlotContext;
+		Object.assign(context, {
+			hideThinkingBlock: false,
+			outputPad: 1,
+			settingsManager: { getHideThinkingBlock: () => false, getOutputPad: () => 1 },
+			rebuildChatFromMessages: vi.fn(),
+			customHeader: undefined,
+			builtInHeader: undefined,
+			toolOutputExpanded: false,
+			applyRuntimeSettings: vi.fn(),
+			themeController: { applyFromSettings: async () => {} },
+			setupAutocompleteProvider: vi.fn(),
+			setupExtensionShortcuts: vi.fn(),
+			showLoadedResources: vi.fn(),
+			maybeSaveImplicitProjectTrustAfterReload: () => false,
+			resetExtensionUI: vi.fn(),
+			showError: vi.fn(),
+		});
+		Object.assign(context.session, {
+			isStreaming: false,
+			isCompacting: false,
+			reload: async (options?: { beforeSessionStart?: () => void | Promise<void> }) => {
+				await options?.beforeSessionStart?.();
+				context.openAgentView.call(context, "task-1");
+			},
+			resourceLoader: { getThemes: () => ({ themes: [] }) },
+			extensionRunner: {},
+			modelRuntime: { getError: () => undefined },
+		});
+
+		await modePrototype.handleReloadCommand.call(context);
+
+		const view = context.agentView?.view;
+		expect(view).toBeDefined();
+		expect(context.editorContainer.children).not.toContain(context.editor);
+		expect(context.editorContainer.children).toContain(context.agentView?.hint);
+		expect(context.ui.getFocusedComponent()).toBe(view);
+	});
+
+	it("closes the view and restores the editor when the session is replaced", async () => {
+		const context = createContext();
+		context.openAgentView.call(context, "task-1");
+
+		await context.rebindCurrentSession.call(context);
+
+		expect(context.agentView).toBeUndefined();
+		expect(context.editorContainer.children.at(-1)).toBe(context.editor);
+		expect(context.ui.getFocusedComponent()).toBe(context.editor);
+		expect(context.transcriptHost.show).toHaveBeenCalledWith(context.chatContainer);
+	});
+
+	it("returns to the main session from the panel entry", () => {
+		const context = createContext();
+		context.openAgentView.call(context, "task-1");
+		expect(context.agentView).toBeDefined();
+
+		context.openMainSession.call(context);
+
+		expect(context.agentView).toBeUndefined();
+		expect(context.transcriptHost.show).toHaveBeenCalledWith(context.chatContainer);
+		expect(context.editorContainer.children.at(-1)).toBe(context.editor);
+		expect(context.ui.getFocusedComponent()).toBe(context.editor);
+	});
+
+	it("keeps the main conversation untouched when no child view is open", () => {
+		const context = createContext();
+
+		context.openMainSession.call(context);
+
+		expect(context.transcriptHost.show).not.toHaveBeenCalled();
+		expect(context.agentView).toBeUndefined();
+	});
+});
+
+describe("InteractiveMode orchestrator panel metrics", () => {
+	beforeEach(() => {
+		initTheme("dark", false);
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("refreshes the panel when the read-only view opens and closes", () => {
+		const context = createContext();
+		const refresh = vi.fn();
+		Object.assign(context, { orchestratorPanel: { refresh } });
+
+		context.openAgentView.call(context, "task-1");
+		expect(refresh).toHaveBeenCalledTimes(1);
+
+		context.closeAgentView.call(context);
+		expect(refresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("shows the root session metrics in the main view", () => {
+		const context = createMetricsContext();
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toEqual({
+			ttftMs: 120,
+			contextPercent: 8,
+			tokensPerSecond: 30,
+		});
+	});
+
+	it("switches to the child session metrics while the read-only view is open", () => {
+		const context = createMetricsContext();
+		context.agentView = { taskId: "task-1" };
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toEqual({
+			ttftMs: 45,
+			contextPercent: 22,
+			tokensPerSecond: 12,
+		});
+	});
+
+	it("restores the root session metrics after the read-only view closes", () => {
+		const context = createMetricsContext();
+		context.agentView = { taskId: "task-1" };
+		expect(modePrototype.currentSessionMetrics.call(context)?.ttftMs).toBe(45);
+
+		context.agentView = undefined;
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toEqual({
+			ttftMs: 120,
+			contextPercent: 8,
+			tokensPerSecond: 30,
+		});
+	});
+
+	it("falls back to session context usage when no request metrics exist", () => {
+		const context = createMetricsContext();
+		context.runtimeHost.session = metricsSession({ percent: 37 });
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toEqual({
+			ttftMs: undefined,
+			contextPercent: 37,
+			tokensPerSecond: undefined,
+		});
+	});
+
+	it("shows placeholders when the open agent has no child session", () => {
+		const context = createMetricsContext();
+		context.agentView = { taskId: "task-1" };
+		context.runtimeHost.orchestrator.scheduler.list = () => [];
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toBeUndefined();
+	});
+});
+
+function metricsSession(values: {
+	ttftMs?: number;
+	contextPercent?: number;
+	tokensPerSecond?: number;
+	percent?: number | null;
+}): MetricsSession {
+	const hasRequestMetrics =
+		values.ttftMs !== undefined || values.contextPercent !== undefined || values.tokensPerSecond !== undefined;
+	return {
+		getRequestMetrics: () =>
+			hasRequestMetrics
+				? {
+						ttftMs: values.ttftMs,
+						contextPercent: values.contextPercent,
+						tokensPerSecond: values.tokensPerSecond,
+						outputTokens: 1,
+					}
+				: undefined,
+		getContextUsage: () => (values.percent === undefined ? undefined : { percent: values.percent }),
+		sessionManager: { getBranch: () => [] },
+	};
+}
+
+function createMetricsContext(): MetricsContext {
+	const root = metricsSession({ ttftMs: 120, contextPercent: 8, tokensPerSecond: 30 });
+	const child = metricsSession({ ttftMs: 45, contextPercent: 22, tokensPerSecond: 12 });
+	const runtimeHost: MetricsContext["runtimeHost"] = {
+		session: root,
+		orchestrator: {
+			scheduler: {
+				list: () => [
+					{
+						id: "task-1",
+						agentId: "agent-1",
+						request: { role: "worker", task: "fix the parser" },
+						status: "running",
+					},
+				],
+				host: {
+					session: (agentId) => {
+						if (agentId !== "agent-1") throw new Error(`unknown agent ${agentId}`);
+						return child;
+					},
+				},
+			},
+		},
+	};
+	return {
+		agentView: undefined,
+		// Mirrors the private `session` getter the implementation reads.
+		get session() {
+			return runtimeHost.session;
+		},
+		runtimeHost,
+	};
+}

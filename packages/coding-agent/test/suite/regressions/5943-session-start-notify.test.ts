@@ -48,6 +48,8 @@ type RebindContext = {
 	updateAvailableProviderCount: () => Promise<void>;
 	updateEditorBorderColor: () => void;
 	updateTerminalTitle: () => void;
+	closeAgentView: () => void;
+	bindOrchestratorPanel: () => void;
 };
 
 type ReloadCommandContext = {
@@ -59,6 +61,7 @@ type ReloadCommandContext = {
 		resourceLoader: { getThemes: () => { themes: [] } };
 		extensionRunner: unknown;
 		modelRegistry: { getError: () => string | undefined };
+		modelRuntime: { getError: () => string | undefined };
 	};
 	settingsManager: {
 		getHttpIdleTimeoutMs: () => number;
@@ -80,6 +83,8 @@ type ReloadCommandContext = {
 		setClearOnShrink: (enabled: boolean) => void;
 	};
 	editor: unknown;
+	setEditorSlot: (component: unknown) => void;
+	restoreEditorSlot: (editor?: unknown) => void;
 	defaultEditor: { setPaddingX: (padding: number) => void; setAutocompleteMaxVisible: (maxVisible: number) => void };
 	themeController: { applyFromSettings: () => Promise<void> };
 	resetExtensionUI: () => void;
@@ -119,6 +124,14 @@ type ReloadCommandContextOverrides = Omit<
 
 function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {}): ReloadCommandContext {
 	const editor = overrides.editor ?? {};
+	const editorContainer = { clear: () => {}, addChild: () => {}, ...overrides.editorContainer };
+	const ui = {
+		setFocus: () => {},
+		requestRender: () => {},
+		setShowHardwareCursor: () => {},
+		setClearOnShrink: () => {},
+		...overrides.ui,
+	};
 	return {
 		hideThinkingBlock: overrides.hideThinkingBlock ?? false,
 		session: {
@@ -130,6 +143,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 			resourceLoader: { getThemes: () => ({ themes: [] }) },
 			extensionRunner: {},
 			modelRegistry: { getError: () => undefined },
+			modelRuntime: { getError: () => undefined },
 			...overrides.session,
 		},
 		settingsManager: {
@@ -143,15 +157,19 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 			...overrides.settingsManager,
 		},
 		keybindings: { reload: () => {}, ...overrides.keybindings },
-		editorContainer: { clear: () => {}, addChild: () => {}, ...overrides.editorContainer },
-		ui: {
-			setFocus: () => {},
-			requestRender: () => {},
-			setShowHardwareCursor: () => {},
-			setClearOnShrink: () => {},
-			...overrides.ui,
-		},
+		editorContainer,
+		ui,
 		editor,
+		setEditorSlot: (component) => {
+			editorContainer.clear();
+			editorContainer.addChild(component);
+			ui.setFocus(component);
+		},
+		restoreEditorSlot: (slotEditor = editor) => {
+			editorContainer.clear();
+			editorContainer.addChild(slotEditor);
+			ui.setFocus(slotEditor);
+		},
 		defaultEditor: { setPaddingX: () => {}, setAutocompleteMaxVisible: () => {}, ...overrides.defaultEditor },
 		themeController: { applyFromSettings: async () => {}, ...overrides.themeController },
 		customHeader: overrides.customHeader,
@@ -266,6 +284,8 @@ describe("regression #5943: session_start transient UI", () => {
 				updateAvailableProviderCount: async () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
+				closeAgentView: () => {},
+				bindOrchestratorPanel: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
@@ -316,6 +336,8 @@ describe("regression #5943: session_start transient UI", () => {
 				updateAvailableProviderCount: async () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
+				closeAgentView: () => {},
+				bindOrchestratorPanel: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
@@ -369,6 +391,8 @@ describe("regression #5943: session_start transient UI", () => {
 				updateAvailableProviderCount: async () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
+				closeAgentView: () => {},
+				bindOrchestratorPanel: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });

@@ -47,6 +47,14 @@ const APP_KEYBINDINGS = {
 		description: "Cycle to previous model",
 	},
 	"app.model.select": { defaultKeys: "ctrl+l", description: "Open model selector" },
+	"app.focus.next": {
+		defaultKeys: "ctrl+shift+b",
+		description: "Focus the next area: input, orchestration panel, conversation",
+	},
+	"app.focus.previous": {
+		defaultKeys: "ctrl+shift+m",
+		description: "Focus the previous area: input, orchestration panel, conversation",
+	},
 	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Toggle tool output" },
 	"app.thinking.toggle": {
 		defaultKeys: "ctrl+t",
@@ -81,8 +89,16 @@ const APP_KEYBINDINGS = {
 	"app.session.fork": { defaultKeys: [], description: "Fork current session" },
 	"app.session.resume": { defaultKeys: [], description: "Resume a session" },
 	"app.session.toggleSidebar": {
-		defaultKeys: "ctrl+shift+b",
+		defaultKeys: "ctrl+shift+h",
 		description: "Toggle session sidebar",
+	},
+	"app.orchestrator.cancelAgent": {
+		defaultKeys: "x",
+		description: "Cancel the selected orchestration agent",
+	},
+	"app.orchestrator.agentView.back": {
+		defaultKeys: "escape",
+		description: "Leave the read-only agent transcript",
 	},
 	"app.tree.foldOrUp": {
 		defaultKeys: process.platform === "darwin" ? ["alt+left", "ctrl+left"] : ["ctrl+left", "alt+left"],

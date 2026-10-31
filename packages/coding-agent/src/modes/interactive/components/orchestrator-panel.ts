@@ -1,0 +1,503 @@
+import {
+	type Component,
+	type Focusable,
+	getKeybindings,
+	ScrollView,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	truncateToWidth,
+	VStack,
+	visibleWidth,
+} from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
+import type { ScheduledTask } from "../../../core/task-scheduler.ts";
+import { type TodoItem, todoMarker } from "../../../core/todo.ts";
+import { type ThemeColor, theme } from "../theme/theme.ts";
+import { keyHint, keyHints } from "./keybinding-hints.ts";
+
+export interface OrchestratorPanelMetrics {
+	ttftMs?: number;
+	contextPercent?: number;
+	tokensPerSecond?: number;
+}
+
+export interface OrchestratorPanelAgent {
+	taskId: string;
+	role: string;
+	task: string;
+	status: ScheduledTask["status"];
+	todos: readonly TodoItem[];
+}
+
+export interface OrchestratorPanelInput {
+	agents: readonly OrchestratorPanelAgent[];
+	selectedIndex: number;
+	/** Whether the main session row, not an agent, is the highlighted entry. */
+	mainSelected?: boolean;
+	maxTodosPerAgent?: number;
+}
+
+export interface OrchestratorPanelRow {
+	kind: "main" | "agent" | "todo" | "empty";
+	text: string;
+	taskId?: string;
+	agentIndex?: number;
+	selected?: boolean;
+	status?: ScheduledTask["status"];
+}
+
+const MAX_TASK_LENGTH = 48;
+const MAX_TODO_LENGTH = 56;
+const DEFAULT_MAX_TODOS = 4;
+
+function cleanText(value: string): string {
+	return value
+		.replace(/[\x00-\x1f\x7f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function truncateText(value: string, maxLength: number): string {
+	return value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value;
+}
+
+/** One-cell marker per state, so the state stays readable even in a narrow sidebar. */
+export function statusMarker(status: ScheduledTask["status"]): string {
+	switch (status) {
+		case "queued":
+			return "⏸";
+		case "running":
+			return "▶";
+		case "completed":
+			return "✓";
+		case "failed":
+			return "✕";
+		case "cancelled":
+			return "⊘";
+		case "interrupted":
+			return "⋯";
+		case "blocked":
+			return "!";
+	}
+}
+
+export function statusColor(status: ScheduledTask["status"]): ThemeColor {
+	switch (status) {
+		case "queued":
+			return "dim";
+		case "running":
+			return "accent";
+		case "completed":
+			return "success";
+		case "failed":
+			return "error";
+		case "cancelled":
+			return "muted";
+		case "interrupted":
+			return "warning";
+		case "blocked":
+			return "warning";
+	}
+}
+
+export function formatTaskStatus(status: ScheduledTask["status"]): string {
+	switch (status) {
+		case "queued":
+			return t("orchestrator.queued");
+		case "running":
+			return t("orchestrator.running");
+		case "completed":
+			return t("orchestrator.completed");
+		case "failed":
+			return t("orchestrator.failed");
+		case "cancelled":
+			return t("orchestrator.cancelled");
+		case "interrupted":
+			return t("orchestrator.interrupted");
+		case "blocked":
+			return t("orchestrator.blocked");
+	}
+}
+
+/** Panel footer hints. Key names come from the keybinding table, never from literals. */
+function panelHint(): string {
+	const separator = theme.fg("dim", " · ");
+	return [
+		keyHints(["tui.select.up", "tui.select.down"], t("orchestrator.panel.hint.select")),
+		keyHint("tui.select.confirm", t("orchestrator.panel.hint.open")),
+		keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")),
+		keyHint("app.interrupt", t("orchestrator.panel.hint.focusInput")),
+	].join(separator);
+}
+
+/** Build the panel tree without touching session state, so rendering and tests share one path. */
+export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanelRow[] {
+	// The first row always returns to the main conversation, so the panel is never a dead end while
+	// a child transcript is open.
+	const rows: OrchestratorPanelRow[] = [
+		{
+			kind: "main",
+			selected: input.mainSelected === true,
+			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.mainSession")}`,
+		},
+	];
+	if (input.agents.length === 0) {
+		rows.push({ kind: "empty", text: `    ${t("orchestrator.panel.empty")}` });
+		rows.push({ kind: "empty", text: `  ${panelHint()}` });
+		return rows;
+	}
+
+	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
+	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
+	for (const [index, agent] of input.agents.entries()) {
+		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
+		const selected = input.mainSelected !== true && index === selectedIndex;
+		const cursor = selected ? "›" : " ";
+		rows.push({
+			kind: "agent",
+			taskId: agent.taskId,
+			agentIndex: index,
+			selected,
+			status: agent.status,
+			text: `${cursor} ${statusMarker(agent.status)} ${formatTaskStatus(agent.status)} · ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
+		});
+		const visibleTodos = agent.todos.slice(0, maxTodos);
+		for (const todo of visibleTodos) {
+			rows.push({
+				kind: "todo",
+				taskId: agent.taskId,
+				agentIndex: index,
+				text: `    ${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
+			});
+		}
+		if (agent.todos.length > visibleTodos.length) {
+			rows.push({
+				kind: "todo",
+				taskId: agent.taskId,
+				agentIndex: index,
+				text: `    ${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
+			});
+		}
+	}
+	rows.push({ kind: "empty", text: `  ${panelHint()}` });
+	return rows;
+}
+
+/** Map a viewport click row to the content row, using the same list the keyboard and renderer use. */
+export function rowIndexAt(rows: readonly OrchestratorPanelRow[], y: number, scrollTop = 0): number | undefined {
+	const index = Math.floor(y) + Math.max(0, Math.trunc(scrollTop));
+	return index >= 0 && index < rows.length ? index : undefined;
+}
+
+/** Metric values stay explicit: missing, non-positive, and unbounded values read as an em dash. */
+function positiveMetric(value: number | undefined): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Time to first token in milliseconds, or in seconds once it passes one second. */
+export function formatTtft(value: number | undefined): string {
+	const safe = positiveMetric(value);
+	if (safe === undefined) return "—";
+	const ms = Math.round(safe);
+	return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+export function formatTokensPerSecond(value: number | undefined): string {
+	const safe = positiveMetric(value);
+	return safe === undefined ? "—" : safe.toFixed(1);
+}
+
+export function formatContextPercent(value: number | undefined): string {
+	const safe = positiveMetric(value);
+	return safe === undefined ? "—" : `${Math.round(safe)}%`;
+}
+
+/** Fixed three-cell footer: TTFT, context usage, and output speed. Missing values stay explicit. */
+export function buildMetricsCells(metrics: OrchestratorPanelMetrics | undefined): [string, string, string] {
+	return [
+		`${t("orchestrator.panel.ttft")} ${formatTtft(metrics?.ttftMs)}`,
+		`${t("orchestrator.panel.context")} ${formatContextPercent(metrics?.contextPercent)}`,
+		`${t("orchestrator.panel.tps")} ${formatTokensPerSecond(metrics?.tokensPerSecond)}`,
+	];
+}
+
+/**
+ * The sidebar is 28 columns wide, so the footer drops the context cell before it cuts a value in
+ * half: a truncated reading such as `TTFT 150…` is worse than a missing one.
+ */
+function renderMetricsLine(metrics: OrchestratorPanelMetrics | undefined, width: number): string {
+	const lineWidth = Math.max(1, Math.floor(width));
+	const cells = buildMetricsCells(metrics);
+	const full = cells.join(" ");
+	if (visibleWidth(full) <= lineWidth) return full;
+	const timings = `${cells[0]} ${cells[2]}`;
+	if (visibleWidth(timings) <= lineWidth) return timings;
+	const values = `${formatTtft(metrics?.ttftMs)} ${formatContextPercent(metrics?.contextPercent)} ${formatTokensPerSecond(metrics?.tokensPerSecond)}`;
+	return visibleWidth(values) <= lineWidth ? values : truncateToWidth(values, lineWidth, "…");
+}
+
+class OrchestratorRowsComponent implements Component {
+	private readonly build: (width: number) => string[];
+
+	constructor(build: (width: number) => string[]) {
+		this.build = build;
+	}
+
+	invalidate(): void {
+		// Rows are rebuilt from the panel state on every render.
+	}
+
+	render(width: number): string[] {
+		return this.build(width);
+	}
+}
+
+class OrchestratorMetricsComponent implements Component {
+	private readonly getMetrics: () => OrchestratorPanelMetrics | undefined;
+
+	constructor(getMetrics: () => OrchestratorPanelMetrics | undefined) {
+		this.getMetrics = getMetrics;
+	}
+
+	invalidate(): void {
+		// Metrics are rebuilt from the session state on every render.
+	}
+
+	render(width: number): string[] {
+		return [theme.fg("muted", renderMetricsLine(this.getMetrics(), width))];
+	}
+}
+
+/**
+ * Tree panel pinned to the right: the agents, each agent's todo list, and the current session's
+ * request metrics. Data is pushed in by the host, never scanned during rendering.
+ */
+export class OrchestratorPanelComponent extends VStack implements Focusable {
+	private agents: OrchestratorPanelAgent[] = [];
+	private selectedIndex = 0;
+	/** True while the main session row, not an agent row, is the highlighted entry. */
+	private mainSelected = false;
+	private _focused = false;
+	private metrics: OrchestratorPanelMetrics | undefined;
+	private dataProvider?: () => OrchestratorPanelAgent[];
+	private metricsProvider?: () => OrchestratorPanelMetrics | undefined;
+	private readonly rowsView: ScrollView;
+	private readonly metricsView: OrchestratorMetricsComponent;
+	private pressedRow: OrchestratorPanelRow | undefined;
+
+	onUpdate?: () => void;
+	onOpenAgent?: (taskId: string) => void;
+	onCancelAgent?: (taskId: string) => void;
+	/** Leave the read-only child view and show the main conversation again. */
+	onOpenMain?: () => void;
+	onClose?: () => void;
+
+	constructor() {
+		super();
+		this.rowsView = new ScrollView(new OrchestratorRowsComponent((width) => this.renderRows(width)), {
+			overscroll: "contain",
+		});
+		this.metricsView = new OrchestratorMetricsComponent(() => this.currentMetrics());
+		this.addChild(this.rowsView, { basis: 0, grow: 1, shrink: 1, minSize: 1 });
+		this.addChild(this.metricsView, { basis: "auto", shrink: 0 });
+	}
+
+	get focused(): boolean {
+		return this._focused;
+	}
+
+	set focused(value: boolean) {
+		this._focused = value;
+	}
+
+	setDataProvider(provider: (() => OrchestratorPanelAgent[]) | undefined): void {
+		this.dataProvider = provider;
+	}
+
+	/**
+	 * The host owns which session the footer describes (root, or the open read-only child view), so
+	 * the panel only pulls from this provider on refresh and never inspects sessions itself.
+	 */
+	setMetricsProvider(provider: (() => OrchestratorPanelMetrics | undefined) | undefined): void {
+		this.metricsProvider = provider;
+	}
+
+	setAgents(agents: readonly OrchestratorPanelAgent[]): void {
+		this.applyAgents(agents);
+		this.invalidate();
+		this.onUpdate?.();
+	}
+
+	setMetrics(metrics: OrchestratorPanelMetrics | undefined): void {
+		this.metrics = metrics;
+		this.invalidate();
+		this.onUpdate?.();
+	}
+
+	refresh(): void {
+		if (this.dataProvider) this.applyAgents(this.dataProvider());
+		if (this.metricsProvider) this.metrics = this.metricsProvider();
+		this.invalidate();
+		this.onUpdate?.();
+	}
+
+	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
+		const previousTaskId = this.agents[this.selectedIndex]?.taskId;
+		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
+		const preservedIndex = previousTaskId ? this.agents.findIndex((agent) => agent.taskId === previousTaskId) : -1;
+		this.selectedIndex =
+			preservedIndex >= 0 ? preservedIndex : Math.min(this.selectedIndex, Math.max(0, this.agents.length - 1));
+		// With no agents the main row is the only entry, so it carries the cursor.
+		if (this.agents.length === 0) this.mainSelected = true;
+	}
+
+	getSelectedTaskId(): string | undefined {
+		return this.mainSelected ? undefined : this.agents[this.selectedIndex]?.taskId;
+	}
+
+	handleInput(data: string): void {
+		const kb = getKeybindings();
+		if (kb.matches(data, "tui.select.up")) {
+			if (this.mainSelected) return;
+			if (this.selectedIndex === 0) {
+				this.setMainSelected();
+				return;
+			}
+			this.selectedIndex -= 1;
+			this.selectionChanged();
+		} else if (kb.matches(data, "tui.select.down")) {
+			if (this.mainSelected) {
+				if (this.agents.length === 0) return;
+				this.mainSelected = false;
+				this.selectedIndex = Math.min(this.selectedIndex, this.agents.length - 1);
+				this.selectionChanged();
+				return;
+			}
+			if (this.selectedIndex >= this.agents.length - 1) return;
+			this.selectedIndex += 1;
+			this.selectionChanged();
+		} else if (kb.matches(data, "tui.select.confirm")) {
+			if (this.mainSelected) {
+				this.onOpenMain?.();
+				return;
+			}
+			const taskId = this.getSelectedTaskId();
+			if (taskId) this.onOpenAgent?.(taskId);
+		} else if (kb.matches(data, "app.orchestrator.cancelAgent")) {
+			// The main session row is not a task, so cancelling on it has no effect.
+			const taskId = this.getSelectedTaskId();
+			if (taskId) this.onCancelAgent?.(taskId);
+		} else if (kb.matches(data, "tui.select.cancel")) {
+			this.onClose?.();
+		}
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		const result = this.handlePanelMouse(event);
+		if (!result) return undefined;
+		return {
+			...result,
+			handled: true,
+			target: {
+				component: this,
+				originX: event.screenX - event.x,
+				originY: event.screenY - event.y,
+				width: event.width,
+				height: event.height,
+			},
+		};
+	}
+
+	private handlePanelMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) return undefined;
+		if (event.type === "press") {
+			const row = this.rowAt(event.y);
+			this.pressedRow = row;
+			if (row) this.selectRow(row);
+			return { handled: true, focus: true };
+		}
+
+		const pressed = this.pressedRow;
+		this.pressedRow = undefined;
+		const row = pressed ?? this.rowAt(event.y);
+		const changed = row ? this.selectRow(row) : false;
+		if (row?.kind === "main") this.onOpenMain?.();
+		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
+		return { handled: true, focus: true, render: changed };
+	}
+
+	private currentMetrics(): OrchestratorPanelMetrics | undefined {
+		return this.metrics;
+	}
+
+	private setMainSelected(): void {
+		this.mainSelected = true;
+		this.selectionChanged();
+	}
+
+	private selectionChanged(): void {
+		this.invalidate();
+		this.onUpdate?.();
+	}
+
+	/** Rows start at the panel's top edge, so the panel-local y is the rows viewport y. */
+	private rowAt(y: number): OrchestratorPanelRow | undefined {
+		if (y < 0 || y >= this.rowsView.viewportHeight) return undefined;
+		const rows = buildAgentRows({
+			agents: this.agents,
+			selectedIndex: this.selectedIndex,
+			mainSelected: this.mainSelected,
+		});
+		const index = rowIndexAt(rows, y, this.rowsView.scrollTop);
+		const row = index === undefined ? undefined : rows[index];
+		return row?.kind === "empty" ? undefined : row;
+	}
+
+	private selectRow(row: OrchestratorPanelRow): boolean {
+		if (row.kind === "main") {
+			if (this.mainSelected) return false;
+			this.setMainSelected();
+			return true;
+		}
+		if (row.agentIndex === undefined) return false;
+		if (row.agentIndex === this.selectedIndex && !this.mainSelected) return false;
+		this.selectedIndex = row.agentIndex;
+		this.mainSelected = false;
+		this.selectionChanged();
+		return true;
+	}
+
+	private renderRows(width: number): string[] {
+		const lineWidth = Math.max(1, width);
+		return buildAgentRows({
+			agents: this.agents,
+			selectedIndex: this.selectedIndex,
+			mainSelected: this.mainSelected,
+		}).map((row) => {
+			if (row.kind === "agent" && row.status) return this.renderAgentRow(row, row.status, lineWidth);
+			if (row.kind === "main") return this.renderMainRow(row, lineWidth);
+			const text = truncateToWidth(row.text, lineWidth, "…");
+			if (row.kind === "empty") return theme.fg("muted", text);
+			if (row.kind === "todo") return theme.fg("dim", text);
+			return theme.fg("text", text);
+		});
+	}
+
+	private renderMainRow(row: OrchestratorPanelRow, width: number): string {
+		const text = truncateToWidth(theme.fg(row.selected ? "accent" : "text", row.text), width, "…");
+		return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
+	}
+
+	private renderAgentRow(row: OrchestratorPanelRow, status: ScheduledTask["status"], width: number): string {
+		const baseColor: ThemeColor = row.selected ? "accent" : "text";
+		const marker = statusMarker(status);
+		const markerIndex = row.text.indexOf(marker);
+		const styled =
+			markerIndex < 0
+				? theme.fg(baseColor, row.text)
+				: `${theme.fg(baseColor, row.text.slice(0, markerIndex))}${theme.fg(statusColor(status), marker)}${theme.fg(baseColor, row.text.slice(markerIndex + marker.length))}`;
+		const text = truncateToWidth(styled, width, "…");
+		return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
+	}
+}

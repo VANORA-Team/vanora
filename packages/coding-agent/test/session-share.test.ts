@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
+import type { Component } from "vanora/tui";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const childProcessMocks = vi.hoisted(() => ({
@@ -68,8 +69,8 @@ describe("shareSession", () => {
 				},
 			},
 			ui: { setFocus() {}, requestRender() {} },
-			editorContainer: { clear() {}, addChild() {} },
-			editor: {},
+			showEditorSlot: vi.fn(),
+			restoreEditorSlot: vi.fn(),
 			showStatus() {},
 			showError(message: string) {
 				errors.push(message);
@@ -116,8 +117,8 @@ describe("shareSession", () => {
 				exportToHtml: async (filePath: string) => writeFileSync(filePath, "html"),
 			},
 			ui: { setFocus() {}, requestRender() {} },
-			editorContainer: { clear() {}, addChild() {} },
-			editor: {},
+			showEditorSlot: vi.fn(),
+			restoreEditorSlot: vi.fn(),
 			showStatus: (message: string) => statuses.push(message),
 			showError: vi.fn(),
 		} as never);
@@ -143,8 +144,8 @@ describe("shareSession", () => {
 				modelRuntime: { getProvider: () => undefined },
 			},
 			ui: { setFocus() {}, requestRender() {} },
-			editorContainer: { clear() {}, addChild() {} },
-			editor: {},
+			showEditorSlot: vi.fn(),
+			restoreEditorSlot: vi.fn(),
 			showStatus: vi.fn(),
 			showError: (message: string) => errors.push(message),
 		} as never);
@@ -152,5 +153,39 @@ describe("shareSession", () => {
 		expect(errors).toEqual(["Radius authentication is not configured. Run '/login radius' first."]);
 		expect(childProcessMocks.spawnSync).not.toHaveBeenCalled();
 		expect(childProcessMocks.spawn).not.toHaveBeenCalled();
+	});
+
+	it("routes the loader and editor restoration through the injected editor slot", async () => {
+		const calls: string[] = [];
+		childProcessMocks.spawn.mockImplementation(() => {
+			const child = Object.assign(new EventEmitter(), {
+				stdout: new PassThrough(),
+				stderr: new PassThrough(),
+				kill: vi.fn(),
+			});
+			queueMicrotask(() => {
+				child.stdout.end("https://gist.github.com/test/slot\n");
+				child.stderr.end();
+				child.emit("close", 0);
+			});
+			return child;
+		});
+
+		await shareSession({
+			session: {
+				sessionManager: { getSessionId: () => "slot", getCwd: () => "/tmp", getBranch: () => [] },
+				state: { systemPrompt: "", tools: [] },
+				settingsManager: { getSessionShareDestination: () => "gist" },
+				modelRuntime: { getProvider: () => undefined },
+				exportToHtml: async (filePath: string) => writeFileSync(filePath, "html"),
+			},
+			ui: { setFocus() {}, requestRender() {} },
+			showEditorSlot: (component: Component) => calls.push(`show:${component.constructor.name}`),
+			restoreEditorSlot: () => calls.push("restore"),
+			showStatus: vi.fn(),
+			showError: vi.fn(),
+		} as never);
+
+		expect(calls).toEqual(["show:BorderedLoader", "restore"]);
 	});
 });

@@ -39,8 +39,14 @@ export function keyDisplayText(keybinding: Keybinding): string {
 	return formatKeys(getKeybindings().getKeys(keybinding), { capitalize: true });
 }
 
+/** Render one hint whose keys come from several keybindings, such as a pair of arrow keys. */
+export function keyHints(keybindings: readonly Keybinding[], description: string): string {
+	const keys = keybindings.flatMap((keybinding) => getKeybindings().getKeys(keybinding));
+	return `${theme.fg("dim", formatKeys(keys))}${theme.fg("muted", ` ${description}`)}`;
+}
+
 export function keyHint(keybinding: Keybinding, description: string): string {
-	return theme.fg("dim", keyText(keybinding)) + theme.fg("muted", ` ${description}`);
+	return keyHints([keybinding], description);
 }
 
 export function rawKeyHint(key: string, description: string): string {

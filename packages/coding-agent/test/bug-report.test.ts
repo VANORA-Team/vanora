@@ -29,11 +29,21 @@ describe("bug report prompt", () => {
 			const report = reportBug({
 				session,
 				ui,
-				editorContainer,
-				editor,
 				keybindings,
 				showStatus,
 				showError: vi.fn(),
+				showEditorSlot: (component) => {
+					editorContainer.clear();
+					editorContainer.addChild(component);
+					ui.setFocus(component);
+					ui.requestRender();
+				},
+				restoreEditorSlot: () => {
+					editorContainer.clear();
+					editorContainer.addChild(editor);
+					ui.setFocus(editor);
+					ui.requestRender();
+				},
 			});
 
 			const descriptionEditor = editorContainer.children[0];

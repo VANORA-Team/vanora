@@ -37,6 +37,7 @@ import {
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
+	isKeyRelease,
 	Markdown,
 	matchesKey,
 	Spacer,
@@ -106,6 +107,7 @@ import {
 	resolveModelScopeFromModels,
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
+import type { Orchestrator } from "../../core/orchestrator.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { RADIUS_MCP_URL, RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
@@ -139,6 +141,7 @@ import { getVanoraUserAgent } from "../../utils/vanora-user-agent.ts";
 import { checkForNewVanoraVersion, type LatestVanoraRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
+import { AgentTranscriptView, planAgentTranscript } from "./components/agent-transcript.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { createAskPrompt } from "./components/ask-prompt.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
@@ -165,11 +168,15 @@ import {
 	formatAuthSelectorProviderType,
 	OAuthSelectorComponent,
 } from "./components/oauth-selector.ts";
+import {
+	type OrchestratorPanelAgent,
+	OrchestratorPanelComponent,
+	type OrchestratorPanelMetrics,
+} from "./components/orchestrator-panel.ts";
 import { PromptInput } from "./components/prompt-input.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import { SessionSelectorComponent } from "./components/session-selector.ts";
-import { SessionSidebarComponent } from "./components/session-sidebar.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
 import {
@@ -182,8 +189,8 @@ import {
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
-import { todoPanelLines } from "./components/todo-panel.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
+import { TranscriptHost } from "./components/transcript-host.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
@@ -197,8 +204,15 @@ import {
 } from "./components/vanora-logo.ts";
 import { WelcomeScreen } from "./components/welcome-screen.ts";
 import { editInExternalEditor } from "./external-editor.ts";
+import { cycleFocusArea, escapeFocusArea, type FocusAvailability, type InteractiveFocusArea } from "./focus.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchText } from "./model-search.ts";
+import {
+	formatAgentMessageLine,
+	isAgentMessage,
+	isHiddenOrchestrationMessage,
+	isHiddenOrchestrationTool,
+} from "./orchestrator-chat.ts";
 import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { shareSession } from "./session-share.ts";
 import {
@@ -361,6 +375,18 @@ function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
 }
 
+/** Resolve a task's child session, tolerating tasks the scheduler has already dropped. */
+function findTaskSession(orchestrator: Orchestrator | undefined, taskId: string): AgentSession | undefined {
+	if (!orchestrator) return undefined;
+	const task = orchestrator.scheduler.list().find((item) => item.id === taskId);
+	if (!task?.agentId) return undefined;
+	try {
+		return orchestrator.scheduler.host.session(task.agentId);
+	} catch {
+		return undefined;
+	}
+}
+
 function isUnknownModel(model: Model<any> | undefined): boolean {
 	return !!model && model.provider === "unknown" && model.id === "unknown" && model.api === "unknown";
 }
@@ -491,6 +517,7 @@ export class InteractiveMode {
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private loadedResourcesContainer: Container;
 	private chatContainer: Container;
+	private transcriptHost: TranscriptHost;
 	private documentContainer: Container;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
 	private fullscreenLayoutRoot: Component | undefined;
@@ -570,6 +597,7 @@ export class InteractiveMode {
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
 	private unsubscribeResize?: () => void;
+	private unsubscribeFocusInput?: () => void;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	// Track if editor is in bash mode (text starts with !)
@@ -624,16 +652,18 @@ export class InteractiveMode {
 	// Header container that holds the built-in or custom header
 	private headerContainer: Container;
 
-	// Landing page and persistent session sidebar
+	// Landing page and orchestration side panel
 	private welcomeScreen: WelcomeScreen | undefined;
-	private sessionSidebar: SessionSidebarComponent | undefined;
+	private orchestratorPanel: OrchestratorPanelComponent | undefined;
+	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView; hint: Component } | undefined;
+	private orchestratorPanelUnsubscribes: Array<() => void> = [];
 	/** Set once a conversation message is rendered; the landing page is shown until then. */
 	private conversationStarted = false;
 	private submittedUserMessage: UserMessageComponent | undefined;
 	private readonly messageTerminalColumns = () => (this.ui.mode === "fullscreen" ? this.ui.terminal.columns : 0);
 	private readonly showMessageBlock = () => this.ui.mode === "fullscreen";
 	private sidebarEnabled = true;
-	/** The sidebar is only shown above this terminal width; narrower terminals fall back to the session selector. */
+	/** The panel is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
 
 	// Built-in header (logo + keybinding hints + changelog)
@@ -692,10 +722,11 @@ export class InteractiveMode {
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
 		this.chatContainer = new VirtualStack();
+		this.transcriptHost = new TranscriptHost(this.chatContainer);
 		this.documentContainer = new VirtualStack();
 		this.documentContainer.addChild(this.headerContainer);
 		this.documentContainer.addChild(this.loadedResourcesContainer);
-		this.documentContainer.addChild(this.chatContainer);
+		this.documentContainer.addChild(this.transcriptHost);
 		this.pendingMessagesContainer = new Container();
 		this.statusContainer = new Container();
 		this.widgetContainerAbove = new Container();
@@ -994,6 +1025,7 @@ export class InteractiveMode {
 		nextUi.start();
 		this.themeController.rebindTui();
 		this.rebindExtensionTerminalInputListeners();
+		this.rebindFocusInputListener();
 		this.rebindResizeListener();
 		if (
 			restoreProgress &&
@@ -1036,31 +1068,30 @@ export class InteractiveMode {
 			() => (isUnknownModel(this.session.model) ? undefined : this.session.model?.id),
 		);
 		this.welcomeScreen = new WelcomeScreen(prompt, () => this.ui.terminal.rows, this.version);
-		this.sessionSidebar = new SessionSidebarComponent(
-			(onProgress, signal) =>
-				SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal, {
-					includeMessagesText: false,
-				}),
-			this.sessionManager.getSessionFile(),
-		);
-		this.sessionSidebar.onUpdate = () => this.ui.requestRender();
-		this.sessionSidebar.setCurrentSession(this.sessionManager.getSessionInfo());
-		this.sessionSidebar.onSelect = (sessionPath) => {
-			void this.handleSidebarSessionSelect(sessionPath);
-		};
-		this.sessionSidebar.onNew = () => {
-			void this.handleClearCommand();
-		};
-		this.sessionSidebar.onClose = () => {
+		this.orchestratorPanel = new OrchestratorPanelComponent();
+		this.orchestratorPanel.setDataProvider(() => this.collectOrchestratorAgents());
+		this.orchestratorPanel.setMetricsProvider(() => this.currentSessionMetrics());
+		this.orchestratorPanel.onUpdate = () => this.ui.requestRender();
+		this.orchestratorPanel.onClose = () => {
 			this.sidebarEnabled = false;
 			this.syncSidebarFocus();
 			this.ui.requestRender();
 		};
-		void this.sessionSidebar.refresh();
+		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
+		this.orchestratorPanel.onOpenMain = () => this.openMainSession();
+		this.orchestratorPanel.onCancelAgent = (taskId) => {
+			const scheduler = this.runtimeHost.orchestrator?.scheduler;
+			if (!scheduler) return;
+			void scheduler
+				.cancel(taskId)
+				.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+		};
+		this.bindOrchestratorPanel();
+		this.orchestratorPanel.refresh();
 		const viewport = createChatViewport({
-			document: this.chatContainer,
+			document: this.transcriptHost,
 			emptyState: this.welcomeScreen,
-			isEmpty: () => !this.conversationStarted,
+			isEmpty: () => !this.conversationStarted && !this.agentView,
 			pendingMessages: this.pendingMessagesContainer,
 			status: this.statusContainer,
 			widgetsAbove: this.widgetContainerAbove,
@@ -1071,7 +1102,14 @@ export class InteractiveMode {
 				invalidate: () => this.footerContainer.invalidate(),
 				handleMouse: (event) => this.footerContainer.handleMouse(event),
 			},
-			sidebar: this.sessionSidebar,
+			borderStyle: (text) => theme.fg("border", text),
+			focusedBorderStyle: (text) => theme.fg("accent", text),
+			isInputFocused: () => this.isFocusArea("input"),
+			isConversationFocused: () => this.isFocusArea("conversation"),
+			isSidebarFocused: () => this.isFocusArea("panel"),
+			sidebar: this.orchestratorPanel,
+			sidebarTitle: t("orchestrator.panel.sidebarTitle"),
+			sidebarScrollable: false,
 			sidebarVisible: () => this.isSidebarVisible(),
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
@@ -1096,6 +1134,7 @@ export class InteractiveMode {
 
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
+		this.rebindFocusInputListener();
 		this.rebindResizeListener();
 		this.isInitialized = true;
 		this.programStatus.report();
@@ -2209,6 +2248,8 @@ export class InteractiveMode {
 	}
 
 	private async rebindCurrentSession(options: { renderBeforeBind?: boolean } = {}): Promise<void> {
+		// A replaced session has no child transcript behind the read-only view any more.
+		this.closeAgentView();
 		const session = this.session;
 
 		this.unsubscribe?.();
@@ -2216,9 +2257,10 @@ export class InteractiveMode {
 		this.programStatus.reset();
 		this.applyRuntimeSettings();
 
+		this.bindOrchestratorPanel();
+		this.orchestratorPanel?.refresh();
+
 		if (options.renderBeforeBind) {
-			this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo());
-			void this.sessionSidebar?.refresh();
 			this.renderCurrentSessionState();
 			this.subscribeToAgent();
 		}
@@ -2433,12 +2475,6 @@ export class InteractiveMode {
 	private setExtensionStatus(key: string, text: string | undefined): void {
 		this.footerDataProvider.setExtensionStatus(key, text);
 		this.ui.requestRender();
-	}
-
-	/** Keep the pinned todo panel in sync with the list on the current branch. */
-	private syncTodoPanel(): void {
-		const todos = latestTodos(this.sessionManager.getBranch());
-		this.setExtensionWidget("todo", todos.length > 0 ? todoPanelLines(todos, theme) : undefined);
 	}
 
 	private setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean {
@@ -2753,6 +2789,11 @@ export class InteractiveMode {
 		this.unsubscribeResize = this.ui.onResize(() => this.syncSidebarFocus());
 	}
 
+	private rebindFocusInputListener(): void {
+		this.unsubscribeFocusInput?.();
+		this.unsubscribeFocusInput = this.ui.addInputListener((data) => this.handleFocusInput(data));
+	}
+
 	private clearExtensionTerminalInputListeners(): void {
 		for (const subscription of this.extensionTerminalInputSubscriptions) subscription.unsubscribe();
 		this.extensionTerminalInputSubscriptions.clear();
@@ -2866,10 +2907,8 @@ export class InteractiveMode {
 
 	private showTopExtensionDialog(): void {
 		const top = this.extensionDialogs.at(-1);
-		const component = top?.component ?? this.editor;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(component);
-		this.ui.setFocus(component);
+		if (top) this.setEditorSlot(top.component);
+		else this.restoreEditorSlot();
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
 		this.ui.requestRender();
 	}
@@ -3001,10 +3040,7 @@ export class InteractiveMode {
 
 		// An open extension dialog keeps the editor slot; the new editor is shown when the last dialog closes.
 		const dialogOpen = this.extensionDialogs.length > 0;
-		if (!dialogOpen) {
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-		}
+		if (!dialogOpen) this.disposeActiveSelector();
 
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
@@ -3062,7 +3098,7 @@ export class InteractiveMode {
 			this.editor = this.defaultEditor;
 		}
 
-		if (!dialogOpen) this.editorContainer.addChild(this.editor as Component);
+		if (!dialogOpen) this.restoreEditorSlot();
 		if (this.activeStatusIndicator) {
 			this.statusContainer.clear();
 			this.activeWorkingIndicatorEmbedded = this.setEditorWorkingStatusIndicator(this.activeStatusIndicator);
@@ -3070,7 +3106,6 @@ export class InteractiveMode {
 				this.statusContainer.addChild(this.activeStatusIndicator);
 			}
 		}
-		if (!dialogOpen) this.ui.setFocus(this.editor as Component);
 		this.ui.requestRender();
 	}
 
@@ -3319,42 +3354,463 @@ export class InteractiveMode {
 		this.showStatus(t("status.startupInProgress"));
 	}
 
-	/** The sidebar shows when the user has not dismissed it and the terminal is wide enough for both panes. */
+	/** Fullscreen workspaces show either the landing page or the conversation/panel/input regions. */
+	private isWorkspaceVisible(): boolean {
+		return this.conversationStarted || this.agentView !== undefined;
+	}
+
+	private isConversationFocusAvailable(): boolean {
+		return this.ui.mode === "fullscreen" && this.isWorkspaceVisible() && this.transcriptScrollView !== undefined;
+	}
+
+	private isPanelFocusAvailable(): boolean {
+		return this.isConversationFocusAvailable() && this.isSidebarVisible();
+	}
+
+	private focusAvailability(): FocusAvailability {
+		return { panel: this.isPanelFocusAvailable(), conversation: this.isConversationFocusAvailable() };
+	}
+
+	private componentIsWithin(root: Component | undefined, target: Component | null): boolean {
+		if (!root || !target) return false;
+		if (root === target) return true;
+		if (!(root instanceof Container)) return false;
+		return root.children.some((child) => this.componentIsWithin(child, target));
+	}
+
+	/** Map a focused component back to the region that owns it. */
+	private resolveFocusArea(component: Component | null): InteractiveFocusArea | undefined {
+		if (!component) return undefined;
+		if (this.orchestratorPanel && this.componentIsWithin(this.orchestratorPanel, component)) return "panel";
+		if (this.transcriptScrollView && this.componentIsWithin(this.transcriptScrollView, component)) {
+			return "conversation";
+		}
+		if (this.agentView && this.componentIsWithin(this.agentView.view, component)) return "conversation";
+		if (this.editor === component || this.componentIsWithin(this.editorContainer, component)) return "input";
+		return undefined;
+	}
+
+	private isFocusArea(area: InteractiveFocusArea): boolean {
+		return this.resolveFocusArea(this.ui.getFocusedComponent()) === area;
+	}
+
+	/** Move keyboard focus to a region, falling back to the editor when that region is unavailable. */
+	private focusArea(area: InteractiveFocusArea): void {
+		if (area === "panel" && !this.isPanelFocusAvailable()) area = "input";
+		if (area === "conversation" && !this.isConversationFocusAvailable()) area = "input";
+		if (area === "input" && this.agentView) {
+			// Leaving the read-only transcript also restores the editable slot.
+			this.closeAgentView();
+			return;
+		}
+		if (area === "panel" && this.orchestratorPanel) {
+			this.sidebarEnabled = true;
+			this.orchestratorPanel.refresh();
+			this.ui.setFocus(this.orchestratorPanel);
+		} else if (area === "conversation") {
+			const target = this.agentView?.view ?? this.transcriptScrollView;
+			if (target) this.ui.setFocus(target);
+		} else {
+			this.ui.setFocus(this.editor);
+		}
+		this.ui.requestRender();
+	}
+
+	/** Global focus shortcuts: region cycling in every pane, Escape back to the editor. */
+	private handleFocusInput(data: string): { consume?: boolean; data?: string } | undefined {
+		if (isKeyRelease(data)) return undefined;
+		const focused = this.ui.getFocusedComponent();
+		const area = this.resolveFocusArea(focused);
+		if (!area) return undefined;
+
+		const next = this.keybindings.matches(data, "app.focus.next");
+		const previous = this.keybindings.matches(data, "app.focus.previous");
+		if (next || previous) {
+			// Selectors, dialogs, and overlays own the keyboard while they are open.
+			if (this.extensionDialogs.length > 0 || this.activeSelectorToken || this.ui.hasOverlay()) return undefined;
+			this.focusArea(cycleFocusArea(area, next ? 1 : -1, this.focusAvailability()));
+			return { consume: true };
+		}
+
+		if (area !== "input" && this.keybindings.matches(data, "app.interrupt")) {
+			// The read-only transcript handles its own back keys, including closing itself.
+			if (this.agentView && this.componentIsWithin(this.agentView.view, focused)) return undefined;
+			this.focusArea(escapeFocusArea());
+			return { consume: true };
+		}
+		return undefined;
+	}
+
+	/** The panel shows when the user has not dismissed it and the terminal is wide enough for both panes. */
 	private isSidebarVisible(): boolean {
 		return this.sidebarEnabled && this.ui.terminal.columns >= this.sidebarMinTerminalWidth;
 	}
 
-	/** A hidden sidebar cannot keep keyboard focus, so hand it back to the editor. */
+	/** A hidden panel cannot keep keyboard focus, so hand it back to the editor. */
 	private syncSidebarFocus(): void {
 		if (this.isSidebarVisible()) return;
-		if (this.ui.getFocusedComponent() === this.sessionSidebar) {
-			this.ui.setFocus(this.editor);
-		}
+		const focused = this.ui.getFocusedComponent();
+		if (focused !== this.orchestratorPanel) return;
+		this.ui.setFocus(this.agentView ? this.agentView.view : this.editor);
 	}
 
-	/** Toggle the persistent session sidebar, or fall back to the full session selector on narrow terminals. */
+	/** Toggle the orchestration panel, or fall back to the full session selector on narrow terminals. */
 	private toggleSessionSidebar(): void {
 		if (this.ui.terminal.columns < this.sidebarMinTerminalWidth) {
 			this.showSessionSelector();
 			return;
 		}
-		if (this.ui.getFocusedComponent() === this.sessionSidebar) {
+		if (this.ui.getFocusedComponent() === this.orchestratorPanel) {
 			this.sidebarEnabled = false;
-		} else if (this.sessionSidebar) {
+		} else if (this.orchestratorPanel) {
 			this.sidebarEnabled = true;
-			void this.sessionSidebar.refresh();
-			this.ui.setFocus(this.sessionSidebar);
+			this.orchestratorPanel.refresh();
+			this.ui.setFocus(this.orchestratorPanel);
 		}
 		this.syncSidebarFocus();
 		this.ui.requestRender();
 	}
 
-	/** Switch the active session from the sidebar and keep its list in sync. */
-	private async handleSidebarSessionSelect(sessionPath: string): Promise<void> {
-		if (sessionPath === this.sessionManager.getSessionFile()) return;
-		const result = await this.handleResumeSession(sessionPath);
-		if (result.cancelled) return;
+	/** Rebind panel listeners after the runtime swaps its orchestrator. */
+	private bindOrchestratorPanel(): void {
+		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (!orchestrator) return;
+		const refresh = () => this.orchestratorPanel?.refresh();
+		this.orchestratorPanelUnsubscribes.push(
+			orchestrator.scheduler.subscribe((event) => {
+				if (event.type === "task") refresh();
+			}),
+		);
+		this.orchestratorPanelUnsubscribes.push(
+			orchestrator.scheduler.host.subscribe((event) => {
+				if (
+					event.type === "session_event" &&
+					this.agentView?.sessionId === event.sessionId &&
+					event.event.type === "message_end"
+				) {
+					this.refreshAgentView();
+				}
+				if (event.type === "session_state") {
+					refresh();
+					return;
+				}
+				if (event.type !== "session_event") return;
+				const type = event.event.type;
+				if (
+					type === "agent_start" ||
+					type === "message_end" ||
+					type === "entry_appended" ||
+					type === "agent_end" ||
+					type === "agent_settled"
+				) {
+					refresh();
+				}
+			}),
+		);
+	}
+
+	/** Read task state and each child's todo list only when an event asks for a refresh. */
+	private collectOrchestratorAgents(): OrchestratorPanelAgent[] {
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (!orchestrator) return [];
+		return orchestrator.scheduler.list().map((task) => {
+			const session = findTaskSession(orchestrator, task.id);
+			return {
+				taskId: task.id,
+				role: task.request.role,
+				task: task.request.task,
+				status: task.status,
+				todos: session ? latestTodos(session.sessionManager.getBranch()) : [],
+			};
+		});
+	}
+
+	/**
+	 * Footer metrics follow the conversation the user is looking at: the open read-only child view
+	 * when there is one, and the root session otherwise. Selecting a panel row does not change this.
+	 */
+	private currentSessionMetrics(): OrchestratorPanelMetrics | undefined {
+		const session = this.agentView
+			? findTaskSession(this.runtimeHost.orchestrator, this.agentView.taskId)
+			: this.session;
+		if (!session) return undefined;
+		const metrics = session.getRequestMetrics();
+		const contextPercent = metrics?.contextPercent ?? session.getContextUsage()?.percent ?? undefined;
+		return {
+			ttftMs: metrics?.ttftMs,
+			contextPercent,
+			tokensPerSecond: metrics?.tokensPerSecond,
+		};
+	}
+
+	/** Install a component into the editor slot and give it focus. */
+	private setEditorSlot(component: Component, focus: Component = component): void {
+		this.editorContainer.clear();
+		this.editorContainer.addChild(component);
+		this.ui.setFocus(focus);
 		this.ui.requestRender();
+	}
+
+	/**
+	 * Reinstall the editor slot after a dialog, selector, or reload box closes. While the read-only
+	 * agent view is open the editable editor stays out of the slot and the view keeps focus, so no
+	 * path can put a submittable editor behind the transcript.
+	 */
+	private restoreEditorSlot(editor: Component = this.editor as Component): void {
+		if (this.agentView) {
+			this.showAgentViewSlot();
+			return;
+		}
+		this.setEditorSlot(editor);
+	}
+
+	/** Show the read-only marker in the editor slot while the transcript view owns the keyboard. */
+	private showAgentViewSlot(): void {
+		const active = this.agentView;
+		if (!active) {
+			this.setEditorSlot(this.editor as Component);
+			return;
+		}
+		this.editorContainer.clear();
+		this.editorContainer.addChild(active.hint);
+		this.ui.setFocus(active.view);
+		this.ui.requestRender();
+	}
+
+	/** Open a child session as a read-only transcript; the live chat stays intact off-screen. */
+	private openAgentView(taskId: string): void {
+		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
+		if (this.agentView) return;
+		if (this.extensionDialogs.length > 0 || this.activeSelectorToken) {
+			this.showStatus(t("orchestrator.agentView.busy"));
+			return;
+		}
+		const view = new AgentTranscriptView();
+		view.onBack = () => this.closeAgentView();
+		const hint = new ThemedText(
+			() =>
+				`${theme.fg("muted", t("orchestrator.agentView.readOnly"))} ${theme.fg("dim", "·")} ${keyHint("app.orchestrator.agentView.back", t("orchestrator.agentView.backHint"))}`,
+			1,
+			0,
+		);
+		this.agentView = { taskId, view, hint };
+		this.transcriptHost.show(view);
+		this.showAgentViewSlot();
+		this.refreshAgentView();
+		// The footer now describes the child session, so pull metrics once for the switch.
+		this.orchestratorPanel?.refresh();
+		this.ui.requestRender();
+	}
+
+	private closeAgentView(): void {
+		if (!this.agentView) return;
+		this.agentView = undefined;
+		this.transcriptHost.show(this.chatContainer);
+		this.restoreEditorSlot();
+		// Back on the root conversation, so the footer follows the root session again.
+		this.orchestratorPanel?.refresh();
+	}
+
+	/**
+	 * Panel entry that leaves a read-only child transcript. Closing it restores the editor slot and
+	 * gives the keyboard back to the main conversation; without an open view it does nothing.
+	 */
+	private openMainSession(): void {
+		this.closeAgentView();
+	}
+
+	/** Re-read only the selected child session, so unrelated orchestration events never rebuild it. */
+	private refreshAgentView(): void {
+		const active = this.agentView;
+		if (!active) return;
+		const task = this.runtimeHost.orchestrator?.scheduler.list().find((item) => item.id === active.taskId);
+		const session = findTaskSession(this.runtimeHost.orchestrator, active.taskId);
+		let messages: AgentMessage[] | undefined;
+		if (session) {
+			try {
+				messages = session.sessionManager.buildSessionProjection().messages;
+			} catch {
+				messages = undefined;
+			}
+		}
+		active.sessionId = session?.sessionId;
+		const agent = task
+			? {
+					taskId: task.id,
+					role: task.request.role,
+					task: task.request.task,
+					status: task.status,
+				}
+			: undefined;
+		const plan = planAgentTranscript({ agent, sessionAvailable: session !== undefined, messages });
+		const cwd = session?.sessionManager.getCwd() ?? this.sessionManager.getCwd();
+		active.view.setContent(plan, (target, bodyMessages) => this.renderAgentMessages(target, bodyMessages, cwd));
+		this.ui.requestRender();
+	}
+
+	/** Render projected child messages with the same components as the live transcript, without side effects. */
+	private renderAgentMessages(target: AgentTranscriptView, messages: readonly AgentMessage[], cwd: string): void {
+		const pendingTools = new Map<string, ToolExecutionComponent>();
+		for (const message of messages) {
+			switch (message.role) {
+				case "assistant": {
+					const assistant = new AssistantMessageComponent(
+						message,
+						this.hideThinkingBlock,
+						this.getMarkdownThemeWithSettings(),
+						this.hiddenThinkingLabel,
+						this.outputPad,
+						this.getMarkdownTransformers(),
+						undefined,
+						undefined,
+						this.showMessageBlock,
+					);
+					target.addChild(new Spacer(1));
+					target.addChild(assistant);
+					for (const content of message.content) {
+						if (content.type !== "toolCall") continue;
+						if (isHiddenOrchestrationTool(content.name)) continue;
+						const component = new ToolExecutionComponent(
+							content.name,
+							content.id,
+							content.arguments,
+							{
+								showImages: this.settingsManager.getShowImages(),
+								imageWidthCells: this.settingsManager.getImageWidthCells(),
+								outputPad: this.outputPad,
+							},
+							this.getRegisteredToolDefinition(content.name),
+							this.ui,
+							cwd,
+						);
+						component.setExpanded(this.toolOutputExpanded);
+						assistant.addTool(component);
+						if (message.stopReason === "aborted" || message.stopReason === "error") {
+							const errorMessage =
+								message.stopReason === "aborted"
+									? t("status.operationAborted")
+									: message.errorMessage || t("error.error");
+							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
+						} else {
+							pendingTools.set(content.id, component);
+						}
+					}
+					break;
+				}
+				case "toolResult": {
+					const component = pendingTools.get(message.toolCallId);
+					if (component) {
+						component.updateResult(message);
+						pendingTools.delete(message.toolCallId);
+					}
+					break;
+				}
+				case "bashExecution": {
+					const component = new BashExecutionComponent(
+						message.command,
+						this.ui,
+						message.excludeFromContext,
+						this.outputPad,
+					);
+					if (message.output) component.appendOutput(message.output);
+					component.setComplete(
+						message.exitCode,
+						message.cancelled,
+						message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
+						message.fullOutputPath,
+					);
+					target.addChild(component);
+					break;
+				}
+				case "custom": {
+					if (!message.display || isHiddenOrchestrationMessage(message.customType)) break;
+					if (isAgentMessage(message.customType)) {
+						target.addChild(new Spacer(1));
+						target.addChild(new ThemedText(() => theme.fg("muted", formatAgentMessageLine(message)), 1, 0));
+						break;
+					}
+					const component = new CustomMessageComponent(
+						message,
+						this.session.extensionRunner.getMessageRenderer(message.customType),
+						this.getMarkdownThemeWithSettings(),
+						this.outputPad,
+					);
+					component.setExpanded(this.toolOutputExpanded);
+					target.addChild(component);
+					break;
+				}
+				case "compactionSummary": {
+					target.addChild(new Spacer(1));
+					const component = new CompactionSummaryMessageComponent(
+						message,
+						this.getMarkdownThemeWithSettings(),
+						this.outputPad,
+					);
+					component.setExpanded(this.toolOutputExpanded);
+					target.addChild(component);
+					break;
+				}
+				case "branchSummary": {
+					target.addChild(new Spacer(1));
+					const component = new BranchSummaryMessageComponent(
+						message,
+						this.getMarkdownThemeWithSettings(),
+						this.outputPad,
+					);
+					component.setExpanded(this.toolOutputExpanded);
+					target.addChild(component);
+					break;
+				}
+				case "user": {
+					const textContent = this.getUserMessageText(message);
+					if (!textContent) break;
+					target.addChild(new Spacer(1));
+					const skillBlock = parseSkillBlock(textContent);
+					if (skillBlock) {
+						const component = new SkillInvocationMessageComponent(
+							skillBlock,
+							this.getMarkdownThemeWithSettings(),
+							this.outputPad,
+						);
+						component.setExpanded(this.toolOutputExpanded);
+						target.addChild(component);
+						if (skillBlock.userMessage) {
+							target.addChild(new Spacer(1));
+							target.addChild(
+								new UserMessageComponent(
+									skillBlock.userMessage,
+									this.getMarkdownThemeWithSettings(),
+									this.outputPad,
+									this.getMarkdownTransformers(),
+									undefined,
+									undefined,
+									this.messageTerminalColumns,
+								),
+							);
+						}
+					} else {
+						target.addChild(
+							new UserMessageComponent(
+								textContent,
+								this.getMarkdownThemeWithSettings(),
+								this.outputPad,
+								this.getMarkdownTransformers(),
+								undefined,
+								undefined,
+								this.messageTerminalColumns,
+							),
+						);
+					}
+					break;
+				}
+				case "system":
+					break;
+				default: {
+					const _exhaustive: never = message;
+				}
+			}
+		}
 	}
 
 	private setupEditorSubmitHandler(): void {
@@ -3665,7 +4121,6 @@ export class InteractiveMode {
 			case "session_info_changed":
 				this.updateTerminalTitle();
 				this.footer.invalidate();
-				this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo());
 				this.ui.requestRender();
 				break;
 
@@ -3710,6 +4165,7 @@ export class InteractiveMode {
 
 					for (const content of this.streamingMessage.content) {
 						if (content.type === "toolCall") {
+							if (isHiddenOrchestrationTool(content.name)) continue;
 							if (!this.pendingTools.has(content.id)) {
 								const component = new ToolExecutionComponent(
 									content.name,
@@ -3741,7 +4197,7 @@ export class InteractiveMode {
 
 			case "message_end":
 				// Public message_end listeners run just before the session manager persists the message.
-				queueMicrotask(() => this.sessionSidebar?.setCurrentSession(this.sessionManager.getSessionInfo()));
+				queueMicrotask(() => this.orchestratorPanel?.refresh());
 				if (event.message.role === "user") break;
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
@@ -3788,6 +4244,7 @@ export class InteractiveMode {
 				break;
 
 			case "tool_execution_start": {
+				if (isHiddenOrchestrationTool(event.toolName)) break;
 				// Nested calls (from codemode scripts) are shown inside their parent's row.
 				if (event.parentToolCallId) break;
 				let component = this.pendingTools.get(event.toolCallId);
@@ -3815,6 +4272,7 @@ export class InteractiveMode {
 			}
 
 			case "tool_execution_update": {
+				if (isHiddenOrchestrationTool(event.toolName)) break;
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
 					component.updateResult({ ...event.partialResult, isError: false }, true);
@@ -3824,6 +4282,7 @@ export class InteractiveMode {
 			}
 
 			case "tool_execution_end": {
+				if (isHiddenOrchestrationTool(event.toolName)) break;
 				if (event.isError) this.maybeShowInstallChangeWarning();
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
@@ -3831,7 +4290,6 @@ export class InteractiveMode {
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
-				if (event.toolName === "todo") this.syncTodoPanel();
 				break;
 			}
 
@@ -3847,6 +4305,7 @@ export class InteractiveMode {
 				}
 				this.activeAssistantBlock = undefined;
 				this.pendingTools.clear();
+				this.orchestratorPanel?.refresh();
 
 				this.ui.requestRender();
 				break;
@@ -4119,17 +4578,23 @@ export class InteractiveMode {
 				break;
 			}
 			case "custom": {
-				if (message.display) {
-					const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
-					const component = new CustomMessageComponent(
-						message,
-						renderer,
-						this.getMarkdownThemeWithSettings(),
-						this.outputPad,
+				if (!message.display || isHiddenOrchestrationMessage(message.customType)) break;
+				if (isAgentMessage(message.customType)) {
+					this.chatContainer.addChild(new Spacer(1));
+					this.chatContainer.addChild(
+						new ThemedText(() => theme.fg("muted", formatAgentMessageLine(message)), 1, 0),
 					);
-					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					break;
 				}
+				const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
+				const component = new CustomMessageComponent(
+					message,
+					renderer,
+					this.getMarkdownThemeWithSettings(),
+					this.outputPad,
+				);
+				component.setExpanded(this.toolOutputExpanded);
+				this.chatContainer.addChild(component);
 				break;
 			}
 			case "compactionSummary": {
@@ -4283,6 +4748,7 @@ export class InteractiveMode {
 				// Render tool call components
 				for (const content of message.content) {
 					if (content.type === "toolCall") {
+						if (isHiddenOrchestrationTool(content.name)) continue;
 						const component = new ToolExecutionComponent(
 							content.name,
 							content.id,
@@ -4342,7 +4808,7 @@ export class InteractiveMode {
 		for (const [toolCallId, component] of renderedPendingTools) {
 			this.pendingTools.set(toolCallId, component);
 		}
-		if (options.updateFooter) this.syncTodoPanel();
+		if (options.updateFooter) this.orchestratorPanel?.refresh();
 		this.ui.requestRender();
 	}
 
@@ -5183,19 +5649,14 @@ export class InteractiveMode {
 			if (this.activeSelectorToken !== token) return;
 			this.activeSelectorToken = undefined;
 			this.activeSelectorDispose = undefined;
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			this.restoreEditorSlot();
 		};
 		const created = create(done);
 		dispose = created.dispose;
 		this.disposeActiveSelector();
 		this.activeSelectorToken = token;
 		this.activeSelectorDispose = dispose;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(created.component);
-		this.ui.setFocus(created.focus);
-		this.ui.requestRender();
+		this.setEditorSlot(created.component, created.focus);
 	}
 
 	private showSettingsSelector(): void {
@@ -6508,12 +6969,7 @@ export class InteractiveMode {
 	}
 
 	private showAmbientAuthDialog(providerOption: AuthSelectorProvider, onBack?: () => void): void {
-		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		};
+		const restoreEditor = () => this.restoreEditorSlot();
 
 		const dialog = new LoginDialogComponent(
 			this.ui,
@@ -6534,10 +6990,7 @@ export class InteractiveMode {
 			true,
 		);
 
-		this.editorContainer.clear();
-		this.editorContainer.addChild(dialog);
-		this.ui.setFocus(dialog);
-		this.ui.requestRender();
+		this.setEditorSlot(dialog);
 	}
 
 	private async showApiKeyLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
@@ -6560,17 +7013,9 @@ export class InteractiveMode {
 			]);
 		}
 
-		this.editorContainer.clear();
-		this.editorContainer.addChild(dialog);
-		this.ui.setFocus(dialog);
-		this.ui.requestRender();
+		this.setEditorSlot(dialog);
 
-		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		};
+		const restoreEditor = () => this.restoreEditorSlot();
 
 		try {
 			await this.loginProvider(dialog, providerId, providerName, "api_key");
@@ -6600,12 +7045,7 @@ export class InteractiveMode {
 		providerId: string,
 	): Promise<string> {
 		return new Promise((resolve, reject) => {
-			const restoreDialog = () => {
-				this.editorContainer.clear();
-				this.editorContainer.addChild(dialog);
-				this.ui.setFocus(dialog);
-				this.ui.requestRender();
-			};
+			const restoreDialog = () => this.setEditorSlot(dialog);
 			const labels = prompt.options.map((option) => option.label);
 			const selector = new ExtensionSelectorComponent(
 				prompt.message,
@@ -6622,10 +7062,7 @@ export class InteractiveMode {
 				},
 				{ description: providerId === RADIUS_PROVIDER_ID ? t("auth.radiusIntro") : undefined },
 			);
-			this.editorContainer.clear();
-			this.editorContainer.addChild(selector);
-			this.ui.setFocus(selector);
-			this.ui.requestRender();
+			this.setEditorSlot(selector);
 		});
 	}
 
@@ -6692,17 +7129,9 @@ export class InteractiveMode {
 	private async showLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
 		const previousModel = this.session.model;
 		const dialog = new LoginDialogComponent(this.ui, providerId, (_success, _message) => {}, providerName);
-		this.editorContainer.clear();
-		this.editorContainer.addChild(dialog);
-		this.ui.setFocus(dialog);
-		this.ui.requestRender();
+		this.setEditorSlot(dialog);
 
-		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		};
+		const restoreEditor = () => this.restoreEditorSlot();
 
 		try {
 			await this.loginProvider(dialog, providerId, providerName, "oauth");
@@ -6805,17 +7234,12 @@ export class InteractiveMode {
 		reloadBox.addChild(new DynamicBorder(borderColor));
 
 		const previousEditor = this.editor;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(reloadBox);
-		this.ui.setFocus(reloadBox);
+		this.setEditorSlot(reloadBox);
 		this.ui.requestRender(true);
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const dismissReloadBox = (editor: Component) => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(editor);
-			this.ui.setFocus(editor);
-			this.ui.requestRender();
+			this.restoreEditorSlot(editor);
 		};
 
 		let chatRestoredBeforeSessionStart = false;
@@ -6833,7 +7257,7 @@ export class InteractiveMode {
 		try {
 			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
 			restoreChatBeforeSessionStart();
-			this.syncTodoPanel();
+			this.orchestratorPanel?.refresh();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;
 			if (isExpandable(activeHeader)) {
@@ -6967,10 +7391,10 @@ export class InteractiveMode {
 		await shareSession({
 			session: this.session,
 			ui: this.ui,
-			editorContainer: this.editorContainer,
-			editor: this.editor,
 			showStatus: (message) => this.showStatus(message),
 			showError: (message) => this.showError(message),
+			showEditorSlot: (component, focus) => this.setEditorSlot(component, focus),
+			restoreEditorSlot: () => this.restoreEditorSlot(),
 		});
 	}
 
@@ -6979,11 +7403,11 @@ export class InteractiveMode {
 			{
 				session: this.session,
 				ui: this.ui,
-				editorContainer: this.editorContainer,
-				editor: this.editor,
 				keybindings: this.keybindings,
 				showStatus: (message) => this.showStatus(message),
 				showError: (message) => this.showError(message),
+				showEditorSlot: (component, focus) => this.setEditorSlot(component, focus),
+				restoreEditorSlot: () => this.restoreEditorSlot(),
 			},
 			hint,
 		);
@@ -7473,6 +7897,9 @@ ${tableHeader}
 		if (this.unsubscribe) {
 			this.unsubscribe();
 		}
+		this.unsubscribeFocusInput?.();
+		this.unsubscribeFocusInput = undefined;
+		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
 		if (this.isInitialized) {
 			this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;

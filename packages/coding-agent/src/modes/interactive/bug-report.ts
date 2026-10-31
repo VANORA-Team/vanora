@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { Container, EditorComponent, TUI } from "@vanora/tui";
+import type { Component, TUI } from "@vanora/tui";
 import { getAuthCredential } from "../../cli/auth-command.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import {
@@ -26,11 +26,13 @@ import { theme } from "./theme/theme.ts";
 interface BugReportContext {
 	session: AgentSession;
 	ui: TUI;
-	editorContainer: Container;
-	editor: EditorComponent;
 	keybindings: KeybindingsManager;
 	showStatus: (message: string) => void;
 	showError: (message: string) => void;
+	/** Install a component into the editor slot and focus it. */
+	showEditorSlot: (component: Component, focus?: Component) => void;
+	/** Restore the editor slot; keeps a read-only view when one is open. */
+	restoreEditorSlot: () => void;
 }
 
 interface BugReportOptions {
@@ -40,7 +42,7 @@ interface BugReportOptions {
 	delivery: "upload" | "zip";
 }
 
-type Overlay = Container & { dispose?: () => void };
+type Overlay = Component & { dispose?: () => void };
 
 function disclaimer(): string {
 	return t("bugReport.disclaimer");
@@ -308,18 +310,12 @@ function showLoader(context: BugReportContext, message: string): BorderedLoader 
 }
 
 function showOverlay(context: BugReportContext, component: Overlay): void {
-	context.editorContainer.clear();
-	context.editorContainer.addChild(component);
-	context.ui.setFocus(component);
-	context.ui.requestRender();
+	context.showEditorSlot(component);
 }
 
 function restoreEditor(context: BugReportContext, component: Overlay): void {
 	component.dispose?.();
-	context.editorContainer.clear();
-	context.editorContainer.addChild(context.editor);
-	context.ui.setFocus(context.editor);
-	context.ui.requestRender();
+	context.restoreEditorSlot();
 }
 
 function errorMessage(error: unknown): string {

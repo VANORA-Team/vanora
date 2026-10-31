@@ -1,4 +1,41 @@
-import { type Component, Frame, HStack, ScrollView, type ScrollViewScrollbar, VStack } from "@vanora/tui";
+import {
+	type Component,
+	type Focusable,
+	Frame,
+	HStack,
+	ScrollView,
+	type ScrollViewOptions,
+	type ScrollViewScrollbar,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+	VStack,
+} from "@vanora/tui";
+
+/** Scroll view that owns keyboard focus for the conversation pane and focuses itself on click. */
+export class FocusableTranscriptScrollView extends ScrollView implements Focusable {
+	focused = false;
+
+	constructor(component: Component, options: ScrollViewOptions = {}) {
+		super(component, options);
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		if (event.button === "left" && (event.type === "press" || event.type === "click")) {
+			return {
+				handled: true,
+				focus: true,
+				target: {
+					component: this,
+					originX: event.screenX - event.x,
+					originY: event.screenY - event.y,
+					width: event.width,
+					height: event.height,
+				},
+			};
+		}
+		return super.handleMouse(event);
+	}
+}
 
 interface ChatViewportOptions {
 	readonly document: Component;
@@ -10,13 +47,22 @@ interface ChatViewportOptions {
 	readonly status: Component;
 	readonly editor: Component;
 	readonly footer: Component;
-	/** Persistent session sidebar, rendered to the right of the transcript. */
+	/** Persistent sidebar, rendered to the right of the transcript. */
 	readonly sidebar?: Component;
+	/** Frame title for the right column. */
+	readonly sidebarTitle?: string;
+	/** Set to false when the sidebar already owns its scrolling and fixed footer. */
+	readonly sidebarScrollable?: boolean;
 	/** Whether the sidebar is shown. Pure read: the host owns the state and the focus that follows it. */
 	readonly sidebarVisible?: () => boolean;
 	readonly widgetsAbove?: Component;
 	readonly widgetsBelow?: Component;
 	readonly borderStyle?: (text: string) => string;
+	/** Applied to a pane's border while that pane owns keyboard focus. */
+	readonly focusedBorderStyle?: (text: string) => string;
+	readonly isInputFocused?: () => boolean;
+	readonly isConversationFocused?: () => boolean;
+	readonly isSidebarFocused?: () => boolean;
 	readonly scrollbar?: ScrollViewScrollbar;
 	readonly scrollbarTrackStyle?: (text: string) => string;
 	readonly scrollbarThumbStyle?: (text: string) => string;
@@ -24,12 +70,12 @@ interface ChatViewportOptions {
 
 interface ChatViewport {
 	readonly root: Component;
-	readonly transcript: ScrollView;
+	readonly transcript: FocusableTranscriptScrollView;
 }
 
 /** Fullscreen workspace: conversation above input on the left, sessions filling the right column. */
 export function createChatViewport(options: ChatViewportOptions): ChatViewport {
-	const transcript = new ScrollView(options.document, {
+	const transcript = new FocusableTranscriptScrollView(options.document, {
 		follow: "end",
 		primary: true,
 		overscroll: "chain",
@@ -37,6 +83,11 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		...(options.scrollbarTrackStyle === undefined ? {} : { scrollbarTrackStyle: options.scrollbarTrackStyle }),
 		...(options.scrollbarThumbStyle === undefined ? {} : { scrollbarThumbStyle: options.scrollbarThumbStyle }),
 	});
+	const borderStyle = (isFocused: (() => boolean) | undefined): ((text: string) => string) | undefined => {
+		const focusedStyle = options.focusedBorderStyle ?? options.borderStyle;
+		if (!options.borderStyle && !focusedStyle) return undefined;
+		return (text) => (isFocused?.() ? (focusedStyle?.(text) ?? text) : (options.borderStyle?.(text) ?? text));
+	};
 	const dock = new VStack([
 		{ component: options.pendingMessages, shrink: 1, minSize: 0 },
 		{ component: options.status, shrink: 1, minSize: 0 },
@@ -45,8 +96,11 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		...(options.widgetsBelow === undefined ? [] : [{ component: options.widgetsBelow, shrink: 1, minSize: 0 }]),
 		{ component: options.footer, shrink: 1, minSize: 0 },
 	]);
-	const conversation = new Frame(transcript, { title: "Chat", borderStyle: options.borderStyle });
-	const input = new Frame(dock, { title: "Input", borderStyle: options.borderStyle });
+	const conversation = new Frame(transcript, {
+		title: "Chat",
+		borderStyle: borderStyle(options.isConversationFocused),
+	});
+	const input = new Frame(dock, { title: "Input", borderStyle: borderStyle(options.isInputFocused) });
 	const left = new VStack([
 		{ component: conversation, basis: 0, grow: 1, shrink: 1, minSize: 3 },
 		{ component: input, basis: "auto", grow: 0, shrink: 1, minSize: 3 },
@@ -56,10 +110,15 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 				[
 					{ component: left, basis: 0, grow: 1, shrink: 1, minSize: 1 },
 					{
-						component: new Frame(new ScrollView(options.sidebar, { overscroll: "contain" }), {
-							title: "Sessions",
-							borderStyle: options.borderStyle,
-						}),
+						component: new Frame(
+							options.sidebarScrollable === false
+								? options.sidebar
+								: new ScrollView(options.sidebar, { overscroll: "contain" }),
+							{
+								...(options.sidebarTitle === undefined ? {} : { title: options.sidebarTitle }),
+								borderStyle: borderStyle(options.isSidebarFocused),
+							},
+						),
 						basis: 30,
 						grow: 0,
 						shrink: 0,

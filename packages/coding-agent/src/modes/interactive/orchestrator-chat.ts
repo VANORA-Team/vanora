@@ -1,0 +1,48 @@
+import { t } from "../../core/i18n/index.ts";
+import type { CustomMessage } from "../../core/messages.ts";
+import { AGENT_MESSAGE, TASK_REPORT } from "../../core/task-scheduler.ts";
+
+/** Orchestration plumbing stays out of the transcript; reports are visible through the side panel. */
+const HIDDEN_ORCHESTRATION_TOOLS = new Set(["delegate", "tasks", "todo"]);
+
+export function isHiddenOrchestrationTool(toolName: string): boolean {
+	return HIDDEN_ORCHESTRATION_TOOLS.has(toolName);
+}
+
+export function isHiddenOrchestrationMessage(customType: string): boolean {
+	return customType === TASK_REPORT;
+}
+
+export function isAgentMessage(customType: string): boolean {
+	return customType === AGENT_MESSAGE;
+}
+
+function messageText(content: CustomMessage["content"]): string {
+	if (typeof content === "string") return content;
+	return content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join(" ");
+}
+
+function shortId(id: string): string {
+	return id.length > 8 ? id.slice(0, 8) : id;
+}
+
+function oneLine(value: string, maxLength = 120): string {
+	const text = value
+		.replace(/[\x00-\x1f\x7f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
+}
+
+/** Compress peer messages to one transcript line; the full envelope is not user-facing work. */
+export function formatAgentMessageLine(message: CustomMessage): string {
+	const details =
+		message.details && typeof message.details === "object" ? (message.details as Record<string, unknown>) : {};
+	const from = typeof details.from === "string" ? shortId(details.from) : "?";
+	const to = typeof details.to === "string" ? shortId(details.to) : "?";
+	const content = typeof details.content === "string" ? details.content : messageText(message.content);
+	return t("orchestrator.panel.agentMessage", { from, to, content: oneLine(content) });
+}

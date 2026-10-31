@@ -31,6 +31,11 @@ describe("chat viewport", () => {
 		expect(baseViewport({ scrollbar: "hidden" }).transcript.scrollbar).toBe("hidden");
 	});
 
+	test("does not add a default sidebar title", () => {
+		const viewport = baseViewport({ sidebar: new Text("side", 0, 0) });
+		expect(render(viewport.root).lines.join("\n")).not.toContain("Sessions");
+	});
+
 	test("keeps warnings off the landing page and shows warnings and errors after submission", () => {
 		let empty = true;
 		const document = new Text("Warning: No models available.\nError: No API key found for the selected model.", 0, 0);

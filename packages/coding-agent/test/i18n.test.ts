@@ -56,6 +56,13 @@ describe("catalogs", () => {
 		expect(getMessageKeys().length).toBeGreaterThan(0);
 	});
 
+	test("never exposes the internal orchestrator name in user-facing text", () => {
+		for (const key of getMessageKeys()) {
+			expect(en[key], `English text for ${key}`).not.toMatch(/orchestrator/i);
+			expect(zh[key], `Chinese text for ${key}`).not.toMatch(/orchestrator|编排者/i);
+		}
+	});
+
 	test("Chinese only uses placeholders defined by English", () => {
 		for (const key of getMessageKeys()) {
 			const english = placeholders(en[key]);

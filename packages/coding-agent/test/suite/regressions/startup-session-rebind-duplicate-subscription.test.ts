@@ -12,6 +12,8 @@ type RebindContext = {
 	updateAvailableProviderCount: () => Promise<void>;
 	updateEditorBorderColor: () => void;
 	updateTerminalTitle: () => void;
+	closeAgentView: () => void;
+	bindOrchestratorPanel: () => void;
 };
 
 type InteractiveModePrototype = {
@@ -51,6 +53,8 @@ describe("overlapping startup and replacement session rebinds", () => {
 			updateAvailableProviderCount: async () => {},
 			updateEditorBorderColor: () => {},
 			updateTerminalTitle,
+			closeAgentView: () => {},
+			bindOrchestratorPanel: () => {},
 		};
 
 		const startupRebind = interactiveModePrototype.rebindCurrentSession.call(context);

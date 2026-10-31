@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_RADIUS_GATEWAY } from "@vanora/ai/providers/radius-config";
-import { type Container, type EditorComponent, hyperlink, type TUI } from "@vanora/tui";
+import { type Component, hyperlink, type TUI } from "@vanora/tui";
 import { getAuthCredential } from "../../cli/auth-command.ts";
 import { getShareViewerUrl } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
@@ -16,10 +16,12 @@ import { theme } from "./theme/theme.ts";
 interface SessionShareContext {
 	session: AgentSession;
 	ui: TUI;
-	editorContainer: Container;
-	editor: EditorComponent;
 	showStatus: (message: string) => void;
 	showError: (message: string) => void;
+	/** Install a component into the editor slot and focus it. */
+	showEditorSlot: (component: Component, focus?: Component) => void;
+	/** Restore the editor slot; keeps a read-only view when one is open. */
+	restoreEditorSlot: () => void;
 }
 
 /** Trailing `pi.share` entry carrying the system prompt and tool schemas for the session viewer. */
@@ -121,10 +123,7 @@ async function tryShareViaRadius(tmpFile: string, context: SessionShareContext):
 	if (!token) return false;
 
 	const loader = new BorderedLoader(context.ui, theme, t("share.uploadingRadius"));
-	context.editorContainer.clear();
-	context.editorContainer.addChild(loader);
-	context.ui.setFocus(loader);
-	context.ui.requestRender();
+	context.showEditorSlot(loader);
 	loader.onAbort = () => {
 		restoreEditor(loader, context);
 		context.showStatus(t("share.cancelled"));
@@ -178,10 +177,7 @@ async function tryShareViaRadius(tmpFile: string, context: SessionShareContext):
 
 async function shareViaGist(tmpFile: string, context: SessionShareContext): Promise<void> {
 	const loader = new BorderedLoader(context.ui, theme, t("share.creatingGist"));
-	context.editorContainer.clear();
-	context.editorContainer.addChild(loader);
-	context.ui.setFocus(loader);
-	context.ui.requestRender();
+	context.showEditorSlot(loader);
 
 	let proc: ReturnType<typeof spawn> | null = null;
 	loader.onAbort = () => {
@@ -239,7 +235,5 @@ async function shareViaGist(tmpFile: string, context: SessionShareContext): Prom
 
 function restoreEditor(loader: BorderedLoader, context: SessionShareContext): void {
 	loader.dispose();
-	context.editorContainer.clear();
-	context.editorContainer.addChild(context.editor);
-	context.ui.setFocus(context.editor);
+	context.restoreEditorSlot();
 }

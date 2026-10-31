@@ -48,6 +48,7 @@ import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dis
 import { applyLanguageSetting, t } from "./core/i18n/index.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
+import { createOrchestrator, isOrchestrationEnabled, type Orchestrator } from "./core/orchestrator.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
@@ -64,6 +65,7 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
+import { createOrchestratorExtension } from "./extensions/orchestrator/index.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -456,6 +458,19 @@ export async function createSessionManager(
 	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
 }
 
+/** Whether interactive orchestration survives the CLI tool selection. */
+export function shouldEnableOrchestration(
+	appMode: AppMode,
+	parsed: Pick<Args, "help" | "listModels" | "tools" | "excludeTools" | "noTools" | "noBuiltinTools">,
+): boolean {
+	if (appMode !== "interactive" || parsed.help || parsed.listModels !== undefined) return false;
+	return isOrchestrationEnabled({
+		tools: parsed.tools,
+		excludeTools: parsed.excludeTools,
+		noTools: parsed.noTools ? "all" : parsed.noBuiltinTools ? "builtin" : undefined,
+	});
+}
+
 function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
@@ -757,6 +772,12 @@ export async function main(args: string[], options?: MainOptions) {
 				parsed.projectTrustOverride ??
 				(!hasTrustRequiringResources || trustStore.get(cwd) === true));
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		let orchestrator: Orchestrator | undefined;
+		const orchestrationEnabled = shouldEnableOrchestration(appMode, parsed);
+		const orchestrationExtension: InlineExtension = {
+			name: "orchestrator-ui",
+			factory: createOrchestratorExtension(() => orchestrator),
+		};
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -800,7 +821,9 @@ export async function main(args: string[], options?: MainOptions) {
 				noContextFiles: parsed.noContextFiles,
 				systemPrompt: parsed.systemPrompt,
 				appendSystemPrompt: parsed.appendSystemPrompt,
-				extensionFactories,
+				extensionFactories: orchestrationEnabled
+					? [...extensionFactories, orchestrationExtension]
+					: extensionFactories,
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -859,6 +882,25 @@ export async function main(args: string[], options?: MainOptions) {
 			noTools: sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
+		if (orchestrationEnabled) {
+			orchestrator = await createOrchestrator({
+				session: created.session,
+				agentDir,
+				childResources: {
+					additionalExtensionPaths: resolvedExtensionPaths,
+					additionalSkillPaths: resolvedSkillPaths,
+					additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
+					additionalThemePaths: resolvedThemePaths,
+					noExtensions: parsed.noExtensions,
+					disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+					noSkills: parsed.noSkills,
+					noPromptTemplates: parsed.noPromptTemplates,
+					noThemes: parsed.noThemes,
+					noContextFiles: parsed.noContextFiles,
+					extensionFactories,
+				},
+			});
+		}
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
 		if (created.session.model && cliThinkingOverride) {
 			created.session.setThinkingLevel(created.session.thinkingLevel);
@@ -868,6 +910,7 @@ export async function main(args: string[], options?: MainOptions) {
 			...created,
 			services,
 			diagnostics,
+			orchestrator,
 		};
 	};
 	time("createRuntime");

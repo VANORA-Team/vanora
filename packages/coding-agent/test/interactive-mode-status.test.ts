@@ -241,6 +241,16 @@ describe("InteractiveMode.showExtensionCustom", () => {
 		pushExtensionDialog: (InteractiveMode as any).prototype.pushExtensionDialog,
 		removeExtensionDialog: (InteractiveMode as any).prototype.removeExtensionDialog,
 		showTopExtensionDialog: (InteractiveMode as any).prototype.showTopExtensionDialog,
+		setEditorSlot(this: any, component: Component) {
+			this.editorContainer.clear();
+			this.editorContainer.addChild(component);
+			this.ui.setFocus(component);
+		},
+		restoreEditorSlot(this: any) {
+			this.editorContainer.clear();
+			this.editorContainer.addChild(this.editor);
+			this.ui.setFocus(this.editor);
+		},
 	});
 
 	test("overlay custom UI reclaims input after non-overlay custom UI closes", async () => {

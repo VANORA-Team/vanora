@@ -231,6 +231,14 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Open model selector"
     },
+    "app.focus.next": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Focus the next area: input, orchestration panel, conversation"
+    },
+    "app.focus.previous": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Focus the previous area: input, orchestration panel, conversation"
+    },
     "app.tools.expand": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle tool output"
@@ -282,6 +290,14 @@
     "app.session.toggleSidebar": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle session sidebar"
+    },
+    "app.orchestrator.cancelAgent": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Cancel the selected orchestration agent"
+    },
+    "app.orchestrator.agentView.back": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Leave the read-only agent transcript"
     },
     "app.tree.foldOrUp": {
       "$ref": "#/$defs/KeybindingValue",

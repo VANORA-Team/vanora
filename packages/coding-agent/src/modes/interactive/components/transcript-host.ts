@@ -1,0 +1,40 @@
+import { type Component, Container, isVirtualDocument, type VirtualDocument } from "@vanora/tui";
+
+/**
+ * Stable scroll document that swaps between the live chat and a read-only transcript. The scroll
+ * view owns its child for its whole lifetime, so callers switch the active child instead.
+ */
+export class TranscriptHost extends Container implements VirtualDocument {
+	private active: Component;
+
+	constructor(initial: Component) {
+		super();
+		this.active = initial;
+		this.addChild(initial);
+	}
+
+	get activeComponent(): Component {
+		return this.active;
+	}
+
+	show(component: Component): void {
+		if (component === this.active) return;
+		this.removeChild(this.active);
+		this.addChild(component);
+		this.active = component;
+		this.invalidate();
+	}
+
+	override render(width: number): string[] {
+		return this.active.render(width);
+	}
+
+	measureLines(width: number): number {
+		return isVirtualDocument(this.active) ? this.active.measureLines(width) : this.active.render(width).length;
+	}
+
+	renderLines(width: number, start: number, end: number): string[] {
+		if (isVirtualDocument(this.active)) return this.active.renderLines(width, start, end);
+		return this.active.render(width).slice(Math.max(0, start), Math.max(0, end));
+	}
+}
