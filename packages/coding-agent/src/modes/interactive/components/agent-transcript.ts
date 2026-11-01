@@ -132,7 +132,10 @@ export class AgentTranscriptView extends VirtualStack implements Focusable {
 	}
 
 	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
-		if (event.button === "left" && (event.type === "press" || event.type === "click")) {
+		// Leave press/drag/release unhandled so the renderer's screen-level text selection can run
+		// over the transcript rows (drag to select, release to copy). Only the synthesized click
+		// focuses the pane.
+		if (event.button === "left" && event.type === "click") {
 			return {
 				handled: true,
 				focus: true,

@@ -67,7 +67,8 @@ export class CompactionSummaryMessageComponent extends Box {
 			new MouseRegion(content, (event) => {
 				if (event.type !== "click" || event.button !== "left") return undefined;
 				this.setExpanded(!this.expanded);
-				return { handled: true };
+				// Non-consuming: let the click continue to the transcript pane, which owns focus.
+				return {};
 			}),
 		);
 	}

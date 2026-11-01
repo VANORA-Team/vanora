@@ -1,13 +1,24 @@
-import { type Component, Container, type ScrollView, setKeybindings, Text, type TuiMouseEvent } from "@vanora/tui";
+import {
+	type Component,
+	Container,
+	type ScrollView,
+	setKeybindings,
+	Text,
+	TuiAltScreen,
+	type TuiMouseEvent,
+} from "@vanora/tui";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { renderConfigSchemas } from "../scripts/generate-schemas.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { createChatViewport, FocusableTranscriptScrollView } from "../src/modes/interactive/chat-viewport.ts";
 import { AgentTranscriptView } from "../src/modes/interactive/components/agent-transcript.ts";
+import { CompactionSummaryMessageComponent } from "../src/modes/interactive/components/compaction-summary-message.ts";
 import { OrchestratorPanelComponent } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { cycleFocusArea, escapeFocusArea, type InteractiveFocusArea } from "../src/modes/interactive/focus.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 function mouseEvent(
 	y: number,
@@ -69,7 +80,8 @@ describe("focus mouse and key handling", () => {
 
 	test("clicking the conversation focuses its scroll view", () => {
 		const transcript = new FocusableTranscriptScrollView(new Text("message", 0, 0));
-		const result = transcript.handleMouse(mouseEvent(3, "press"));
+		expect(transcript.handleMouse(mouseEvent(3, "press"))).toBeUndefined();
+		const result = transcript.handleMouse(mouseEvent(3, "click"));
 		expect(result?.handled).toBe(true);
 		expect(result?.focus).toBe(true);
 		expect(transcript.handleMouse(mouseEvent(3, "wheel"))).toBeUndefined();
@@ -84,7 +96,8 @@ describe("focus mouse and key handling", () => {
 
 	test("clicking the read-only transcript focuses it", () => {
 		const view = new AgentTranscriptView();
-		const result = view.handleMouse(mouseEvent(0));
+		expect(view.handleMouse(mouseEvent(0, "press"))).toBeUndefined();
+		const result = view.handleMouse(mouseEvent(0, "click"));
 		expect(result?.handled).toBe(true);
 		expect(result?.focus).toBe(true);
 	});
@@ -120,6 +133,70 @@ describe("focus mouse and key handling", () => {
 
 		expect(context.ui.getFocusedComponent()).toBe(context.transcriptScrollView);
 	});
+});
+
+test("drags to select text inside the conversation and copies it", async () => {
+	const terminal = new VirtualTerminal(20, 4);
+	const copied: string[] = [];
+	const ui = new TuiAltScreen(terminal, undefined, undefined, {
+		copySelection: async (text) => {
+			copied.push(text);
+			return true;
+		},
+	});
+	const transcript = new FocusableTranscriptScrollView(new Text("alpha\nbeta\ngamma\ndelta", 0, 0));
+	ui.setLayoutRoot(transcript);
+	ui.start();
+	try {
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput("\x1b[<32;4;2M");
+		terminal.sendInput("\x1b[<0;4;2m");
+		await terminal.waitForRender();
+
+		expect(ui.hasActiveSelection()).toBe(true);
+		expect(copied).toEqual(["alpha\nbeta"]);
+
+		// A plain click still reaches the transcript and focuses it through the synthesized click.
+		terminal.sendInput("\x1b[<0;1;3M");
+		terminal.sendInput("\x1b[<0;1;3m");
+		await terminal.waitForRender();
+		expect(ui.getFocusedComponent()).toBe(transcript);
+	} finally {
+		ui.stop();
+	}
+});
+
+test("clicking a nested message toggles it and focuses the conversation", async () => {
+	initTheme("dark");
+	const terminal = new VirtualTerminal(40, 10);
+	const ui = new TuiAltScreen(terminal);
+	const message = new CompactionSummaryMessageComponent({
+		role: "compactionSummary",
+		summary: "compaction details",
+		tokensBefore: 1234,
+		timestamp: 0,
+	});
+	const transcript = new FocusableTranscriptScrollView(message);
+	ui.setLayoutRoot(transcript);
+	ui.start();
+	try {
+		await terminal.waitForRender();
+		const before = terminal.getViewport();
+		const row = before.findIndex((line) => line.includes("[compaction]"));
+		expect(row).toBeGreaterThanOrEqual(0);
+		expect(before.join("\n")).not.toContain("compaction details");
+
+		terminal.sendInput(`\x1b[<0;2;${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;2;${row + 1}m`);
+		await terminal.waitForRender();
+
+		expect(terminal.getViewport().join("\n")).toContain("compaction details");
+		expect(ui.getFocusedComponent()).toBe(transcript);
+	} finally {
+		ui.stop();
+	}
 });
 
 test("highlights the border of the focused pane", () => {

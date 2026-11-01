@@ -55,6 +55,7 @@
 - Orchestration traffic no longer floods the chat: `delegate`, `tasks`, and `todo` calls and task reports stay hidden, and messages between agents collapse to one line. The task and todo panels no longer sit above the input.
 - Fixed the read-only child-agent view leaving the input frame on screen. Opening the view hides the whole input box, border and title included, and the conversation fills the pane; leaving the view restores the input.
 - Fixed the orchestration panel truncating long rows. Rows now wrap at the panel width, a child agent's todo keeps its tree connectors across wrapped lines, and agent rows show state with a single status character (`▶`, `⏸`, `✓`, `✕`, `⊘`, `⋯`, `!`).
+- Fixed mouse drag-selection in the fullscreen chat transcript. The conversation panes now leave pointer press, drag, and release to the renderer's screen-level text selection, while clicks still focus the pane, including clicks on nested expandable message rows.
 
 ## [1.4.0] - 2026-10-21
 

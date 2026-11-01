@@ -30,7 +30,7 @@ function clickRow(component: Box, marker: string): void {
 		ctrl: false,
 		clickCount: 1,
 	};
-	expect(component.handleMouse(event)?.handled).toBe(true);
+	expect(component.handleMouse(event)).toBeUndefined();
 }
 
 describe("collapsible message components", () => {

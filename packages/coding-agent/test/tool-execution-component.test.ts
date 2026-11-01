@@ -655,7 +655,7 @@ describe("ToolExecutionComponent parity", () => {
 			ctrl: false,
 			clickCount: 1,
 		};
-		expect(component.handleMouse(event)?.handled).toBe(true);
+		expect(component.handleMouse(event)).toBeUndefined();
 		expect(stripAnsi(component.render(width).join("\n"))).toContain("hidden content");
 	});
 

@@ -217,7 +217,8 @@ export class AssistantMessageComponent extends MessageBlock {
 						if (event.type !== "click" || event.button !== "left") return undefined;
 						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
 						this.contentDirty = true;
-						return { handled: true };
+						// Non-consuming: let the click continue to the transcript pane, which owns focus.
+						return {};
 					}),
 				);
 				// Add spacing only when another visible assistant content block follows.

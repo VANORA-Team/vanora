@@ -180,7 +180,7 @@ test("keeps thinking clickable after adding the sender bar", () => {
 		clickCount: 1,
 	};
 	expect(reply.handleMouse({ ...event, x: 0 })).toBeUndefined();
-	expect(reply.handleMouse(event)?.handled).toBe(true);
+	expect(reply.handleMouse(event)).toBeUndefined();
 	const collapsed = reply.render(width).map(stripTerminalSequences).join("\n");
 	expect(collapsed).not.toContain("Inspect credentials.");
 	expect(collapsed).toContain("▌ Thinking...");
