@@ -1394,7 +1394,7 @@ export class InteractiveMode {
 
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
 
-		this.updateGoalStatus();
+		this.updateGoalStatus?.();
 
 		// Process initial messages
 		if (initialMessage) {
