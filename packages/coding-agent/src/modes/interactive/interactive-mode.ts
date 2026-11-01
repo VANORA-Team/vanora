@@ -4192,7 +4192,7 @@ export class InteractiveMode {
 
 		this.footer.invalidate();
 		this.programStatus.handleEvent(event);
-		this.updateGoalStatus();
+		this.updateGoalStatus?.();
 
 		switch (event.type) {
 			case "agent_start":

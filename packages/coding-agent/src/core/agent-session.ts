@@ -468,6 +468,7 @@ export class AgentSession {
 	private _goalTurnStartedAt: number | null = null;
 	private _goalTurnId: string | null = null;
 	private _goalBudgetNoticeSentFor: string | null = null;
+	private _goalToolsRegistered = false;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
 	private _initialActiveToolNames?: string[];
 	/**
@@ -565,7 +566,6 @@ export class AgentSession {
 		const restoredGoal = latestGoal(this.sessionManager.getBranch());
 		this._goal = restoredGoal.goal;
 		this._goalStatusBarEnabled = restoredGoal.statusBarEnabled;
-		this._customTools = [...this._customTools, ...createGoalToolDefinitions(this)];
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -1737,10 +1737,18 @@ export class AgentSession {
 		}
 	}
 
+	private _ensureGoalTools(): void {
+		if (this._goalToolsRegistered) return;
+		this._goalToolsRegistered = true;
+		this._customTools.push(...createGoalToolDefinitions(this));
+		this._refreshToolRegistry();
+	}
+
 	private _syncGoalTools(): void {
+		const wantGoalTools = this._goal?.status === "active";
+		if (wantGoalTools) this._ensureGoalTools();
 		if (!this._toolRegistry.has("get_goal")) return;
 		const active = new Set(this.getActiveToolNames());
-		const wantGoalTools = this._goal?.status === "active";
 		for (const name of ["get_goal", "update_goal", "create_goal"]) {
 			if (wantGoalTools) active.add(name);
 			else active.delete(name);
