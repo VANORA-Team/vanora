@@ -121,7 +121,7 @@ Inline extension factories can be supplied through `DefaultResourceLoader`. Give
 
 The CLI loads `codemode`, `tool_search`, and MCP as built-in extensions. SDK sessions do not; add `createCodemodeExtension()`, `createToolSearchExtension()`, and `createMcpExtension()` to the `extensionFactories` of `DefaultResourceLoader`. `codemode` and `tool_search` are registered inactive: enable them through the `defaultTools` setting (`["+codemode", "+tool_search"]` keeps the other default tools), or let the MCP extension activate them: `codemode` for servers with `codemode` exposure, `tool_search` for servers with `deferred` exposure. The MCP extension connects its servers on `session_start`, so call `session.bindExtensions()`. See [Codemode and MCP](../examples/sdk/14-codemode-mcp.ts).
 
-The CLI also loads the persistent goal extension as `builtin:goal`. SDK hosts that want goal mode must add `createGoalExtension()` to their extension factories; goal state is stored in the active session branch and reloads pause active goals instead of silently continuing them.
+Goal mode is built into the session. `session.setGoal()`, `pauseGoal()`, `resumeGoal()`, and `clearGoal()` control it, and `session.getGoalState()` and `getGoalStatusLine()` report it. Goal state is stored in the active session branch, and every continuation message is a normal session message.
 
 See the focused examples for [models](../examples/sdk/02-custom-model.ts), [tools](../examples/sdk/05-tools.ts), [extensions](../examples/sdk/06-extensions.ts), and [full control](../examples/sdk/12-full-control.ts).
 

@@ -784,5 +784,6 @@
 	"sessionCwd.error": "Stored session working directory does not exist: {sessionCwd}{sessionFile}\nCurrent working directory: {fallbackCwd}",
 	"sessionCwd.sessionFile": "\nSession file: {path}",
 	"startup.couldNotRestoreModel": "Could not restore model {model}",
-	"startup.usingModel": ". Using {model}"
+	"startup.usingModel": ". Using {model}",
+	"slash.goal": "Pursue a persistent goal with automatic continuation"
 }

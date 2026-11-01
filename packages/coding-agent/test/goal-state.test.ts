@@ -10,9 +10,9 @@ import {
 	parsePersistedGoalData,
 	parseTokenBudget,
 	statusLine,
+	tokenDeltaFromUsage,
 	truncateObjective,
-} from "../src/extensions/goal/goal-state.ts";
-import { tokenDeltaFromUsage } from "../src/extensions/goal/usage.ts";
+} from "../src/core/goal.ts";
 
 describe("goal state", () => {
 	test("parses token budgets and removes the flag from the objective", () => {

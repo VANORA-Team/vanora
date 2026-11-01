@@ -784,5 +784,6 @@
 	"sessionCwd.error": "session 保存的 cwd 不存在：{sessionCwd}{sessionFile}\n当前 cwd：{fallbackCwd}",
 	"sessionCwd.sessionFile": "\nsession 文件：{path}",
 	"startup.couldNotRestoreModel": "无法恢复 model {model}",
-	"startup.usingModel": "。改用 {model}"
+	"startup.usingModel": "。改用 {model}",
+	"slash.goal": "持续追求一个目标并自动续跑"
 }

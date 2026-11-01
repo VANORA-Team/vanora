@@ -41,6 +41,7 @@ export function getBuiltinSlashCommands(): BuiltinSlashCommand[] {
 		{ name: "new", description: t("slash.new") },
 		{ name: "compact", description: t("slash.compact") },
 		{ name: "resume", description: t("slash.resume") },
+		{ name: "goal", description: t("slash.goal"), argumentHint: "[set] [--tokens 50k] <objective>" },
 		{ name: "reload", description: t("slash.reload") },
 		{ name: "quit", description: t("slash.quit", { app: APP_NAME }) },
 	];

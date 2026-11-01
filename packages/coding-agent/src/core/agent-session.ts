@@ -116,6 +116,19 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import {
+	accountGoalTurn,
+	createGoalState,
+	GOAL_ENTRY_TYPE,
+	GOAL_EVENT_TYPE,
+	type GoalEventDetails,
+	type GoalEventKind,
+	type GoalState,
+	goalEventContent,
+	latestGoal,
+	statusLine,
+	tokenDeltaFromUsage,
+} from "./goal.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -150,6 +163,7 @@ import {
 	normalizeBuildSystemPromptOptions,
 } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
+import { createGoalToolDefinitions } from "./tools/goal.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
@@ -449,6 +463,11 @@ export class AgentSession {
 	private _customTools: ToolDefinition[];
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
+	private _goal: GoalState | null = null;
+	private _goalStatusBarEnabled = true;
+	private _goalTurnStartedAt: number | null = null;
+	private _goalTurnId: string | null = null;
+	private _goalBudgetNoticeSentFor: string | null = null;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
 	private _initialActiveToolNames?: string[];
 	/**
@@ -543,11 +562,17 @@ export class AgentSession {
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
 
+		const restoredGoal = latestGoal(this.sessionManager.getBranch());
+		this._goal = restoredGoal.goal;
+		this._goalStatusBarEnabled = restoredGoal.statusBarEnabled;
+		this._customTools = [...this._customTools, ...createGoalToolDefinitions(this)];
+
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
 			includeAllExtensionTools: true,
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
+		this._syncGoalTools();
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -1148,6 +1173,17 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+		if (event.type === "turn_start") {
+			this._goalTurnStartedAt = Date.now();
+			this._goalTurnId = this._goal?.status === "active" ? this._goal.id : null;
+		}
+		if (event.type === "turn_end") {
+			const startedAt = this._goalTurnStartedAt;
+			this._goalTurnStartedAt = null;
+			if (startedAt !== null) {
+				this._recordGoalTurn(event.message, Math.max(0, Math.round((Date.now() - startedAt) / 1000)));
+			}
+		}
 		// Every request starts with the response of its assistant message; providers that stream no
 		// content blocks answer only once, so this timestamp is their slowest possible first token.
 		if (
@@ -1580,6 +1616,186 @@ export class AgentSession {
 	/** Current retry attempt (0 if not retrying) */
 	get retryAttempt(): number {
 		return this._retryAttempt;
+	}
+
+	// =========================================================================
+	// Goals
+	// =========================================================================
+
+	/** The goal on the active branch, or null when none is set. */
+	getGoalState(): GoalState | null {
+		return this._goal;
+	}
+
+	/** Goal accessor used by the native goal tools. */
+	getGoal(): GoalState | null {
+		return this._goal;
+	}
+
+	/** Footer text for the current goal, or undefined when unset or hidden. */
+	getGoalStatusLine(): string | undefined {
+		return this._goalStatusBarEnabled ? statusLine(this._goal) : undefined;
+	}
+
+	/** Set or replace the goal and start pursuing it. */
+	async setGoal(objective: string, tokenBudget: number | null = null): Promise<GoalState> {
+		const goal = createGoalState(objective, tokenBudget);
+		await this._commitGoal(goal, "active");
+		return goal;
+	}
+
+	/** Pause automatic continuation without removing the goal. */
+	async pauseGoal(): Promise<boolean> {
+		if (this._goal?.status !== "active") return false;
+		await this._commitGoal({ ...this._goal, status: "paused", updatedAt: Date.now() }, "paused");
+		return true;
+	}
+
+	/** Resume a paused goal. */
+	async resumeGoal(): Promise<boolean> {
+		if (this._goal?.status !== "paused") return false;
+		await this._commitGoal({ ...this._goal, status: "active", updatedAt: Date.now() }, "resumed");
+		return true;
+	}
+
+	/** Remove the goal from the session branch. */
+	async clearGoal(): Promise<boolean> {
+		const previous = this._goal;
+		if (!previous) return false;
+		this._goal = null;
+		this._goalTurnStartedAt = null;
+		this._goalTurnId = null;
+		this._persistGoal(null);
+		this._syncGoalTools();
+		await this._emitGoalEvent("cleared", previous);
+		return true;
+	}
+
+	/** Show or hide the goal footer status. */
+	setGoalStatusBarEnabled(enabled: boolean): void {
+		this._goalStatusBarEnabled = enabled;
+		this._persistGoal(this._goal);
+	}
+
+	/** Whether the goal footer status is shown. */
+	getGoalStatusBarEnabled(): boolean {
+		return this._goalStatusBarEnabled;
+	}
+
+	/** Create or replace the goal from a tool call without starting a new run. */
+	createGoal(objective: string, tokenBudget: number | null): GoalState {
+		const goal = createGoalState(objective, tokenBudget);
+		this._goal = goal;
+		this._persistGoal(goal);
+		this._syncGoalTools();
+		return goal;
+	}
+
+	/** Mark the current goal complete from a tool call. */
+	completeGoal(): GoalState | null {
+		if (!this._goal) return null;
+		const goal: GoalState = { ...this._goal, status: "complete", updatedAt: Date.now() };
+		this._goal = goal;
+		this._goalTurnStartedAt = null;
+		this._goalTurnId = null;
+		this._persistGoal(goal);
+		this._syncGoalTools();
+		return goal;
+	}
+
+	private async _commitGoal(goal: GoalState, kind: GoalEventKind): Promise<void> {
+		this._goal = goal;
+		if (goal.status !== "active") {
+			this._goalTurnStartedAt = null;
+			this._goalTurnId = null;
+			this._goalBudgetNoticeSentFor = null;
+		}
+		this._persistGoal(goal);
+		this._syncGoalTools();
+		await this._emitGoalEvent(kind, goal);
+	}
+
+	private _persistGoal(goal: GoalState | null): void {
+		this.sessionManager.appendCustomEntry(GOAL_ENTRY_TYPE, { goal, statusBarEnabled: this._goalStatusBarEnabled });
+	}
+
+	private async _emitGoalEvent(kind: GoalEventKind, goal: GoalState): Promise<void> {
+		const details: GoalEventDetails = { kind, goal, timestamp: Date.now() };
+		const startsRun = kind === "active" || kind === "resumed";
+		const options = this.isStreaming
+			? { deliverAs: "followUp" as const }
+			: startsRun
+				? { triggerTurn: true }
+				: undefined;
+		try {
+			await this.sendCustomMessage(
+				{ customType: GOAL_EVENT_TYPE, content: goalEventContent(kind, goal), display: true, details },
+				options,
+			);
+		} catch {
+			// The session may be replaced or aborted while the goal command runs.
+		}
+	}
+
+	private _syncGoalTools(): void {
+		if (!this._toolRegistry.has("get_goal")) return;
+		const active = new Set(this.getActiveToolNames());
+		const wantGoalTools = this._goal?.status === "active";
+		for (const name of ["get_goal", "update_goal", "create_goal"]) {
+			if (wantGoalTools) active.add(name);
+			else active.delete(name);
+		}
+		this.setActiveToolsByName([...active]);
+	}
+
+	private _reloadGoalState(): void {
+		const restored = latestGoal(this.sessionManager.getBranch());
+		this._goal = restored.goal;
+		this._goalStatusBarEnabled = restored.statusBarEnabled;
+		this._goalTurnStartedAt = null;
+		this._goalTurnId = null;
+		this._syncGoalTools();
+	}
+
+	private _recordGoalTurn(message: AgentMessage, elapsedSeconds: number): void {
+		const goal = this._goal;
+		if (!goal || goal.id !== this._goalTurnId) return;
+		const usage = message.role === "assistant" ? message.usage : undefined;
+		const next = accountGoalTurn(goal, tokenDeltaFromUsage(usage), elapsedSeconds);
+		this._goal = next;
+		if (next.status !== "active") {
+			this._goalTurnStartedAt = null;
+			this._goalTurnId = null;
+		}
+		this._persistGoal(next);
+		if (next.status !== goal.status) this._syncGoalTools();
+	}
+
+	private _queueGoalContinuation(): boolean {
+		const goal = this._goal;
+		if (!goal || this.agent.hasQueuedMessages()) return false;
+		if (goal.status === "active") {
+			this.agent.followUp(this._goalMessage("continuation", goal));
+			return true;
+		}
+		if (goal.status === "budget_limited" && this._goalBudgetNoticeSentFor !== goal.id) {
+			this._goalBudgetNoticeSentFor = goal.id;
+			this.agent.followUp(this._goalMessage("budget_limited", goal));
+			return true;
+		}
+		return false;
+	}
+
+	private _goalMessage(kind: GoalEventKind, goal: GoalState): CustomMessage {
+		const details: GoalEventDetails = { kind, goal, timestamp: Date.now() };
+		return {
+			role: "custom",
+			customType: GOAL_EVENT_TYPE,
+			content: goalEventContent(kind, goal),
+			display: true,
+			details,
+			timestamp: Date.now(),
+		};
 	}
 
 	/**
@@ -2125,7 +2341,9 @@ export class AgentSession {
 	}
 
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
-		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
+		if (!this._extensionRunner.hasHandlers("agent_before_settle")) {
+			return this._queueGoalContinuation() || this.agent.hasQueuedMessages();
+		}
 		this._isBeforeSettle = true;
 		this._abortDuringBeforeSettle = false;
 		try {
@@ -2137,7 +2355,7 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
 			if (this._abortDuringBeforeSettle) return false;
-			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
+			const shouldContinue = result.continue || this.agent.hasQueuedMessages() || this._queueGoalContinuation();
 			if (shouldContinue && !finalContext.canContinue) {
 				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
 				return false;
@@ -3854,6 +4072,7 @@ export class AgentSession {
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
+		this._syncGoalTools();
 
 		const hasBindings =
 			this._extensionUIContext ||
@@ -4306,6 +4525,7 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
+			this._reloadGoalState();
 
 			// Emit session_tree event
 			await this._extensionRunner.emit({

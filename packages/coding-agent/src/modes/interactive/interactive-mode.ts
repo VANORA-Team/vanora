@@ -96,6 +96,7 @@ import type {
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
+import { goalUsage, parseTokenBudget, statusLine } from "../../core/goal.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { applyLanguageSetting, type LanguageSetting, t, tPlural } from "../../core/i18n/index.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
@@ -1393,6 +1394,8 @@ export class InteractiveMode {
 
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
 
+		this.updateGoalStatus();
+
 		// Process initial messages
 		if (initialMessage) {
 			this.startConversation(initialMessage);
@@ -2501,6 +2504,10 @@ export class InteractiveMode {
 	private setExtensionStatus(key: string, text: string | undefined): void {
 		this.footerDataProvider.setExtensionStatus(key, text);
 		this.ui.requestRender();
+	}
+
+	private updateGoalStatus(): void {
+		this.setExtensionStatus("goal", this.session.getGoalStatusLine());
 	}
 
 	private setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean {
@@ -4078,6 +4085,11 @@ export class InteractiveMode {
 				await this.handleClearCommand();
 				return;
 			}
+			if (text === "/goal" || text.startsWith("/goal ")) {
+				this.editor.setText("");
+				await this.handleGoalCommand(text);
+				return;
+			}
 			if (text === "/compact" || text.startsWith("/compact ")) {
 				const customInstructions = text.startsWith("/compact ") ? text.slice(9).trim() : undefined;
 				this.editor.setText("");
@@ -4180,6 +4192,7 @@ export class InteractiveMode {
 
 		this.footer.invalidate();
 		this.programStatus.handleEvent(event);
+		this.updateGoalStatus();
 
 		switch (event.type) {
 			case "agent_start":
@@ -7580,6 +7593,72 @@ export class InteractiveMode {
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		}
+	}
+
+	private async handleGoalCommand(text: string): Promise<void> {
+		const args = text.slice("/goal".length).trim();
+
+		if (!args || args === "status") {
+			const goal = this.session.getGoalState();
+			this.chatContainer.addChild(new Spacer(1));
+			const line = goal
+				? `${statusLine(goal)}\nObjective: ${goal.objective}\nUsage: ${goalUsage(goal)}`
+				: "No goal is set. Usage: /goal [set] [--tokens 50k] <objective>";
+			this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", line), 1, 0));
+			this.ui.requestRender();
+			return;
+		}
+
+		if (args === "statusbar" || args === "statusbar on" || args === "statusbar off" || args === "statusbar toggle") {
+			const value = args.split(/\s+/)[1];
+			const enabled = value === "on" ? true : value === "off" ? false : !this.session.getGoalStatusBarEnabled();
+			this.session.setGoalStatusBarEnabled(enabled);
+			this.updateGoalStatus();
+			this.showStatus(`Goal status bar ${enabled ? "enabled" : "disabled"}.`);
+			return;
+		}
+
+		if (args === "clear") {
+			const cleared = await this.session.clearGoal();
+			this.updateGoalStatus();
+			if (cleared) this.showStatus("Goal cleared.");
+			else this.showWarning("No goal is set.");
+			return;
+		}
+
+		if (args === "pause") {
+			const paused = await this.session.pauseGoal();
+			this.updateGoalStatus();
+			if (paused) this.showStatus("Goal paused.");
+			else this.showWarning("No active goal to pause.");
+			return;
+		}
+
+		if (args === "resume") {
+			const goal = this.session.getGoalState();
+			if (goal?.status === "budget_limited") {
+				this.showWarning("Goal token budget is exhausted; set a new goal to continue.");
+				return;
+			}
+			const resumed = await this.session.resumeGoal();
+			this.updateGoalStatus();
+			if (resumed) this.showStatus("Goal resumed.");
+			else this.showWarning("No paused goal to resume.");
+			return;
+		}
+
+		const objectiveInput = args.startsWith("set ") ? args.slice(4).trim() : args;
+		const parsed = parseTokenBudget(objectiveInput);
+		if (parsed.error) {
+			this.showWarning(parsed.error);
+			return;
+		}
+		if (!parsed.objective) {
+			this.showWarning("Usage: /goal [set] [--tokens 50k] <objective>");
+			return;
+		}
+		await this.session.setGoal(parsed.objective, parsed.tokenBudget);
+		this.updateGoalStatus();
 	}
 
 	private handleNameCommand(text: string): void {
