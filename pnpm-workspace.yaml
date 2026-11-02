@@ -1,0 +1,13 @@
+packages:
+  - packages/*
+  - apps/*
+  - packages/coding-agent/examples/extensions/with-deps
+  - packages/coding-agent/examples/extensions/custom-provider-anthropic
+  - packages/coding-agent/examples/extensions/custom-provider-gitlab-duo
+  - packages/coding-agent/examples/extensions/sandbox
+  - packages/coding-agent/examples/extensions/gondolin
+
+# Link local workspace packages when their declared versions match.
+# Keep dependency declarations compatible with npm workspaces.
+linkWorkspacePackages: true
+preferWorkspacePackages: true
