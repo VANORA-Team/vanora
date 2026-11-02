@@ -1,12 +1,5 @@
 import type { AgentMessage } from "@vanora/agent";
-import {
-	type Focusable,
-	getKeybindings,
-	Spacer,
-	type TuiMouseDispatchResult,
-	type TuiMouseEvent,
-	VirtualStack,
-} from "@vanora/tui";
+import { getKeybindings, Spacer, VirtualStack } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
 import type { ScheduledTask } from "../../../core/task-scheduler.ts";
 import { theme } from "../theme/theme.ts";
@@ -105,22 +98,14 @@ export function planAgentTranscript(input: AgentTranscriptInput): AgentTranscrip
 /**
  * Hosts one child transcript. Content is rebuilt only when the host asks for it, and only the back
  * keybinding is accepted: no editable text, submissions, aborts, or model actions can reach the
- * root session.
+ * root session. The conversation pane stays the focus identity; it routes the pane's keys here
+ * while this read-only document is shown.
  */
-export class AgentTranscriptView extends VirtualStack implements Focusable {
-	private _focused = false;
+export class AgentTranscriptView extends VirtualStack {
 	private plan?: AgentTranscriptPlan;
 	private renderMessages?: (target: AgentTranscriptView, messages: readonly AgentMessage[]) => void;
 
 	onBack?: () => void;
-
-	get focused(): boolean {
-		return this._focused;
-	}
-
-	set focused(value: boolean) {
-		this._focused = value;
-	}
 
 	setContent(
 		plan: AgentTranscriptPlan,
@@ -129,26 +114,6 @@ export class AgentTranscriptView extends VirtualStack implements Focusable {
 		this.plan = plan;
 		this.renderMessages = renderMessages;
 		this.rebuild();
-	}
-
-	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
-		// Leave press/drag/release unhandled so the renderer's screen-level text selection can run
-		// over the transcript rows (drag to select, release to copy). Only the synthesized click
-		// focuses the pane.
-		if (event.button === "left" && event.type === "click") {
-			return {
-				handled: true,
-				focus: true,
-				target: {
-					component: this,
-					originX: event.screenX - event.x,
-					originY: event.screenY - event.y,
-					width: event.width,
-					height: event.height,
-				},
-			};
-		}
-		return super.handleMouse(event);
 	}
 
 	handleInput(data: string): void {

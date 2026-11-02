@@ -127,12 +127,12 @@ In fullscreen mode, these actions control the transcript and take precedence ove
 | `app.suspend` | `ctrl+z` (None on Windows) | Suspend to background |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`externalEditor`, `$VISUAL`, `$EDITOR`, Notepad on Windows, or `nano` elsewhere) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows and WSL) | Paste files on macOS, images, or text from clipboard |
-| `app.focus.next` | `ctrl+shift+b` | Focus the next area: input, orchestration panel, conversation |
-| `app.focus.previous` | `ctrl+shift+m` | Focus the previous area: input, orchestration panel, conversation |
+| `app.focus.next` | `ctrl+alt+right` | Focus the next pane: input -> orchestration panel -> conversation |
+| `app.focus.previous` | `ctrl+alt+left` | Focus the previous pane: input -> orchestration panel -> conversation |
 
 On native Windows, `app.suspend` has no default because Windows terminals do not support Unix job control. If you assign it manually, Vanora shows a status message instead of suspending. WSL uses the normal `ctrl+z` and `fg` behavior.
 
-In fullscreen mode, the focus shortcuts cycle through the input, the orchestration panel, and the conversation. A hidden panel is skipped, and the focused pane's border is highlighted. `app.interrupt` (`escape` by default) returns to the input from the panel or conversation; mouse clicks on any of the three regions also move focus there.
+In fullscreen mode, the focus shortcuts cycle through the input, the orchestration panel, and the conversation. A hidden panel is skipped, and each pane tints its own border while it owns focus. `app.interrupt` (`escape` by default) cancels the running turn from the panel or conversation without moving focus; mouse clicks on any of the three panes also move focus there.
 
 ### Sessions
 
@@ -183,7 +183,7 @@ Used while the read-only agent transcript has focus.
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | Collapse or expand tool output |
-| `app.message.copy` | `ctrl+x` | Copy the selected message in `/tree`; in fullscreen mode, copy the active selection when `fullscreenCopyOnSelect` is `false`; otherwise copy the last assistant message. On OAuth sign-in screens, copy the sign-in URL |
+| `app.message.copy` | `ctrl+x` | Copy the selected message in `/tree`; in fullscreen mode, copy the focused pane's active selection, otherwise the last assistant message. On OAuth sign-in screens, copy the sign-in URL |
 | `app.message.followUp` | `alt+enter` (`ctrl+q` on Windows and WSL) | Queue follow-up message |
 | `app.message.dequeue` | `alt+up` (`alt+q` on Windows and WSL) | Restore queued messages to editor |
 

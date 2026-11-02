@@ -27,9 +27,12 @@ type AgentViewSlotContext = {
 	sessionManager: { getCwd(): string };
 	session: { sessionManager: { getCwd(): string } };
 	orchestratorPanel: undefined;
+	/** Conversation pane of a fullscreen workspace; the slot tests leave it unset. */
+	transcriptScrollView: Component | undefined;
 	ui: FocusUi;
 	showStatus: (message: string) => void;
 	disposeActiveSelector: () => void;
+	conversationFocusTarget(this: AgentViewSlotContext): Component | undefined;
 	openAgentView(this: AgentViewSlotContext, taskId: string): void;
 	closeAgentView(this: AgentViewSlotContext): void;
 	openMainSession(this: AgentViewSlotContext): void;
@@ -46,6 +49,7 @@ type AgentViewSlotContext = {
 	bindCurrentSessionExtensions(this: AgentViewSlotContext): Promise<void>;
 	updateAvailableProviderCount(this: AgentViewSlotContext): void;
 	updateEditorBorderColor(this: AgentViewSlotContext): void;
+	configureEditorSelection(this: AgentViewSlotContext, editor: Component): void;
 	updateTerminalTitle(this: AgentViewSlotContext): void;
 	subscribeToAgent(this: AgentViewSlotContext): void;
 };
@@ -160,9 +164,11 @@ function createContext(): AgentViewSlotContext {
 		sessionManager: session.sessionManager,
 		session,
 		orchestratorPanel: undefined,
+		transcriptScrollView: undefined,
 		ui: createUi(),
 		showStatus: vi.fn(),
 		disposeActiveSelector: vi.fn(),
+		conversationFocusTarget: prototype.conversationFocusTarget,
 		openAgentView: prototype.openAgentView,
 		closeAgentView: prototype.closeAgentView,
 		openMainSession: prototype.openMainSession,
@@ -179,6 +185,7 @@ function createContext(): AgentViewSlotContext {
 		bindCurrentSessionExtensions: async () => {},
 		updateAvailableProviderCount: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
+		configureEditorSelection: prototype.configureEditorSelection,
 		updateTerminalTitle: vi.fn(),
 		subscribeToAgent: vi.fn(),
 	};

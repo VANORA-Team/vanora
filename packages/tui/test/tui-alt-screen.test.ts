@@ -1,10 +1,5 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import {
-	AltScreenSearchComponent,
-	AltScreenSearchIndex,
-	findAltScreenSearchMatches,
-} from "../src/alt-screen-search.ts";
 import { Box } from "../src/components/box.ts";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
@@ -21,9 +16,14 @@ import {
 	resetCapabilitiesCache,
 	setCapabilities,
 } from "../src/terminal-image.ts";
-import { renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
+import {
+	type Component,
+	type ComponentRect,
+	renderFakeCursor,
+	type TuiMouseEvent,
+	type VirtualDocument,
+} from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
-import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -41,6 +41,29 @@ class InputOverlay {
 	}
 
 	invalidate(): void {}
+}
+
+/** Transcript document that measures its height and renders row ranges, like the live conversation pane. */
+class VirtualLines implements Component, VirtualDocument {
+	private readonly lines: readonly string[];
+
+	constructor(lines: readonly string[]) {
+		this.lines = lines;
+	}
+
+	render(): string[] {
+		return [...this.lines];
+	}
+
+	invalidate(): void {}
+
+	measureLines(): number {
+		return this.lines.length;
+	}
+
+	renderLines(_width: number, start: number, end: number): string[] {
+		return this.lines.slice(Math.max(0, start), Math.max(0, end));
+	}
 }
 
 class RecordingTerminal extends VirtualTerminal {
@@ -97,143 +120,11 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("shows a clickable jump-to-end indicator on the transcript's last row while scrolled up", async () => {
-		const terminal = new VirtualTerminal(30, 6);
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			scrollToEndIndicator: () => "\x1b[7m ↓ Jump to end \x1b[27m",
-		});
-		const transcript = new ScrollView(
-			new Text(Array.from({ length: 8 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ follow: "end", primary: true },
-		);
-		tui.setLayoutRoot(
-			new VStack([
-				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
-				{ component: new Text("editor\nfooter", 0, 0), basis: "auto", minSize: 1 },
-			]),
-		);
-		tui.start();
-		await terminal.waitForRender();
-		assert.ok(!terminal.getViewport().some((line) => line.includes("Jump to end")));
-
-		terminal.sendInput("\x1b[<64;1;1M");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, false);
-		assert.strictEqual(terminal.getViewport()[3], "line 7  ↓ Jump to end         ");
-		assert.strictEqual(terminal.getViewport()[4]?.trimEnd(), "editor");
-
-		// Pressing next to the label starts a selection instead of jumping.
-		terminal.sendInput("\x1b[<0;2;4M");
-		terminal.sendInput("\x1b[<0;2;4m");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, false);
-
-		terminal.sendInput("\x1b[<0;15;4M");
-		terminal.sendInput("\x1b[<0;15;4m");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, true);
-		assert.deepStrictEqual(
-			terminal.getViewport().map((line) => line.trimEnd()),
-			["line 5", "line 6", "line 7", "line 8", "editor", "footer"],
-		);
-		tui.stop();
-	});
-
-	it("keeps the jump-to-end indicator centered as the auto scrollbar hides and reappears", async () => {
-		// Regression test for #9136: auto scrollbar visibility must not move the indicator.
-		const terminal = new VirtualTerminal(80, 6);
-		const label = " ↓ Jump to latest message · End ";
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			scrollToEndIndicator: () => label,
-		});
-		const transcript = new ScrollView(
-			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ follow: "end", primary: true, scrollbar: "auto", scrollbarHideDelayMs: 0 },
-		);
-		tui.setLayoutRoot(transcript);
-		tui.start();
-		try {
-			await terminal.waitForRender();
-
-			// Scrolling over the track keeps the scrollbar visible until the pointer leaves.
-			terminal.sendInput("\x1b[<64;80;1M");
-			await terminal.waitForRender();
-			assert.strictEqual(transcript.isScrollbarVisible, true);
-			assert.strictEqual(transcript.isFollowingEnd, false);
-			const scrollTop = transcript.scrollTop;
-			const visibleColumn = terminal.getViewport()[5].indexOf(label);
-
-			// Leaving the track lets the auto-hide timer expire without changing the content.
-			terminal.sendInput("\x1b[<35;79;1M");
-			await terminal.waitForRender();
-			assert.strictEqual(transcript.isScrollbarVisible, false);
-			assert.strictEqual(transcript.scrollTop, scrollTop);
-			const hiddenColumn = terminal.getViewport()[5].indexOf(label);
-
-			terminal.sendInput("\x1b[<35;80;1M");
-			await terminal.waitForRender();
-			assert.strictEqual(transcript.isScrollbarVisible, true);
-			assert.strictEqual(transcript.scrollTop, scrollTop);
-			const revealedColumn = terminal.getViewport()[5].indexOf(label);
-
-			assert.deepStrictEqual([visibleColumn, hiddenColumn, revealedColumn], [24, 24, 24]);
-		} finally {
-			tui.stop();
-		}
-	});
-
-	it("leaves the scrollbar visible and clickable when the jump-to-end indicator spans the transcript", async () => {
-		// Regression coverage for #9136: centering must not paint or capture clicks over the scrollbar.
-		const terminal = new VirtualTerminal(30, 6);
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			scrollToEndIndicator: () => "↓".repeat(30),
-		});
-		const transcript = new ScrollView(
-			new Text(Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ follow: "end", primary: true, scrollbar: "always" },
-		);
-		tui.setLayoutRoot(
-			new VStack([
-				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
-				{ component: new Text("editor\nfooter", 0, 0), basis: "auto", minSize: 1 },
-			]),
-		);
-		tui.start();
-		await terminal.waitForRender();
-
-		terminal.sendInput("\x1b[<64;1;1M");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, false);
-
-		// The indicator must not intercept a press on the scrollbar's last column.
-		assert.strictEqual(terminal.getViewport()[3], `${"↓".repeat(29)}┃`);
-		terminal.sendInput("\x1b[<0;30;4M");
-		terminal.sendInput("\x1b[<0;30;4m");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, false);
-		tui.stop();
-	});
-
-	it("never shows the jump-to-end indicator for a primary scroll view without follow-end", async () => {
-		const terminal = new VirtualTerminal(30, 3);
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			scrollToEndIndicator: () => " ↓ Jump to end ",
-		});
-		const transcript = new ScrollView(new Text("one\ntwo\nthree\nfour\nfive", 0, 0), { primary: true });
-		tui.setLayoutRoot(transcript);
-		tui.start();
-		await terminal.waitForRender();
-
-		assert.strictEqual(transcript.isFollowingEnd, false);
-		assert.ok(!terminal.getViewport().some((line) => line.includes("Jump to end")));
-		tui.stop();
-	});
-
 	it("keeps an explicit dock fixed while the transcript scrolls", async () => {
 		const terminal = new VirtualTerminal(20, 6);
 		const tui = new TuiAltScreen(terminal);
 		const transcriptText = new Text(Array.from({ length: 8 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0);
-		const transcript = new ScrollView(transcriptText, { follow: "end", primary: true });
+		const transcript = new ScrollView(transcriptText, { follow: "end" });
 		const dock = new VStack([new Text("editor", 0, 0), new Text("footer", 0, 0)]);
 		tui.setLayoutRoot(
 			new VStack([
@@ -249,8 +140,17 @@ describe("TuiAltScreen", () => {
 			["line 5", "line 6", "line 7", "line 8", "editor", "footer"],
 		);
 
-		// Wheel over the dock falls back to the primary transcript scroll view.
+		// Wheel targets only the component under the pointer: over the dock it scrolls nothing.
 		terminal.sendInput("\x1b[<64;1;6M");
+		await terminal.waitForRender();
+		assert.deepStrictEqual(
+			terminal.getViewport().map((line) => line.trimEnd()),
+			["line 5", "line 6", "line 7", "line 8", "editor", "footer"],
+		);
+		assert.strictEqual(transcript.isFollowingEnd, true);
+
+		// The same wheel over a transcript row scrolls the transcript but not the dock.
+		terminal.sendInput("\x1b[<64;1;1M");
 		await terminal.waitForRender();
 		assert.deepStrictEqual(
 			terminal.getViewport().map((line) => line.trimEnd()),
@@ -275,6 +175,38 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("reports the overlay rectangle and pointer cell to the overlay component", async () => {
+		const terminal = new VirtualTerminal(20, 6);
+		const tui = new TuiAltScreen(terminal);
+		const cells: Array<{ x: number; y: number } | undefined> = [];
+		let rect: ComponentRect | undefined;
+		const overlay = {
+			render: () => ["box"],
+			invalidate: () => {},
+			setLayoutRect: (value: ComponentRect) => {
+				rect = value;
+			},
+			setPointerCell: (cell: { x: number; y: number } | undefined) => {
+				cells.push(cell);
+			},
+		};
+		tui.addChild(new Text("behind", 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+		tui.showOverlay(overlay, { anchor: "top-left", width: 5, margin: 1 });
+		await terminal.waitForRender();
+		assert.deepStrictEqual(rect, { x: 1, y: 1, width: 5, height: 1 });
+
+		terminal.sendInput("\x1b[<35;2;2M");
+		await terminal.waitForRender();
+		assert.deepStrictEqual(cells.at(-1), { x: 1, y: 1 });
+
+		terminal.sendInput("\x1b[<35;10;5M");
+		await terminal.waitForRender();
+		assert.strictEqual(cells.at(-1), undefined);
+		tui.stop();
+	});
+
 	it("invalidates overlays with an explicit layout root", () => {
 		const tui = new TuiAltScreen(new VirtualTerminal());
 		const overlay = new Text("overlay", 0, 0);
@@ -296,7 +228,6 @@ describe("TuiAltScreen", () => {
 		const tui = new TuiAltScreen(terminal);
 		const left = new ScrollView(new Text("a1\na2\na3\na4\na5\na6\na7", 0, 0), {
 			follow: "end",
-			primary: true,
 		});
 		const right = new ScrollView(new Text("b1\nb2\nb3\nb4\nb5\nb6\nb7", 0, 0), { follow: "end" });
 		tui.setLayoutRoot(
@@ -459,7 +390,7 @@ describe("TuiAltScreen", () => {
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ primary: true, scrollbar: "auto", scrollbarHideDelayMs: 20 },
+			{ scrollbar: "auto", scrollbarHideDelayMs: 20 },
 		);
 		tui.setLayoutRoot(scrollView);
 		tui.start();
@@ -484,7 +415,7 @@ describe("TuiAltScreen", () => {
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 50 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ primary: true, scrollbar: "always" },
+			{ scrollbar: "always" },
 		);
 		tui.setLayoutRoot(scrollView);
 		tui.start();
@@ -536,7 +467,7 @@ describe("TuiAltScreen", () => {
 		const inner = new ScrollView(new Text("i1\ni2\ni3\ni4\ni5\ni6", 0, 0));
 		const outer = new ScrollView(
 			new VStack([{ component: inner, basis: 2 }, new Text("tail1\ntail2\ntail3\ntail4\ntail5", 0, 0)]),
-			{ primary: true },
+			{},
 		);
 		tui.setLayoutRoot(outer);
 		tui.start();
@@ -590,253 +521,6 @@ describe("TuiAltScreen", () => {
 			terminal.getViewport().map((line) => line.trimEnd()),
 			["line 5", "line 6", "line 7", "line 8", "line 9", "line 10", "line 11", "line 12"],
 		);
-
-		tui.stop();
-	});
-
-	it("searches normalized rendered transcript text across rows", () => {
-		assert.deepStrictEqual(findAltScreenSearchMatches(["alpha QUICK", "brown fox"], "quick brown"), [
-			{
-				segments: [
-					{ row: 0, startCol: 6, endCol: 11 },
-					{ row: 1, startCol: 0, endCol: 5 },
-				],
-			},
-		]);
-	});
-
-	it("maps normalized ASCII and Unicode search matches back to rendered columns", () => {
-		assert.deepStrictEqual(findAltScreenSearchMatches(["\x1b[31mfoo  bar\x1b[0m", "A界🙂éZ"], "oo   bar\nA界🙂é"), [
-			{
-				segments: [
-					{ row: 0, startCol: 1, endCol: 3 },
-					{ row: 0, startCol: 5, endCol: 8 },
-					{ row: 1, startCol: 0, endCol: 6 },
-				],
-			},
-		]);
-	});
-
-	it("reuses indexed transcript matches until the query or rendered lines change", () => {
-		const index = new AltScreenSearchIndex();
-		const initial = index.search(["alpha needle", "omega"], "needle");
-		assert.strictEqual(initial.changed, true);
-		assert.strictEqual(initial.matches.length, 1);
-
-		const cached = index.search(["alpha needle", "omega"], "needle");
-		assert.strictEqual(cached.changed, false);
-		assert.strictEqual(cached.matches, initial.matches);
-
-		const changedQuery = index.search(["alpha needle", "omega"], "omega");
-		assert.strictEqual(changedQuery.changed, true);
-		assert.notStrictEqual(changedQuery.matches, initial.matches);
-		assert.deepStrictEqual(changedQuery.matches[0]?.segments, [{ row: 1, startCol: 0, endCol: 5 }]);
-
-		const changedLines = index.search(["alpha needle", "no match"], "omega");
-		assert.strictEqual(changedLines.changed, true);
-		assert.deepStrictEqual(changedLines.matches, []);
-	});
-
-	it("renders transcript search with a muted placeholder and right-aligned controls", () => {
-		const component = new AltScreenSearchComponent(() => {});
-		const rendered = component.render(48);
-		const lines = rendered.map((line) => stripTerminalSequences(line));
-
-		assert.strictEqual(lines.length, 3);
-		assert.ok(lines.every((line) => visibleWidth(line) === 48));
-		assert.match(lines[0] ?? "", /^┌─+┐$/);
-		assert.match(lines[1] ?? "", /^│ Find in transcript +│$/);
-		assert.ok(rendered[1]?.includes("\x1b[2m"));
-		assert.match(lines[2] ?? "", /^└─+ ↑ Shift\+Enter · ↓ Enter ─┘$/);
-		const controls = lines[2] ?? "";
-		assert.strictEqual(component.getNavigationDirectionAt(2, controls.indexOf("↑")), -1);
-		assert.strictEqual(component.getNavigationDirectionAt(2, controls.indexOf("Shift+Enter") + 5), -1);
-		assert.strictEqual(component.getNavigationDirectionAt(2, controls.indexOf("·")), undefined);
-		assert.strictEqual(component.getNavigationDirectionAt(2, controls.indexOf("↓")), 1);
-		assert.strictEqual(component.getNavigationDirectionAt(2, controls.lastIndexOf("Enter") + 2), 1);
-
-		component.handleInput("n");
-		component.setResult(0, 2);
-		const populatedRender = component.render(48);
-		const populated = populatedRender.map((line) => stripTerminalSequences(line));
-		assert.ok(populated[1]?.includes("n"));
-		assert.ok(populated[1]?.includes("1/2"));
-		assert.ok(populatedRender[1]?.includes("\x1b[2m 1/2 \x1b[22m"));
-		assert.ok(!populated.some((line) => line.includes("Find in transcript")));
-	});
-
-	it("navigates transcript search with hoverable arrow buttons and toggles it with its shortcut", async () => {
-		const terminal = new RecordingTerminal(120, 6);
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			searchNavigationButtonStyle: (text, hovered) => `${hovered ? "\x1b[45m" : "\x1b[44m"}${text}\x1b[49m`,
-		});
-		tui.addChild(new Text("needle one\nmiddle\nneedle two\nend", 0, 0));
-		tui.start();
-		await terminal.waitForRender();
-
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("needle");
-		await terminal.waitForRender();
-		let viewport = terminal.getViewport();
-		assert.ok(viewport.some((line) => line.includes("1/2")));
-		assert.ok(viewport.some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-
-		let arrowRow = viewport.findIndex((line) => line.includes("↑") && line.includes("↓"));
-		let arrowColumn = viewport[arrowRow]?.lastIndexOf("Enter") ?? -1;
-		assert.ok(arrowRow >= 0 && arrowColumn >= 0);
-		const hoverEventCount = terminal.events.length;
-		terminal.sendInput(`\x1b[<35;${arrowColumn + 1};${arrowRow + 1}M`);
-		await terminal.waitForRender();
-		assert.ok(
-			terminal.events
-				.slice(hoverEventCount)
-				.some((event) => event.type === "write" && event.data.includes("\x1b[45m↓ Enter\x1b[49m")),
-		);
-		terminal.sendInput(`\x1b[<0;${arrowColumn + 1};${arrowRow + 1}M`);
-		await terminal.waitForRender();
-		viewport = terminal.getViewport();
-		assert.ok(viewport.some((line) => line.includes("2/2")));
-		assert.ok(viewport.some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-
-		arrowRow = viewport.findIndex((line) => line.includes("↑") && line.includes("↓"));
-		arrowColumn = (viewport[arrowRow]?.indexOf("Shift+Enter") ?? -3) + 3;
-		assert.ok(arrowRow >= 0 && arrowColumn >= 0);
-		terminal.sendInput(`\x1b[<0;${arrowColumn + 1};${arrowRow + 1}M`);
-		await terminal.waitForRender();
-		assert.ok(terminal.getViewport().some((line) => line.includes("1/2")));
-		assert.ok(terminal.getViewport().some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-
-		terminal.sendInput("\x1b[102;6u");
-		await terminal.waitForRender();
-		assert.ok(!terminal.getViewport().some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-		tui.stop();
-	});
-
-	it("does not treat transcript box drawing as search navigation buttons", async () => {
-		const terminal = new VirtualTerminal(80, 10);
-		const tui = new TuiAltScreen(terminal);
-		tui.addChild(
-			new Text(
-				[
-					"needle one",
-					"middle",
-					"needle two",
-					"filler",
-					"┌────────────────────────────────────────┐",
-					"│ box                                    │",
-					"└────────────────────────────────────────┘",
-					"end",
-				].join("\n"),
-				0,
-				0,
-			),
-		);
-		tui.start();
-		await terminal.waitForRender();
-
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("needle");
-		await terminal.waitForRender();
-		let viewport = terminal.getViewport();
-		assert.ok(viewport.some((line) => line.includes("1/2")));
-		assert.ok(!viewport.some((line) => line.includes("2/2")));
-
-		const boxBottomRow = viewport.findIndex((line) => line.startsWith("└"));
-		assert.ok(boxBottomRow >= 0);
-		terminal.sendInput(`\x1b[<0;24;${boxBottomRow + 1}M`);
-		await terminal.waitForRender();
-
-		viewport = terminal.getViewport();
-		assert.ok(viewport.some((line) => line.includes("1/2")));
-		assert.ok(!viewport.some((line) => line.includes("2/2")));
-		tui.stop();
-	});
-
-	it("uses configured styles for current and non-current search matches", async () => {
-		const terminal = new RecordingTerminal(60, 4);
-		const tui = new TuiAltScreen(terminal, undefined, undefined, {
-			searchMatchStyle: (text) => `\x1b[41m${text}\x1b[49m`,
-			searchCurrentMatchStyle: (text) => `\x1b[42m${text}\x1b[49m`,
-		});
-		tui.addChild(new Text("needle first\nmiddle\nneedle second\nend", 0, 0));
-		tui.start();
-		await terminal.waitForRender();
-
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("needle");
-		await terminal.waitForRender();
-
-		assert.ok(
-			terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[42mneedle\x1b[49m")),
-		);
-		assert.ok(
-			terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[41mneedle\x1b[49m")),
-		);
-		tui.stop();
-	});
-
-	it("searches the transcript with Ctrl+Shift+F and restores editor focus on close", async () => {
-		const terminal = new RecordingTerminal(60, 8);
-		const tui = new TuiAltScreen(terminal);
-		const transcriptText = new Text(
-			Array.from({ length: 12 }, (_, index) => {
-				if (index === 4) return "line 5 needle one";
-				if (index === 9) return "line 10 needle two";
-				return `line ${index + 1}`;
-			}).join("\n"),
-			0,
-			0,
-		);
-		const transcript = new ScrollView(transcriptText, { follow: "end", primary: true });
-		const editorInputs: string[] = [];
-		const editor = {
-			focused: false,
-			render: () => ["editor"],
-			invalidate: () => {},
-			handleInput: (data: string) => editorInputs.push(data),
-		};
-		tui.setLayoutRoot(
-			new VStack([
-				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
-				{ component: editor, basis: 1, shrink: 0 },
-			]),
-		);
-		tui.setFocus(editor);
-		tui.start();
-		await terminal.waitForRender();
-
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("needle");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.isFollowingEnd, false);
-		assert.ok(terminal.getViewport().some((line) => line.includes("2/2")));
-		assert.ok(terminal.getViewport().some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-		assert.ok(terminal.getViewport().some((line) => line.includes("line 10 needle two")));
-		assert.deepStrictEqual(editorInputs, []);
-		assert.ok(
-			terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[1;7mneedle\x1b[22;27m")),
-		);
-
-		for (let index = 0; index < 6; index++) terminal.sendInput("\x1b[<64;1;4M");
-		await terminal.waitForRender();
-		assert.strictEqual(transcript.scrollTop, 0);
-		assert.ok(terminal.getViewport().some((line) => line.includes("needle") && line.includes("2/2")));
-
-		terminal.sendInput("\x07");
-		await terminal.waitForRender();
-		assert.ok(terminal.getViewport().some((line) => line.includes("1/2")));
-		assert.ok(terminal.getViewport().some((line) => line.includes("line 5 needle one")));
-
-		terminal.sendInput("\x1b[103;6u");
-		await terminal.waitForRender();
-		assert.ok(terminal.getViewport().some((line) => line.includes("2/2")));
-		assert.ok(terminal.getViewport().some((line) => line.includes("line 10 needle two")));
-
-		terminal.sendInput("\x1b");
-		terminal.sendInput("x");
-		await terminal.waitForRender();
-		assert.ok(!terminal.getViewport().some((line) => line.includes("↑ Shift+Enter · ↓ Enter")));
-		assert.deepStrictEqual(editorInputs, ["x"]);
 
 		tui.stop();
 	});
@@ -904,7 +588,7 @@ describe("TuiAltScreen", () => {
 		const tui = new TuiAltScreen(terminal);
 		const transcript = new ScrollView(
 			new Text(Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-			{ follow: "end", primary: true },
+			{ follow: "end" },
 		);
 		const editorInputs: string[] = [];
 		const editor = {
@@ -1226,7 +910,7 @@ describe("TuiAltScreen", () => {
 						render: () => [imageLine, "after"],
 						invalidate: () => {},
 					},
-					{ primary: true },
+					{},
 				),
 			);
 			tui.start();
@@ -1269,7 +953,7 @@ describe("TuiAltScreen", () => {
 						render: () => imageLines,
 						invalidate: () => {},
 					},
-					{ primary: true },
+					{},
 				),
 			);
 			tui.start();
@@ -1316,7 +1000,7 @@ describe("TuiAltScreen", () => {
 						render: () => imageLines,
 						invalidate: () => {},
 					},
-					{ primary: true },
+					{},
 				),
 			);
 			tui.start();
@@ -1406,6 +1090,64 @@ describe("TuiAltScreen", () => {
 		);
 		assert.ok(terminal.getViewport().some((line) => line.includes("Copied!")));
 
+		tui.stop();
+	});
+
+	it("selects and copies text over a virtual document scrolled to the end", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		const document = new VirtualLines(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`));
+		const scrollView = new ScrollView(document, { follow: "end" });
+		tui.setLayoutRoot(scrollView);
+		tui.start();
+		await terminal.waitForRender();
+		assert.strictEqual(scrollView.scrollTop, 6);
+
+		// Rows 2 and 3 show content rows 8 and 9 ("line 9", "line 10").
+		terminal.sendInput("\x1b[<0;1;3M");
+		terminal.sendInput("\x1b[<32;8;4M");
+		terminal.sendInput("\x1b[<0;8;4m");
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.hasActiveSelection(), true);
+		assert.deepStrictEqual(copied, ["line 9\nline 10"]);
+		const screen = tui.getScreenLines();
+		assert.ok(screen[2]?.includes("\x1b[7mline 9"), JSON.stringify(screen[2]));
+		assert.ok(screen[3]?.includes("\x1b[7mline 10"), JSON.stringify(screen[3]));
+		assert.ok(!screen[0]?.includes("\x1b[7mline"), JSON.stringify(screen[0]));
+		tui.stop();
+	});
+
+	it("highlights the pointer rows over a virtual document scrolled to the top", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		// Keep the copy flash off the screen so the highlight assertions see the selection only.
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { copyOnSelect: false });
+		const document = new VirtualLines(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`));
+		const scrollView = new ScrollView(document, { follow: "end" });
+		tui.setLayoutRoot(scrollView);
+		tui.start();
+		await terminal.waitForRender();
+		scrollView.scrollToStart();
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.strictEqual(scrollView.scrollTop, 0);
+
+		// Rows 0 and 1 show content rows 0 and 1 ("line 1", "line 2").
+		terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput("\x1b[<32;7;2M");
+		terminal.sendInput("\x1b[<0;7;2m");
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.hasActiveSelection(), true);
+		const screen = tui.getScreenLines();
+		assert.ok(screen[0]?.includes("\x1b[7mline 1"), JSON.stringify(screen[0]));
+		assert.ok(screen[1]?.includes("\x1b[7mline 2"), JSON.stringify(screen[1]));
 		tui.stop();
 	});
 
@@ -1562,13 +1304,38 @@ describe("TuiAltScreen", () => {
 		terminal.sendInput("\x1b[<32;4;2M");
 		terminal.sendInput("\x1b[<0;4;2m");
 		await terminal.waitForRender();
-		assert.strictEqual(await tui.copyActiveSelectionToClipboard(), false);
+		// The error message travels back to the caller instead of collapsing into a generic failure.
+		assert.strictEqual(await tui.copyActiveSelectionToClipboard(), "Clipboard unavailable: install wl-clipboard");
 		await terminal.waitForRender();
 
 		assert.ok(terminal.getViewport().some((line) => line.includes("Clipboard unavailable: install wl-clipboard")));
 		assert.ok(terminal.getViewport().every((line) => !line.includes("Copy failed")));
 		assert.strictEqual(flashDuration, 5000);
 		tui.stop();
+	});
+
+	it("flashes a generic failure for a pane copy that reports false", async () => {
+		const terminal = new VirtualTerminal(40, 4);
+		const ui = new TuiAltScreen(terminal);
+		const pane = new ScrollView(new Text("alpha\nbeta\ngamma", 0, 0), {});
+		// A pane that copies through its own service does not flash, so the renderer has to report the
+		// result of the copy it asked for.
+		pane.adoptTextSelectionServices({ copy: async () => false, copyOnSelect: () => false });
+		ui.setLayoutRoot(pane);
+		ui.setFocus(pane);
+		ui.start();
+
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput("\x1b[<32;4;2M");
+		terminal.sendInput("\x1b[<0;4;2m");
+		await terminal.waitForRender();
+
+		assert.strictEqual(await ui.copyActiveSelectionToClipboard(), false);
+		await terminal.waitForRender();
+		const viewport = terminal.getViewport();
+		assert.strictEqual(viewport.filter((line) => line.includes("Copy failed")).length, 1);
+		ui.stop();
 	});
 
 	it("does not append whitespace to double-click word highlighting", async () => {
@@ -2125,26 +1892,6 @@ describe("TuiAltScreen", () => {
 		assert.ok(tui.viewportTop < topBefore);
 		assert.deepStrictEqual(nonCapturing.inputs, []);
 		assert.deepStrictEqual(unfocused.inputs, []);
-		tui.stop();
-	});
-
-	it("keeps viewport scrolling while transcript search is focused", async () => {
-		const terminal = new VirtualTerminal(20, 6);
-		const tui = new TuiAltScreen(terminal);
-		tui.addChild(new Text(Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
-		tui.start();
-		await terminal.waitForRender();
-		const topBefore = tui.viewportTop;
-
-		terminal.sendInput("\x1b[102;6u");
-		await terminal.waitForRender();
-		assert.ok(terminal.getViewport().some((line) => line.includes("↑ ↓")));
-
-		terminal.sendInput("\x1b[5~");
-		terminal.sendInput("\x1b[<64;1;4M");
-		await terminal.waitForRender();
-		assert.ok(tui.viewportTop < topBefore);
-		assert.ok(terminal.getViewport().some((line) => line.includes("↑ ↓")));
 		tui.stop();
 	});
 });

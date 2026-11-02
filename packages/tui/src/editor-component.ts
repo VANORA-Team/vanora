@@ -1,5 +1,5 @@
 import type { AutocompleteProvider } from "./autocomplete.ts";
-import type { Component } from "./tui.ts";
+import type { Component, TextSelectionServices } from "./tui.ts";
 
 /**
  * Interface for custom editor components.
@@ -51,6 +51,11 @@ export interface EditorComponent extends Component {
 	 * Falls back to getText() if not implemented.
 	 */
 	getExpandedText?(): string;
+
+	/** Configure component-owned fullscreen selection and read its current text. */
+	setTextSelectionServices?(services: TextSelectionServices & { onStart?(): void }): void;
+	getSelectedText?(): string | undefined;
+	clearTextSelection?(): void;
 
 	// =========================================================================
 	// Autocomplete support (optional)

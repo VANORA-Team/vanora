@@ -127,7 +127,7 @@ document.addChild(header);
 document.addChild(resources);
 document.addChild(chat);
 
-const transcript = new ScrollView(document, { follow: "none", primary: true });
+const transcript = new ScrollView(document, { follow: "none" });
 const dock = new VStack([new Text("editor\nfooter", 0, 0)]);
 const root = new VStack([
 	{ component: transcript, basis: 0, grow: 1, minSize: 1 },

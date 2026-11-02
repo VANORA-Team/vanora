@@ -3,8 +3,6 @@ import { ProcessTerminal, type TUI, TuiAltScreen, TuiMainScreen } from "@vanora/
 import { t } from "../../core/i18n/index.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
-import { keyDisplayText } from "./components/keybinding-hints.ts";
-import { theme } from "./theme/theme.ts";
 
 export interface InteractiveTuiOptions {
 	readonly tuiMode: "regular" | "fullscreen";
@@ -23,23 +21,9 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScreen | TuiAltScreen {
 	const terminal = options.terminal ?? new ProcessTerminal();
 	if (options.tuiMode === "fullscreen") {
-		const styleSearchMatch = (text: string) => theme.bg("searchMatchBg", theme.fg("searchMatchText", text));
 		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, {
-			searchMatchStyle: (text) => theme.underline(styleSearchMatch(text)),
-			searchCurrentMatchStyle: (text) => theme.bold(theme.inverse(styleSearchMatch(text))),
-			searchNavigationButtonStyle: (text, hovered) => (hovered ? theme.underline(text) : text),
-			searchLabels: {
-				placeholder: t("tui.findInTranscript"),
-				noMatches: t("tui.noMatches"),
-				unboundKey: t("tui.unboundKey"),
-			},
 			copySuccessLabel: t("tui.copied"),
 			copyFailureLabel: t("tui.copyFailed"),
-			scrollToEndIndicator: () => {
-				const shortcut = keyDisplayText("tui.altScreen.bottom");
-				const label = `${t("tui.jumpToLatest")}${shortcut ? ` · ${shortcut}` : ""} `;
-				return theme.bg("selectedBg", theme.fg("text", label));
-			},
 			openUrl: openBrowser,
 			onRightClickPaste: options.onRightClickPaste,
 			copyOnSelect: options.fullscreenCopyOnSelect,

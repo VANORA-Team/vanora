@@ -308,6 +308,86 @@ describe("matchesKey", () => {
 			assert.strictEqual(matchesKey("\x1b[27;7;104~", "ctrl+alt+h"), true);
 			assert.strictEqual(parseKey("\x1b[27;7;104~"), "ctrl+alt+h");
 		});
+
+		it("should not match other functional keys as Ctrl+Alt+left or Ctrl+Alt+right", () => {
+			// The negative cases are only meaningful while each sequence is a real Ctrl+Alt key.
+			setKittyProtocolActive(false);
+			assert.strictEqual(matchesKey("\x1b[1;7A", "ctrl+alt+up"), true);
+			assert.strictEqual(matchesKey("\x1b[1;7B", "ctrl+alt+down"), true);
+			assert.strictEqual(matchesKey("\x1b[1;7H", "ctrl+alt+home"), true);
+			assert.strictEqual(matchesKey("\x1b[1;7F", "ctrl+alt+end"), true);
+			setKittyProtocolActive(true);
+			assert.strictEqual(matchesKey("\x1b[57419;7u", "ctrl+alt+up"), true);
+			assert.strictEqual(matchesKey("\x1b[57420;7u", "ctrl+alt+down"), true);
+			assert.strictEqual(matchesKey("\x1b[57423;7u", "ctrl+alt+home"), true);
+			assert.strictEqual(matchesKey("\x1b[57424;7u", "ctrl+alt+end"), true);
+			setKittyProtocolActive(false);
+			assert.strictEqual(matchesKey("\x1b[27;7;57419~", "ctrl+alt+up"), true);
+			assert.strictEqual(matchesKey("\x1b[27;7;57420~", "ctrl+alt+down"), true);
+			assert.strictEqual(matchesKey("\x1b[27;7;57423~", "ctrl+alt+home"), true);
+			assert.strictEqual(matchesKey("\x1b[27;7;57424~", "ctrl+alt+end"), true);
+
+			// xterm functional form: CSI 1 ; 7 (ctrl + alt) <final>.
+			setKittyProtocolActive(false);
+			for (const form of ["\x1b[1;7A", "\x1b[1;7B", "\x1b[1;7H", "\x1b[1;7F"]) {
+				assert.strictEqual(matchesKey(form, "ctrl+alt+left"), false, form);
+				assert.strictEqual(matchesKey(form, "ctrl+alt+right"), false, form);
+			}
+			// Kitty CSI-u functional codepoints: up, down, home, end.
+			setKittyProtocolActive(true);
+			for (const form of ["\x1b[57419;7u", "\x1b[57420;7u", "\x1b[57423;7u", "\x1b[57424;7u"]) {
+				assert.strictEqual(matchesKey(form, "ctrl+alt+left"), false, form);
+				assert.strictEqual(matchesKey(form, "ctrl+alt+right"), false, form);
+			}
+			setKittyProtocolActive(false);
+			// xterm modifyOtherKeys carrying the same functional codepoints.
+			for (const form of ["\x1b[27;7;57419~", "\x1b[27;7;57420~", "\x1b[27;7;57423~", "\x1b[27;7;57424~"]) {
+				assert.strictEqual(matchesKey(form, "ctrl+alt+left"), false, form);
+				assert.strictEqual(matchesKey(form, "ctrl+alt+right"), false, form);
+			}
+		});
+
+		it("should not match Ctrl+Alt+left or Ctrl+Alt+right as other functional keys", () => {
+			// The reverse direction: the horizontal arrows must not answer for vertical or paging keys.
+			setKittyProtocolActive(false);
+			const verticalIds = ["ctrl+alt+up", "ctrl+alt+down", "ctrl+alt+home", "ctrl+alt+end"] as const;
+			for (const id of verticalIds) {
+				assert.strictEqual(matchesKey("\x1b[1;7C", id), false, id);
+				assert.strictEqual(matchesKey("\x1b[1;7D", id), false, id);
+				assert.strictEqual(matchesKey("\x1b[27;7;57417~", id), false, id);
+				assert.strictEqual(matchesKey("\x1b[27;7;57418~", id), false, id);
+			}
+			setKittyProtocolActive(true);
+			for (const id of verticalIds) {
+				assert.strictEqual(matchesKey("\x1b[57417;7u", id), false, id);
+				assert.strictEqual(matchesKey("\x1b[57418;7u", id), false, id);
+			}
+			setKittyProtocolActive(false);
+		});
+
+		it("should match Ctrl+Alt+arrow keys in every encoding", () => {
+			// xterm functional form: CSI 1 ; modifiers (7 = 1 + ctrl + alt) D/C.
+			setKittyProtocolActive(false);
+			assert.strictEqual(matchesKey("\x1b[1;7D", "ctrl+alt+left"), true);
+			assert.strictEqual(matchesKey("\x1b[1;7C", "ctrl+alt+right"), true);
+			assert.strictEqual(matchesKey("\x1b[1;7D", "ctrl+alt+right"), false);
+			assert.strictEqual(parseKey("\x1b[1;7D"), "ctrl+alt+left");
+
+			// Kitty CSI-u functional codepoints for arrows.
+			setKittyProtocolActive(true);
+			assert.strictEqual(matchesKey("\x1b[57417;7u", "ctrl+alt+left"), true);
+			assert.strictEqual(matchesKey("\x1b[57418;7u", "ctrl+alt+right"), true);
+			assert.strictEqual(matchesKey("\x1b[57417;7u", "ctrl+alt+right"), false);
+			assert.strictEqual(parseKey("\x1b[57417;7u"), "ctrl+alt+left");
+			setKittyProtocolActive(false);
+
+			// xterm modifyOtherKeys carrying the same functional codepoint.
+			assert.strictEqual(matchesKey("\x1b[27;7;57417~", "ctrl+alt+left"), true);
+			assert.strictEqual(matchesKey("\x1b[27;7;57418~", "ctrl+alt+right"), true);
+			assert.strictEqual(matchesKey("\x1b[27;7;57417~", "ctrl+alt+right"), false);
+			assert.strictEqual(parseKey("\x1b[27;7;57417~"), "ctrl+alt+left");
+			assert.strictEqual(parseKey("\x1b[27;7;57418~"), "ctrl+alt+right");
+		});
 	});
 
 	describe("Legacy key matching", () => {

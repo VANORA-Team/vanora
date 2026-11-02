@@ -1,43 +1,426 @@
 import {
 	type Component,
+	type ComponentRect,
+	Container,
+	compositeTuiLine,
+	dispatchMouseEvent,
 	type Focusable,
 	Frame,
+	getKeybindings,
 	HStack,
+	isFocusable,
+	isImageLine,
+	isVirtualDocument,
 	ScrollView,
 	type ScrollViewOptions,
 	type ScrollViewScrollbar,
+	TextSelectionController,
+	type TextSelectionServices,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
+	truncateToWidth,
+	type VirtualDocument,
 	VStack,
+	visibleWidth,
 } from "@vanora/tui";
 import { t } from "../../core/i18n/index.ts";
+import {
+	applyChatSearchHighlights,
+	ChatSearchController,
+	type ChatSearchLabels,
+	type ChatSearchStyles,
+	collectChatSearchHighlights,
+	DEFAULT_CHAT_SEARCH_STYLES,
+} from "./chat-search.ts";
+import { keyDisplayText } from "./components/keybinding-hints.ts";
+import { InputPane } from "./input-pane.ts";
+import { theme } from "./theme/theme.ts";
 
-/** Scroll view that owns keyboard focus for the conversation pane and focuses itself on click. */
-export class FocusableTranscriptScrollView extends ScrollView implements Focusable {
-	focused = false;
+/** Cells the jump-to-latest label occupies on the transcript's last visible row. */
+interface JumpToLatestSpan {
+	column: number;
+	text: string;
+	width: number;
+}
 
-	constructor(component: Component, options: ScrollViewOptions = {}) {
-		super(component, options);
+/** Default jump-to-latest label: the localized text plus the configured shortcut, on the selection background. */
+function defaultJumpToLatestLabel(): string {
+	const shortcut = keyDisplayText("tui.altScreen.bottom");
+	const label = `${t("tui.jumpToLatest")}${shortcut ? ` · ${shortcut}` : ""} `;
+	return theme.bg("selectedBg", theme.fg("text", label));
+}
+
+/**
+ * Center the label in the transcript's content width. A scrollbar that overlays the content keeps its
+ * last column free so the label never paints over it.
+ */
+function layoutJumpToLatest(
+	label: string,
+	contentWidth: number,
+	scrollbarOverlaysContent: boolean,
+): JumpToLatestSpan | undefined {
+	if (contentWidth <= 0) return undefined;
+	const truncated = truncateToWidth(label, contentWidth, "");
+	const truncatedWidth = visibleWidth(truncated);
+	if (truncatedWidth === 0) return undefined;
+	const column = Math.floor((contentWidth - truncatedWidth) / 2);
+	const rightEdge = scrollbarOverlaysContent ? Math.max(0, contentWidth - 1) : contentWidth;
+	const text = truncateToWidth(truncated, Math.max(0, rightEdge - column), "");
+	const width = visibleWidth(text);
+	return width === 0 ? undefined : { column, text, width };
+}
+
+/**
+ * Transcript document wrapper the pane owns: it paints the search highlights and the jump-to-latest
+ * label over the transcript's rendered lines. The scroll view stays a plain scroller.
+ */
+class ChatPaneDocument extends Container implements VirtualDocument {
+	private readonly document: Component;
+	private readonly view: () => FocusableTranscriptScrollView | undefined;
+	private readonly search: () => ChatSearchController | undefined;
+	private readonly searchStyles: ChatSearchStyles;
+	private lastWidth = 0;
+	private contentVersion: number | undefined;
+
+	constructor(
+		document: Component,
+		view: () => FocusableTranscriptScrollView | undefined,
+		search: () => ChatSearchController | undefined,
+		searchStyles: ChatSearchStyles,
+	) {
+		super();
+		this.document = document;
+		this.view = view;
+		this.search = search;
+		this.searchStyles = searchStyles;
+		// Keep the document in the tree so focus and mouse routing still reach its content.
+		this.addChild(document);
+	}
+
+	measureLines(width: number): number {
+		this.lastWidth = Math.max(1, width);
+		// The layout measures once per frame, before the pane refreshes its search, so a streaming
+		// document that bumps its revision marks the search stale in time for the same frame.
+		this.noteContentVersion();
+		return isVirtualDocument(this.document) ? this.document.measureLines(width) : this.document.render(width).length;
+	}
+
+	/** Re-index an open search when the document's content version changes, e.g. while it streams. */
+	private noteContentVersion(): void {
+		const version = this.document.revision;
+		if (version === this.contentVersion) return;
+		this.contentVersion = version;
+		this.search()?.contentChanged();
 	}
 
 	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
-		// Leave press/drag/release unhandled so the renderer's screen-level text selection can run
-		// over the transcript rows (drag to select, release to copy). Only the synthesized click
-		// focuses the pane.
-		if (event.button === "left" && event.type === "click") {
-			return {
-				handled: true,
-				focus: true,
-				target: {
-					component: this,
-					originX: event.screenX - event.x,
-					originY: event.screenY - event.y,
-					width: event.width,
-					height: event.height,
-				},
-			};
+		const result = dispatchMouseEvent(this.document, event);
+		// The pane is the focus identity of its whole rectangle, including the document it shows, so a
+		// click that a nested control handles still focuses the pane and not that control.
+		if (!result?.focus) return result;
+		const view = this.view();
+		return view ? { ...result, focusTarget: view } : result;
+	}
+
+	/** Read undecorated transcript rows, including virtual rows outside the viewport. */
+	sourceLines(start: number, end: number): string[] {
+		const width = Math.max(1, this.lastWidth);
+		return isVirtualDocument(this.document)
+			? this.document.renderLines(width, start, end)
+			: this.document.render(width).slice(start, end);
+	}
+
+	/** Full rendered content lines, for the pane's search to index. */
+	contentLines(): readonly string[] {
+		const width = Math.max(1, this.lastWidth);
+		if (isVirtualDocument(this.document)) return this.document.renderLines(width, 0, this.measureLines(width));
+		return this.document.render(width);
+	}
+
+	renderLines(width: number, start: number, end: number): string[] {
+		this.lastWidth = Math.max(1, width);
+		const lines = isVirtualDocument(this.document)
+			? this.document.renderLines(width, start, end)
+			: this.document.render(width).slice(Math.max(0, start), Math.max(0, end));
+		let result = lines;
+
+		const search = this.search()?.highlightState();
+		if (search) {
+			const rangesByRow = collectChatSearchHighlights(search.matches, search.selectedIndex, start, end);
+			for (const [row, ranges] of rangesByRow) {
+				const index = row - start;
+				const line = result[index];
+				if (line === undefined || isImageLine(line)) continue;
+				if (result === lines) result = [...lines];
+				result[index] = applyChatSearchHighlights(line, ranges, this.searchStyles);
+			}
 		}
-		return super.handleMouse(event);
+
+		const view = this.view();
+		if (view?.selection.range) result = view.selection.highlightLines(result, start);
+		// The label only belongs on the range that reaches the transcript's last visible row.
+		if (view && end === view.scrollTop + view.viewportHeight) {
+			const span = view.jumpToLatestSpan(width);
+			const row = result.length - 1;
+			if (span && row >= 0 && !isImageLine(result[row] ?? "")) {
+				if (result === lines) result = [...lines];
+				result[row] = compositeTuiLine(result[row] ?? "", span.text, span.column, span.width, width);
+			}
+		}
+
+		return result;
+	}
+}
+
+/** Route the sidebar frame's border gestures to its own content, not the fullscreen fallback. */
+class SidebarFrame extends Frame {
+	private readonly sidebar: Component;
+
+	constructor(sidebar: Component, options: ConstructorParameters<typeof Frame>[1]) {
+		super(sidebar, options);
+		this.sidebar = sidebar;
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		if (event.x > 0 && event.y > 0 && event.x < event.width - 1 && event.y < event.height - 1) {
+			return super.handleMouse(event);
+		}
+		return dispatchMouseEvent(this.sidebar, {
+			...event,
+			x: event.x - 1,
+			y: event.y - 1,
+			width: Math.max(0, event.width - 2),
+			height: Math.max(0, event.height - 2),
+		});
+	}
+}
+
+/**
+ * Frame of the conversation pane. The pane is the focus identity of its whole rectangle, so a click on
+ * the frame's own border focuses it too; without this a border click would focus nothing.
+ */
+class TranscriptFrame extends Frame {
+	private readonly pane: FocusableTranscriptScrollView;
+
+	constructor(pane: FocusableTranscriptScrollView, options: ConstructorParameters<typeof Frame>[1]) {
+		super(pane, options);
+		this.pane = pane;
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		const result = super.handleMouse(event);
+		if (result) return result;
+		if (event.type !== "click" || event.button !== "left") return undefined;
+		return dispatchMouseEvent(this.pane, {
+			...event,
+			x: event.x - 1,
+			y: event.y - 1,
+			width: Math.max(0, event.width - 2),
+			height: Math.max(0, event.height - 2),
+		});
+	}
+}
+
+/** Hooks the pane uses to keep its search state in sync with layout. */
+interface TranscriptLayoutHooks {
+	refresh(): void;
+	contentChanged(): void;
+}
+
+/** Scroll view that owns keyboard focus for the conversation pane and focuses itself on click. */
+export class FocusableTranscriptScrollView extends ScrollView implements Focusable {
+	focusable = true;
+	focusOrder = 2;
+	focused = false;
+	/** Cancel the running turn from the conversation pane, if there is one. */
+	onCancelTurn?: () => void;
+	private readonly jumpToLatestLabel: (() => string) | undefined;
+	private readonly keyboardOwner: (() => Component | undefined) | undefined;
+	private observedPress = false;
+	private layoutHooks: TranscriptLayoutHooks | undefined;
+	private lastContentHeight = -1;
+	private viewportWidth = 0;
+	private requestSelectionRender: () => void = () => {};
+	private clipboardServicesConfigured = false;
+	readonly selection: TextSelectionController;
+	onCopy?: () => void;
+
+	constructor(
+		component: Component,
+		options: ScrollViewOptions = {},
+		jumpToLatestLabel?: () => string,
+		copy?: (text: string) => Promise<boolean | string>,
+		copyOnSelect?: () => boolean,
+		keyboardOwner?: () => Component | undefined,
+	) {
+		// The pane selects through the transcript's source rows and paints the highlights itself, so
+		// the scroller's own selection stays off.
+		super(component, { ...options, selectable: false });
+		this.jumpToLatestLabel = jumpToLatestLabel;
+		this.keyboardOwner = keyboardOwner;
+		this.selection = new TextSelectionController({
+			pointAt: ({ x, y }) =>
+				this.lastContentHeight > 0 && this.viewportHeight > 0
+					? {
+							row: Math.max(
+								0,
+								Math.min(
+									this.lastContentHeight - 1,
+									this.scrollTop + Math.max(0, Math.min(this.viewportHeight - 1, y)),
+								),
+							),
+							col: Math.max(0, Math.min(this.getContentWidth(this.viewportWidth) - 1, x)),
+						}
+					: undefined,
+			lineAt: (row) =>
+				component instanceof ChatPaneDocument
+					? (component.sourceLines(row, row + 1)[0] ?? "")
+					: isVirtualDocument(component)
+						? (component.renderLines(this.getContentWidth(this.viewportWidth), row, row + 1)[0] ?? "")
+						: (component.render(this.getContentWidth(this.viewportWidth))[row] ?? ""),
+			requestRender: () => this.requestSelectionRender(),
+			...(copy === undefined ? {} : { copy }),
+			...(copyOnSelect === undefined ? {} : { copyOnSelect }),
+			autoScrollDirection: ({ y }) => (y <= 0 ? -1 : y >= this.viewportHeight - 1 ? 1 : 0),
+			scrollBy: (direction) => this.scrollBy(direction) !== direction,
+		});
+		if (copy !== undefined) this.clipboardServicesConfigured = true;
+	}
+
+	/** Adopt the renderer's clipboard services unless the host injected its own. */
+	adoptTextSelectionServices(services: TextSelectionServices): void {
+		if (this.clipboardServicesConfigured) return;
+		this.clipboardServicesConfigured = true;
+		this.selection.useFallbackServices(services);
+	}
+
+	getSelectedText(): string | undefined {
+		return this.selection.selectedText;
+	}
+
+	copySelectedText(): Promise<boolean | string> {
+		return this.selection.copySelection();
+	}
+
+	clearTextSelection(): void {
+		this.selection.clear();
+	}
+
+	override setLayoutRect(rect: ComponentRect): void {
+		super.setLayoutRect(rect);
+		this.viewportWidth = rect.width;
+	}
+
+	cancelMouseGesture(): void {
+		this.selection.cancelGesture();
+	}
+
+	handleInput(data: string): void {
+		const kb = getKeybindings();
+		// Cross-pane keys stay with the pane, so Ctrl+X copies the selection the user made inside this
+		// pane even while a read-only document owns the rest of its keys.
+		if (kb.matches(data, "app.message.copy")) {
+			this.onCopy?.();
+			return;
+		}
+		// A read-only document mounted in the pane owns the remaining keys, e.g. the child transcript's
+		// back key, which keeps Escape meaning "leave the read-only view" while it is shown.
+		const owner = this.keyboardOwner?.();
+		if (owner && owner !== this && owner.handleInput) {
+			owner.handleInput(data);
+			return;
+		}
+		// Escape cancels the running turn and keeps the conversation in place.
+		if (kb.matches(data, "app.interrupt")) this.onCancelTurn?.();
+	}
+
+	/** Let the pane refresh its search after layout and when the content height changes. */
+	setLayoutHooks(hooks: TranscriptLayoutHooks): void {
+		this.layoutHooks = hooks;
+	}
+
+	override updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
+		super.updateLayout(contentHeight, viewportHeight, requestRender);
+		this.requestSelectionRender = requestRender;
+		if (contentHeight !== this.lastContentHeight) {
+			this.lastContentHeight = contentHeight;
+			this.layoutHooks?.contentChanged();
+		}
+		this.layoutHooks?.refresh();
+	}
+
+	/** Whether the pane paints its jump-to-latest label over the last visible row. */
+	get isShowingJumpToLatest(): boolean {
+		return this.jumpToLatestLabel !== undefined && this.followEnd && !this.isFollowingEnd;
+	}
+
+	/** Cells the jump-to-latest label occupies on the last visible row, in content coordinates. */
+	jumpToLatestSpan(contentWidth: number): JumpToLatestSpan | undefined {
+		if (!this.isShowingJumpToLatest || this.jumpToLatestLabel === undefined) return undefined;
+		const overlaysContent = this.scrollbar !== "always" && this.isScrollbarVisible;
+		return layoutJumpToLatest(this.jumpToLatestLabel(), contentWidth, overlaysContent);
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		const scroll = super.handleMouse(event);
+		if (scroll) {
+			// Whatever the document handled inside the pane, the pane stays the focus identity: it is
+			// what tints the frame and what routes the pane's keys to its keyboard owner.
+			return { ...scroll, handled: true, focusTarget: this, target: this.mouseTarget(event) };
+		}
+		const target = this.mouseTarget(event);
+		// The pane is the focus identity of its whole rectangle, including a read-only document
+		// mounted inside it, so the frame's focus tint and key routing stay on one component.
+		if (event.button === "left" && event.type === "click") {
+			if (this.isJumpToLatestHit(event)) {
+				this.scrollToEnd();
+				return { handled: true, render: true, focus: true, target };
+			}
+			return { handled: true, focus: true, target };
+		}
+		if (event.type === "press" && event.button === "left" && this.selection.press(event)) {
+			this.observedPress = false;
+			return { handled: true, capture: true, selectionCapture: true, focus: true, target };
+		}
+		if (event.type === "drag" || (event.type === "move" && this.selection.gestureActive)) {
+			// Some terminals report a pressed motion as a move instead of a drag.
+			this.selection.drag(event);
+			return { handled: true, target };
+		}
+		if (event.type === "release") {
+			const observed = this.observedPress;
+			this.observedPress = false;
+			const result = this.selection.release(event);
+			// An observed stationary gesture leaves its click to the renderer, which dispatches it to
+			// the control that handled the press.
+			if (observed && result.stationary) return { handled: true, selectionClick: false, target };
+			this.selection.copyOnRelease(result);
+			return { handled: true, selectionClick: result.kind === "click", target };
+		}
+		return undefined;
+	}
+
+	/**
+	 * Observe a press a control inside the transcript already handled, so a drag still selects across
+	 * it. The renderer keeps that control's click counting and dispatch.
+	 */
+	handleUncapturedPress(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		if (event.type !== "press" || event.button !== "left" || !this.selection.press(event)) return undefined;
+		this.observedPress = true;
+		return {
+			handled: true,
+			capture: true,
+			selectionCapture: true,
+			selectionObserve: true,
+			focus: true,
+			target: this.mouseTarget(event),
+		};
+	}
+
+	private isJumpToLatestHit(event: TuiMouseEvent): boolean {
+		if (event.y !== this.viewportHeight - 1) return false;
+		const span = this.jumpToLatestSpan(this.getContentWidth(event.width));
+		return span !== undefined && event.x >= span.column && event.x < span.column + span.width;
 	}
 }
 
@@ -71,17 +454,51 @@ interface ChatViewportOptions {
 	readonly borderStyle?: (text: string) => string;
 	/** Applied to a pane's border while that pane owns keyboard focus. */
 	readonly focusedBorderStyle?: (text: string) => string;
-	readonly isInputFocused?: () => boolean;
-	readonly isConversationFocused?: () => boolean;
-	readonly isSidebarFocused?: () => boolean;
 	readonly scrollbar?: ScrollViewScrollbar;
 	readonly scrollbarTrackStyle?: (text: string) => string;
 	readonly scrollbarThumbStyle?: (text: string) => string;
+	/**
+	 * Styled text of the jump-to-latest label the conversation pane paints over its last visible
+	 * transcript row while the transcript is scrolled away from its end. Defaults to the localized
+	 * label with the configured shortcut.
+	 */
+	readonly jumpToLatestLabel?: () => string;
+	/** Styling hooks for the pane's search box and match highlights. Defaults to plain ANSI styling. */
+	readonly searchStyles?: ChatSearchStyles;
+	/** Labels of the pane's search box. Defaults to English. */
+	readonly searchLabels?: ChatSearchLabels;
+	/** Close the host-owned search window. The pane calls it when the query input asks to close. */
+	readonly onSearchClose?: () => void;
+	/** Ask the host to repaint, e.g. when search button hover changed. */
+	readonly requestRender?: () => void;
+	/** Focus the active editor, e.g. when the user clicks anywhere inside the input pane. */
+	readonly onFocusEditor?: () => void;
+	/** Forward a key from the input pane to the active editor. */
+	readonly onEditorInput?: (data: string) => void;
+	/** Show or hide the editor cursor when the input pane itself owns keyboard focus. */
+	readonly onEditorFocusChange?: (focused: boolean) => void;
+	/** Whether the editor currently owns keyboard focus, so the input pane can tint its border. */
+	readonly isEditorFocused?: () => boolean;
+	readonly onClearEditorSelection?: () => void;
+	/** Cancel the running turn from the conversation pane, if there is one. */
+	readonly onCancelTurn?: () => void;
+	readonly copySelection?: (text: string) => Promise<boolean | string>;
+	readonly copyOnSelect?: () => boolean;
+	readonly onCopy?: () => void;
+	/**
+	 * Component that owns the pane's keys while it is shown, e.g. the read-only child transcript
+	 * mounted inside the pane's document. The pane stays the focus identity of the whole rectangle.
+	 */
+	readonly keyboardOwner?: () => Component | undefined;
 }
 
 interface ChatViewport {
 	readonly root: Component;
 	readonly transcript: FocusableTranscriptScrollView;
+	/** The input area's focus target: the editor frame, status rows, and footer as one rectangle. */
+	readonly inputPane: InputPane;
+	/** Search state for this pane; the host opens its component in an overlay. */
+	readonly search: ChatSearchController;
 }
 
 /**
@@ -93,14 +510,50 @@ export const DEFAULT_SIDEBAR_WIDTH = 40;
 
 /** Fullscreen workspace: conversation above input on the left, sessions filling the right column. */
 export function createChatViewport(options: ChatViewportOptions): ChatViewport {
-	const transcript = new FocusableTranscriptScrollView(options.document, {
-		follow: "end",
-		primary: true,
-		overscroll: "chain",
-		scrollbar: options.scrollbar ?? "auto",
-		...(options.scrollbarTrackStyle === undefined ? {} : { scrollbarTrackStyle: options.scrollbarTrackStyle }),
-		...(options.scrollbarThumbStyle === undefined ? {} : { scrollbarThumbStyle: options.scrollbarThumbStyle }),
+	const jumpToLatestLabel = options.jumpToLatestLabel ?? defaultJumpToLatestLabel;
+	const searchStyles = options.searchStyles ?? DEFAULT_CHAT_SEARCH_STYLES;
+	let view: FocusableTranscriptScrollView | undefined;
+	let search: ChatSearchController | undefined;
+	const document = new ChatPaneDocument(
+		options.document,
+		() => view,
+		() => search,
+		searchStyles,
+	);
+	const transcript = new FocusableTranscriptScrollView(
+		document,
+		{
+			follow: "end",
+			overscroll: "chain",
+			scrollbar: options.scrollbar ?? "auto",
+			...(options.scrollbarTrackStyle === undefined ? {} : { scrollbarTrackStyle: options.scrollbarTrackStyle }),
+			...(options.scrollbarThumbStyle === undefined ? {} : { scrollbarThumbStyle: options.scrollbarThumbStyle }),
+		},
+		jumpToLatestLabel,
+		options.copySelection,
+		options.copyOnSelect,
+		options.keyboardOwner,
+	);
+	view = transcript;
+	search = new ChatSearchController(
+		{
+			contentLines: () => document.contentLines(),
+			viewport: () => ({ scrollTop: transcript.scrollTop, viewportHeight: transcript.viewportHeight }),
+			reveal: (row) => transcript.scrollTo(row, { disableFollow: true }),
+			close: () => options.onSearchClose?.(),
+			...(options.requestRender === undefined ? {} : { requestRender: options.requestRender }),
+		},
+		{
+			styles: searchStyles,
+			...(options.searchLabels === undefined ? {} : { labels: options.searchLabels }),
+		},
+	);
+	transcript.setLayoutHooks({
+		refresh: () => search?.refresh(),
+		contentChanged: () => search?.contentChanged(),
 	});
+	transcript.onCancelTurn = options.onCancelTurn;
+	transcript.onCopy = options.onCopy;
 	const borderStyle = (isFocused: (() => boolean) | undefined): ((text: string) => string) | undefined => {
 		const focusedStyle = options.focusedBorderStyle ?? options.borderStyle;
 		if (!options.borderStyle && !focusedStyle) return undefined;
@@ -114,11 +567,25 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		...(options.widgetsBelow === undefined ? [] : [{ component: options.widgetsBelow, shrink: 1, minSize: 0 }]),
 		{ component: options.footer, shrink: 1, minSize: 0 },
 	]);
-	const conversation = new Frame(transcript, {
+	const conversation = new TranscriptFrame(transcript, {
 		title: t("tui.frame.chat"),
-		borderStyle: borderStyle(options.isConversationFocused),
+		// Each pane tints its own border from its own focus state.
+		borderStyle: borderStyle(() => transcript.focused),
 	});
-	const input = new Frame(dock, { title: t("tui.frame.input"), borderStyle: borderStyle(options.isInputFocused) });
+	const input = new InputPane(dock, {
+		title: t("tui.frame.input"),
+		borderStyle: borderStyle(() => input.focused),
+		requestRender: options.requestRender,
+		copy: options.copySelection,
+		copyOnSelect: options.copyOnSelect,
+		editor: {
+			focus: () => options.onFocusEditor?.(),
+			handleInput: (data) => options.onEditorInput?.(data),
+			setFocused: (focused) => options.onEditorFocusChange?.(focused),
+			isFocused: () => options.isEditorFocused?.() ?? false,
+			clearSelection: () => options.onClearEditorSelection?.(),
+		},
+	});
 	const left = new VStack([
 		{ component: conversation, basis: 0, grow: 1, shrink: 1, minSize: 3 },
 		{
@@ -130,18 +597,17 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 			visible: () => options.inputVisible?.() ?? true,
 		},
 	]);
-	const workspace = options.sidebar
+	const sidebar = options.sidebar;
+	const workspace = sidebar
 		? new HStack(
 				[
 					{ component: left, basis: 0, grow: 1, shrink: 1, minSize: 1 },
 					{
-						component: new Frame(
-							options.sidebarScrollable === false
-								? options.sidebar
-								: new ScrollView(options.sidebar, { overscroll: "contain" }),
+						component: new SidebarFrame(
+							options.sidebarScrollable === false ? sidebar : new ScrollView(sidebar, { overscroll: "contain" }),
 							{
 								...(options.sidebarTitle === undefined ? {} : { title: options.sidebarTitle }),
-								borderStyle: borderStyle(options.isSidebarFocused),
+								borderStyle: borderStyle(() => isFocusable(sidebar) && sidebar.focused),
 							},
 						),
 						basis: options.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
@@ -157,6 +623,8 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 	const isEmpty = () => empty !== undefined && (options.isEmpty?.() ?? false);
 	return {
 		transcript,
+		inputPane: input,
+		search,
 		root: new VStack([
 			...(empty === undefined
 				? []

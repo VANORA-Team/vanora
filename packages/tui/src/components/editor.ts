@@ -2,11 +2,14 @@ import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocompl
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
+import { getTextSelectionLineColumns, highlightSelectedText, type TextSelectionRange } from "../text-selection.ts";
+import { TextSelectionController } from "../text-selection-controller.ts";
 import {
 	type Component,
 	CURSOR_MARKER,
 	type Focusable,
 	renderFakeCursor,
+	type TextSelectionServices,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -316,6 +319,12 @@ export class Editor implements Component, Focusable {
 	private lastWidth: number = 80;
 	private renderedVisibleLineCount = 1;
 	private renderedAutocompleteHeight = 0;
+	private renderedPaddingX = 0;
+	private selection?: TextSelectionController;
+	private selectionText?: string;
+	private selectionDragging = false;
+	private selectionScrollLocked = false;
+	private onSelectionStart?: () => void;
 
 	// Vertical scrolling support
 	private scrollOffset: number = 0;
@@ -394,6 +403,84 @@ export class Editor implements Component, Focusable {
 	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
 		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+	}
+
+	/** Enable fullscreen editor selection using the host's clipboard services. */
+	setTextSelectionServices(services: TextSelectionServices & { onStart?(): void }): void {
+		this.onSelectionStart = services.onStart;
+		this.selection?.cancelGesture();
+		this.selectionText = undefined;
+		this.selection = new TextSelectionController({
+			pointAt: ({ x, y }) => {
+				const visual = this.buildVisualLineMap(this.lastWidth);
+				const border = this.bordered ? 1 : 0;
+				const row = Math.max(0, Math.min(this.renderedVisibleLineCount - 1, y - border));
+				const line = visual[this.scrollOffset + row];
+				if (!line) return undefined;
+				const text = this.state.lines[line.logicalLine] ?? "";
+				const width = visibleWidth(text.slice(line.startCol, line.startCol + line.length));
+				const col = Math.max(0, x - this.renderedPaddingX);
+				return {
+					row: line.logicalLine,
+					col: visibleWidth(text.slice(0, line.startCol)) + Math.min(width, col),
+					...(col >= width ? { boundary: true } : {}),
+				};
+			},
+			lineAt: (row) => this.state.lines[row] ?? "",
+			extract: (range) => this.extractSelection(range),
+			requestRender: () => this.tui.requestRender(),
+			copy: services.copy,
+			copyOnSelect: services.copyOnSelect,
+			autoScrollDirection: ({ y }) => {
+				const first = this.bordered ? 1 : 0;
+				const last = first + this.renderedVisibleLineCount - 1;
+				return y <= first ? -1 : y >= last ? 1 : 0;
+			},
+			scrollBy: (direction) => {
+				const max = Math.max(0, this.buildVisualLineMap(this.lastWidth).length - this.renderedVisibleLineCount);
+				const next = Math.max(0, Math.min(max, this.scrollOffset + direction));
+				if (next === this.scrollOffset) return false;
+				this.selectionScrollLocked = true;
+				this.scrollOffset = next;
+				this.tui.requestRender();
+				return true;
+			},
+		});
+	}
+
+	/** Adopt the renderer's clipboard services when the host configured none of its own. */
+	adoptTextSelectionServices(services: TextSelectionServices): void {
+		if (this.selection) return;
+		this.setTextSelectionServices(services);
+	}
+
+	getSelectedText(): string | undefined {
+		return this.selectionText === this.getText() ? this.selection?.selectedText : undefined;
+	}
+
+	/** Copy the editor's own selection now, whatever copy-on-select says. */
+	copySelectedText(): Promise<boolean | string> {
+		return this.selection?.copySelection() ?? Promise.resolve(false);
+	}
+
+	clearTextSelection(): void {
+		this.selection?.clear();
+	}
+
+	cancelMouseGesture(): void {
+		this.selectionDragging = false;
+		this.selection?.cancelGesture();
+	}
+
+	private extractSelection(range: TextSelectionRange): string | undefined {
+		const lines: string[] = [];
+		for (let row = range.start.row; row <= range.end.row; row++) {
+			const line = this.state.lines[row] ?? "";
+			const columns = getTextSelectionLineColumns(line, row, range);
+			lines.push(sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true));
+		}
+		const text = lines.join("\n");
+		return text.length ? text : undefined;
 	}
 
 	getBordered(): boolean {
@@ -532,8 +619,10 @@ export class Editor implements Component, Focusable {
 	}
 
 	render(width: number): string[] {
+		if (this.selection?.range && this.selectionText !== this.getText()) this.selection.clear();
 		const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
 		const paddingX = Math.min(this.paddingX, maxPadding);
+		this.renderedPaddingX = paddingX;
 		const contentWidth = Math.max(1, width - paddingX * 2);
 
 		// Layout width: with padding the cursor can overflow into it,
@@ -555,10 +644,12 @@ export class Editor implements Component, Focusable {
 		if (cursorLineIndex === -1) cursorLineIndex = 0;
 
 		// Adjust scroll offset to keep cursor visible
-		if (cursorLineIndex < this.scrollOffset) {
-			this.scrollOffset = cursorLineIndex;
-		} else if (cursorLineIndex >= this.scrollOffset + maxVisibleLines) {
-			this.scrollOffset = cursorLineIndex - maxVisibleLines + 1;
+		if (!this.selectionScrollLocked) {
+			if (cursorLineIndex < this.scrollOffset) {
+				this.scrollOffset = cursorLineIndex;
+			} else if (cursorLineIndex >= this.scrollOffset + maxVisibleLines) {
+				this.scrollOffset = cursorLineIndex - maxVisibleLines + 1;
+			}
 		}
 
 		// Clamp scroll offset to valid range
@@ -576,13 +667,14 @@ export class Editor implements Component, Focusable {
 		// Render top border (with scroll indicator if scrolled down)
 		if (this.bordered) result.push(this.renderTopBorder(width, this.scrollOffset));
 
+		const visualMap = this.buildVisualLineMap(layoutWidth);
 		// Render each visible layout line
 		// Emit hardware cursor marker when focused so TUI can position the
 		// hardware cursor for IME candidate-window placement even while
 		// autocomplete (e.g. slash-command menu) is visible.
 		const emitCursorMarker = this.focused;
 
-		for (const layoutLine of visibleLines) {
+		for (const [visibleIndex, layoutLine] of visibleLines.entries()) {
 			let displayText = layoutLine.text;
 			let lineVisibleWidth = visibleWidth(layoutLine.text);
 			let cursorInPadding = false;
@@ -613,6 +705,22 @@ export class Editor implements Component, Focusable {
 					if (lineVisibleWidth > contentWidth && paddingX > 0) {
 						cursorInPadding = true;
 					}
+				}
+			}
+
+			const visual = visualMap[this.scrollOffset + visibleIndex];
+			const range = this.selection?.range;
+			if (visual && range && visual.logicalLine >= range.start.row && visual.logicalLine <= range.end.row) {
+				const source = this.state.lines[visual.logicalLine] ?? "";
+				const columns = getTextSelectionLineColumns(source, visual.logicalLine, range);
+				const offset = visibleWidth(source.slice(0, visual.startCol));
+				const start = Math.max(0, columns.start - offset);
+				const end = Math.min(visibleWidth(layoutLine.text), columns.end - offset);
+				if (end > start) {
+					const before = sliceByColumn(displayText, 0, start, true);
+					const selected = sliceByColumn(displayText, start, end - start, true);
+					const after = sliceByColumn(displayText, end, Math.max(0, lineVisibleWidth - end), true);
+					displayText = `${before}${highlightSelectedText(selected)}${after}`;
 				}
 			}
 
@@ -665,10 +773,34 @@ export class Editor implements Component, Focusable {
 			return result ? { ...result, focus: true } : undefined;
 		}
 
-		// Leave press/drag/release unhandled so the renderer's screen-level text
-		// selection can run over the editor rows (drag to select, release to copy).
-		// The renderer synthesizes a click when press and release land on the same
-		// cell without movement, which is the gesture that positions the cursor.
+		if (this.selection && this.tui.mode === "fullscreen") {
+			if (
+				event.type === "press" &&
+				event.button === "left" &&
+				event.y >= borderRows &&
+				event.y < this.renderedVisibleLineCount + borderRows &&
+				this.selection.press(event)
+			) {
+				this.onSelectionStart?.();
+				this.selectionText = this.getText();
+				this.selectionDragging = true;
+				return { handled: true, capture: true, selectionCapture: true, focus: true };
+			}
+			if (
+				(event.type === "drag" || (event.type === "move" && this.selection.gestureActive)) &&
+				this.selectionDragging
+			) {
+				this.selection.drag(event);
+				return { handled: true };
+			}
+			if (event.type === "release" && this.selectionDragging) {
+				this.selectionDragging = false;
+				const result = this.selection.release(event);
+				this.selection.copyOnRelease(result);
+				if (result.kind === "click") this.selectionScrollLocked = false;
+				return { handled: true, selectionClick: result.kind === "click" };
+			}
+		}
 		if (event.type !== "click" || event.button !== "left") return undefined;
 		if (event.y < borderRows || event.y >= this.renderedVisibleLineCount + borderRows)
 			return { handled: true, focus: true };
@@ -709,6 +841,8 @@ export class Editor implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		this.selectionScrollLocked = false;
+		if (this.selection?.range) this.selection.clear();
 		const kb = getKeybindings();
 
 		// Handle character jump mode (awaiting next character to jump to)
@@ -1128,6 +1262,8 @@ export class Editor implements Component, Focusable {
 	}
 
 	setText(text: string): void {
+		this.selectionScrollLocked = false;
+		if (this.selection?.range) this.selection.clear();
 		this.cancelAutocomplete();
 		this.lastAction = null;
 		this.exitHistoryBrowsing();

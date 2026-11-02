@@ -233,11 +233,11 @@
     },
     "app.focus.next": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Focus the next area: input, orchestration panel, conversation"
+      "description": "Focus the next pane: input -> orchestration panel -> conversation"
     },
     "app.focus.previous": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Focus the previous area: input, orchestration panel, conversation"
+      "description": "Focus the previous pane: input -> orchestration panel -> conversation"
     },
     "app.tools.expand": {
       "$ref": "#/$defs/KeybindingValue",

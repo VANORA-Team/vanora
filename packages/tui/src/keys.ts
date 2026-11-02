@@ -788,6 +788,20 @@ function matchesModifyOtherKeys(data: string, expectedKeycode: number, expectedM
 	return parsed.codepoint === expectedKeycode && parsed.modifier === expectedModifier;
 }
 
+/**
+ * Match a functional key in either the Kitty CSI-u form or the xterm modifyOtherKeys form, which
+ * carries the same functional codepoint. parseKey() already resolves both, so matching stays in step.
+ */
+function matchesFunctionalSequence(data: string, expectedCodepoint: number, expectedModifier: number): boolean {
+	if (matchesKittySequence(data, expectedCodepoint, expectedModifier)) return true;
+	const parsed = parseModifyOtherKeysSequence(data);
+	if (!parsed) return false;
+	return (
+		normalizeKittyFunctionalCodepoint(parsed.codepoint) === normalizeKittyFunctionalCodepoint(expectedCodepoint) &&
+		(parsed.modifier & ~LOCK_MASK) === (expectedModifier & ~LOCK_MASK)
+	);
+}
+
 function isWindowsTerminalSession(): boolean {
 	return (
 		Boolean(process.env.WT_SESSION) && !process.env.SSH_CONNECTION && !process.env.SSH_CLIENT && !process.env.SSH_TTY
@@ -1062,7 +1076,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "insert", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.insert, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.insert, modifier);
 
 		case "delete":
 			if (modifier === 0) {
@@ -1074,7 +1088,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "delete", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.delete, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.delete, modifier);
 
 		case "clear":
 			if (modifier === 0) {
@@ -1092,7 +1106,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "home", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.home, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.home, modifier);
 
 		case "end":
 			if (modifier === 0) {
@@ -1104,7 +1118,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "end", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.end, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.end, modifier);
 
 		case "pageup":
 			if (modifier === 0) {
@@ -1116,7 +1130,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "pageUp", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.pageUp, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.pageUp, modifier);
 
 		case "pagedown":
 			if (modifier === 0) {
@@ -1128,7 +1142,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "pageDown", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS.pageDown, modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS.pageDown, modifier);
 
 		case "up":
 			if (modifier === MODIFIERS.alt) {
@@ -1143,7 +1157,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "up", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, ARROW_CODEPOINTS.up, modifier);
+			return matchesFunctionalSequence(data, ARROW_CODEPOINTS.up, modifier);
 
 		case "down":
 			if (modifier === MODIFIERS.alt) {
@@ -1158,7 +1172,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "down", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, ARROW_CODEPOINTS.down, modifier);
+			return matchesFunctionalSequence(data, ARROW_CODEPOINTS.down, modifier);
 
 		case "left":
 			if (modifier === MODIFIERS.alt) {
@@ -1185,7 +1199,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "left", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, ARROW_CODEPOINTS.left, modifier);
+			return matchesFunctionalSequence(data, ARROW_CODEPOINTS.left, modifier);
 
 		case "right":
 			if (modifier === MODIFIERS.alt) {
@@ -1212,7 +1226,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (matchesLegacyModifierSequence(data, "right", modifier)) {
 				return true;
 			}
-			return matchesKittySequence(data, ARROW_CODEPOINTS.right, modifier);
+			return matchesFunctionalSequence(data, ARROW_CODEPOINTS.right, modifier);
 
 		case "f1":
 		case "f2":
@@ -1230,7 +1244,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (modifier === 0 && matchesLegacySequence(data, LEGACY_KEY_SEQUENCES[functionKey])) {
 				return true;
 			}
-			return matchesKittySequence(data, FUNCTIONAL_CODEPOINTS[functionKey], modifier);
+			return matchesFunctionalSequence(data, FUNCTIONAL_CODEPOINTS[functionKey], modifier);
 		}
 	}
 

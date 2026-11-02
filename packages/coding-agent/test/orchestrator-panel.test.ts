@@ -354,7 +354,7 @@ describe("orchestrator panel", () => {
 				.join("\n"),
 		);
 		expect(hint).toContain("k Cancel");
-		expect(hint).toContain("Back to input");
+		expect(hint).toContain("Cancel turn");
 	});
 
 	test("navigates agents and invokes the cancel and open hooks", () => {
@@ -363,9 +363,11 @@ describe("orchestrator panel", () => {
 		const cancel = vi.fn();
 		const open = vi.fn();
 		const close = vi.fn();
+		const cancelTurn = vi.fn();
 		panel.onCancelAgent = cancel;
 		panel.onOpenAgent = open;
 		panel.onClose = close;
+		panel.onCancelTurn = cancelTurn;
 
 		panel.handleInput("\x1b[B");
 		panel.handleInput("x");
@@ -374,7 +376,31 @@ describe("orchestrator panel", () => {
 
 		expect(cancel).toHaveBeenCalledWith("task-2");
 		expect(open).toHaveBeenCalledWith("task-2");
+		// Escape cancels the running turn and keeps the panel open; Ctrl+C still closes it.
+		expect(cancelTurn).toHaveBeenCalledOnce();
+		expect(close).not.toHaveBeenCalled();
+		panel.handleInput("\x03");
 		expect(close).toHaveBeenCalledOnce();
+	});
+
+	test("declares itself focusable with focus order 1 and captures presses", () => {
+		const panel = new OrchestratorPanelComponent();
+		expect(panel.focusable).toBe(true);
+		expect(panel.focusOrder).toBe(1);
+		const result = panel.handleMouse({
+			type: "press",
+			button: "left",
+			x: 0,
+			y: 0,
+			screenX: 0,
+			screenY: 0,
+			width: 30,
+			height: 12,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		expect(result?.capture).toBe(true);
 	});
 
 	test("opens the clicked agent row and selects it", () => {

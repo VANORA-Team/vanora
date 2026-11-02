@@ -19,7 +19,7 @@
 	"orchestrator.panel.hint.select": "Select",
 	"orchestrator.panel.hint.open": "Open",
 	"orchestrator.panel.hint.cancel": "Cancel",
-	"orchestrator.panel.hint.focusInput": "Back to input",
+	"orchestrator.panel.hint.cancelTurn": "Cancel turn",
 	"orchestrator.agentView.readOnly": "Read-only transcript",
 	"orchestrator.agentView.backHint": "Back to the conversation",
 	"orchestrator.agentView.missing": "Agent session is closed or unavailable.",

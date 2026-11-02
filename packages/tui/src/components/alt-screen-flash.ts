@@ -20,7 +20,21 @@ export class AltScreenFlashContainer implements Component {
 	}
 
 	flash(message: string, durationMs = DEFAULT_DURATION_MS): void {
+		// The same message can be reported twice for one event, e.g. a copy reported by the clipboard
+		// service and again by the caller that asked for it. Refresh it instead of stacking it.
+		const existing = this.entries.find((entry) => entry.message === message);
+		if (existing) {
+			clearTimeout(existing.timer);
+			existing.timer = this.scheduleExpiry(existing.id, durationMs);
+			this.requestRender();
+			return;
+		}
 		const id = this.nextId++;
+		this.entries.push({ id, message, timer: this.scheduleExpiry(id, durationMs) });
+		this.requestRender();
+	}
+
+	private scheduleExpiry(id: number, durationMs: number): NodeJS.Timeout {
 		const timer = setTimeout(
 			() => {
 				const index = this.entries.findIndex((entry) => entry.id === id);
@@ -31,8 +45,7 @@ export class AltScreenFlashContainer implements Component {
 			Math.max(0, durationMs),
 		);
 		timer.unref();
-		this.entries.push({ id, message, timer });
-		this.requestRender();
+		return timer;
 	}
 
 	dispose(): void {

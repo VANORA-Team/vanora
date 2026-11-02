@@ -27,6 +27,17 @@
 
 ### Changed
 
+- The orchestration sidebar owns text selection and copy, including selection between the visible tree and fixed metrics, word and line clicks, and edge scrolling; single clicks and its scrollbar keep their existing actions. Generic scrollable sidebars use component-owned selection.
+- Input-pane selection covers status, footer, frame, and custom-editor rows without using fullscreen global selection; built-in editor drags auto-scroll at the edges.
+- The built-in input editor owns its text selection and clipboard copy. The copy shortcut uses the focused pane's selection or falls back to the last assistant message instead of copying another pane's old selection.
+- The conversation pane owns its text selection and reads copied rows directly from its transcript, including virtual rows. Selection copy uses the existing fullscreen clipboard service and copy-on-select setting.
+- Focus traversal now uses the TUI's own traversal order instead of the interactive-mode dispatcher: `app.focus.next` defaults to `ctrl+alt+right` and `app.focus.previous` to `ctrl+alt+left` (previously `ctrl+shift+b` and `ctrl+shift+m`), cycling input -> orchestration panel -> conversation and skipping a hidden panel. Each pane tints its own border from its own focus state, and Escape cancels the running turn instead of moving focus. The editor keeps `alt+b`, `alt+left`, and `ctrl+left` for word movement, and the tree keeps `ctrl+left`/`ctrl+right`.
+- The input pane owns its whole rectangle: the editor, its frame, the status rows, and the footer are one focusable component (`focusOrder` 0), so a click anywhere inside it focuses the editor instead of doing nothing on the footer. The conversation pane and the orchestration panel are focusable with `focusOrder` 2 and 1.
+- Escape in the conversation pane or the orchestration panel now cancels the running turn through an injected `onCancelTurn` callback and keeps the pane open; Ctrl+C still closes the panel, and Escape with no turn running does nothing. The panel's Escape hint now reads "Cancel turn". Escape does not move focus, and while a child's read-only transcript is open it keeps its documented meaning there and returns to the main conversation. The copy shortcut stays with the pane in both cases, so it copies the selection the user made in it.
+- The conversation pane now owns transcript search: the search box, match index, navigation, highlighting, and labels live in `chat-search.ts`, and the host opens the pane's component through `showOverlay` and routes its keys. Placement, styles, and label text are unchanged.
+- The conversation pane now renders its own jump-to-latest label over the last visible transcript row while scrolled up, and clicking it scrolls to the end, instead of the fullscreen renderer compositing it. Behavior is unchanged.
+- The read-only child transcript is no longer its own focus target: the conversation pane stays the focus identity of the whole rectangle, including the document it shows, so a click inside the child transcript tints the frame and routes its keys through the pane.
+- The input editor's copy path returns the renderer's real result (`true`, an error message, or `false`) instead of `undefined`, so a failed copy of an input selection reports the same way a failed transcript copy does.
 - Updated the welcome-screen wordmark to uppercase, hand-composed terminal lettering with close double-line details and a theme-aware magenta-to-cyan gradient. Rendering uses text characters only; product names and interface text remain unchanged.
 - `pi update` for installs from the pi.dev installer no longer passes `--min-release-age=0` to `npm ci`. The release lockfile pins every package, so the flag had no effect, and security scanners that block it stopped the update ([#11262](https://github.com/earendil-works/pi/issues/11262))
 - `/model` and `/scoped-models` now show a model's name next to its ID when the name adds words the ID lacks, such as a renamed `models.json` override ([#5916](https://github.com/earendil-works/pi/issues/5916), [#11347](https://github.com/earendil-works/pi/pull/11347))
@@ -35,8 +46,19 @@
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
 - Removed the cumulative child-agent creation quota; agent creation is governed by concurrency queuing, with the dispatch safety fuse unchanged.
 
+### Removed
+
+- Removed the interactive-mode focus-area dispatcher: `focus.ts`, `resolveFocusArea`, `focusArea`, `isFocusArea`, the area availability helpers, and the area-based border and sidebar-focus bookkeeping. Panes now own their focus state and border tint.
+
 ### Fixed
 
+- Fixed the read-only child transcript never taking keyboard focus. A click that a control inside the transcript handled focused that control or the document instead of the pane, so the frame never tinted and the pane's key routing was bypassed. A click on the conversation frame's own border now focuses the pane too.
+- Fixed the jump-to-latest label ignoring clicks while the child transcript streamed. The click was re-hit against the geometry of every box the press travelled through, including the scrolling document, so any content change dropped it; only the pane's own box is pinned now.
+- Fixed drag selection ignoring a pressed pointer motion that a terminal reports as `move` instead of `drag` in the input pane and the orchestration panel, matching the conversation pane.
+- Fixed drag-to-select and copy over the live conversation transcript. The transcript renders through a virtual document, so the renderer saw no content lines: it clamped every pointer row to the first row and refused to extract text. Selection now reads the pane's own content, so dragging highlights the rows under the pointer and copies them.
+- Fixed an open transcript search going stale while the assistant streamed. The pane now re-indexes when its document's content version changes, so new matches appear as rows arrive.
+- Fixed clicks on the footer row, the input frame's border, and the status rows doing nothing. The input pane now focuses the editor for a click anywhere inside its rectangle.
+- Fixed transcript search finding nothing over the live conversation. It searched layout-provided scroll content lines, which a virtual transcript document never provides, so the box opened but never matched; the pane now searches its own content lines and returns matches.
 - Kept slash-command selectors such as `/resume`, `/model`, and `/settings` in the landing-page input until a conversation starts, rather than switching to the chat workspace.
 - Wrapped long slash-command descriptions in the input instead of truncating them, including on the landing page and in narrow terminals.
 - Wrapped `/resume` shortcut hints, confirmations, and status messages so trailing shortcuts such as `ctrl+r rename` remain readable in narrow inputs.
@@ -55,7 +77,7 @@
 - Orchestration traffic no longer floods the chat: `delegate`, `tasks`, and `todo` calls and task reports stay hidden, and messages between agents collapse to one line. The task and todo panels no longer sit above the input.
 - Fixed the read-only child-agent view leaving the input frame on screen. Opening the view hides the whole input box, border and title included, and the conversation fills the pane; leaving the view restores the input.
 - Fixed the orchestration panel truncating long rows. Rows now wrap at the panel width, a child agent's todo keeps its tree connectors across wrapped lines, and agent rows show state with a single status character (`▶`, `⏸`, `✓`, `✕`, `⊘`, `⋯`, `!`).
-- Fixed mouse drag-selection in the fullscreen chat transcript. The conversation panes now leave pointer press, drag, and release to the renderer's screen-level text selection, while clicks still focus the pane, including clicks on nested expandable message rows.
+- Fixed mouse drag-selection in the fullscreen chat transcript. The conversation pane captures the pointer press and owns the selection, the highlighting, and the copy, while clicks still focus the pane, including clicks on nested expandable message rows.
 
 ## [1.4.0] - 2026-10-21
 

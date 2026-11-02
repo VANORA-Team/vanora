@@ -1,8 +1,11 @@
 import {
 	type Component,
+	extractTextSelection,
 	type Focusable,
 	getKeybindings,
 	ScrollView,
+	TextSelectionController,
+	type TextSelectionServices,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -165,7 +168,7 @@ function panelHint(): string {
 		keyHints(["tui.select.up", "tui.select.down"], t("orchestrator.panel.hint.select")),
 		keyHint("tui.select.confirm", t("orchestrator.panel.hint.open")),
 		keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")),
-		keyHint("app.interrupt", t("orchestrator.panel.hint.focusInput")),
+		keyHint("app.interrupt", t("orchestrator.panel.hint.cancelTurn")),
 	].join(separator);
 }
 
@@ -325,10 +328,10 @@ class OrchestratorRowsComponent implements Component {
 }
 
 class OrchestratorMetricsComponent implements Component {
-	private readonly getMetrics: () => OrchestratorPanelMetrics | undefined;
+	private readonly build: (width: number) => string;
 
-	constructor(getMetrics: () => OrchestratorPanelMetrics | undefined) {
-		this.getMetrics = getMetrics;
+	constructor(build: (width: number) => string) {
+		this.build = build;
 	}
 
 	invalidate(): void {
@@ -336,7 +339,7 @@ class OrchestratorMetricsComponent implements Component {
 	}
 
 	render(width: number): string[] {
-		return [theme.fg("muted", renderMetricsLine(this.getMetrics(), width))];
+		return [this.build(width)];
 	}
 }
 
@@ -345,6 +348,8 @@ class OrchestratorMetricsComponent implements Component {
  * request metrics. Data is pushed in by the host, never scanned during rendering.
  */
 export class OrchestratorPanelComponent extends VStack implements Focusable {
+	focusable = true;
+	focusOrder = 1;
 	private agents: OrchestratorPanelAgent[] = [];
 	private selectedIndex = 0;
 	/** True while the main session row, not an agent row, is the highlighted entry. */
@@ -360,6 +365,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private pressedRow: OrchestratorPanelRow | undefined;
 	/** Width of the last rows render, used to map a click line back to its (possibly wrapped) row. */
 	private renderedWidth = 0;
+	private sourceRows: string[] = [];
+	private sourceMetrics = "";
+	private clipboardServicesConfigured = false;
+	readonly textSelection: TextSelectionController;
 
 	onUpdate?: () => void;
 	onOpenAgent?: (taskId: string) => void;
@@ -367,15 +376,84 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Leave the read-only child view and show the main conversation again. */
 	onOpenMain?: () => void;
 	onClose?: () => void;
+	/** Cancel the running turn, if there is one, without leaving the panel. */
+	onCancelTurn?: () => void;
+	onCopy?: () => void;
 
 	constructor() {
 		super();
+		// The panel selects across the tree and its fixed metrics footer, so the rows scroller beside
+		// the footer must not own the gesture itself.
 		this.rowsView = new ScrollView(new OrchestratorRowsComponent((width) => this.renderRows(width)), {
 			overscroll: "contain",
+			selectable: false,
 		});
-		this.metricsView = new OrchestratorMetricsComponent(() => this.currentMetrics());
+		this.textSelection = new TextSelectionController({
+			pointAt: ({ x, y }) => ({
+				row:
+					y >= this.rowsView.viewportHeight
+						? this.sourceRows.length
+						: Math.max(
+								0,
+								Math.min(Math.max(0, this.sourceRows.length - 1), this.rowsView.scrollTop + Math.max(0, y)),
+							),
+				col: Math.max(0, Math.min(Math.max(0, this.renderedWidth - 1), x)),
+			}),
+			lineAt: (row) => (row === this.sourceRows.length ? this.sourceMetrics : (this.sourceRows[row] ?? "")),
+			extract: (range) => {
+				if (range.end.row !== this.sourceRows.length || range.start.row === range.end.row) {
+					return extractTextSelection(range, [...this.sourceRows, this.sourceMetrics]);
+				}
+				// The footer is fixed below the visible slice, not below hidden rows farther down.
+				const end = Math.min(this.sourceRows.length, this.rowsView.scrollTop + this.rowsView.viewportHeight);
+				const lines = [...this.sourceRows.slice(range.start.row, end), this.sourceMetrics];
+				return extractTextSelection(
+					{ start: { ...range.start, row: 0 }, end: { ...range.end, row: lines.length - 1 } },
+					lines,
+				);
+			},
+			requestRender: () => this.onUpdate?.(),
+			autoScrollDirection: ({ y }) =>
+				y >= this.rowsView.viewportHeight ? 0 : y <= 0 ? -1 : y >= this.rowsView.viewportHeight - 1 ? 1 : 0,
+			scrollBy: (direction) => this.rowsView.scrollBy(direction) !== direction,
+		});
+		this.metricsView = new OrchestratorMetricsComponent((width) => {
+			this.sourceMetrics = theme.fg("muted", renderMetricsLine(this.currentMetrics(), width));
+			return this.textSelection.range
+				? (this.textSelection.highlightLines([this.sourceMetrics], this.sourceRows.length)[0] ?? "")
+				: this.sourceMetrics;
+		});
 		this.addChild(this.rowsView, { basis: 0, grow: 1, shrink: 1, minSize: 1 });
 		this.addChild(this.metricsView, { basis: "auto", shrink: 0 });
+	}
+
+	/** Configure the clipboard path the panel copies its selection through. */
+	setTextSelectionServices(services: TextSelectionServices): void {
+		this.clipboardServicesConfigured = true;
+		this.textSelection.useFallbackServices(services);
+	}
+
+	/** Adopt the renderer's clipboard services unless the host injected its own. */
+	adoptTextSelectionServices(services: TextSelectionServices): void {
+		if (this.clipboardServicesConfigured) return;
+		this.setTextSelectionServices(services);
+	}
+
+	getSelectedText(): string | undefined {
+		return this.textSelection.selectedText;
+	}
+
+	copySelectedText(): Promise<boolean | string> {
+		return this.textSelection.copySelection();
+	}
+
+	clearTextSelection(): void {
+		this.textSelection.clear();
+	}
+
+	cancelMouseGesture(): void {
+		this.pressedRow = undefined;
+		this.textSelection.cancelGesture();
 	}
 
 	get focused(): boolean {
@@ -410,6 +488,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	setMetrics(metrics: OrchestratorPanelMetrics | undefined): void {
+		if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
 		this.metrics = metrics;
 		this.invalidate();
 		this.onUpdate?.();
@@ -417,13 +496,22 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	refresh(): void {
 		if (this.dataProvider) this.applyAgents(this.dataProvider());
-		if (this.metricsProvider) this.metrics = this.metricsProvider();
-		if (this.mainTaskProvider) this.mainTaskStatus = this.mainTaskProvider();
+		if (this.metricsProvider) {
+			const metrics = this.metricsProvider();
+			if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
+			this.metrics = metrics;
+		}
+		if (this.mainTaskProvider) {
+			const status = this.mainTaskProvider();
+			if (this.mainTaskStatus !== status) this.textSelection.clear();
+			this.mainTaskStatus = status;
+		}
 		this.invalidate();
 		this.onUpdate?.();
 	}
 
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
+		if (JSON.stringify(this.agents) !== JSON.stringify(agents)) this.textSelection.clear();
 		const previousTaskId = this.agents[this.selectedIndex]?.taskId;
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
 		const preservedIndex = previousTaskId ? this.agents.findIndex((agent) => agent.taskId === previousTaskId) : -1;
@@ -469,7 +557,13 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			// The main session row is not a task, so cancelling on it has no effect.
 			const taskId = this.getSelectedTaskId();
 			if (taskId) this.onCancelAgent?.(taskId);
+		} else if (kb.matches(data, "app.message.copy")) {
+			this.onCopy?.();
+		} else if (kb.matches(data, "app.interrupt")) {
+			// Escape cancels the running turn and keeps the panel open.
+			this.onCancelTurn?.();
 		} else if (kb.matches(data, "tui.select.cancel")) {
+			// Ctrl+C still closes the panel.
 			this.onClose?.();
 		}
 	}
@@ -491,21 +585,36 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	private handlePanelMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "drag" || (event.type === "move" && this.textSelection.gestureActive)) {
+			// Some terminals report a pressed motion as a move instead of a drag.
+			this.textSelection.drag(event);
+			return { handled: true };
+		}
+		if (event.type === "release") {
+			const result = this.textSelection.release(event);
+			this.textSelection.copyOnRelease(result);
+			if (result.kind !== "click") this.pressedRow = undefined;
+			return { handled: true, selectionClick: result.kind === "click" };
+		}
 		if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) return undefined;
 		if (event.type === "press") {
 			const row = this.rowAt(event.y);
 			this.pressedRow = row;
 			if (row) this.selectRow(row);
-			return { handled: true, focus: true };
+			this.textSelection.press(event);
+			return { handled: true, focus: true, capture: true, selectionCapture: true };
 		}
 
 		const pressed = this.pressedRow;
 		this.pressedRow = undefined;
 		const row = pressed ?? this.rowAt(event.y);
 		const changed = row ? this.selectRow(row) : false;
+		// A row that opens another view hands the keyboard to that view, so the panel must not take
+		// focus back after the click dispatched the action.
+		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "main") this.onOpenMain?.();
 		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
-		return { handled: true, focus: true, render: changed };
+		return { handled: true, ...(navigates ? {} : { focus: true }), render: changed };
 	}
 
 	private currentMetrics(): OrchestratorPanelMetrics | undefined {
@@ -570,6 +679,9 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private renderRows(width: number): string[] {
 		const lineWidth = Math.max(1, width);
+		if (this.renderedWidth > 0 && this.renderedWidth !== lineWidth && this.textSelection.range) {
+			this.textSelection.clear();
+		}
 		this.renderedWidth = lineWidth;
 		const lines: string[] = [];
 		for (const row of buildAgentRows({
@@ -589,7 +701,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			const color: ThemeColor = row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : "text";
 			for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg(color, line));
 		}
-		return lines;
+		this.sourceRows = lines;
+		return this.textSelection.range ? this.textSelection.highlightLines(lines, 0) : lines;
 	}
 
 	private renderMainRow(row: OrchestratorPanelRow, width: number): string[] {

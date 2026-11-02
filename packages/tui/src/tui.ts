@@ -48,8 +48,23 @@ export interface TuiMouseEventResult {
 	handled?: boolean;
 	/** Route subsequent drag/release events to this component. Implies handled. */
 	capture?: boolean;
+	/** This capture belongs to text selection; its owner classifies the completed gesture. */
+	selectionCapture?: boolean;
+	/** A selection capture ended as a first stationary click eligible for scoped hit-testing. */
+	selectionClick?: boolean;
+	/**
+	 * The capture only observes a press a descendant already handled, e.g. to select text across it.
+	 * The renderer keeps counting and dispatching that descendant's clicks, so its double- and
+	 * triple-click behavior survives the observation.
+	 */
+	selectionObserve?: boolean;
 	/** Give keyboard focus to this component. Implies handled. */
 	focus?: boolean;
+	/**
+	 * Wheel delta this component did not consume. The renderer keeps dispatching the remainder to the
+	 * components under the pointer, so nested scroll views chain.
+	 */
+	wheelDelta?: number;
 	/**
 	 * Explicitly request or suppress a render. Move and release default to false;
 	 * press, click, drag, and wheel default to true.
@@ -72,6 +87,20 @@ export interface TuiMouseDispatchResult extends TuiMouseEventResult {
 	target: TuiMouseDispatchTarget;
 	/** Keyboard focus target, which may be a delegating parent container. */
 	focusTarget?: Component;
+}
+
+/** Screen rectangle of a component in terminal cells. */
+export interface ComponentRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/** Screen cell position in terminal coordinates. */
+export interface ComponentCell {
+	x: number;
+	y: number;
 }
 
 /**
@@ -125,8 +154,56 @@ export interface Component {
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
 
+	/** Whether focus traversal may move keyboard focus here. Default is false. */
+	focusable?: boolean;
+
+	/**
+	 * Ascending position in focus traversal. Components without it sort after those that have it;
+	 * tree order breaks ties.
+	 */
+	focusOrder?: number;
+
 	/** Optional normalized mouse handler. */
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+
+	/** Handle an uncaptured child press, e.g. to select within a containing pane. */
+	handleUncapturedPress?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+
+	/** Inspect and optionally decorate the component's painted layout rows. */
+	decorateLayoutLines?(lines: readonly string[], width: number): readonly string[];
+
+	/** Cancel an active mouse gesture when its capture is invalidated. */
+	cancelMouseGesture?(): void;
+
+	/**
+	 * Optional: adopt the renderer's clipboard services for the component's own text selection. A
+	 * component the host configured keeps its own services.
+	 */
+	adoptTextSelectionServices?(services: TextSelectionServices): void;
+
+	/** Text of the component's own selection, when it is non-empty. */
+	getSelectedText?(): string | undefined;
+
+	/**
+	 * Copy the component's own selection now. Resolves to `true` on success, an error message to
+	 * display on failure, or `false` for a generic error.
+	 */
+	copySelectedText?(): Promise<boolean | string>;
+
+	/** Drop the component's own selection, e.g. after a child consumed the click that made it. */
+	clearTextSelection?(): void;
+
+	/**
+	 * Optional: the renderer reports the screen rectangle this component was laid out in for the
+	 * current frame, right before painting it. Components that hit-test the pointer use it.
+	 */
+	setLayoutRect?(rect: ComponentRect): void;
+
+	/**
+	 * Optional: the renderer reports the pointer cell over this component, or undefined when the
+	 * pointer leaves it. Components use it for hover styling.
+	 */
+	setPointerCell?(cell: ComponentCell | undefined): void;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).
@@ -147,6 +224,19 @@ export interface Component {
 	revision?: number;
 }
 
+/**
+ * Clipboard services a renderer injects into the components that own a text selection, so a pane
+ * never has to reach the terminal or the host for its own copy request.
+ */
+export interface TextSelectionServices {
+	/**
+	 * Copy text. Resolves to `true` on success, an error message to display on failure, or `false` for
+	 * a generic error.
+	 */
+	copy(text: string): Promise<boolean | string>;
+	copyOnSelect(): boolean;
+}
+
 /** A component that can report its height and render a line range without rendering everything. */
 export interface VirtualDocument extends Component {
 	/** Total rendered line count at this width. */
@@ -160,6 +250,39 @@ export function isVirtualDocument(component: Component): component is VirtualDoc
 }
 
 const componentParents = new WeakMap<Component, Container>();
+const detachListeners = new WeakMap<Component, Set<() => void>>();
+
+/** Container a component was inserted into, so ownership queries can walk toward the layout root. */
+export function getComponentParent(component: Component): Component | undefined {
+	return componentParents.get(component);
+}
+
+/** Observe removal of a component or an ancestor from a container. */
+export function onComponentDetached(component: Component, listener: () => void): () => void {
+	let listeners = detachListeners.get(component);
+	if (!listeners) {
+		listeners = new Set();
+		detachListeners.set(component, listeners);
+	}
+	listeners.add(listener);
+	return () => listeners.delete(listener);
+}
+
+function notifyComponentDetached(component: Component): void {
+	for (const listener of detachListeners.get(component) ?? []) listener();
+	for (const child of getHostedChildren(component)) notifyComponentDetached(child);
+}
+
+/** Shape of components that host children, e.g. Container and Box. */
+interface ComponentHost {
+	children?: Component[];
+}
+
+/** Children a component hosts, so tree traversal reaches them regardless of the hosting type. */
+function getHostedChildren(component: Component): readonly Component[] {
+	const host = component as ComponentHost;
+	return Array.isArray(host.children) ? host.children : [];
+}
 
 /** Mark a component and its ancestors as changed, so cached parents re-render it. */
 export function markComponentChanged(component: Component): void {
@@ -316,6 +439,11 @@ export interface OverlayOptions {
 	visible?: (termWidth: number, termHeight: number) => boolean;
 	/** If true, don't capture keyboard focus when shown */
 	nonCapturing?: boolean;
+	/**
+	 * Keep letting the viewport navigation keys scroll the content behind this overlay while it is
+	 * focused, e.g. for a search box that only owns typing and its own result keys.
+	 */
+	passViewportKeys?: boolean;
 }
 
 /** Options for {@link OverlayHandle.unfocus}. */
@@ -404,6 +532,7 @@ export class Container implements Component {
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
+			notifyComponentDetached(component);
 			componentParents.delete(component);
 			this.children.splice(index, 1);
 			this.renderCache = undefined;
@@ -412,7 +541,10 @@ export class Container implements Component {
 	}
 
 	clear(): void {
-		for (const child of this.children) componentParents.delete(child);
+		for (const child of this.children) {
+			notifyComponentDetached(child);
+			componentParents.delete(child);
+		}
 		this.children = [];
 		this.renderCache = undefined;
 		markComponentChanged(this);
@@ -538,6 +670,10 @@ export interface TUI extends Component {
 	setClearOnShrink(enabled: boolean): void;
 	getFocusedComponent(): Component | null;
 	setFocus(component: Component | null): void;
+	/** Move keyboard focus to the next focusable component in traversal order, wrapping at the end. */
+	focusNext(): void;
+	/** Move keyboard focus to the previous focusable component in traversal order, wrapping at the start. */
+	focusPrevious(): void;
 	showOverlay(component: Component, options?: OverlayOptions): OverlayHandle;
 	hideOverlay(): void;
 	hasOverlay(): boolean;
@@ -599,7 +735,18 @@ export abstract class TuiBase extends Container implements TUI {
 	// Overlay stack for modal components rendered on top of base content
 	private focusOrderCounter = 0;
 	private overlayStack: OverlayStackEntry[] = [];
-	private renderedOverlayLayouts: RenderedOverlayLayout[] = [];
+	protected renderedOverlayLayouts: RenderedOverlayLayout[] = [];
+	/** Changes whenever overlay ownership or stacking changes, including before the next render. */
+	protected overlayRevision = 0;
+
+	/** Notify renderers immediately, even when the overlay has not been painted yet. */
+	protected overlayChanged(): void {
+		this.overlayRevision++;
+	}
+
+	protected visibleOverlayComponents(): readonly Component[] {
+		return this.overlayStack.filter((entry) => this.isOverlayVisible(entry)).map((entry) => entry.component);
+	}
 
 	get hasOverlayEntries(): boolean {
 		return this.overlayStack.length > 0;
@@ -686,6 +833,88 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setFocus(component: Component | null): void {
 		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
+	}
+
+	focusNext(): void {
+		this.moveFocus(1);
+	}
+
+	focusPrevious(): void {
+		this.moveFocus(-1);
+	}
+
+	private moveFocus(direction: -1 | 1): void {
+		const targets = this.getFocusTraversalTargets();
+		if (targets.length === 0) return;
+		const current = this.focusedComponent ? this.resolveTraversalAncestor(this.focusedComponent, targets) : undefined;
+		const currentIndex = current ? targets.indexOf(current) : -1;
+		// Focus outside the traversal order (an overlay, or a component that became invisible) starts
+		// the traversal from its near end instead of from an arbitrary neighbour.
+		const nextIndex =
+			currentIndex === -1
+				? direction === 1
+					? 0
+					: targets.length - 1
+				: (currentIndex + direction + targets.length) % targets.length;
+		this.setFocus(targets[nextIndex]!);
+		// Traversal is driven from input listeners, so it must repaint on its own.
+		this.requestRender();
+	}
+
+	/**
+	 * Resolve a focused component to the nearest ancestor that is a traversal target, so focus that
+	 * already sits inside a pane advances past it instead of re-entering that pane. Components
+	 * outside every target resolve to undefined and enter the order at its near end.
+	 */
+	private resolveTraversalAncestor(component: Component, targets: readonly Component[]): Component | undefined {
+		const visited = new Set<Component>();
+		const visit = (current: Component, ancestor: Component | undefined): Component | undefined => {
+			if (visited.has(current)) return undefined;
+			visited.add(current);
+			const nearest = targets.includes(current) ? current : ancestor;
+			if (current === component) return nearest;
+			for (const child of getHostedChildren(current)) {
+				const match = visit(child, nearest);
+				if (match) return match;
+			}
+			return undefined;
+		};
+		for (const root of this.getMountedRoots()) {
+			const match = visit(root, undefined);
+			if (match) return match;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Collect focusable components in traversal order: ascending `focusOrder`, missing values last,
+	 * tree order breaking ties. Only components the renderer currently paints are reachable.
+	 */
+	private getFocusTraversalTargets(): Component[] {
+		const hidden = this.getHiddenComponents();
+		const candidates: Component[] = [];
+		const visit = (component: Component): void => {
+			if (hidden?.has(component)) return;
+			if (component.focusable === true) candidates.push(component);
+			for (const child of getHostedChildren(component)) visit(child);
+		};
+		for (const root of this.getMountedRoots()) visit(root);
+		const treeOrder = new Map(candidates.map((component, index) => [component, index]));
+		return candidates.sort((a, b) => {
+			if (a.focusOrder === undefined || b.focusOrder === undefined) {
+				if (a.focusOrder === b.focusOrder) return treeOrder.get(a)! - treeOrder.get(b)!;
+				return a.focusOrder === undefined ? 1 : -1;
+			}
+			return a.focusOrder - b.focusOrder || treeOrder.get(a)! - treeOrder.get(b)!;
+		});
+	}
+
+	/**
+	 * Components the renderer currently hides, so focus traversal skips them and everything they host.
+	 * Returning undefined means the renderer hides nothing.
+	 */
+	protected getHiddenComponents(): ReadonlySet<Component> | undefined {
+		return undefined;
 	}
 
 	private setFocusInternal({
@@ -801,14 +1030,15 @@ export abstract class TuiBase extends Container implements TUI {
 		return this.children;
 	}
 
-	private isComponentMounted(component: Component): boolean {
+	protected isComponentMounted(component: Component): boolean {
 		return this.getMountedRoots().some((child) => this.containsComponent(child, component));
 	}
 
-	private containsComponent(root: Component, target: Component): boolean {
+	protected containsComponent(root: Component, target: Component): boolean {
 		if (root === target) return true;
-		if (!(root instanceof Container)) return false;
-		return root.children.some((child) => this.containsComponent(child, target));
+		// Traversal follows hosted children, so a proxy component that renders a container's tree,
+		// e.g. the alternate screen's implicit document, still counts as an ancestor.
+		return getHostedChildren(root).some((child) => this.containsComponent(child, target));
 	}
 
 	/**
@@ -824,6 +1054,7 @@ export abstract class TuiBase extends Container implements TUI {
 			focusOrder: ++this.focusOrderCounter,
 		};
 		this.overlayStack.push(entry);
+		this.overlayChanged();
 		// Only focus if overlay is actually visible
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
@@ -839,6 +1070,7 @@ export abstract class TuiBase extends Container implements TUI {
 					this.clearOverlayFocusRestoreFor(entry);
 					this.retargetOverlayPreFocus(entry);
 					this.overlayStack.splice(index, 1);
+					this.overlayChanged();
 					// Restore focus if this overlay had focus
 					if (this.focusedComponent === component) {
 						const topVisible = this.getTopmostVisibleOverlay();
@@ -851,6 +1083,7 @@ export abstract class TuiBase extends Container implements TUI {
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
+				this.overlayChanged();
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
@@ -872,6 +1105,7 @@ export abstract class TuiBase extends Container implements TUI {
 			focus: () => {
 				if (!this.overlayStack.includes(entry) || !this.isOverlayVisible(entry)) return;
 				entry.focusOrder = ++this.focusOrderCounter;
+				this.overlayChanged();
 				this.setFocus(component);
 				this.requestRender();
 			},
@@ -921,6 +1155,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.clearOverlayFocusRestoreFor(overlay);
 		this.retargetOverlayPreFocus(overlay);
 		this.overlayStack.pop();
+		this.overlayChanged();
 		if (this.focusedComponent === overlay.component) {
 			// Find topmost visible overlay, or fall back to preFocus
 			const topVisible = this.getTopmostVisibleOverlay();
@@ -945,6 +1180,16 @@ export abstract class TuiBase extends Container implements TUI {
 		return this.overlayStack.some(
 			(entry) => entry.component === this.focusedComponent && this.isOverlayVisible(entry),
 		);
+	}
+
+	/** Whether the focused overlay opted into letting viewport navigation keys reach the content. */
+	protected focusedOverlayPassesViewportKeys(): boolean {
+		const focused = this.focusedComponent;
+		if (!focused) return false;
+		const entry = this.overlayStack.find(
+			(overlay) => overlay.component === focused && this.isOverlayVisible(overlay),
+		);
+		return entry?.options?.passViewportKeys === true;
 	}
 
 	/** Keep overlay containers as keyboard focus owners when a nested control is clicked. */
@@ -1493,6 +1738,10 @@ export abstract class TuiBase extends Container implements TUI {
 			width: w,
 			height: overlayLines.length,
 		}));
+		// Overlay components get their rectangle too, so they can hit-test the pointer themselves.
+		for (const { entry, row, col, w, overlayLines } of rendered) {
+			entry.component.setLayoutRect?.({ x: col, y: row, width: w, height: overlayLines.length });
+		}
 
 		// Pad to at least terminal height so overlays have screen-relative positions.
 		// Excludes maxLinesRendered: the historical high-water mark caused self-reinforcing

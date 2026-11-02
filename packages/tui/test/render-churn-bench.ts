@@ -165,7 +165,6 @@ async function main(): Promise<void> {
 	const editor = new EditorSim();
 	const scrollView = new ScrollView(transcript, {
 		follow: "end",
-		primary: true,
 		overscroll: "chain",
 		scrollbar: "auto",
 	});

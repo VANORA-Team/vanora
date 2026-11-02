@@ -3,7 +3,14 @@ import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { type FrameLayoutNode, getLayoutNode } from "./layout-node.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { type Component, CURSOR_MARKER, compositeTuiLine, isVirtualDocument, type VirtualDocument } from "./tui.ts";
+import {
+	type Component,
+	type ComponentRect,
+	CURSOR_MARKER,
+	compositeTuiLine,
+	isVirtualDocument,
+	type VirtualDocument,
+} from "./tui.ts";
 import {
 	extractAnsiCode,
 	getActiveBackgroundAnsi,
@@ -14,12 +21,7 @@ import {
 
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 
-export interface LayoutRect {
-	x: number;
-	y: number;
-	width: number;
-	height: number;
-}
+export type LayoutRect = ComponentRect;
 
 export interface LayoutBox {
 	component: Component;
@@ -44,7 +46,8 @@ export interface LayoutFrame {
 	width: number;
 	height: number;
 	lines: string[];
-	primaryScrollView?: ScrollView;
+	/** First scroll view the layout painted, i.e. the one viewport keys and search operate on. */
+	scrollView?: ScrollView;
 }
 
 export interface ScrollbarGeometry {
@@ -60,7 +63,7 @@ interface LayoutContext {
 	viewport: { width: number; height: number };
 	renderCache: Map<Component, Map<number, string[]>>;
 	requestRender: () => void;
-	primaryScrollView: ScrollView | undefined;
+	scrollView: ScrollView | undefined;
 }
 
 function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
@@ -220,7 +223,7 @@ function layoutComponent(
 			};
 			childBox.parent = box;
 			updateClips(childBox, childClip);
-			if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
+			if (!context.scrollView) context.scrollView = scrollView;
 			return box;
 		}
 		const childBox = layoutComponent(
@@ -236,7 +239,7 @@ function layoutComponent(
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
-		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
+		if (!context.scrollView) context.scrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
 		const box: LayoutBox = {
@@ -443,6 +446,8 @@ function paintSourceRow(box: LayoutBox, row: number, sourceLine: string, screen:
 }
 
 function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
+	// Components that hit-test the pointer, e.g. a scrollbar, learn their rectangle before painting.
+	box.component.setLayoutRect?.(box.rect);
 	if (box.virtualDocument) {
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
@@ -548,6 +553,38 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 			}
 		}
 	}
+	if (box.component.decorateLayoutLines && box.rect.width > 0 && box.rect.height > 0) {
+		const lines: string[] = [];
+		for (let offset = 0; offset < box.rect.height; offset++) {
+			const row = box.rect.y + offset;
+			const start = Math.max(0, box.rect.x, box.clip.x);
+			const end = Math.min(totalWidth, box.rect.x + box.rect.width, box.clip.x + box.clip.width);
+			if (
+				row < 0 ||
+				row >= screen.length ||
+				row < box.clip.y ||
+				row >= box.clip.y + box.clip.height ||
+				end <= start
+			) {
+				lines.push("");
+				continue;
+			}
+			lines.push(" ".repeat(start - box.rect.x) + sliceByColumn(screen[row] ?? "", start, end - start, true));
+		}
+		const decorated = box.component.decorateLayoutLines(lines, box.rect.width);
+		if (decorated !== lines) {
+			for (let offset = 0; offset < box.rect.height; offset++) {
+				if (decorated[offset] === lines[offset]) continue;
+				const row = box.rect.y + offset;
+				if (row < 0 || row >= screen.length || row < box.clip.y || row >= box.clip.y + box.clip.height) continue;
+				const start = Math.max(box.rect.x, box.clip.x);
+				const end = Math.min(box.rect.x + box.rect.width, box.clip.x + box.clip.width);
+				if (end <= start) continue;
+				const line = sliceByColumn(decorated[offset] ?? "", start - box.rect.x, end - start, true);
+				screen[row] = compositeTuiLine(screen[row] ?? "", line, start, end - start, totalWidth);
+			}
+		}
+	}
 }
 
 export function renderLayoutFrame(
@@ -562,7 +599,7 @@ export function renderLayoutFrame(
 		viewport: { width: safeWidth, height: safeHeight },
 		renderCache: new Map(),
 		requestRender,
-		primaryScrollView: undefined,
+		scrollView: undefined,
 	};
 	const rootBox = layoutComponent(context, root, 0, 0, safeWidth, safeHeight, {
 		x: 0,
@@ -577,7 +614,7 @@ export function renderLayoutFrame(
 		width: safeWidth,
 		height: safeHeight,
 		lines,
-		...(context.primaryScrollView === undefined ? {} : { primaryScrollView: context.primaryScrollView }),
+		...(context.scrollView === undefined ? {} : { scrollView: context.scrollView }),
 	};
 }
 

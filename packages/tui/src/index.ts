@@ -1,7 +1,6 @@
 // Core TUI interfaces and classes
 
 export { Marked, type Token, type Tokens } from "marked";
-export type { AltScreenSearchLabels } from "./alt-screen-search.ts";
 // Autocomplete support
 export {
 	type AutocompleteItem,
@@ -164,10 +163,43 @@ export {
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
 export {
+	beginTextSelection,
+	type ContentSelectionPointOptions,
+	contentSelectionPoint,
+	createTextSelection,
+	expandTextSelectionLine,
+	expandTextSelectionWord,
+	extendTextSelectionFocus,
+	extractTextSelection,
+	getTextSelectionHighlights,
+	getTextSelectionLineColumns,
+	getTextSelectionRange,
+	highlightSelectedText,
+	isSameTextSelectionPoint,
+	joinSelectedLines,
+	type TextSelectionGranularity,
+	type TextSelectionHighlight,
+	type TextSelectionHighlightOptions,
+	type TextSelectionPoint,
+	type TextSelectionRange,
+	type TextSelectionState,
+	type TextSelectionUpdate,
+} from "./text-selection.ts";
+// Text selection
+export {
+	type SelectionPointer,
+	TextSelectionController,
+	type TextSelectionControllerOptions,
+	type TextSelectionGestureResult,
+} from "./text-selection-controller.ts";
+export {
 	type Component,
+	type ComponentCell,
+	type ComponentRect,
 	Container,
 	CURSOR_MARKER,
 	compositeTuiLine,
+	dispatchMouseEvent,
 	type Focusable,
 	isFocusable,
 	isViewportTUI,
@@ -181,6 +213,7 @@ export {
 	type OverlayUnfocusOptions,
 	renderFakeCursor,
 	type SizeValue,
+	type TextSelectionServices,
 	type TUI,
 	type TuiInputListener,
 	type TuiInputListenerResult,
@@ -198,6 +231,7 @@ export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
 // Utilities
 export {
+	extractAnsiCode,
 	getOsc8LinkAtColumn,
 	replaceControlCharacters,
 	sliceByColumn,

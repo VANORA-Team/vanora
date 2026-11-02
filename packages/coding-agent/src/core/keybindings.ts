@@ -48,12 +48,12 @@ const APP_KEYBINDINGS = {
 	},
 	"app.model.select": { defaultKeys: "ctrl+l", description: "Open model selector" },
 	"app.focus.next": {
-		defaultKeys: "ctrl+shift+b",
-		description: "Focus the next area: input, orchestration panel, conversation",
+		defaultKeys: "ctrl+alt+right",
+		description: "Focus the next pane: input -> orchestration panel -> conversation",
 	},
 	"app.focus.previous": {
-		defaultKeys: "ctrl+shift+m",
-		description: "Focus the previous area: input, orchestration panel, conversation",
+		defaultKeys: "ctrl+alt+left",
+		description: "Focus the previous pane: input -> orchestration panel -> conversation",
 	},
 	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Toggle tool output" },
 	"app.thinking.toggle": {

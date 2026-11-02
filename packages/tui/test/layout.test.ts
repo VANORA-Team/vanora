@@ -174,7 +174,6 @@ describe("viewport layout", () => {
 	it("tracks follow-end state and returns unused scroll delta", () => {
 		const scrollView = new ScrollView(new Text("1\n2\n3\n4\n5\n6", 0, 0), {
 			follow: "end",
-			primary: true,
 		});
 		renderLayoutFrame(scrollView, 10, 3, () => {});
 		assert.strictEqual(scrollView.scrollTop, 3);

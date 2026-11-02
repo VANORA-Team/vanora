@@ -1,8 +1,7 @@
 import type { Component, Terminal, TUI, WheelScrollLines } from "vanora/tui";
-import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "vanora/tui";
+import { Container, isViewportTUI, Text } from "vanora/tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -77,35 +76,6 @@ describe("createInteractiveTui", () => {
 		await altTerminal.waitForRender();
 		expect(altTerminal.writes.some((write) => write.includes("\x1b[?1049h"))).toBe(true);
 		altTui.stop();
-	});
-
-	it("shows the configured jump-to-bottom shortcut while scrolled up", async () => {
-		initTheme("dark");
-		const previousKeybindings = getKeybindings();
-		setKeybindings(new KeybindingsManager({ "tui.altScreen.bottom": "ctrl+j" }));
-		const terminal = new RecordingTerminal(50, 4);
-		const ui = createInteractiveTui({
-			tuiMode: "fullscreen",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		ui.setLayoutRoot(
-			new ScrollView(new Text(Array.from({ length: 8 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0), {
-				follow: "end",
-				primary: true,
-			}),
-		);
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			terminal.sendInput("\x1b[<64;1;1M");
-			await terminal.waitForRender();
-			expect(terminal.getViewport()[3]).toContain("↓ Jump to latest message · Ctrl+J");
-		} finally {
-			ui.stop();
-			setKeybindings(previousKeybindings);
-		}
 	});
 
 	it("replaces the renderer and restores the previous screen for resume-hint exits", async () => {
@@ -223,7 +193,7 @@ describe("InteractiveMode copy confirmation", () => {
 		clipboardMocks.copyToClipboard.mockResolvedValue(undefined);
 	});
 
-	it("copies an active fullscreen selection when copy-on-select is disabled", async () => {
+	it("copies the selection the drag just made instead of the assistant message", async () => {
 		const terminal = new RecordingTerminal(40, 4);
 		const ui = createInteractiveTui({
 			tuiMode: "fullscreen",
@@ -255,6 +225,8 @@ describe("InteractiveMode copy confirmation", () => {
 			await copyCommandPrototype.handleCopyCommand.call(context, { flashConfirmation: true, preferSelection: true });
 			await terminal.waitForRender();
 
+			// The drag focused the pane that owns the selection, so the shortcut copies it and never
+			// reaches for another pane's or the assistant message.
 			expect(clipboardMocks.copyToClipboard).toHaveBeenCalledOnce();
 			expect(clipboardMocks.copyToClipboard).toHaveBeenCalledWith("alpha\nbeta");
 			expect(getLastAssistantText).not.toHaveBeenCalled();
@@ -266,7 +238,7 @@ describe("InteractiveMode copy confirmation", () => {
 		}
 	});
 
-	it("copies the last assistant message with an active fullscreen selection when copy-on-select is enabled", async () => {
+	it("falls back to the last assistant message when the focused pane has no selection", async () => {
 		const terminal = new RecordingTerminal(40, 4);
 		const ui = createInteractiveTui({
 			tuiMode: "fullscreen",
@@ -288,9 +260,9 @@ describe("InteractiveMode copy confirmation", () => {
 		ui.start();
 		try {
 			await terminal.waitForRender();
+			// A plain click focuses the document without selecting anything.
 			terminal.sendInput("\x1b[<0;1;1M");
-			terminal.sendInput("\x1b[<32;4;2M");
-			terminal.sendInput("\x1b[<0;4;2m");
+			terminal.sendInput("\x1b[<0;1;1m");
 			await terminal.waitForRender();
 			clipboardMocks.copyToClipboard.mockClear();
 

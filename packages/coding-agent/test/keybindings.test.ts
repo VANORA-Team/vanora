@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { KEYBINDINGS, useWindowsKeybindings } from "../src/core/keybindings.ts";
+import { KEYBINDINGS, KeybindingsManager, useWindowsKeybindings } from "../src/core/keybindings.ts";
 
 describe("Windows keybinding defaults", () => {
 	it("uses Windows keybindings on native Windows", () => {
@@ -38,8 +38,25 @@ describe("Windows keybinding defaults", () => {
 			windowsKeybindings ? "ctrl+down" : ["ctrl+shift+down", "ctrl+down"],
 		);
 		expect(KEYBINDINGS["app.message.dequeue"].defaultKeys).toBe(windowsKeybindings ? "alt+q" : "alt+up");
-		expect(KEYBINDINGS["app.focus.next"].defaultKeys).toBe("ctrl+shift+b");
-		expect(KEYBINDINGS["app.focus.previous"].defaultKeys).toBe("ctrl+shift+m");
+		expect(KEYBINDINGS["app.focus.next"].defaultKeys).toBe("ctrl+alt+right");
+		expect(KEYBINDINGS["app.focus.previous"].defaultKeys).toBe("ctrl+alt+left");
 		expect(KEYBINDINGS["app.session.toggleSidebar"].defaultKeys).toBe("ctrl+shift+h");
+	});
+
+	it("keeps the focus shortcuts clear of the editor and tree defaults", () => {
+		const keybindings = new KeybindingsManager();
+
+		expect(keybindings.getKeys("app.focus.next")).toEqual(["ctrl+alt+right"]);
+		expect(keybindings.getKeys("app.focus.previous")).toEqual(["ctrl+alt+left"]);
+
+		// Word movement keeps its readline and arrow defaults.
+		const wordLeft = keybindings.getKeys("tui.editor.cursorWordLeft");
+		expect(wordLeft).toContain("alt+b");
+		expect(wordLeft).toContain("alt+left");
+		expect(wordLeft).toContain("ctrl+left");
+		expect(wordLeft).not.toContain("ctrl+alt+left");
+		expect(keybindings.getKeys("tui.editor.cursorWordRight")).toContain("ctrl+right");
+		expect(keybindings.getKeys("app.tree.foldOrUp")).toContain("ctrl+left");
+		expect(keybindings.getKeys("app.tree.unfoldOrDown")).toContain("ctrl+right");
 	});
 });

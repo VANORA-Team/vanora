@@ -33,7 +33,7 @@ describe("Frame", () => {
 		const scroll = new ScrollView(new Text("one\ntwo\nthree\nfour\nfive", 0, 0), { follow: "end" });
 		const frame = new Frame(scroll);
 		const first = render(frame, 9, 5);
-		assert.equal(first.primaryScrollView, scroll);
+		assert.equal(first.scrollView, scroll);
 		assert.deepEqual(visible(first.lines), ["┌───────┐", "│three  │", "│four   │", "│five   │", "└───────┘"]);
 		assert.deepEqual(getScrollViewBox(first, scroll)?.rect, { x: 1, y: 1, width: 7, height: 3 });
 		scroll.scrollToStart();

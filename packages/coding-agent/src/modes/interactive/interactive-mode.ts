@@ -142,7 +142,8 @@ import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { getVanoraUserAgent } from "../../utils/vanora-user-agent.ts";
 import { checkForNewVanoraVersion, type LatestVanoraRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
-import { createChatViewport } from "./chat-viewport.ts";
+import type { ChatSearchController } from "./chat-search.ts";
+import { createChatViewport, type FocusableTranscriptScrollView } from "./chat-viewport.ts";
 import { AgentTranscriptView, planAgentTranscript } from "./components/agent-transcript.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { createAskPrompt } from "./components/ask-prompt.ts";
@@ -206,7 +207,7 @@ import {
 } from "./components/vanora-logo.ts";
 import { WelcomeScreen } from "./components/welcome-screen.ts";
 import { editInExternalEditor } from "./external-editor.ts";
-import { cycleFocusArea, escapeFocusArea, type FocusAvailability, type InteractiveFocusArea } from "./focus.ts";
+import type { InputPane } from "./input-pane.ts";
 import {
 	buildAcceptanceQuestion,
 	buildPlanApprovalQuestion,
@@ -538,7 +539,10 @@ export class InteractiveMode {
 	private chatContainer: Container;
 	private transcriptHost: TranscriptHost;
 	private documentContainer: Container;
-	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
+	private transcriptScrollView: FocusableTranscriptScrollView | undefined;
+	private inputPane: InputPane | undefined;
+	private chatSearch: ChatSearchController | undefined;
+	private chatSearchOverlay: OverlayHandle | undefined;
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
@@ -765,6 +769,7 @@ export class InteractiveMode {
 			embedWorkingStatus: true,
 		});
 		this.editor = this.defaultEditor;
+		this.configureEditorSelection(this.defaultEditor);
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
 		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
@@ -784,6 +789,17 @@ export class InteractiveMode {
 			showError: (message) => this.showError(message),
 			onChanged: () => this.updateEditorBorderColor(),
 			initialThemeSetting: options.initialThemeSetting,
+		});
+	}
+
+	private configureEditorSelection(editor: EditorComponent): void {
+		editor.setTextSelectionServices?.({
+			// The editor copies through the renderer's clipboard path, which flashes the result, so the
+			// real outcome has to travel back: `true`, an error message, or `false`.
+			copy: (text) =>
+				this.renderer instanceof TuiAltScreen ? this.renderer.copyTextToClipboard(text) : Promise.resolve(false),
+			copyOnSelect: () => this.renderer instanceof TuiAltScreen && this.renderer.getCopyOnSelect(),
+			onStart: () => this.inputPane?.selection.clear(),
 		});
 	}
 
@@ -996,6 +1012,8 @@ export class InteractiveMode {
 	}
 
 	private stopInteractiveTui(fullscreenExitOutput: FullscreenExitOutput): void {
+		this.chatSearchOverlay = undefined;
+		this.chatSearch?.close();
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
 			this.switchTuiMode("regular", false, false);
@@ -1101,6 +1119,10 @@ export class InteractiveMode {
 			this.syncSidebarFocus();
 			this.ui.requestRender();
 		};
+		this.orchestratorPanel.onCancelTurn = () => this.cancelRunningTurn();
+		// The panel's clipboard services come from the renderer, like every other pane's.
+		this.orchestratorPanel.onCopy = () =>
+			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
 		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
 		this.orchestratorPanel.onOpenMain = () => this.handleMainRowAction();
 		this.orchestratorPanel.onCancelAgent = (taskId) => {
@@ -1129,9 +1151,6 @@ export class InteractiveMode {
 			},
 			borderStyle: (text) => theme.fg("border", text),
 			focusedBorderStyle: (text) => theme.fg("accent", text),
-			isInputFocused: () => this.isFocusArea("input"),
-			isConversationFocused: () => this.isFocusArea("conversation"),
-			isSidebarFocused: () => this.isFocusArea("panel"),
 			sidebar: this.orchestratorPanel,
 			sidebarTitle: t("orchestrator.panel.sidebarTitle"),
 			sidebarScrollable: false,
@@ -1139,8 +1158,36 @@ export class InteractiveMode {
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
+			searchStyles: {
+				match: (text) => theme.underline(theme.bg("searchMatchBg", theme.fg("searchMatchText", text))),
+				currentMatch: (text) =>
+					theme.bold(theme.inverse(theme.bg("searchMatchBg", theme.fg("searchMatchText", text)))),
+				navigationButton: (text, hovered) => (hovered ? theme.underline(text) : text),
+			},
+			searchLabels: {
+				placeholder: t("tui.findInTranscript"),
+				noMatches: t("tui.noMatches"),
+				unboundKey: t("tui.unboundKey"),
+			},
+			onSearchClose: () => this.closeTranscriptSearch(),
+			requestRender: () => this.ui.requestRender(),
+			onFocusEditor: () => this.ui.setFocus(this.editor),
+			onEditorInput: (data) => this.editor.handleInput(data),
+			onEditorFocusChange: (focused) => {
+				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;
+			},
+			isEditorFocused: () =>
+				this.ui.getFocusedComponent() === this.editor ||
+				(TuiLayouts.isFocusable(this.editor) && this.editor.focused),
+			onClearEditorSelection: () => this.editor.clearTextSelection?.(),
+			onCancelTurn: () => this.cancelRunningTurn(),
+			onCopy: () => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
+			// The read-only child transcript owns the pane's keys and click focus while it is open.
+			keyboardOwner: () => this.agentView?.view,
 		});
 		this.transcriptScrollView = viewport.transcript;
+		this.inputPane = viewport.inputPane;
+		this.chatSearch = viewport.search;
 		this.fullscreenLayoutRoot = viewport.root;
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,
@@ -3078,6 +3125,7 @@ export class InteractiveMode {
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
 			const newEditor = factory(this.ui, getEditorTheme(), this.keybindings);
+			this.configureEditorSelection(newEditor);
 
 			// Wire up callbacks from the default editor
 			newEditor.onSubmit = this.defaultEditor.onSubmit;
@@ -3387,11 +3435,6 @@ export class InteractiveMode {
 		this.showStatus(t("status.startupInProgress"));
 	}
 
-	/** Fullscreen workspaces show either the landing page or the conversation/panel/input regions. */
-	private isWorkspaceVisible(): boolean {
-		return this.conversationStarted || this.agentView !== undefined;
-	}
-
 	/**
 	 * The read-only child transcript replaces the input frame instead of sitting above it: the whole
 	 * frame (border, title, editor slot, status line, footer) is not rendered while it owns the pane,
@@ -3403,86 +3446,97 @@ export class InteractiveMode {
 		return this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
 	}
 
-	private isConversationFocusAvailable(): boolean {
-		return this.ui.mode === "fullscreen" && this.isWorkspaceVisible() && this.transcriptScrollView !== undefined;
-	}
-
-	private isPanelFocusAvailable(): boolean {
-		return this.isConversationFocusAvailable() && this.isSidebarVisible();
-	}
-
-	private focusAvailability(): FocusAvailability {
-		return { panel: this.isPanelFocusAvailable(), conversation: this.isConversationFocusAvailable() };
-	}
-
-	private componentIsWithin(root: Component | undefined, target: Component | null): boolean {
-		if (!root || !target) return false;
-		if (root === target) return true;
-		if (!(root instanceof Container)) return false;
-		return root.children.some((child) => this.componentIsWithin(child, target));
-	}
-
-	/** Map a focused component back to the region that owns it. */
-	private resolveFocusArea(component: Component | null): InteractiveFocusArea | undefined {
-		if (!component) return undefined;
-		if (this.orchestratorPanel && this.componentIsWithin(this.orchestratorPanel, component)) return "panel";
-		if (this.transcriptScrollView && this.componentIsWithin(this.transcriptScrollView, component)) {
-			return "conversation";
-		}
-		if (this.agentView && this.componentIsWithin(this.agentView.view, component)) return "conversation";
-		if (this.editor === component || this.componentIsWithin(this.editorContainer, component)) return "input";
-		return undefined;
-	}
-
-	private isFocusArea(area: InteractiveFocusArea): boolean {
-		return this.resolveFocusArea(this.ui.getFocusedComponent()) === area;
-	}
-
-	/** Move keyboard focus to a region, falling back to the editor when that region is unavailable. */
-	private focusArea(area: InteractiveFocusArea): void {
-		if (area === "panel" && !this.isPanelFocusAvailable()) area = "input";
-		if (area === "conversation" && !this.isConversationFocusAvailable()) area = "input";
-		if (area === "input" && this.agentView) {
-			// Leaving the read-only transcript also restores the editable slot.
-			this.closeAgentView();
-			return;
-		}
-		if (area === "panel" && this.orchestratorPanel) {
-			this.sidebarEnabled = true;
-			this.orchestratorPanel.refresh();
-			this.ui.setFocus(this.orchestratorPanel);
-		} else if (area === "conversation") {
-			const target = this.agentView?.view ?? this.transcriptScrollView;
-			if (target) this.ui.setFocus(target);
-		} else {
-			this.ui.setFocus(this.editor);
-		}
-		this.ui.requestRender();
-	}
-
-	/** Global focus shortcuts: region cycling in every pane, Escape back to the editor. */
+	/**
+	 * Cross-pane keys: the focus traversal shortcuts and transcript search. Panes own everything else,
+	 * so nothing here compares or names a pane.
+	 */
 	private handleFocusInput(data: string): { consume?: boolean; data?: string } | undefined {
 		if (isKeyRelease(data)) return undefined;
-		const focused = this.ui.getFocusedComponent();
-		const area = this.resolveFocusArea(focused);
-		if (!area) return undefined;
+		if (this.handleSearchInput(data)) return { consume: true };
 
 		const next = this.keybindings.matches(data, "app.focus.next");
 		const previous = this.keybindings.matches(data, "app.focus.previous");
-		if (next || previous) {
-			// Selectors, dialogs, and overlays own the keyboard while they are open.
-			if (this.extensionDialogs.length > 0 || this.activeSelectorToken || this.ui.hasOverlay()) return undefined;
-			this.focusArea(cycleFocusArea(area, next ? 1 : -1, this.focusAvailability()));
-			return { consume: true };
-		}
+		if (!next && !previous) return undefined;
+		// Selectors, dialogs, and overlays own the keyboard while they are open.
+		if (this.extensionDialogs.length > 0 || this.activeSelectorToken || this.ui.hasOverlay()) return undefined;
+		if (next) this.ui.focusNext();
+		else this.ui.focusPrevious();
+		return { consume: true };
+	}
 
-		if (area !== "input" && this.keybindings.matches(data, "app.interrupt")) {
-			// The read-only transcript handles its own back keys, including closing itself.
-			if (this.agentView && this.componentIsWithin(this.agentView.view, focused)) return undefined;
-			this.focusArea(escapeFocusArea());
-			return { consume: true };
+	/** Escape in a non-editor pane cancels the running turn, if there is one. */
+	private cancelRunningTurn(): void {
+		if (this.session.isStreaming) {
+			this.restoreQueuedMessagesToEditor({ abort: true });
+		} else if (this.session.isBashRunning) {
+			this.session.abortBash();
 		}
-		return undefined;
+	}
+
+	/**
+	 * Search owns its keys while its overlay is open; the toggle opens it from anywhere. The overlay
+	 * window itself (placement, focus, key routing to the focused box) belongs to the TUI.
+	 */
+	private handleSearchInput(data: string): boolean {
+		const search = this.chatSearch;
+		if (!search) return false;
+		if (search.isOpen) {
+			if (this.keybindings.matches(data, "tui.altScreen.searchNext")) {
+				search.navigate(1);
+				this.ui.requestRender();
+				return true;
+			}
+			if (this.keybindings.matches(data, "tui.altScreen.searchPrevious")) {
+				search.navigate(-1);
+				this.ui.requestRender();
+				return true;
+			}
+			if (this.keybindings.matches(data, "tui.altScreen.searchClose")) {
+				this.closeTranscriptSearch();
+				return true;
+			}
+			if (this.keybindings.matches(data, "tui.altScreen.search")) {
+				this.closeTranscriptSearch();
+				return true;
+			}
+			return false;
+		}
+		if (!this.keybindings.matches(data, "tui.altScreen.search")) return false;
+		this.openTranscriptSearch();
+		return true;
+	}
+
+	/** Open the pane's search box in a host-owned overlay at the terminal's top-right. */
+	private openTranscriptSearch(): void {
+		const search = this.chatSearch;
+		if (!search || search.isOpen || this.ui.mode !== "fullscreen") return;
+		search.open();
+		this.chatSearchOverlay = this.ui.showOverlay(search.component, {
+			anchor: "top-right",
+			width: "40%",
+			minWidth: 32,
+			margin: 1,
+			passViewportKeys: true,
+		});
+		this.ui.requestRender();
+	}
+
+	/** Hide the search overlay and drop its selection. */
+	private closeTranscriptSearch(): void {
+		const overlay = this.chatSearchOverlay;
+		this.chatSearchOverlay = undefined;
+		overlay?.hide();
+		this.chatSearch?.close();
+		this.ui.requestRender();
+	}
+
+	/**
+	 * Focus identity of the conversation pane. The pane represents the document it shows, including
+	 * the read-only child transcript, so clicks, focus traversal, and the frame's focus tint all
+	 * land on the same component.
+	 */
+	private conversationFocusTarget(): Component | undefined {
+		return this.transcriptScrollView ?? this.agentView?.view;
 	}
 
 	/** The panel shows when the user has not dismissed it and the terminal is wide enough for both panes. */
@@ -3493,9 +3547,9 @@ export class InteractiveMode {
 	/** A hidden panel cannot keep keyboard focus, so hand it back to the editor. */
 	private syncSidebarFocus(): void {
 		if (this.isSidebarVisible()) return;
-		const focused = this.ui.getFocusedComponent();
-		if (focused !== this.orchestratorPanel) return;
-		this.ui.setFocus(this.agentView ? this.agentView.view : this.editor);
+		// The panel's own focus state says whether focus has to move; no identity comparison.
+		if (this.orchestratorPanel?.focused !== true) return;
+		this.ui.setFocus(this.conversationFocusTarget() ?? this.editor);
 	}
 
 	/** Toggle the orchestration panel, or fall back to the full session selector on narrow terminals. */
@@ -3504,12 +3558,14 @@ export class InteractiveMode {
 			this.showSessionSelector();
 			return;
 		}
-		if (this.ui.getFocusedComponent() === this.orchestratorPanel) {
+		const panel = this.orchestratorPanel;
+		if (!panel) return;
+		if (panel.focused) {
 			this.sidebarEnabled = false;
-		} else if (this.orchestratorPanel) {
+		} else {
 			this.sidebarEnabled = true;
-			this.orchestratorPanel.refresh();
-			this.ui.setFocus(this.orchestratorPanel);
+			panel.refresh();
+			this.ui.setFocus(panel);
 		}
 		this.syncSidebarFocus();
 		this.ui.requestRender();
@@ -3725,7 +3781,7 @@ export class InteractiveMode {
 		// The view hides the whole input frame, so the slot stays empty: no submittable editor can sit
 		// behind the transcript while the read-only view owns the keyboard.
 		this.editorContainer.clear();
-		this.ui.setFocus(active.view);
+		this.ui.setFocus(this.conversationFocusTarget() ?? active.view);
 		this.ui.requestRender();
 	}
 
@@ -3740,6 +3796,7 @@ export class InteractiveMode {
 		const view = new AgentTranscriptView();
 		view.onBack = () => this.closeAgentView();
 		this.agentView = { taskId, view };
+		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(view);
 		this.showAgentViewSlot();
 		this.refreshAgentView();
@@ -3751,6 +3808,7 @@ export class InteractiveMode {
 	private closeAgentView(): void {
 		if (!this.agentView) return;
 		this.agentView = undefined;
+		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(this.chatContainer);
 		this.restoreEditorSlot();
 		// Back on the root conversation, so the footer follows the root session again.
@@ -4974,6 +5032,7 @@ export class InteractiveMode {
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
 		// Selection coordinates point into the transcript being replaced (#9311).
+		this.transcriptScrollView?.selection.clear();
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
 		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string }>();
 		const items = entries.flatMap((entry): RenderSessionItem[] => {
@@ -7567,12 +7626,10 @@ export class InteractiveMode {
 	private async handleCopyCommand(
 		options: { flashConfirmation?: boolean; preferSelection?: boolean } = {},
 	): Promise<void> {
-		if (
-			options.preferSelection &&
-			this.ui instanceof TuiAltScreen &&
-			!this.ui.getCopyOnSelect() &&
-			this.ui.hasActiveSelection()
-		) {
+		// Ctrl+X prefers whatever selection the focused pane owns; the pane copies it through its own
+		// clipboard service, so the renderer never copies a selection it does not own. The renderer
+		// reports the copy's outcome (success label, error message, or a generic failure) itself.
+		if (options.preferSelection && this.ui instanceof TuiAltScreen && this.ui.hasFocusedSelection()) {
 			await this.ui.copyActiveSelectionToClipboard();
 			return;
 		}

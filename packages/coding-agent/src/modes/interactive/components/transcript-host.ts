@@ -1,4 +1,12 @@
-import { type Component, Container, isVirtualDocument, type VirtualDocument } from "@vanora/tui";
+import {
+	type Component,
+	Container,
+	dispatchMouseEvent,
+	isVirtualDocument,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+	type VirtualDocument,
+} from "@vanora/tui";
 
 /**
  * Stable scroll document that swaps between the live chat and a read-only transcript. The scroll
@@ -23,6 +31,10 @@ export class TranscriptHost extends Container implements VirtualDocument {
 		this.addChild(component);
 		this.active = component;
 		this.invalidate();
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		return dispatchMouseEvent(this.active, event);
 	}
 
 	override render(width: number): string[] {

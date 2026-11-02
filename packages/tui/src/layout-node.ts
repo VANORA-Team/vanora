@@ -26,7 +26,6 @@ export interface StackLayoutNode {
 
 interface ScrollLayoutState {
 	readonly scrollTop: number;
-	readonly primary: boolean;
 	readonly overscroll: "chain" | "contain";
 	readonly viewportHeight: number;
 	getContentWidth(width: number): number;
