@@ -105,6 +105,15 @@ describe("catalogs", () => {
 		}
 	});
 
+	test("session metadata separates message count from age", () => {
+		setLocale("zh");
+		try {
+			expect(t("sessionSelector.messageMeta", { count: 3, age: "6分钟前" })).toBe("3 条消息 · 6分钟前");
+		} finally {
+			setLocale("en");
+		}
+	});
+
 	test("translates with interpolation and falls back to English", () => {
 		setLocale("zh");
 		try {
