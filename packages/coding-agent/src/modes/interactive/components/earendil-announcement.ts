@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { Container, Image, Spacer, Text } from "@vanora/tui";
 import { getBundledInteractiveAssetPath } from "../../../config.ts";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 
@@ -29,9 +30,9 @@ export class EarendilAnnouncementComponent extends Container {
 		super();
 
 		this.addChild(new DynamicBorder((text) => theme.fg("accent", text)));
-		this.addChild(new Text(theme.bold(theme.fg("accent", "pi has joined Earendil")), 1, 0));
+		this.addChild(new Text(theme.bold(theme.fg("accent", t("announcement.earendilTitle"))), 1, 0));
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("muted", "Read the blog post:"), 1, 0));
+		this.addChild(new Text(theme.fg("muted", t("announcement.readBlog")), 1, 0));
 		this.addChild(new Text(theme.fg("mdLink", BLOG_URL), 1, 0));
 		this.addChild(new Spacer(1));
 

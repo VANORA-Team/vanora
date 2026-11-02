@@ -430,7 +430,7 @@ export async function createSessionManager(
 				settingsManager,
 			);
 			if (!selectedPath) {
-				console.log(chalk.dim("No session selected"));
+				console.log(chalk.dim(t("startup.noSessionSelected")));
 				process.exit(0);
 			}
 			return SessionManager.open(selectedPath, sessionDir);

@@ -59,6 +59,7 @@
 - Fixed an open transcript search going stale while the assistant streamed. The pane now re-indexes when its document's content version changes, so new matches appear as rows arrive.
 - Fixed clicks on the footer row, the input frame's border, and the status rows doing nothing. The input pane now focuses the editor for a click anywhere inside its rectangle.
 - Fixed transcript search finding nothing over the live conversation. It searched layout-provided scroll content lines, which a virtual transcript document never provides, so the box opened but never matched; the pane now searches its own content lines and returns matches.
+- Fixed untranslated Simplified Chinese labels in interactive selectors, dialogs, status messages, and built-in llama.cpp/MCP UI.
 - Kept slash-command selectors such as `/resume`, `/model`, and `/settings` in the landing-page input until a conversation starts, rather than switching to the chat workspace.
 - Wrapped long slash-command descriptions in the input instead of truncating them, including on the landing page and in narrow terminals.
 - Wrapped `/resume` shortcut hints, confirmations, and status messages so trailing shortcuts such as `ctrl+r rename` remain readable in narrow inputs.

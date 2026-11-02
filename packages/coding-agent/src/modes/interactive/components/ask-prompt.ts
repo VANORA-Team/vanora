@@ -393,10 +393,7 @@ export function createAskPrompt(
 				`${keyHint("tui.input.submit", t("common.confirm"))} • ${keyHint("tui.select.cancel", t("ask.backToOptions"))}`,
 			);
 		} else if (currentTab !== submitTab) {
-			const multiple = currentQuestion()?.multiple === true;
-			const help = isMultiQuestion
-				? `Tab/←→ navigate • ↑↓ select${multiple ? " • Space toggle" : ""} • Enter confirm • Esc cancel`
-				: `↑↓ select${multiple ? " • Space toggle" : ""} • Enter confirm • Esc cancel`;
+			const help = t(isMultiQuestion ? "ask.help.multi" : "ask.help.single");
 			addWrappedWithPrefix(" ", theme.fg("dim", help));
 		}
 		lines.push(theme.fg("accent", "─".repeat(renderWidth)));

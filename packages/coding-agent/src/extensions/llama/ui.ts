@@ -13,6 +13,7 @@ import {
 	visibleWidth,
 } from "@vanora/tui";
 import type { ExtensionCommandContext } from "../../core/extensions/types.ts";
+import { t } from "../../core/i18n/index.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { DynamicBorder } from "../../modes/interactive/components/dynamic-border.ts";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
@@ -44,7 +45,7 @@ function contextLabel(model: LlamaModelInfo): string | undefined {
 function modelDescription(model: LlamaModelInfo): string {
 	const details: string[] = [];
 	const loaded = model.status.value === "loaded" || model.status.value === "sleeping";
-	if (loaded) details.push("loaded");
+	if (loaded) details.push(t("llama.loaded"));
 	else if (model.status.value !== "unloaded") details.push(model.status.value);
 	const context = loaded ? contextLabel(model) : undefined;
 	if (context) details.push(`${context} context`);
@@ -127,7 +128,7 @@ class HuggingFaceSearch extends Container implements Focusable {
 		this.search = search;
 		this.cache = cache;
 		this.onSelectModel = onSelectModel;
-		this.addChild(new Text(theme.fg("dim", "Model name or owner/repository[:quant]"), 1, 0));
+		this.addChild(new Text(theme.fg("dim", t("llama.modelPrompt")), 1, 0));
 		this.addChild(this.input);
 		this.addChild(new Spacer(1));
 		this.addChild(this.resultsContainer);
@@ -155,7 +156,7 @@ class HuggingFaceSearch extends Container implements Focusable {
 			const model = this.filteredResults[index];
 			if (!model) continue;
 			const prefix = index === this.selectedIndex ? "→ " : "  ";
-			const details = `${compactCount(model.downloads)} downloads`;
+			const details = t("llama.downloads", { count: compactCount(model.downloads) });
 			this.resultsContainer.addChild(
 				new Text(
 					index === this.selectedIndex
@@ -195,18 +196,18 @@ class HuggingFaceSearch extends Container implements Focusable {
 		this.request?.abort();
 		this.request = undefined;
 		if (this.query.length < 2) {
-			this.status = "Type at least 2 characters";
+			this.status = t("llama.searchPrompt");
 			this.filterResults();
 			return;
 		}
 		const cached = this.cache.get(this.query.toLowerCase());
 		if (cached) {
 			this.results = cached;
-			this.status = cached.length === 0 ? "No GGUF models found" : "";
+			this.status = cached.length === 0 ? t("llama.noModels") : "";
 			this.filterResults();
 			return;
 		}
-		this.status = "Searching Hugging Face…";
+		this.status = t("llama.searching");
 		this.filterResults();
 		this.debounce = setTimeout(() => void this.runSearch(this.query), 500);
 	}
@@ -220,7 +221,7 @@ class HuggingFaceSearch extends Container implements Focusable {
 			if (this.closed || request.signal.aborted || this.query !== query) return;
 			this.results = results;
 			this.selectedIndex = 0;
-			this.status = results.length === 0 ? "No GGUF models found" : "";
+			this.status = results.length === 0 ? t("llama.noModels") : "";
 			this.filterResults();
 		} catch (error) {
 			if (this.closed || request.signal.aborted || this.query !== query) return;
@@ -290,7 +291,7 @@ class LlamaView implements LlamaUi, Focusable {
 		this.tui = tui;
 		this.theme = theme;
 		this.keybindings = keybindings;
-		this.content = frame(theme, "llama.cpp models", [new Text(theme.fg("muted", "Loading…"), 1, 1)]);
+		this.content = frame(theme, t("llama.modelsTitle"), [new Text(theme.fg("muted", t("llama.loading")), 1, 1)]);
 	}
 
 	get focused(): boolean {
@@ -330,7 +331,7 @@ class LlamaView implements LlamaUi, Focusable {
 				label: model.id,
 				description: modelDescription(model),
 			})),
-			{ value: DOWNLOAD_VALUE, label: "Download model…", description: "Hugging Face owner/repository[:quant]" },
+			{ value: DOWNLOAD_VALUE, label: t("llama.downloadModel"), description: t("llama.downloadDescription") },
 		];
 		return new Promise((resolve) => {
 			const list = new SelectList(items, Math.min(items.length, 12), selectTheme(this.theme), {
@@ -348,9 +349,9 @@ class LlamaView implements LlamaUi, Focusable {
 			this.setContent(
 				frame(
 					this.theme,
-					"llama.cpp models",
+					t("llama.modelsTitle"),
 					[new Text(this.theme.fg("dim", serverUrl), 1, 0), new Spacer(1), list],
-					`${keyHint("tui.select.confirm", "load/unload/download")} • ${keyHint("tui.select.cancel", "close")}`,
+					`${keyHint("tui.select.confirm", t("llama.actions"))} • ${keyHint("tui.select.cancel", t("llama.close"))}`,
 				),
 				list,
 			);
@@ -371,7 +372,7 @@ class LlamaView implements LlamaUi, Focusable {
 					this.theme,
 					title,
 					[new Spacer(1), list],
-					`${keyHint("tui.select.confirm", "select")} • ${keyHint("tui.select.cancel", "cancel")}`,
+					`${keyHint("tui.select.confirm", t("llama.select"))} • ${keyHint("tui.select.cancel", t("llama.cancel"))}`,
 				),
 				list,
 			);
@@ -379,12 +380,17 @@ class LlamaView implements LlamaUi, Focusable {
 	}
 
 	async confirm(title: string, message: string): Promise<boolean> {
-		return (await this.select(`${title}\n${message}`, ["Yes", "No"])) === "Yes";
+		const yes = t("llama.confirmYes");
+		return (await this.select(`${title}\n${message}`, [yes, t("llama.confirmNo")])) === yes;
 	}
 
 	async connectionError(serverUrl: string, message: string): Promise<"retry" | "close"> {
-		const choice = await this.select(`llama.cpp unavailable\n${serverUrl}\n\n${message}`, ["Retry", "Close"]);
-		return choice === "Retry" ? "retry" : "close";
+		const retry = t("llama.retry");
+		const choice = await this.select(`${t("llama.unavailable")}\n${serverUrl}\n\n${message}`, [
+			retry,
+			t("llama.close"),
+		]);
+		return choice === retry ? "retry" : "close";
 	}
 
 	searchModels(
@@ -402,9 +408,9 @@ class LlamaView implements LlamaUi, Focusable {
 			this.setContent(
 				frame(
 					this.theme,
-					"Download model",
+					t("llama.downloadModel"),
 					[new Spacer(1), component],
-					`${keyHint("tui.select.confirm", "select")} • ${keyHint("tui.select.cancel", "back")}`,
+					`${keyHint("tui.select.confirm", t("llama.select"))} • ${keyHint("tui.select.cancel", t("llama.back"))}`,
 				),
 				component,
 				component,
@@ -449,7 +455,7 @@ class LlamaView implements LlamaUi, Focusable {
 			);
 		}
 		if (state.detail) body.push(new Text(this.theme.fg("dim", state.detail), 1, 0));
-		this.content = frame(this.theme, state.title, body, keyHint("tui.select.cancel", "stop"));
+		this.content = frame(this.theme, state.title, body, keyHint("tui.select.cancel", t("llama.stop")));
 		this.inputHandler = undefined;
 		this.tui.requestRender();
 	}

@@ -13,6 +13,7 @@ import {
 import { llamaCppClassifyApi } from "@vanora/ai/api/llama-cpp-classify.lazy";
 import { typesafeSystemOneApi } from "@vanora/ai/api/typesafe-system-one.lazy";
 import { stream, streamSimple } from "@vanora/ai/compat";
+import { t } from "../../core/i18n/index.ts";
 import {
 	LlamaClient,
 	type LlamaModelInfo,
@@ -189,7 +190,7 @@ export function createLlamaProvider(): LlamaProviderController {
 				login: async (interaction): Promise<ApiKeyCredential> => {
 					const enteredUrl = await interaction.prompt({
 						type: "text",
-						message: "llama.cpp server URL",
+						message: t("llama.serverUrl"),
 						placeholder: process.env.LLAMA_BASE_URL ?? DEFAULT_LLAMA_SERVER_URL,
 					});
 					const serverUrl = normalizeLlamaServerUrl(
@@ -198,7 +199,7 @@ export function createLlamaProvider(): LlamaProviderController {
 					const apiKey = (
 						await interaction.prompt({
 							type: "secret",
-							message: "API key (optional)",
+							message: t("llama.apiKeyOptional"),
 						})
 					).trim();
 					await new LlamaClient(serverUrl, apiKey || undefined).list({ signal: interaction.signal });

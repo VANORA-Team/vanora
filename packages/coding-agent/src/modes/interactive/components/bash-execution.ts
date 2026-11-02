@@ -54,7 +54,7 @@ export class BashExecutionComponent extends Container {
 			ui,
 			(spinner) => theme.fg(this.colorKey, spinner),
 			(text) => theme.fg("muted", text),
-			`Running... (${keyText("tui.select.cancel")} to cancel)`, // Plain text for loader
+			t("bash.running", { key: keyText("tui.select.cancel") }), // Plain text for loader
 		);
 
 		// Bottom border
@@ -185,21 +185,24 @@ export class BashExecutionComponent extends Container {
 					);
 				} else {
 					statusParts.push(
-						`${theme.fg("muted", `... ${hiddenLineCount} more lines (`)}${keyHint("app.tools.expand", t("common.toExpand"))}${theme.fg("muted", ")")}`,
+						t("bash.moreLines", {
+							count: hiddenLineCount,
+							key: keyHint("app.tools.expand", t("common.toExpand")),
+						}),
 					);
 				}
 			}
 
 			if (this.status === "cancelled") {
-				statusParts.push(theme.fg("warning", "(cancelled)"));
+				statusParts.push(theme.fg("warning", t("bash.cancelled")));
 			} else if (this.status === "error") {
-				statusParts.push(theme.fg("error", `(exit ${this.exitCode})`));
+				statusParts.push(theme.fg("error", t("bash.exit", { code: this.exitCode ?? "?" })));
 			}
 
 			// Add truncation warning (context truncation, not preview truncation)
 			const wasTruncated = this.truncationResult?.truncated || contextTruncation.truncated;
 			if (wasTruncated && this.fullOutputPath) {
-				statusParts.push(theme.fg("warning", `Output truncated. Full output: ${this.fullOutputPath}`));
+				statusParts.push(theme.fg("warning", t("bash.outputTruncated", { path: this.fullOutputPath })));
 			}
 
 			if (statusParts.length > 0) {

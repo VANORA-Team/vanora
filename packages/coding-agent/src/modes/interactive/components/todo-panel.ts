@@ -5,13 +5,14 @@
  * widget instead of only inside the tool rows.
  */
 
+import { t } from "../../../core/i18n/index.ts";
 import type { TodoItem } from "../../../core/todo.ts";
 import type { Theme } from "../theme/theme.ts";
 
 /** Lines for the panel; capped so a long list does not push the editor down. */
 export function todoPanelLines(todos: readonly TodoItem[], theme: Theme, maxItems = 8): string[] {
 	const done = todos.filter((todo) => todo.status === "completed").length;
-	const lines = [`${theme.fg("muted", "Todos")} ${theme.fg("accent", `${done}/${todos.length}`)}`];
+	const lines = [`${theme.fg("muted", t("todo.title"))} ${theme.fg("accent", `${done}/${todos.length}`)}`];
 	const visible = todos.slice(0, maxItems);
 	for (const todo of visible) {
 		const marker =
@@ -29,7 +30,7 @@ export function todoPanelLines(todos: readonly TodoItem[], theme: Theme, maxItem
 		lines.push(`${marker} ${text}`);
 	}
 	if (todos.length > visible.length) {
-		lines.push(theme.fg("muted", `... ${todos.length - visible.length} more`));
+		lines.push(theme.fg("muted", t("todo.more", { count: todos.length - visible.length })));
 	}
 	return lines;
 }

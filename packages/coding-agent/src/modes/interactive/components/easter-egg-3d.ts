@@ -12,6 +12,7 @@ import {
 	type TuiMouseEventResult,
 	visibleWidth,
 } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import { theme } from "../theme/theme.ts";
 import { ARMIN_HEIGHT, ARMIN_WIDTH, isArminPixel } from "./armin.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
@@ -1220,7 +1221,7 @@ export class EasterEgg3dAnimation implements Component {
 	): { row: number; start: number; text: string; keyLength: number; keyColor: Rgb; color: Rgb } | undefined {
 		if (alpha <= 0) return undefined;
 		const key = formatKeyText(getKeybindings().getKeys("tui.select.cancel")[0] ?? "escape");
-		const text = `${key} to return`;
+		const text = `${key} ${t("common.toReturn")}`;
 		if (text.length > width) return undefined;
 		return {
 			row: height - 2,

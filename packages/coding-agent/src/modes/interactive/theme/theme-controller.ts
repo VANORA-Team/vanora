@@ -1,4 +1,5 @@
 import type { RgbColor, TerminalColors, TUI } from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
 import {
 	getTerminalTheme,
@@ -180,7 +181,7 @@ export class InteractiveThemeController {
 		this.activeThemeName = result.success ? themeName : SYSTEM_THEME_NAME;
 		this.notifyChanged();
 		if (!result.success && showError) {
-			this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to the system theme.`);
+			this.showError(t("theme.loadFailed", { theme: themeName, error: result.error ?? t("common.unknownError") }));
 		}
 		return result;
 	}

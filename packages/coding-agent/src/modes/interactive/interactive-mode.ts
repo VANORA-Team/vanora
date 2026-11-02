@@ -1134,7 +1134,7 @@ export class InteractiveMode {
 				cycleKeys.length > 0
 					? theme.fg("muted", ` (${formatKeyText(cycleKeys.join("/"), { capitalize: true })} to cycle)`)
 					: "";
-			console.log(theme.fg("dim", `Model scope: ${modelList}${cycleHint}`));
+			console.log(theme.fg("dim", t("status.modelScope", { models: modelList, hint: cycleHint })));
 		}
 
 		// Keep one component tree and remount it when changing renderers.
@@ -2998,7 +2998,7 @@ export class InteractiveMode {
 	): Promise<string[][] | undefined> {
 		return this.showExtensionCustom<string[][] | undefined>(
 			(tui, theme, _keybindings, done) => createAskPrompt(tui, theme, questions, done, opts),
-			{ blocked: { kind: "question", message: questions[0]?.question ?? "Question" } },
+			{ blocked: { kind: "question", message: questions[0]?.question ?? t("common.question") } },
 		);
 	}
 
@@ -3073,11 +3073,13 @@ export class InteractiveMode {
 		message: string,
 		opts?: ExtensionUIDialogOptions,
 	): Promise<boolean> {
-		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts, {
+		const yes = t("common.yesLabel");
+		const no = t("common.noLabel");
+		const result = await this.showExtensionSelector(`${title}\n${message}`, [yes, no], opts, {
 			kind: "permission",
 			message: title,
 		});
-		return result === "Yes";
+		return result === yes;
 	}
 
 	private async promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined> {
@@ -4468,7 +4470,7 @@ export class InteractiveMode {
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
-							errorMessage = this.streamingMessage.errorMessage || "Error";
+							errorMessage = this.streamingMessage.errorMessage || t("error.error");
 						}
 						for (const [, component] of this.pendingTools.entries()) {
 							component.updateResult({
@@ -7437,10 +7439,10 @@ export class InteractiveMode {
 		this.showSelector((done) => {
 			const selector = new ExtensionSelectorComponent(
 				t("dialog.configureMcp", { provider: providerName, path: mcpPath }),
-				["Yes", "No"],
+				[t("common.yesLabel"), t("common.noLabel")],
 				(option) => {
 					done();
-					if (option !== "Yes") return;
+					if (option !== t("common.yesLabel")) return;
 					try {
 						addMcpServerConfig(mcpPath, name, config);
 					} catch (error: unknown) {

@@ -1000,7 +1000,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 			const message = err instanceof Error ? err.message : String(err);
 			this.header.setLoading(false);
-			this.header.setStatusMessage({ type: "error", message: `Failed to load sessions: ${message}` }, 4000);
+			this.header.setStatusMessage(
+				{ type: "error", message: t("sessionSelector.loadFailed", { error: message }) },
+				4000,
+			);
 			this.sessionList.setSessions([], showCwd);
 			this.requestRender();
 		}

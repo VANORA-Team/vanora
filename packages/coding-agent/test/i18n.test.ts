@@ -76,6 +76,35 @@ describe("catalogs", () => {
 		}
 	});
 
+	test("Chinese translates interactive labels added for localized UI", () => {
+		const keys = [
+			"sessionSelector.titleAll",
+			"modelSelector.modelName",
+			"trustManager.trust",
+			"bash.outputTruncated",
+			"tree.title",
+			"todo.title",
+			"mcp.approveBrowser",
+			"llama.downloadModel",
+		] as const;
+		for (const key of keys) {
+			expect(zh[key], `Chinese text for ${key}`).not.toBe(en[key]);
+		}
+	});
+
+	test("model scope labels stay consistent with their selector context", () => {
+		setLocale("zh");
+		try {
+			expect(t("modelSelector.scope")).toBe("Scope: ");
+			expect(t("modelSelector.scopeAll")).toBe("all");
+			expect(t("modelSelector.scopeScoped")).toBe("scoped");
+			expect(t("modelSelector.scopeAction")).toBe("切换 scope");
+			expect(t("modelSelector.scopeHint")).toBe(" (all/scoped)");
+		} finally {
+			setLocale("en");
+		}
+	});
+
 	test("translates with interpolation and falls back to English", () => {
 		setLocale("zh");
 		try {

@@ -37,6 +37,7 @@ import type {
 	ExtensionFactory,
 	ToolDefinition,
 } from "../../core/extensions/types.ts";
+import { t } from "../../core/i18n/index.ts";
 import { mcpNamespace } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
@@ -793,7 +794,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		];
 
 		const serversMenu = (): McpMenu => ({
-			title: "MCP servers",
+			title: t("mcp.title"),
 			error: notices().join("\n") || undefined,
 			items: [...servers]
 				.sort((a, b) => attentionRank(a) - attentionRank(b) || a.entry.name.localeCompare(b.entry.name))
@@ -802,9 +803,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					label: server.entry.name,
 					description: `${describeState(server)} · ${exposureOf(server.entry)} · ${server.entry.override ? "global, project override" : (server.entry.scope ?? server.entry.source)}`,
 				})),
-			empty: `No MCP servers configured. Add them to ${resolve(getAgentDir(), "mcp.json")} or ${CONFIG_DIR_NAME}/mcp.json.`,
-			confirmLabel: "manage",
-			cancelLabel: "close",
+			empty: t("mcp.serverConfigured", {
+				globalPath: resolve(getAgentDir(), "mcp.json"),
+				configPath: `${CONFIG_DIR_NAME}/mcp.json`,
+			}),
+			confirmLabel: t("mcp.manage"),
+			cancelLabel: t("mcp.close"),
 		});
 
 		const serverMenu = (name: string): McpMenu => {
@@ -813,65 +817,69 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				return {
 					title: name,
 					items: [],
-					empty: "This server is no longer configured.",
+					empty: t("mcp.serverGone"),
 					confirmLabel: "",
-					cancelLabel: "back",
+					cancelLabel: t("mcp.back"),
 				};
 			}
 			const { entry, connection } = server;
 			const saved =
 				entry.scope === "extension"
-					? "for this session"
+					? t("mcp.savedSession")
 					: entry.override
-						? "saved to the project mcp.json"
+						? t("mcp.savedProject")
 						: entry.scope
-							? `saved to the ${entry.scope} mcp.json`
-							: "saved to mcp.json";
+							? t("mcp.savedScope", { scope: entry.scope })
+							: t("mcp.savedConfig");
 			// Global servers without an override can be turned on or off for the trusted project alone.
 			const inProject = entry.scope === "global" && !entry.override && projectConfig !== undefined;
-			const inProjectSaved = "saved to the project mcp.json";
+			const inProjectSaved = t("mcp.savedProject");
 			const items: SelectItem[] = [];
 			if (!isEnabled(server)) {
-				items.push({ value: "enable", label: "Enable", description: saved });
+				items.push({ value: "enable", label: t("mcp.enable"), description: saved });
 				if (inProject) {
-					items.push({ value: "enable-project", label: "Enable in this project", description: inProjectSaved });
+					items.push({ value: "enable-project", label: t("mcp.enableProject"), description: inProjectSaved });
 				}
 			} else {
 				const state = connection?.state;
 				if (state === "needs-auth")
-					items.push({ value: "signin", label: "Sign in", description: "opens the browser" });
+					items.push({ value: "signin", label: t("mcp.signIn"), description: t("mcp.openBrowser") });
 				if (state === "connected" && connection) {
-					items.push({ value: "tools", label: "Tools", description: `${connection.tools.length} offered` });
+					items.push({
+						value: "tools",
+						label: t("mcp.tools"),
+						description: t("mcp.offered", { count: connection.tools.length }),
+					});
 				}
 				if (state === "failed" || state === "disconnected" || state === "connected" || state === "needs-auth") {
-					items.push({ value: "reconnect", label: "Reconnect" });
+					items.push({ value: "reconnect", label: t("mcp.reconnect") });
 				}
 				if (state === "connected" && connection?.oauthUrl) {
-					items.push({ value: "signout", label: "Sign out", description: "deletes the stored credentials" });
+					items.push({ value: "signout", label: t("mcp.signOut"), description: t("mcp.deleteCredentials") });
 				}
-				items.push({ value: "exposure", label: "Exposure", description: exposureOf(entry) });
-				items.push({ value: "disable", label: "Disable", description: saved });
+				items.push({ value: "exposure", label: t("mcp.exposure"), description: exposureOf(entry) });
+				items.push({ value: "disable", label: t("mcp.disable"), description: saved });
 				if (inProject) {
-					items.push({ value: "disable-project", label: "Disable in this project", description: inProjectSaved });
+					items.push({ value: "disable-project", label: t("mcp.disableProject"), description: inProjectSaved });
 				}
 			}
 			const details = [
 				describeTransport(entry),
 				`${entry.scope ?? "config"}: ${entry.source}`,
 				...(entry.override ? [`project override: ${entry.override}`] : []),
-				`State: ${describeState(server, false)}`,
+				t("mcp.state", { state: describeState(server, false) }),
 			];
 			const error = [server.message, connection?.state === "connected" ? undefined : connection?.error]
 				.filter((line): line is string => line !== undefined)
 				.join("\n");
 			return {
-				title: `MCP server ${name}`,
+				title: t("mcp.serverTitle", { name }),
 				details: details.join("\n"),
 				error: error || undefined,
 				items,
 				selected: items[0]?.value,
-				confirmLabel: "select",
-				cancelLabel: "back",
+				confirmLabel: t("mcp.select"),
+				cancelLabel: t("mcp.back"),
 			};
 		};
 
@@ -879,8 +887,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const exposure = exposureOf(server.entry);
 			const overridden = Object.keys(server.entry.config.toolExposure ?? {}).length > 0;
 			await ui.menu(() => ({
-				title: `Tools of ${server.entry.name}`,
-				details: `Exposure ${exposure}: ${exposure === "hidden" ? "unreachable" : EXPOSURE_DESCRIPTIONS[exposure]}${overridden ? "\nSome tools override it with toolExposure." : ""}`,
+				title: t("mcp.toolsTitle", { name: server.entry.name }),
+				details: `${t("mcp.exposure")} ${exposure}: ${exposure === "hidden" ? t("mcp.unreachable") : EXPOSURE_DESCRIPTIONS[exposure]}${overridden ? `\n${t("mcp.toolsOverride")}` : ""}`,
 				items: (server.connection?.tools ?? []).map((tool) => {
 					const toolExposure = getMcpToolExposure(server.entry.config, tool.name);
 					const description = firstLine(tool.description ?? "");
@@ -890,28 +898,28 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						description: toolExposure === exposure ? description : `[${toolExposure}] ${description}`,
 					};
 				}),
-				empty: "The server offers no tools.",
-				confirmLabel: "back",
-				cancelLabel: "back",
+				empty: t("mcp.noTools"),
+				confirmLabel: t("mcp.back"),
+				cancelLabel: t("mcp.back"),
 			}));
 		};
 
 		const chooseExposure = async (ui: McpUi, server: McpServer): Promise<string | undefined> => {
 			const current = exposureOf(server.entry);
 			const choice = await ui.menu(() => ({
-				title: `Exposure of ${server.entry.name}`,
+				title: t("mcp.exposureTitle", { name: server.entry.name }),
 				details:
 					server.entry.scope === "extension"
-						? `Applies to this session; the server is registered by ${server.entry.source}.`
-						: `Saved to ${server.entry.override ?? server.entry.source}.`,
+						? t("mcp.appliesExtension", { source: server.entry.source })
+						: t("mcp.savedTo", { source: server.entry.override ?? server.entry.source }),
 				items: (Object.keys(EXPOSURE_DESCRIPTIONS) as (keyof typeof EXPOSURE_DESCRIPTIONS)[]).map((exposure) => ({
 					value: exposure,
 					label: `${exposure === current ? "✓ " : "  "}${exposure}`,
 					description: EXPOSURE_DESCRIPTIONS[exposure],
 				})),
 				selected: current,
-				confirmLabel: "save",
-				cancelLabel: "back",
+				confirmLabel: t("mcp.save"),
+				cancelLabel: t("mcp.back"),
 			}));
 			if (!choice || choice === current) return undefined;
 			return setExposure(server, choice as McpExposure);
@@ -919,11 +927,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		/** Sign in with the manager view's sign-in screen, which shows the URL with a copy key and cancels with Esc. */
 		const signInWithUi = (ui: McpUi, server: McpServer): Promise<string | undefined> => {
-			const title = `Sign in to ${server.entry.name}`;
+			const title = t("mcp.signInTitle", { name: server.entry.name });
 			const cancel = new AbortController();
 			const status = (message: string) => ui.status(title, message, () => cancel.abort());
 			let authorizationUrl = "";
-			status("Contacting the authorization server…");
+			status(t("mcp.contactingAuth"));
 			return signIn(
 				server,
 				{
@@ -933,7 +941,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					},
 					promptForRedirectUrl: async (signal) => {
 						const value = await ui.redirectUrl(title, authorizationUrl, signal);
-						status("Connecting…");
+						status(t("mcp.connecting"));
 						return value;
 					},
 				},
@@ -1016,14 +1024,16 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		const formatStatus = (): string => {
 			if (servers.length === 0 && configErrors.length === 0 && overridden.length === 0) {
-				return `No MCP servers configured. Add them to ${resolve(getAgentDir(), "mcp.json")} or ${CONFIG_DIR_NAME}/mcp.json.`;
+				return t("mcp.serverConfigured", {
+					globalPath: resolve(getAgentDir(), "mcp.json"),
+					configPath: `${CONFIG_DIR_NAME}/mcp.json`,
+				});
 			}
 			const lines = servers.map((server) => {
 				const { name } = server.entry;
 				const exposure = exposureOf(server.entry);
 				const connection = server.connection;
-				if (connection?.state === "needs-auth")
-					return `${name}: needs sign-in, run /mcp login ${name} (${exposure})`;
+				if (connection?.state === "needs-auth") return `${name}: ${t("mcp.needsSignIn", { name, exposure })}`;
 				const tools = connection?.state === "connected" ? `, ${connection.tools.length} tools` : "";
 				const state = !isEnabled(server)
 					? "disabled"
@@ -1049,7 +1059,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		): Promise<McpServer | undefined> => {
 			if (name) {
 				const server = findServer(name);
-				if (!server) ctx.ui.notify(`No MCP server named "${name}".`, "error");
+				if (!server) ctx.ui.notify(t("mcp.noServerNamed", { name }), "error");
 				else if (!options.eligible(server)) ctx.ui.notify(options.none, "error");
 				return server && options.eligible(server) ? server : undefined;
 			}
@@ -1062,7 +1072,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			if (candidates.length === 1) return candidates[0];
 			if (preferred.length === 1) return preferred[0];
 			const choice = await ctx.ui.select(
-				"MCP server",
+				t("mcp.serverLabel"),
 				candidates.map((server) => server.entry.name),
 			);
 			return candidates.find((server) => server.entry.name === choice);
@@ -1072,13 +1082,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const oauthPick = {
 			eligible: usesOAuth,
 			preferred: (server: McpServer) => server.connection?.state === "needs-auth",
-			none: "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do.",
+			none: t("mcp.noOAuth"),
 		};
 
 		const loginCommand = async (server: McpServer, ctx: ExtensionCommandContext) => {
 			const { name } = server.entry;
 			if (!ctx.hasUI) {
-				ctx.ui.notify(`Signing in to MCP server "${name}" requires interactive mode.`, "error");
+				ctx.ui.notify(t("mcp.signInRequiresInteractive", { name }), "error");
 				return;
 			}
 			const { signal } = session;
@@ -1090,15 +1100,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			} else {
 				failure = await signIn(server, {
 					showAuthorizationUrl: (url) => {
-						ctx.ui.notify(`Sign in to MCP server "${name}" in your browser:\n${url.href}`, "info");
+						ctx.ui.notify(t("mcp.signInBrowser", { name, url: url.href }), "info");
 						openUrl(url.href);
 					},
 					promptForRedirectUrl: (signal) =>
-						ctx.ui.input(
-							`Waiting for sign-in to "${name}". If the browser cannot reach this machine, paste the URL it was redirected to.`,
-							"http://127.0.0.1:.../callback?code=...",
-							{ signal },
-						),
+						ctx.ui.input(t("mcp.waitingRedirect", { name }), "http://127.0.0.1:.../callback?code=...", {
+							signal,
+						}),
 				});
 			}
 			// The session ended meanwhile, which cancelled the sign-in and made ctx stale.
@@ -1108,7 +1116,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				return;
 			}
 			ensureDiscoveryActive(ctx);
-			ctx.ui.notify(`Signed in to MCP server "${name}" (${server.connection?.tools.length ?? 0} tools).`, "info");
+			ctx.ui.notify(t("mcp.signedIn", { name, count: server.connection?.tools.length ?? 0 }), "info");
 		};
 
 		pi.on("session_start", (_event, ctx) => {
@@ -1145,7 +1153,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				.catch((error: unknown) => {
 					// The session may have been disposed meanwhile, which makes ctx stale.
 					try {
-						ctx.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
+						ctx.ui.notify(t("mcp.failedLoad", { error: errorMessage(error) }), "error");
 					} catch {}
 				});
 		});
@@ -1169,7 +1177,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			]);
 			clearTimeout(timer);
 			if (!finished) {
-				ctx.ui.notify("MCP servers are still connecting; their tools become available once connected.", "info");
+				ctx.ui.notify(t("mcp.stillConnecting"), "info");
 			}
 		};
 
@@ -1242,7 +1250,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					return;
 				}
 			} catch (error) {
-				ctx.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
+				ctx.ui.notify(t("mcp.failedLoad", { error: errorMessage(error) }), "error");
 				return;
 			}
 			if (signal.aborted) return;
@@ -1258,7 +1266,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		});
 
 		pi.registerCommand("mcp", {
-			description: "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+			description: t("mcp.manageDescription"),
 			getArgumentCompletions: (prefix) => {
 				const [action, server, ...rest] = prefix.trimStart().split(/\s+/);
 				if (rest.length > 0) return null;
@@ -1307,8 +1315,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						const removed = await signOut(server);
 						ctx.ui.notify(
 							removed
-								? `Signed out of MCP server "${server.entry.name}".`
-								: `No stored credentials for MCP server "${server.entry.name}".`,
+								? t("mcp.signedOut", { name: server.entry.name })
+								: t("mcp.noStoredCredentials", { name: server.entry.name }),
 							"info",
 						);
 						return;
@@ -1318,7 +1326,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 							eligible: (candidate) => candidate.connection !== undefined,
 							preferred: (candidate) =>
 								candidate.connection?.state === "failed" || candidate.connection?.state === "disconnected",
-							none: "No enabled MCP server to reconnect.",
+							none: t("mcp.noEnabledReconnect"),
 						});
 						if (!server) return;
 						const failure = await reconnect(server);
@@ -1326,7 +1334,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						else {
 							ensureDiscoveryActive(ctx);
 							ctx.ui.notify(
-								`Reconnected to MCP server "${server.entry.name}" (${describeState(server)}).`,
+								t("mcp.reconnected", { name: server.entry.name, state: describeState(server) }),
 								"info",
 							);
 						}
