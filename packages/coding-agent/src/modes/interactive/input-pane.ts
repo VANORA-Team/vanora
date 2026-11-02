@@ -29,6 +29,7 @@ export interface InputPaneOptions extends FrameOptions {
 	readonly requestRender?: () => void;
 	readonly copy?: (text: string) => Promise<boolean | string>;
 	readonly copyOnSelect?: () => boolean;
+	readonly canFocusEditor?: () => boolean;
 }
 
 /**
@@ -41,6 +42,7 @@ export class InputPane extends Frame implements Focusable {
 	focusOrder = 0;
 	private _focused = false;
 	private readonly editor: InputPaneEditor;
+	private readonly canFocusEditor: () => boolean;
 	private lines: readonly string[] = [];
 	private width = 0;
 	private clipboardServicesConfigured = false;
@@ -52,6 +54,7 @@ export class InputPane extends Frame implements Focusable {
 			borderStyle: options.borderStyle,
 		});
 		this.editor = options.editor;
+		this.canFocusEditor = options.canFocusEditor ?? (() => true);
 		this.selection = new TextSelectionController({
 			pointAt: ({ x, y }) =>
 				this.lines.length && this.width
@@ -132,7 +135,7 @@ export class InputPane extends Frame implements Focusable {
 		};
 		if (event.type === "press" && event.button === "left" && this.selection.press(event)) {
 			this.editor.clearSelection();
-			this.editor.focus();
+			if (this.canFocusEditor()) this.editor.focus();
 			return { handled: true, capture: true, selectionCapture: true, target };
 		}
 		if (event.type === "drag" || (event.type === "move" && this.selection.gestureActive)) {
@@ -146,7 +149,7 @@ export class InputPane extends Frame implements Focusable {
 			return { handled: true, selectionClick: result.kind === "click", target };
 		}
 		if (event.button === "left" && event.type === "click") {
-			this.editor.focus();
+			if (this.canFocusEditor()) this.editor.focus();
 			return { handled: true, target };
 		}
 		return super.handleMouse(event);

@@ -1172,6 +1172,7 @@ export class InteractiveMode {
 			onSearchClose: () => this.closeTranscriptSearch(),
 			requestRender: () => this.ui.requestRender(),
 			onFocusEditor: () => this.ui.setFocus(this.editor),
+			canFocusEditor: () => this.extensionDialogs.length === 0 && !this.activeSelectorToken,
 			onEditorInput: (data) => this.editor.handleInput(data),
 			onEditorFocusChange: (focused) => {
 				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;

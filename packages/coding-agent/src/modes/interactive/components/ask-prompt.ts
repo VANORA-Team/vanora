@@ -10,6 +10,8 @@ import {
 	Key,
 	matchesKey,
 	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@vanora/tui";
@@ -60,6 +62,7 @@ export function createAskPrompt(
 	let optionIndex = 0;
 	let cachedLines: string[] | undefined;
 	let cachedWidth: number | undefined;
+	let clickableRows: Array<{ row: number; startColumn: number; endColumn: number; action: () => void }> = [];
 	const selection: Set<number>[] = questions.map(() => new Set<number>());
 	const customAnswers = questions.map(() => "");
 	const inputs = questions.map(() => new Input());
@@ -86,6 +89,7 @@ export function createAskPrompt(
 			input.focused = focused && editing && index === currentTab;
 		}
 		cachedLines = undefined;
+		clickableRows = [];
 		tui.requestRender();
 	}
 
@@ -160,6 +164,17 @@ export function createAskPrompt(
 		refresh();
 	}
 
+	function submit(): void {
+		if (allAnswered()) finish(selectedAnswers(questions, selection, customAnswers));
+	}
+
+	function activateTab(index: number): void {
+		currentTab = index;
+		if (index === submitTab) submit();
+		else optionIndex = 0;
+		refresh();
+	}
+
 	function handleInput(data: string): void {
 		if (finished) return;
 		if (editing) {
@@ -188,7 +203,7 @@ export function createAskPrompt(
 		}
 
 		if (currentTab === submitTab) {
-			if (matchesKey(data, Key.enter) && allAnswered()) finish(selectedAnswers(questions, selection, customAnswers));
+			if (matchesKey(data, Key.enter)) submit();
 			return;
 		}
 
@@ -218,6 +233,7 @@ export function createAskPrompt(
 		if (cachedLines && cachedWidth === width) return cachedLines;
 
 		const lines: string[] = [];
+		const hitRows: typeof clickableRows = [];
 		const renderWidth = Math.max(1, width);
 
 		function addWrapped(text: string): void {
@@ -240,7 +256,7 @@ export function createAskPrompt(
 		lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
 		if (isMultiQuestion) {
-			const tabs = ["← "];
+			const tabSegments: Array<{ index: number | undefined; text: string }> = [{ index: undefined, text: "← " }];
 			for (let index = 0; index < questions.length; index++) {
 				const active = index === currentTab;
 				const answered = selection[index].size > 0;
@@ -248,13 +264,61 @@ export function createAskPrompt(
 				const box = answered ? "■" : "□";
 				const color = answered ? "success" : "muted";
 				const text = ` ${box} ${label} `;
-				tabs.push(`${active ? theme.bg("selectedBg", theme.fg("text", text)) : theme.fg(color, text)} `);
+				tabSegments.push({
+					index,
+					text: `${active ? theme.bg("selectedBg", theme.fg("text", text)) : theme.fg(color, text)} `,
+				});
 			}
 			const submitText = " ✓ Submit ";
-			tabs.push(
-				`${currentTab === submitTab ? theme.bg("selectedBg", theme.fg("text", submitText)) : theme.fg(allAnswered() ? "success" : "dim", submitText)} →`,
-			);
-			addWrappedWithPrefix(" ", tabs.join(""));
+			tabSegments.push({
+				index: submitTab,
+				text: `${currentTab === submitTab ? theme.bg("selectedBg", theme.fg("text", submitText)) : theme.fg(allAnswered() ? "success" : "dim", submitText)} →`,
+			});
+
+			const tabContentWidth = Math.max(1, renderWidth - 1);
+			let tabLine = "";
+			let tabColumn = 1;
+			const flushTabLine = (): void => {
+				lines.push(` ${tabLine}`);
+				tabLine = "";
+				tabColumn = 1;
+			};
+			for (const segment of tabSegments) {
+				const segmentWidth = visibleWidth(segment.text);
+				if (segmentWidth <= tabContentWidth - (tabColumn - 1)) {
+					const row = lines.length;
+					const startColumn = tabColumn;
+					tabLine += segment.text;
+					tabColumn += segmentWidth;
+					if (segment.index !== undefined && segmentWidth > 0) {
+						const tabIndex = segment.index;
+						hitRows.push({
+							row,
+							startColumn,
+							endColumn: tabColumn,
+							action: () => activateTab(tabIndex),
+						});
+					}
+					continue;
+				}
+				if (tabLine) flushTabLine();
+				for (const wrapped of wrapTextWithAnsi(segment.text, tabContentWidth)) {
+					const row = lines.length;
+					const wrappedWidth = visibleWidth(wrapped);
+					lines.push(` ${wrapped}`);
+					if (segment.index !== undefined && wrappedWidth > 0) {
+						const tabIndex = segment.index;
+						hitRows.push({
+							row,
+							startColumn: 1,
+							endColumn: Math.min(renderWidth, 1 + wrappedWidth),
+							action: () => activateTab(tabIndex),
+						});
+					}
+				}
+				tabColumn = 1;
+			}
+			if (tabLine || lines.length === 1) flushTabLine();
 			lines.push("");
 		}
 
@@ -271,16 +335,19 @@ export function createAskPrompt(
 				);
 			}
 			lines.push("");
+			const submitRow = lines.length;
 			addWrappedWithPrefix(
 				" ",
 				allAnswered() ? theme.fg("success", t("ask.pressEnter")) : theme.fg("warning", t("ask.answerAll")),
 			);
+			hitRows.push({ row: submitRow, startColumn: 0, endColumn: renderWidth, action: submit });
 		} else {
 			const question = currentQuestion();
 			if (question) {
 				addWrappedWithPrefix(" ", theme.fg("text", question.question));
 				lines.push("");
 				for (let index = 0; index <= question.options.length; index++) {
+					const optionRow = lines.length;
 					const option = question.options[index] ?? {
 						label: t("ask.customAnswer"),
 						description: customAnswers[currentTab] || t("ask.customAnswerDescription"),
@@ -291,12 +358,29 @@ export function createAskPrompt(
 					const prefix = cursor ? theme.fg("accent", "> ") : "  ";
 					const label = `${index + 1}. ${marker} ${option.label}`;
 					addWrappedWithPrefix(prefix, theme.fg(cursor || chosen ? "accent" : "text", label));
+					hitRows.push({
+						row: optionRow,
+						startColumn: 0,
+						endColumn: renderWidth,
+						action: () => {
+							optionIndex = index;
+							if (index === question.options.length) {
+								editCustomAnswer();
+							} else if (question.multiple === true) {
+								toggleCurrentOption();
+							} else {
+								selection[currentTab] = new Set([index]);
+								refresh();
+							}
+						},
+					});
 					if (option.description) {
 						addWrappedWithPrefix("     ", theme.fg("muted", option.description));
 					}
 				}
 				if (editing) {
 					lines.push("");
+					// Custom answer text is rendered inline and has no child component mouse hitbox.
 					lines.push(...inputs[currentTab].render(renderWidth));
 				}
 			}
@@ -317,9 +401,29 @@ export function createAskPrompt(
 		}
 		lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
+		clickableRows = hitRows;
 		cachedWidth = width;
 		cachedLines = lines;
 		return lines;
+	}
+
+	function handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (
+			event.type !== "click" ||
+			event.button !== "left" ||
+			event.y < 0 ||
+			event.y >= event.height ||
+			event.x < 0 ||
+			event.x >= event.width
+		) {
+			return undefined;
+		}
+		const hit = clickableRows.find(
+			(range) => range.row === event.y && event.x >= range.startColumn && event.x < range.endColumn,
+		);
+		if (!hit) return undefined;
+		hit.action();
+		return { handled: true, focus: true, render: true };
 	}
 
 	return {
@@ -333,8 +437,10 @@ export function createAskPrompt(
 		render,
 		invalidate: () => {
 			cachedLines = undefined;
+			clickableRows = [];
 		},
 		handleInput,
+		handleMouse,
 		dispose: () => {
 			if (timeoutId) clearTimeout(timeoutId);
 			options?.signal?.removeEventListener("abort", onAbort);

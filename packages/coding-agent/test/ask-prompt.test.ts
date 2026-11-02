@@ -1,4 +1,11 @@
-import { CURSOR_MARKER, setKeybindings, stripTerminalSequences, type TUI, visibleWidth } from "@vanora/tui";
+import {
+	CURSOR_MARKER,
+	setKeybindings,
+	stripTerminalSequences,
+	type TUI,
+	type TuiMouseEvent,
+	visibleWidth,
+} from "@vanora/tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AskQuestion } from "../src/core/extensions/types.ts";
 import { setLocale } from "../src/core/i18n/index.ts";
@@ -15,6 +22,22 @@ const down = "\x1b[B";
 const up = "\x1b[A";
 const enter = "\r";
 const esc = "\x1b";
+
+function mouseEvent(y: number, x = 0, button: TuiMouseEvent["button"] = "left", width = 80): TuiMouseEvent {
+	return {
+		type: "click",
+		button,
+		x,
+		y,
+		screenX: x,
+		screenY: y,
+		width,
+		height: 30,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	};
+}
 
 function prompt(questions: AskQuestion[] = [question], options?: AskPromptOptions) {
 	const done = vi.fn<(answers: string[][] | undefined) => void>();
@@ -41,6 +64,112 @@ describe("ask prompt custom answers", () => {
 		vi.useRealTimers();
 		setLocale("en");
 		setKeybindings(new KeybindingsManager());
+	});
+
+	test("selects single-choice options by clicking without confirming", () => {
+		const p = prompt();
+		const clickOption = (label: string): void => {
+			const rows = p.text().split("\n");
+			const row = rows.findIndex((line) => line.includes(label));
+			expect(p.component.handleMouse?.(mouseEvent(row))).toEqual({ handled: true, focus: true, render: true });
+		};
+
+		clickOption("Postgres");
+		expect(p.done).not.toHaveBeenCalled();
+		expect(p.text()).toContain("● Postgres");
+
+		clickOption("SQLite");
+		expect(p.done).not.toHaveBeenCalled();
+		expect(p.text()).toContain("● SQLite");
+		expect(p.text()).toContain("○ Postgres");
+	});
+
+	test("clicking the custom answer option enters editing without submitting", () => {
+		const p = prompt();
+		const rows = p.text().split("\n");
+		const row = rows.findIndex((line) => line.includes("Custom answer"));
+		p.component.handleMouse?.(mouseEvent(row));
+		expect(p.done).not.toHaveBeenCalled();
+		expect(p.component.render(80).join("\n")).toContain(CURSOR_MARKER);
+	});
+
+	test("switches tabs by clicking a tab", () => {
+		const p = prompt([question, { ...question, header: "Backup" }]);
+		const rows = p.text().split("\n");
+		const row = rows.findIndex((line) => line.includes("Backup"));
+		const column = rows[row].indexOf("Backup");
+		expect(p.component.handleMouse?.(mouseEvent(row, column))).toEqual({
+			handled: true,
+			focus: true,
+			render: true,
+		});
+		p.input("\r");
+		expect(p.done).not.toHaveBeenCalled();
+	});
+
+	test("clicking a multi-select option toggles it without advancing or finishing", () => {
+		const p = prompt([
+			{ ...question, multiple: true },
+			{ ...question, header: "Backup", question: "Which backup database?", multiple: true },
+		]);
+		const clickPostgres = (): void => {
+			const rows = p.text().split("\n");
+			const row = rows.findIndex((line) => line.includes("Postgres"));
+			p.component.handleMouse?.(mouseEvent(row));
+		};
+
+		clickPostgres();
+		expect(p.done).not.toHaveBeenCalled();
+		expect(p.text()).toContain("◉ Postgres");
+		expect(p.text()).toContain("Which database?");
+
+		clickPostgres();
+		expect(p.done).not.toHaveBeenCalled();
+		expect(p.text()).toContain("○ Postgres");
+		expect(p.text()).toContain("Which database?");
+	});
+
+	test("switches tabs by clicking a wrapped continuation row", () => {
+		const p = prompt([
+			{ ...question, question: "First question" },
+			{ ...question, header: "Backup", question: "Second question" },
+		]);
+		const rows = p.text(12).split("\n");
+		const row = rows.findIndex((line) => line.includes("Backup"));
+		const column = rows[row].indexOf("Backup");
+		expect(row).toBeGreaterThan(0);
+		expect(p.component.handleMouse?.(mouseEvent(row, column, "left", 12))).toEqual({
+			handled: true,
+			focus: true,
+			render: true,
+		});
+		expect(p.text(12)).toMatch(/Second\s+question/);
+	});
+
+	test("submits by clicking the submit row", () => {
+		const p = prompt([question, { ...question, header: "Backup" }]);
+		p.input("\r", "\r");
+		const rows = p.text().split("\n");
+		const row = rows.findIndex((line) => line.includes("Press Enter"));
+		expect(row).toBeGreaterThanOrEqual(0);
+		expect(p.component.handleMouse?.(mouseEvent(row))).toEqual({ handled: true, focus: true, render: true });
+		expect(p.done).toHaveBeenCalledExactlyOnceWith([["SQLite"], ["SQLite"]]);
+	});
+
+	test("keeps focus on the ask prompt after a click", () => {
+		const p = prompt();
+		const row = p
+			.text()
+			.split("\n")
+			.findIndex((line) => line.includes("SQLite"));
+		p.component.handleMouse?.(mouseEvent(row));
+		expect(p.component.focused).toBe(true);
+	});
+
+	test("ignores clicks outside any clickable row", () => {
+		const p = prompt();
+		expect(p.component.handleMouse?.(mouseEvent(-1))).toBeUndefined();
+		expect(p.component.handleMouse?.(mouseEvent(2, 0, "right"))).toBeUndefined();
 	});
 
 	test("keeps predefined single-choice answers working", () => {

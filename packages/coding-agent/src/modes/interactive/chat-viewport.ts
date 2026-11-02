@@ -473,6 +473,7 @@ interface ChatViewportOptions {
 	readonly requestRender?: () => void;
 	/** Focus the active editor, e.g. when the user clicks anywhere inside the input pane. */
 	readonly onFocusEditor?: () => void;
+	readonly canFocusEditor?: () => boolean;
 	/** Forward a key from the input pane to the active editor. */
 	readonly onEditorInput?: (data: string) => void;
 	/** Show or hide the editor cursor when the input pane itself owns keyboard focus. */
@@ -576,6 +577,7 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		title: t("tui.frame.input"),
 		borderStyle: borderStyle(() => input.focused),
 		requestRender: options.requestRender,
+		canFocusEditor: options.canFocusEditor,
 		copy: options.copySelection,
 		copyOnSelect: options.copyOnSelect,
 		editor: {

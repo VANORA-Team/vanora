@@ -551,6 +551,37 @@ test("new focus bindings are part of the generated keybindings schema", () => {
 });
 
 describe("input pane clicks", () => {
+	test("does not focus the editor on input-pane clicks while an extension dialog is open", async () => {
+		initTheme("dark");
+		const terminal = new VirtualTerminal(80, 14);
+		const ui = new TuiAltScreen(terminal);
+		const editor = new Text("editor", 0, 0);
+		const dialog = new Text("extension dialog", 0, 0);
+		const viewport = createChatViewport({
+			document: new Text("message", 0, 0),
+			pendingMessages: new Text("pending", 0, 0),
+			status: new Text("status", 0, 0),
+			editor,
+			footer: new Text("footer", 0, 0),
+			canFocusEditor: () => false,
+			onFocusEditor: () => ui.setFocus(editor),
+		});
+		ui.setLayoutRoot(viewport.root);
+		ui.setFocus(dialog);
+		ui.start();
+		try {
+			await terminal.waitForRender();
+			const row = terminal.getViewport().findIndex((line) => line.includes("footer"));
+			expect(row).toBeGreaterThan(0);
+			terminal.sendInput(`\x1b[<0;3;${row + 1}M`);
+			terminal.sendInput(`\x1b[<0;3;${row + 1}m`);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(dialog);
+		} finally {
+			ui.stop();
+		}
+	});
+
 	test("focuses the editor for clicks on the footer, border, and status rows", async () => {
 		initTheme("dark");
 		const terminal = new VirtualTerminal(80, 14);
