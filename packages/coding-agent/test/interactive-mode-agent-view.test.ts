@@ -1,7 +1,11 @@
+import type { AgentMessage } from "@vanora/agent";
 import { type Component, Container, setKeybindings, Text } from "@vanora/tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { HOST_CHILD } from "../src/core/session-host-state.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { AgentTranscriptView } from "../src/modes/interactive/components/agent-transcript.ts";
 import type { OrchestratorPanelMetrics } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -42,6 +46,12 @@ type AgentViewSlotContext = {
 	showAgentViewSlot(this: AgentViewSlotContext): void;
 	isInputFrameVisible(this: AgentViewSlotContext): boolean;
 	refreshAgentView(this: AgentViewSlotContext): void;
+	renderAgentMessages(
+		this: AgentViewSlotContext,
+		target: AgentTranscriptView,
+		messages: readonly AgentMessage[],
+		cwd: string,
+	): void;
 	rebindCurrentSession(this: AgentViewSlotContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
 	applyRuntimeSettings(this: AgentViewSlotContext): void;
 	bindOrchestratorPanel(this: AgentViewSlotContext): void;
@@ -178,6 +188,7 @@ function createContext(): AgentViewSlotContext {
 		showAgentViewSlot: prototype.showAgentViewSlot,
 		isInputFrameVisible: prototype.isInputFrameVisible,
 		refreshAgentView: prototype.refreshAgentView,
+		renderAgentMessages: vi.fn(),
 		rebindCurrentSession: prototype.rebindCurrentSession,
 		applyRuntimeSettings: vi.fn(),
 		bindOrchestratorPanel: vi.fn(),
@@ -214,6 +225,19 @@ describe("InteractiveMode read-only agent view slot", () => {
 		expect(context.editorContainer.children).not.toContain(context.editor);
 		expect(context.agentView?.view).toBe(view);
 		expect(context.ui.getFocusedComponent()).toBe(view);
+	});
+
+	it("switches directly from one selected agent transcript to another", () => {
+		const context = createContext();
+		context.openAgentView.call(context, "task-a");
+		const firstView = context.agentView?.view;
+
+		context.openAgentView.call(context, "task-b");
+
+		expect(context.agentView?.taskId).toBe("task-b");
+		expect(context.agentView?.view).not.toBe(firstView);
+		expect(context.transcriptHost.show).toHaveBeenLastCalledWith(context.agentView?.view);
+		expect(context.ui.getFocusedComponent()).toBe(context.agentView?.view);
 	});
 
 	it("refuses to open while a selector owns the editor slot", () => {
@@ -417,6 +441,112 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			contextPercent: 37,
 			tokensPerSecond: undefined,
 		});
+	});
+
+	it.each(["completed", "cancelled"] as const)("loads persisted history for a %s agent", (status) => {
+		const context = createContext();
+		const history = [{ role: "user", content: "persisted history" }] as unknown as AgentMessage[];
+		const manager = {
+			getSessionId: () => "agent-1",
+			getCwd: () => "/agent",
+			buildSessionProjection: () => ({ messages: history }),
+		};
+		const open = vi.spyOn(SessionManager, "open").mockReturnValue(manager as SessionManager);
+		const parentSessionManager = {
+			getCwd: () => "/parent",
+			getEntries: () => [
+				{ type: "custom", customType: HOST_CHILD, data: { id: "agent-1", path: "/agent/session.jsonl" } },
+			],
+		};
+		Object.assign(context, {
+			sessionManager: parentSessionManager,
+			runtimeHost: {
+				orchestrator: {
+					scheduler: {
+						list: () => [
+							{
+								id: "task-1",
+								agentId: "agent-1",
+								request: { role: "worker", task: "historical work" },
+								status,
+							},
+						],
+						host: {
+							session: () => {
+								throw new Error("Session is closed: agent-1");
+							},
+							inspect: () => ({ closed: true }),
+						},
+					},
+				},
+			},
+		});
+		const setContent = vi.spyOn(AgentTranscriptView.prototype, "setContent");
+
+		try {
+			context.agentView = { taskId: "task-1", view: new AgentTranscriptView() };
+			context.refreshAgentView.call(context);
+
+			expect(open).toHaveBeenCalledWith("/agent/session.jsonl");
+			expect(setContent.mock.calls.at(-1)?.[0].body).toEqual({ kind: "messages", messages: history });
+		} finally {
+			open.mockRestore();
+			setContent.mockRestore();
+		}
+	});
+
+	it("uses the unavailable fallback when persisted history cannot be opened", () => {
+		const context = createContext();
+		const open = vi.spyOn(SessionManager, "open").mockImplementation(() => {
+			throw new Error("missing session file");
+		});
+		Object.assign(context, {
+			sessionManager: {
+				getCwd: () => "/parent",
+				getEntries: () => [
+					{ type: "custom", customType: HOST_CHILD, data: { id: "agent-1", path: "/missing/session.jsonl" } },
+				],
+			},
+			runtimeHost: {
+				orchestrator: {
+					scheduler: {
+						list: () => [
+							{
+								id: "task-1",
+								agentId: "agent-1",
+								request: { role: "worker", task: "historical work" },
+								status: "cancelled",
+							},
+						],
+						host: {
+							session: () => {
+								throw new Error("closed");
+							},
+						},
+					},
+				},
+			},
+		});
+		const setContent = vi.spyOn(AgentTranscriptView.prototype, "setContent");
+
+		try {
+			context.agentView = { taskId: "task-1", view: new AgentTranscriptView() };
+			context.refreshAgentView.call(context);
+			expect(setContent.mock.calls.at(-1)?.[0].body.kind).toBe("missing");
+		} finally {
+			open.mockRestore();
+			setContent.mockRestore();
+		}
+	});
+
+	it("does not use closed transcript recovery for footer metrics", () => {
+		const context = createMetricsContext();
+		context.agentView = { taskId: "task-1" };
+		context.runtimeHost.orchestrator.scheduler.host.session = () => {
+			throw new Error("Session is closed: agent-1");
+		};
+
+		expect(modePrototype.currentSessionMetrics.call(context)).toBeUndefined();
 	});
 
 	it("shows placeholders when the open agent has no child session", () => {

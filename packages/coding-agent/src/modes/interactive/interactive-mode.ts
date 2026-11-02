@@ -56,6 +56,7 @@ import {
 } from "@vanora/tui";
 import chalk from "chalk";
 import { spawn } from "child_process";
+import { Value } from "typebox/value";
 import {
 	APP_NAME,
 	APP_TITLE,
@@ -114,6 +115,7 @@ import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { RADIUS_MCP_URL, RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
+import { ChildSchema, HOST_CHILD } from "../../core/session-host-state.ts";
 import {
 	type SessionEntry,
 	SessionManager,
@@ -402,6 +404,40 @@ function findTaskSession(orchestrator: Orchestrator | undefined, taskId: string)
 	if (!task?.agentId) return undefined;
 	try {
 		return orchestrator.scheduler.host.session(task.agentId);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Resolve a task session for transcript display only; never reopen a closed session runtime. */
+function findTaskTranscriptManager(
+	orchestrator: Orchestrator | undefined,
+	taskId: string,
+	parentSession: SessionManager,
+): SessionManager | undefined {
+	const task = orchestrator?.scheduler.list().find((item) => item.id === taskId);
+	if (!task?.agentId) return undefined;
+	const session = findTaskSession(orchestrator, taskId);
+	if (session) {
+		try {
+			if (!orchestrator?.scheduler.host.inspect(task.agentId).closed) return session.sessionManager;
+		} catch {
+			// The persisted child reference below is the read-only fallback.
+		}
+	}
+	const reference = parentSession
+		.getEntries()
+		.findLast(
+			(entry) =>
+				entry.type === "custom" &&
+				entry.customType === HOST_CHILD &&
+				Value.Check(ChildSchema, entry.data) &&
+				entry.data.id === task.agentId,
+		);
+	if (reference?.type !== "custom" || !Value.Check(ChildSchema, reference.data)) return undefined;
+	try {
+		const manager = SessionManager.open(reference.data.path);
+		return manager.getSessionId() === task.agentId ? manager : undefined;
 	} catch {
 		return undefined;
 	}
@@ -3789,7 +3825,6 @@ export class InteractiveMode {
 	/** Open a child session as a read-only transcript; the live chat stays intact off-screen. */
 	private openAgentView(taskId: string): void {
 		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
-		if (this.agentView) return;
 		if (this.extensionDialogs.length > 0 || this.activeSelectorToken) {
 			this.showStatus(t("orchestrator.agentView.busy"));
 			return;
@@ -3830,15 +3865,20 @@ export class InteractiveMode {
 		if (!active) return;
 		const task = this.runtimeHost.orchestrator?.scheduler.list().find((item) => item.id === active.taskId);
 		const session = findTaskSession(this.runtimeHost.orchestrator, active.taskId);
+		const transcriptManager = findTaskTranscriptManager(
+			this.runtimeHost.orchestrator,
+			active.taskId,
+			this.sessionManager,
+		);
 		let messages: AgentMessage[] | undefined;
-		if (session) {
+		if (transcriptManager) {
 			try {
-				messages = session.sessionManager.buildSessionProjection().messages;
+				messages = transcriptManager.buildSessionProjection().messages;
 			} catch {
 				messages = undefined;
 			}
 		}
-		active.sessionId = session?.sessionId;
+		active.sessionId = session?.sessionId ?? transcriptManager?.getSessionId();
 		const agent = task
 			? {
 					taskId: task.id,
@@ -3847,8 +3887,12 @@ export class InteractiveMode {
 					status: task.status,
 				}
 			: undefined;
-		const plan = planAgentTranscript({ agent, sessionAvailable: session !== undefined, messages });
-		const cwd = session?.sessionManager.getCwd() ?? this.sessionManager.getCwd();
+		const plan = planAgentTranscript({
+			agent,
+			sessionAvailable: session !== undefined || transcriptManager !== undefined,
+			messages,
+		});
+		const cwd = transcriptManager?.getCwd() ?? this.sessionManager.getCwd();
 		active.view.setContent(plan, (target, bodyMessages) => this.renderAgentMessages(target, bodyMessages, cwd));
 		this.ui.requestRender();
 	}
