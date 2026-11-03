@@ -328,11 +328,13 @@ export {
 	type DefaultProjectTrust,
 	type FullscreenExitOutput,
 	type ImageSettings,
+	type NotificationSettings,
 	type PackageSource,
 	type QuietStartup,
 	type RetrySettings,
 	SettingsManager,
 	type SettingsManagerCreateOptions,
+	type TaskCompletionNotificationMode,
 	type TuiMode,
 } from "./core/settings-manager.ts";
 // Skills

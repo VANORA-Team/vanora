@@ -23,6 +23,7 @@ import {
 	type MermaidRenderingMode,
 	type QuietStartup,
 	type SessionShareDestination,
+	type TaskCompletionNotificationMode,
 	type TuiMode,
 	type WarningSettings,
 } from "../../../core/settings-manager.ts";
@@ -96,6 +97,7 @@ export interface SettingsConfig {
 	defaultProjectTrust: DefaultProjectTrust;
 	clearOnShrink: boolean;
 	showTerminalProgress: boolean;
+	taskCompletionNotificationMode: TaskCompletionNotificationMode;
 	tuiMode: TuiMode;
 	fullscreenExitOutput: FullscreenExitOutput;
 	fullscreenScrollbar: ScrollViewScrollbar;
@@ -137,6 +139,7 @@ export interface SettingsCallbacks {
 	onDefaultProjectTrustChange: (defaultProjectTrust: DefaultProjectTrust) => void;
 	onClearOnShrinkChange: (enabled: boolean) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
+	onTaskCompletionNotificationModeChange: (mode: TaskCompletionNotificationMode) => void;
 	onTuiModeChange: (mode: TuiMode) => void;
 	onFullscreenExitOutputChange: (output: FullscreenExitOutput) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
@@ -899,6 +902,16 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		// Task completion notification mode (insert after terminal progress)
+		const terminalProgressIndex = items.findIndex((item) => item.id === "terminal-progress");
+		items.splice(terminalProgressIndex + 1, 0, {
+			id: "task-completion-notifications",
+			label: t("settings.taskCompletionNotifications.label"),
+			description: t("settings.taskCompletionNotifications.description"),
+			currentValue: config.taskCompletionNotificationMode,
+			values: ["always", "background", "off"],
+		});
+
 		// Add borders
 		this.addChild(new DynamicBorder());
 
@@ -998,6 +1011,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "terminal-progress":
 						callbacks.onShowTerminalProgressChange(newValue === "true");
+						break;
+					case "task-completion-notifications":
+						callbacks.onTaskCompletionNotificationModeChange(newValue as TaskCompletionNotificationMode);
 						break;
 					case "tui-mode":
 						callbacks.onTuiModeChange(newValue as TuiMode);

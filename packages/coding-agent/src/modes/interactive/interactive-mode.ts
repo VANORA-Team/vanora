@@ -81,6 +81,7 @@ import {
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
 import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
+import { notifyTaskCompletion } from "../../core/desktop-notification.ts";
 import type {
 	AskQuestion,
 	AutocompleteProviderFactory,
@@ -656,6 +657,7 @@ export class InteractiveMode {
 	private unsubscribe?: () => void;
 	private unsubscribeResize?: () => void;
 	private unsubscribeFocusInput?: () => void;
+	private terminalFocused = true;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	// Track if editor is in bash mode (text starts with !)
@@ -2907,6 +2909,7 @@ export class InteractiveMode {
 
 	private rebindFocusInputListener(): void {
 		this.unsubscribeFocusInput?.();
+		this.terminalFocused = true;
 		this.unsubscribeFocusInput = this.ui.addInputListener((data) => this.handleFocusInput(data));
 	}
 
@@ -3489,6 +3492,14 @@ export class InteractiveMode {
 	 * so nothing here compares or names a pane.
 	 */
 	private handleFocusInput(data: string): { consume?: boolean; data?: string } | undefined {
+		if (data === "\x1b[O") {
+			this.terminalFocused = false;
+			return { consume: true };
+		}
+		if (data === "\x1b[I") {
+			this.terminalFocused = true;
+			return { consume: true };
+		}
 		if (isKeyRelease(data)) return undefined;
 		if (this.handleSearchInput(data)) return { consume: true };
 
@@ -3500,6 +3511,10 @@ export class InteractiveMode {
 		if (next) this.ui.focusNext();
 		else this.ui.focusPrevious();
 		return { consume: true };
+	}
+
+	private isTerminalWindowFocused(): boolean {
+		return this.ui instanceof TuiAltScreen ? this.ui.isTerminalFocused : this.terminalFocused;
 	}
 
 	/** Escape in a non-editor pane cancels the running turn, if there is one. */
@@ -4549,6 +4564,12 @@ export class InteractiveMode {
 				break;
 
 			case "agent_settled":
+				notifyTaskCompletion(
+					this.session,
+					event.aborted,
+					this.settingsManager.getTaskCompletionNotificationMode(),
+					!this.isTerminalWindowFocused(),
+				);
 				await this.checkShutdownRequested();
 				break;
 
@@ -5932,6 +5953,7 @@ export class InteractiveMode {
 					quietStartup: this.settingsManager.getQuietStartup(),
 					clearOnShrink: this.settingsManager.getClearOnShrink(),
 					showTerminalProgress: this.settingsManager.getShowTerminalProgress(),
+					taskCompletionNotificationMode: this.settingsManager.getTaskCompletionNotificationMode(),
 					tuiMode: this.ui.mode,
 					fullscreenExitOutput: this.settingsManager.getFullscreenExitOutput(),
 					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
@@ -6093,6 +6115,9 @@ export class InteractiveMode {
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						this.settingsManager.setShowTerminalProgress(enabled);
+					},
+					onTaskCompletionNotificationModeChange: (mode) => {
+						this.settingsManager.setTaskCompletionNotificationMode(mode);
 					},
 					onTuiModeChange: (mode) => {
 						if (!this.switchTuiMode(mode)) {

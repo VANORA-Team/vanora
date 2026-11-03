@@ -13,6 +13,7 @@
 
 import * as crypto from "node:crypto";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { notifyTaskCompletion } from "../../core/desktop-notification.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -384,6 +385,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			if (event.type === "agent_settled") {
+				notifyTaskCompletion(
+					session,
+					event.aborted,
+					runtimeHost.services.settingsManager.getTaskCompletionNotificationMode(),
+					true,
+				);
+			}
 			output(toJsonEvent(event));
 			if (event.type === "agent_settled") {
 				void checkShutdownRequested();

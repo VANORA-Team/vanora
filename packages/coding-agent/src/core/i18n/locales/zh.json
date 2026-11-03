@@ -158,6 +158,8 @@
 	"settings.clearOnShrink.description": "内容减少时清除空行（可能导致闪烁）",
 	"settings.terminalProgress.label": "Terminal progress",
 	"settings.terminalProgress.description": "在终端标签栏显示 OSC 9;4 进度指示",
+	"settings.taskCompletionNotifications.label": "Task completion notifications",
+	"settings.taskCompletionNotifications.description": "always：始终通知；background：仅终端窗口失焦时通知；off：关闭通知",
 	"settings.value.configure": "configure",
 	"settings.theme.systemDescription": "根据终端颜色生成的 theme",
 	"settings.theme.automatic": "automatic",

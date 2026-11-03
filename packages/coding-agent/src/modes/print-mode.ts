@@ -8,6 +8,7 @@
 
 import type { AssistantMessage, ImageContent } from "@vanora/ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
+import { notifyTaskCompletion } from "../core/desktop-notification.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { toJsonEvent } from "./json-event.ts";
@@ -106,6 +107,14 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			if (event.type === "agent_settled") {
+				notifyTaskCompletion(
+					session,
+					event.aborted,
+					runtimeHost.services.settingsManager.getTaskCompletionNotificationMode(),
+					true,
+				);
+			}
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 			}

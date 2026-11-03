@@ -103,6 +103,15 @@ const TerminalSettingsSchema = Type.Object({
 	trueColor: Type.Optional(Type.Union([Type.Boolean(), Type.Literal("auto")])),
 });
 
+const NotificationSettingsSchema = Type.Object({
+	taskCompletion: Type.Optional(
+		Type.Union([Type.Literal("always"), Type.Literal("background"), Type.Literal("off")], {
+			description: 'When to notify after a task settles: "always", only when the terminal is unfocused, or "off".',
+			default: SETTINGS_DEFAULTS.notifications.taskCompletion,
+		}),
+	),
+});
+
 const ImageSettingsSchema = Type.Object({
 	autoResize: Type.Optional(
 		Type.Boolean({
@@ -330,6 +339,7 @@ export const SettingsSchema = Type.Object(
 			}),
 		),
 		terminal: Type.Optional(TerminalSettingsSchema),
+		notifications: Type.Optional(NotificationSettingsSchema),
 		images: Type.Optional(ImageSettingsSchema),
 		enabledModels: Type.Optional(
 			Type.Array(Type.String(), {
@@ -467,6 +477,7 @@ export interface BranchSummarySettings extends Static<typeof BranchSummarySettin
 export interface ProviderRetrySettings extends Static<typeof ProviderRetrySettingsSchema> {}
 export interface RetrySettings extends Omit<Static<typeof RetrySettingsSchema>, "maxDelayMs"> {}
 export interface TerminalSettings extends Static<typeof TerminalSettingsSchema> {}
+export interface NotificationSettings extends Static<typeof NotificationSettingsSchema> {}
 export interface ImageSettings extends Static<typeof ImageSettingsSchema> {}
 export interface ThinkingBudgetsSettings extends Static<typeof ThinkingBudgetsSettingsSchema> {}
 export type MermaidRenderingMode = NonNullable<Static<typeof MarkdownSettingsSchema>["mermaid"]>;
@@ -482,6 +493,7 @@ export type PackageSource = Static<typeof PackageSourceSchema>;
 export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutput"]>;
 export type TuiMode = NonNullable<SettingsInput["tuiMode"]>;
 export type CacheWarmingMode = NonNullable<SettingsInput["cacheWarming"]>;
+export type TaskCompletionNotificationMode = NonNullable<NotificationSettings["taskCompletion"]>;
 export interface Settings extends Omit<SettingsInput, "queueMode" | "retry" | "skills" | "websockets"> {
 	retry?: RetrySettings;
 	skills?: string[];

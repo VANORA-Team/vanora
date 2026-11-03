@@ -18,6 +18,8 @@ const banner = {
 const allowedExternalPackages = new Set([
 	"@silvia-odwyer/photon-node",
 	"jiti",
+	// Uses platform-specific notifier binaries from its installed package resources.
+	"node-notifier",
 	// Optional native accelerators. Their callers fall back to JavaScript when absent.
 	"bufferutil",
 	"utf-8-validate",
@@ -81,7 +83,7 @@ function commonBuildOptions() {
 		banner,
 		bundle: true,
 		define: { VANORA_BUNDLED_NODE: "true" },
-		external: ["@silvia-odwyer/photon-node"],
+		external: ["@silvia-odwyer/photon-node", "node-notifier"],
 		format: "esm",
 		legalComments: "none",
 		logLevel: "warning",

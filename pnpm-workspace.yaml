@@ -9,5 +9,13 @@ packages:
 
 # Link local workspace packages when their declared versions match.
 # Keep dependency declarations compatible with npm workspaces.
+allowBuilds:
+  '@google/genai': true
+  canvas: true
+  cpu-features: true
+  esbuild: true
+  protobufjs: true
+  ssh2: true
+  workerd: true
 linkWorkspacePackages: true
 preferWorkspacePackages: true

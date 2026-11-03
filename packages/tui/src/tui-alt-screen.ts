@@ -48,6 +48,8 @@ const ENABLE_ALL_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1
 const DISABLE_MOUSE = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 const FOCUS_IN = "\x1b[I";
 const FOCUS_OUT = "\x1b[O";
+const ENABLE_FOCUS_REPORTING = "\x1b[?1004h";
+const DISABLE_FOCUS_REPORTING = "\x1b[?1004l";
 const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
 const END_SYNCHRONIZED_OUTPUT = "\x1b[?2026l";
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -162,6 +164,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private pendingScreenClick?: { x: number; y: number };
 	private readonly wheelScroll: WheelScrollAccelerator;
 	private readonly mouseEnabled: boolean;
+	private terminalFocused = true;
 	private readonly copySuccessLabel: string;
 	private readonly copyFailureLabel: string;
 	private readonly openUrl?: (url: string) => void;
@@ -215,6 +218,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	get isFollowingOutput(): boolean {
 		return this.getViewportScrollView().isFollowingEnd;
+	}
+
+	get isTerminalFocused(): boolean {
+		return this.terminalFocused;
 	}
 
 	setWheelScrollLines(lines: WheelScrollLines): void {
@@ -347,6 +354,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override beforeTerminalStart(): void {
+		this.terminalFocused = true;
 		this.pointerCellComponents = [];
 		this.flashes.dispose();
 		this.altScreenActive = true;
@@ -377,7 +385,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				? ENABLE_BUTTON_MOTION_MOUSE
 				: ENABLE_ALL_MOTION_MOUSE;
 		this.terminal.write(
-			`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${this.mouseEnabled ? mouseSequence : ""}\x1b[2J\x1b[H\x1b[?25l`,
+			`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${this.mouseEnabled ? mouseSequence : ""}${ENABLE_FOCUS_REPORTING}\x1b[2J\x1b[H\x1b[?25l`,
 		);
 	}
 
@@ -387,7 +395,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.flashes.dispose();
 		if (!this.altScreenActive) return;
 		this.terminal.write(
-			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
+			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : DISABLE_FOCUS_REPORTING}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
 		);
 		this.uploadedKittyImages.clear();
 	}
@@ -422,7 +430,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	protected override getExitRestorePrefix(): string {
 		const prefix = super.getExitRestorePrefix();
 		if (!this.altScreenActive) return prefix;
-		return `${END_SYNCHRONIZED_OUTPUT}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${prefix}`;
+		return `${END_SYNCHRONIZED_OUTPUT}${this.mouseEnabled ? DISABLE_MOUSE : DISABLE_FOCUS_REPORTING}${ENABLE_AUTOWRAP}${prefix}`;
 	}
 
 	protected override getExitRestoreSuffix(): string {
@@ -547,6 +555,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		if (data === FOCUS_OUT) {
+			this.terminalFocused = false;
 			// A pane that loses ownership drops the gesture it was observing and the selection that
 			// gesture drew; a completed selection stays with its pane.
 			const owner = this.selectionCapture?.target.component;
@@ -559,7 +568,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (hadVisibleSelection && owner?.getSelectedText?.() === undefined) this.requestRender();
 			return { consume: true };
 		}
-		if (data === FOCUS_IN) return { consume: true };
+		if (data === FOCUS_IN) {
+			this.terminalFocused = true;
+			return { consume: true };
+		}
 
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {

@@ -39,6 +39,9 @@ export const SETTINGS_DEFAULTS = {
 		clearOnShrink: false,
 		showTerminalProgress: false,
 	},
+	notifications: {
+		taskCompletion: "background",
+	},
 	images: {
 		autoResize: true,
 		blockImages: false,

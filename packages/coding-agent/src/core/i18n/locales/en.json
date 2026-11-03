@@ -158,6 +158,8 @@
 	"settings.clearOnShrink.description": "Clear empty rows when content shrinks (may cause flicker)",
 	"settings.terminalProgress.label": "Terminal progress",
 	"settings.terminalProgress.description": "Show OSC 9;4 progress indicators in the terminal tab bar",
+	"settings.taskCompletionNotifications.label": "Task completion notifications",
+	"settings.taskCompletionNotifications.description": "always: every task; background: only when the terminal window is unfocused; off: never",
 	"settings.value.configure": "configure",
 	"settings.theme.systemDescription": "Theme created from your terminal's colors",
 	"settings.theme.automatic": "automatic",

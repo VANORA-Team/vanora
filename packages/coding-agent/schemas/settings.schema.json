@@ -470,6 +470,29 @@
         }
       }
     },
+    "notifications": {
+      "type": "object",
+      "properties": {
+        "taskCompletion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "always"
+            },
+            {
+              "type": "string",
+              "const": "background"
+            },
+            {
+              "type": "string",
+              "const": "off"
+            }
+          ],
+          "description": "When to notify after a task settles: \"always\", only when the terminal is unfocused, or \"off\".",
+          "default": "background"
+        }
+      }
+    },
     "images": {
       "type": "object",
       "properties": {

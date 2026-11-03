@@ -7,6 +7,8 @@ import { visibleWidth } from "./utils.ts";
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 const MAX_RENDER_WRITE_CHARS = 1024 * 1024;
+const ENABLE_FOCUS_REPORTING = "\x1b[?1004h";
+const DISABLE_FOCUS_REPORTING = "\x1b[?1004l";
 
 /**
  * Streams terminal output in 1 MiB chunks so a full render never forms one string large enough to exceed V8's limit.
@@ -165,7 +167,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousViewportTop = 0;
 	}
 
+	protected override beforeTerminalStart(): void {
+		this.terminal.write(ENABLE_FOCUS_REPORTING);
+	}
+
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
+		this.terminal.write(DISABLE_FOCUS_REPORTING);
 		if (options.preserveScreen || this.previousLines.length === 0) return;
 		this.terminal.write(" ");
 		const targetRow = this.previousLines.length;
@@ -173,6 +180,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		if (lineDiff > 0) this.terminal.write(`\x1b[${lineDiff}B`);
 		else if (lineDiff < 0) this.terminal.write(`\x1b[${-lineDiff}A`);
 		this.terminal.write("\r\n");
+	}
+
+	protected override getExitRestorePrefix(): string {
+		return `${DISABLE_FOCUS_REPORTING}${super.getExitRestorePrefix()}`;
 	}
 
 	private collectKittyImageIds(lines: string[]): Set<number> {

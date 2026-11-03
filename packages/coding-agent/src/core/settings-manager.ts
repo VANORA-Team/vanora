@@ -21,6 +21,7 @@ import type {
 	QuietStartup,
 	SessionShareDestination,
 	Settings,
+	TaskCompletionNotificationMode,
 	ThinkingBudgetsSettings,
 	TransportSetting,
 	TuiMode,
@@ -39,12 +40,14 @@ export type {
 	ImageSettings,
 	MarkdownSettings,
 	MermaidRenderingMode,
+	NotificationSettings,
 	PackageSource,
 	ProviderRetrySettings,
 	QuietStartup,
 	RetrySettings,
 	SessionShareDestination,
 	Settings,
+	TaskCompletionNotificationMode,
 	TerminalSettings,
 	ThinkingBudgetsSettings,
 	TransportSetting,
@@ -1254,6 +1257,18 @@ export class SettingsManager {
 
 	getShowTerminalProgress(): boolean {
 		return this.settings.terminal?.showTerminalProgress ?? SETTINGS_DEFAULTS.terminal.showTerminalProgress;
+	}
+
+	getTaskCompletionNotificationMode(): TaskCompletionNotificationMode {
+		const mode = this.settings.notifications?.taskCompletion;
+		return mode === "always" || mode === "off" ? mode : SETTINGS_DEFAULTS.notifications.taskCompletion;
+	}
+
+	setTaskCompletionNotificationMode(mode: TaskCompletionNotificationMode): void {
+		this.globalSettings.notifications ??= {};
+		this.globalSettings.notifications.taskCompletion = mode;
+		this.markModified("notifications", "taskCompletion");
+		this.save();
 	}
 
 	setShowTerminalProgress(enabled: boolean): void {
