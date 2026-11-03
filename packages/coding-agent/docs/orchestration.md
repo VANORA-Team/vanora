@@ -33,6 +33,8 @@ Planning is a delegation choice, not a phase or a mode of the root conversation.
 
 Only the orchestrator can delegate. Children cannot recursively create agents or ask the user directly. They report decisions and blockers to the orchestrator.
 
+Planner writes are persisted twice: an append-only structured plan entry on the active root-session branch, and a readable Markdown snapshot at `.vanora/plans/<planId>-v<version>.md` under the trusted project working directory. Each version gets a new file; the tool does not accept a path or arbitrary file content. A successful write requires both persistence operations to succeed and does not approve or change the main task. If file creation fails, no session plan entry is appended. If session-entry persistence fails after file creation, the tool reports the failure and leaves the unreferenced file in place; it is not silently deleted or treated as a successful plan.
+
 `/tasks` displays task IDs, roles, statuses, and errors. `/tasks stop` cancels running and queued work. Aborting an active orchestrator run also stops its children; if the root is already idle while children work, use `/tasks stop`.
 
 Completion reports wake the orchestrator automatically. The model should finish its turn after dispatch rather than poll. Results include the task ID and agent ID. A large report is capped in the model-facing notification; the original result and child transcript remain available.

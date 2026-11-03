@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { CustomEntry, SessionManager } from "./session-manager.ts";
@@ -29,6 +31,7 @@ const PlannerPlanSchema = Type.Object(
 		evidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
 		createdAt: Type.String({ format: "date-time" }),
 		supersedes: Type.Array(Type.String({ minLength: 1 }), { maxItems: 100 }),
+		projectFile: Type.Optional(Type.String({ minLength: 1 })),
 	},
 	{ additionalProperties: false },
 );
@@ -51,6 +54,8 @@ export interface PlannerPlanIdentity {
 
 export interface PlannerPlanStoreOptions {
 	sessionManager: SessionManager;
+	/** Trusted project root, normally sessionManager.getCwd(). */
+	projectCwd?: string;
 	ownerId: string;
 	/** Returns the active leaf token (or session ID before the first entry). */
 	getBranchId: () => string;
@@ -68,6 +73,7 @@ export interface NewPlannerPlan {
 /** Append-only plan versions stored on the active root-session branch. */
 export class PlannerPlanStore {
 	private readonly sessionManager: SessionManager;
+	private readonly projectCwd: string;
 	private readonly ownerId: string;
 	private readonly getBranchId: () => string;
 	private readonly now: () => Date;
@@ -75,6 +81,7 @@ export class PlannerPlanStore {
 
 	constructor(options: PlannerPlanStoreOptions) {
 		this.sessionManager = options.sessionManager;
+		this.projectCwd = resolve(options.projectCwd ?? options.sessionManager.getCwd());
 		this.ownerId = options.ownerId;
 		this.getBranchId = options.getBranchId;
 		this.now = options.now ?? (() => new Date());
@@ -95,10 +102,14 @@ export class PlannerPlanStore {
 		const existing = planId ? this.list(identity).filter((plan) => plan.planId === planId) : [];
 		if (planId && existing.length === 0) throw new Error(`Plan ${planId} does not exist on the current branch`);
 		const previous = existing.at(-1);
+		const generatedPlanId = previous?.planId ?? this.createId();
+		if (!/^[A-Za-z0-9_-]+$/.test(generatedPlanId))
+			throw new Error("Generated plan ID is not a safe filename component");
+		const version = previous ? previous.version + 1 : 1;
 		const plan: PlannerPlan = {
 			id: this.createId(),
-			planId: previous?.planId ?? this.createId(),
-			version: previous ? previous.version + 1 : 1,
+			planId: generatedPlanId,
+			version,
 			sourceTaskId: identity.taskId,
 			sourceAgentId: identity.agentId,
 			sourceOwnerId: identity.ownerId,
@@ -106,9 +117,18 @@ export class PlannerPlanStore {
 			...normalized,
 			createdAt: this.now().toISOString(),
 			supersedes: previous ? [previous.id] : [],
+			projectFile: `.vanora/plans/${generatedPlanId}-v${version}.md`,
 		};
 		if (!Value.Check(PlannerPlanSchema, plan)) throw new Error("Invalid planner plan");
-		this.sessionManager.appendCustomEntry(PLANNER_PLAN_ENTRY, plan);
+		const filePath = this.createPlanFile(plan);
+		try {
+			this.sessionManager.appendCustomEntry(PLANNER_PLAN_ENTRY, plan);
+		} catch (error) {
+			throw new Error(
+				`Plan file ${plan.projectFile} was created, but session entry persistence failed; orphan file remains at ${filePath}`,
+				{ cause: error },
+			);
+		}
 		return structuredClone(plan);
 	}
 
@@ -122,6 +142,40 @@ export class PlannerPlanStore {
 		const plans = this.readCurrentBranch();
 		const exactVersion = plans.find((plan) => plan.id === id);
 		return exactVersion ?? plans.findLast((plan) => plan.planId === id);
+	}
+
+	private createPlanFile(plan: PlannerPlan): string {
+		if (!plan.projectFile) throw new Error("Planner plan is missing its project file path");
+		const metadataDir = resolve(this.projectCwd, ".vanora");
+		const plansDir = resolve(metadataDir, "plans");
+		if (!metadataDir.startsWith(`${this.projectCwd}${sep}`) || !plansDir.startsWith(`${metadataDir}${sep}`))
+			throw new Error("Planner plans directory escapes project root");
+		for (const directory of [metadataDir, plansDir]) {
+			try {
+				const stat = lstatSync(directory);
+				if (stat.isSymbolicLink() || !stat.isDirectory())
+					throw new Error(`Planner path must be a real directory: ${directory}`);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				mkdirSync(directory);
+				const stat = lstatSync(directory);
+				if (stat.isSymbolicLink() || !stat.isDirectory())
+					throw new Error(`Planner path must be a real directory: ${directory}`);
+			}
+		}
+		const filePath = resolve(this.projectCwd, plan.projectFile);
+		if (!filePath.startsWith(`${plansDir}${sep}`) || dirname(filePath) !== plansDir)
+			throw new Error("Generated planner file path escapes plans directory");
+		const markdown = renderPlanMarkdown(plan);
+		const fd = openSync(filePath, "wx", 0o600);
+		try {
+			writeFileSync(fd, markdown, "utf8");
+		} catch (error) {
+			throw new Error(`Could not write planner file ${plan.projectFile}`, { cause: error });
+		} finally {
+			closeSync(fd);
+		}
+		return filePath;
 	}
 
 	private assertIdentity(identity: PlannerPlanIdentity): void {
@@ -161,6 +215,33 @@ export class PlannerPlanStore {
 		}
 		return plans;
 	}
+}
+
+function renderPlanMarkdown(plan: PlannerPlan): string {
+	return [
+		`# Plan: ${plan.goal}`,
+		"",
+		`- Plan ID: ${plan.planId}`,
+		`- Version: ${plan.version}`,
+		`- Source task: ${plan.sourceTaskId}`,
+		`- Source agent: ${plan.sourceAgentId}`,
+		`- Created: ${plan.createdAt}`,
+		...(plan.supersedes.length ? [`- Supersedes: ${plan.supersedes.join(", ")}`] : []),
+		"",
+		"## Steps",
+		...plan.steps.flatMap((step) => [
+			`### ${step.id}`,
+			step.description,
+			...(step.dependencies.length ? [`Dependencies: ${step.dependencies.join(", ")}`] : []),
+			"",
+		]),
+		"## Risks",
+		...(plan.risks.length ? plan.risks.map((risk) => `- ${risk}`) : ["- None"]),
+		"",
+		"## Evidence",
+		...(plan.evidence.length ? plan.evidence.map((item) => `- ${item}`) : ["- None"]),
+		"",
+	].join("\n");
 }
 
 function parsePlan(entry: CustomEntry<unknown>): PlannerPlan | undefined {

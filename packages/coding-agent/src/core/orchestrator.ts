@@ -110,6 +110,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	});
 	const planStore = new PlannerPlanStore({
 		sessionManager: root.sessionManager,
+		projectCwd: root.sessionManager.getCwd(),
 		ownerId: root.sessionId,
 		getBranchId: currentBranchId,
 	});

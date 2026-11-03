@@ -1,14 +1,25 @@
-import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { MAIN_TASK_ENTRY, proposePlan, readMainTask } from "../src/core/main-task.ts";
 import { PLANNER_PLAN_ENTRY, type PlannerPlanIdentity, PlannerPlanStore } from "../src/core/planner-plan.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 
+const tempDirs: string[] = [];
+afterEach(() => {
+	for (const path of tempDirs.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
 function setup() {
+	const projectCwd = mkdtempSync(join(tmpdir(), "planner-plan-"));
+	tempDirs.push(projectCwd);
 	const session = SessionManager.inMemory();
 	let branchId = "request-branch";
 	let id = 0;
 	const store = new PlannerPlanStore({
 		sessionManager: session,
+		projectCwd,
 		ownerId: session.getSessionId(),
 		getBranchId: () => branchId,
 		now: () => new Date("2026-01-02T03:04:05.000Z"),
@@ -23,6 +34,7 @@ function setup() {
 	};
 	return {
 		session,
+		projectCwd,
 		store,
 		identity,
 		setBranch: (next: string) => {
@@ -43,12 +55,18 @@ const planInput = {
 
 describe("planner plan persistence", () => {
 	it("stores versioned plans with planner provenance and allows all roles to read", () => {
-		const { session, store, identity } = setup();
+		const { session, projectCwd, store, identity } = setup();
 		const first = store.write(identity, planInput);
 		const second = store.write(identity, { ...planInput, goal: "Revised parser change" }, first.planId);
+		expect(first.projectFile).toBe(`.vanora/plans/${first.planId}-v1.md`);
+		expect(second.projectFile).toBe(`.vanora/plans/${first.planId}-v2.md`);
+		const firstMarkdown = readFileSync(join(projectCwd, first.projectFile!), "utf8");
+		expect(firstMarkdown).toContain("# Plan: Implement the parser change");
+		expect(firstMarkdown).toContain("### implement");
+		expect(readFileSync(join(projectCwd, second.projectFile!), "utf8")).toContain("# Plan: Revised parser change");
 
 		expect(first).toMatchObject({
-			planId: "id-2",
+			planId: "id-1",
 			version: 1,
 			sourceTaskId: "task-planner-1",
 			sourceAgentId: "agent-planner-1",
@@ -125,6 +143,50 @@ describe("planner plan persistence", () => {
 			}),
 		).toThrow("Unknown dependency");
 		expect(session.getBranch()).toHaveLength(0);
+	});
+
+	it("rejects model-supplied traversal plan IDs without writing outside the fixed directory", () => {
+		const { projectCwd, session, store, identity } = setup();
+		expect(() => store.write(identity, planInput, "../../outside")).toThrow("does not exist on the current branch");
+		expect(session.getBranch()).toHaveLength(0);
+		expect(() => readFileSync(join(projectCwd, "outside-v1.md"), "utf8")).toThrow();
+	});
+
+	it("rejects a symlinked .vanora directory without writing a session entry", () => {
+		const { projectCwd, session, store, identity } = setup();
+		const outside = mkdtempSync(join(tmpdir(), "planner-outside-"));
+		tempDirs.push(outside);
+		symlinkSync(outside, join(projectCwd, ".vanora"));
+		expect(() => store.write(identity, planInput)).toThrow("real directory");
+		expect(session.getBranch()).toHaveLength(0);
+	});
+
+	it("rejects a symlinked plans directory without writing a session entry", () => {
+		const { projectCwd, session, store, identity } = setup();
+		const outside = mkdtempSync(join(tmpdir(), "planner-outside-"));
+		tempDirs.push(outside);
+		mkdirSync(join(projectCwd, ".vanora"));
+		symlinkSync(outside, join(projectCwd, ".vanora", "plans"));
+		expect(() => store.write(identity, planInput)).toThrow("real directory");
+		expect(session.getBranch()).toHaveLength(0);
+	});
+
+	it("does not append a session entry when exclusive file creation fails", () => {
+		const { projectCwd, session, store, identity } = setup();
+		mkdirSync(join(projectCwd, ".vanora"));
+		mkdirSync(join(projectCwd, ".vanora", "plans"));
+		mkdirSync(join(projectCwd, ".vanora", "plans", "id-1-v1.md"));
+		expect(() => store.write(identity, planInput)).toThrow();
+		expect(session.getBranch()).toHaveLength(0);
+	});
+
+	it("reports an orphan file if session persistence fails after file creation", () => {
+		const { projectCwd, session, store, identity } = setup();
+		session.appendCustomEntry = (() => {
+			throw new Error("disk failure");
+		}) as typeof session.appendCustomEntry;
+		expect(() => store.write(identity, planInput)).toThrow("session entry persistence failed; orphan file remains");
+		expect(readFileSync(join(projectCwd, ".vanora/plans/id-1-v1.md"), "utf8")).toContain(planInput.goal);
 	});
 
 	it("does not approve or change the main-task state when a plan is saved", () => {
