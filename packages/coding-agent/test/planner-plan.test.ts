@@ -58,8 +58,8 @@ describe("planner plan persistence", () => {
 		const { session, projectCwd, store, identity } = setup();
 		const first = store.write(identity, planInput);
 		const second = store.write(identity, { ...planInput, goal: "Revised parser change" }, first.planId);
-		expect(first.projectFile).toBe(`.vanora/plans/${first.planId}-v1.md`);
-		expect(second.projectFile).toBe(`.vanora/plans/${first.planId}-v2.md`);
+		expect(first.projectFile).toBe(`.vanora/plans/implement-the-parser-change.md`);
+		expect(second.projectFile).toBe(`.vanora/plans/revised-parser-change.md`);
 		const firstMarkdown = readFileSync(join(projectCwd, first.projectFile!), "utf8");
 		expect(firstMarkdown).toContain("# Plan: Implement the parser change");
 		expect(firstMarkdown).toContain("### implement");
@@ -102,7 +102,7 @@ describe("planner plan persistence", () => {
 		expect(() => store.write(newBranchIdentity, planInput, first.planId)).toThrow(
 			"does not exist on the current branch",
 		);
-		const other = store.write(newBranchIdentity, planInput);
+		const other = store.write(newBranchIdentity, { ...planInput, goal: "Implement a different parser change" });
 		expect(other.planId).not.toBe(first.planId);
 		session.branch(branchPoint);
 		setBranch("request-branch");
@@ -110,10 +110,13 @@ describe("planner plan persistence", () => {
 	});
 
 	it("rejects identities from an abandoned leaf and reads/writes on the active leaf", () => {
+		const projectCwd = mkdtempSync(join(tmpdir(), "planner-plan-"));
+		tempDirs.push(projectCwd);
 		const session = SessionManager.inMemory();
 		const ownerId = session.getSessionId();
 		const store = new PlannerPlanStore({
 			sessionManager: session,
+			projectCwd,
 			ownerId,
 			getBranchId: () => session.getLeafId() ?? ownerId,
 		});
@@ -130,7 +133,9 @@ describe("planner plan persistence", () => {
 		session.branch(anchorId);
 		expect(() => store.list(oldIdentity)).toThrow("current root branch");
 		expect(store.list(identity())).toEqual([]);
-		expect(store.write(identity(), planInput)).toMatchObject({ version: 1 });
+		expect(store.write(identity(), { ...planInput, goal: "Implement a different parser change" })).toMatchObject({
+			version: 1,
+		});
 		expect(store.list(identity())).toHaveLength(1);
 	});
 
@@ -152,6 +157,16 @@ describe("planner plan persistence", () => {
 		expect(() => readFileSync(join(projectCwd, "outside-v1.md"), "utf8")).toThrow();
 	});
 
+	it("overwrites the goal snapshot while preserving structured plan versions", () => {
+		const { session, projectCwd, store, identity } = setup();
+		const first = store.write(identity, planInput);
+		const second = store.write(identity, planInput);
+		expect(second.planId).not.toBe(first.planId);
+		expect(second.version).toBe(1);
+		expect(session.getBranch()).toHaveLength(2);
+		expect(readFileSync(join(projectCwd, first.projectFile!), "utf8")).toContain(`Plan ID: ${second.planId}`);
+	});
+
 	it("rejects a symlinked .vanora directory without writing a session entry", () => {
 		const { projectCwd, session, store, identity } = setup();
 		const outside = mkdtempSync(join(tmpdir(), "planner-outside-"));
@@ -171,11 +186,11 @@ describe("planner plan persistence", () => {
 		expect(session.getBranch()).toHaveLength(0);
 	});
 
-	it("does not append a session entry when exclusive file creation fails", () => {
+	it("does not append a session entry when the snapshot target is a directory", () => {
 		const { projectCwd, session, store, identity } = setup();
 		mkdirSync(join(projectCwd, ".vanora"));
 		mkdirSync(join(projectCwd, ".vanora", "plans"));
-		mkdirSync(join(projectCwd, ".vanora", "plans", "id-1-v1.md"));
+		mkdirSync(join(projectCwd, ".vanora", "plans", "implement-the-parser-change.md"));
 		expect(() => store.write(identity, planInput)).toThrow();
 		expect(session.getBranch()).toHaveLength(0);
 	});
@@ -186,7 +201,9 @@ describe("planner plan persistence", () => {
 			throw new Error("disk failure");
 		}) as typeof session.appendCustomEntry;
 		expect(() => store.write(identity, planInput)).toThrow("session entry persistence failed; orphan file remains");
-		expect(readFileSync(join(projectCwd, ".vanora/plans/id-1-v1.md"), "utf8")).toContain(planInput.goal);
+		expect(readFileSync(join(projectCwd, ".vanora/plans/implement-the-parser-change.md"), "utf8")).toContain(
+			planInput.goal,
+		);
 	});
 
 	it("does not approve or change the main-task state when a plan is saved", () => {

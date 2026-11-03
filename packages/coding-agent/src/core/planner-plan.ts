@@ -117,7 +117,7 @@ export class PlannerPlanStore {
 			...normalized,
 			createdAt: this.now().toISOString(),
 			supersedes: previous ? [previous.id] : [],
-			projectFile: `.vanora/plans/${generatedPlanId}-v${version}.md`,
+			projectFile: `.vanora/plans/${planGoalSlug(normalized.goal)}.md`,
 		};
 		if (!Value.Check(PlannerPlanSchema, plan)) throw new Error("Invalid planner plan");
 		const filePath = this.createPlanFile(plan);
@@ -167,7 +167,7 @@ export class PlannerPlanStore {
 		if (!filePath.startsWith(`${plansDir}${sep}`) || dirname(filePath) !== plansDir)
 			throw new Error("Generated planner file path escapes plans directory");
 		const markdown = renderPlanMarkdown(plan);
-		const fd = openSync(filePath, "wx", 0o600);
+		const fd = openSync(filePath, "w", 0o600);
 		try {
 			writeFileSync(fd, markdown, "utf8");
 		} catch (error) {
@@ -215,6 +215,18 @@ export class PlannerPlanStore {
 		}
 		return plans;
 	}
+}
+
+function planGoalSlug(goal: string): string {
+	const slug = goal
+		.normalize("NFKD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 80)
+		.replace(/-+$/g, "");
+	return slug || "plan";
 }
 
 function renderPlanMarkdown(plan: PlannerPlan): string {
