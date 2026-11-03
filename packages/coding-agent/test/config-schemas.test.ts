@@ -184,6 +184,14 @@ describe("generated configuration schemas", () => {
 		}
 	});
 
+	it("enforces orchestrator concurrency bounds in the published and runtime schemas", () => {
+		const validator = Compile(SettingsSchema);
+		for (const value of [1, 4, 64]) expect(validator.Check({ orchestrator: { maxConcurrent: value } })).toBe(true);
+		for (const value of [0, -1, 65, 100000, 1.5, "4", null]) {
+			expect(validator.Check({ orchestrator: { maxConcurrent: value } }), String(value)).toBe(false);
+		}
+	});
+
 	it("rejects settings values that runtime accessors reject", () => {
 		const validator = Compile(SettingsSchema);
 		for (const invalid of [

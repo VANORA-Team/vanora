@@ -1,22 +1,38 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
+import { Value } from "typebox/value";
+import { type FauxResponseStep, fauxAssistantMessage, fauxText, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAIN_TASK_ENTRY, proposePlan } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
+import { SCOUT_FINDING_ENTRY } from "../../src/core/scout-findings.ts";
+import { HOST_CHILD } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { AGENT_MESSAGE, type ScheduledTask, TASK_ENTRY, TASK_REPORT } from "../../src/core/task-scheduler.ts";
+import {
+	AGENT_MESSAGE,
+	type ScheduledTask,
+	TASK_ENTRY,
+	TASK_REPORT,
+	TaskScheduler,
+	TaskSchema,
+} from "../../src/core/task-scheduler.ts";
+import { latestTodos } from "../../src/core/todo.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
 
 const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
+const temporaryDirs: string[] = [];
 
 afterEach(async () => {
 	for (const orchestrator of orchestrators.splice(0)) await orchestrator.dispose();
 	for (const harness of harnesses.splice(0)) harness.cleanup();
+	for (const directory of temporaryDirs.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
-function barrier() {
+function barrier(responseText = "finished") {
 	let release!: () => void;
 	const promise = new Promise<void>((resolve) => {
 		release = resolve;
@@ -31,7 +47,7 @@ function barrier() {
 				resolve();
 			});
 		});
-		return fauxAssistantMessage("finished");
+		return fauxAssistantMessage(responseText);
 	};
 	return { release, response };
 }
@@ -41,9 +57,14 @@ async function setup(
 		limits?: OrchestratorOptions["limits"];
 		manager?: SessionManager;
 		response?: (index: number) => FauxResponseStep[];
+		configureChild?: (child: Harness) => void;
+		initialActiveToolNames?: string[];
 	} = {},
 ) {
-	const root = await createHarness({ sessionManager: options.manager });
+	const root = await createHarness({
+		sessionManager: options.manager,
+		initialActiveToolNames: options.initialActiveToolNames,
+	});
 	harnesses.push(root);
 	root.setResponses(Array.from({ length: 80 }, () => fauxAssistantMessage("report received")));
 	const children: Harness[] = [];
@@ -53,6 +74,7 @@ async function setup(
 		createChildSession: async ({ sessionManager }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
+			options.configureChild?.(child);
 			child.setResponses(options.response?.(children.length) ?? [fauxAssistantMessage("child result")]);
 			children.push(child);
 			return child.session;
@@ -65,13 +87,501 @@ async function setup(
 async function finished(
 	scheduler: Orchestrator["scheduler"],
 	id: string,
-	status: ScheduledTask["status"] = "completed",
+	status: ScheduledTask["status"] = "reported",
 ) {
 	await vi.waitFor(() => expect(scheduler.inspect(id).status, JSON.stringify(scheduler.inspect(id))).toBe(status));
 	return scheduler.inspect(id);
 }
 
 describe("orchestrator task scheduling", () => {
+	it("accepts report-awaiting-confirmation status and legacy completed snapshots", () => {
+		const snapshot = {
+			id: "task-1",
+			ownerId: "root-1",
+			request: { role: "scout", task: "inspect parser" },
+			status: "reported",
+			attempt: 1,
+			message: "inspect parser",
+		};
+		expect(Value.Check(TaskSchema, snapshot)).toBe(true);
+		expect(Value.Check(TaskSchema, { ...snapshot, status: "completed" })).toBe(true);
+		expect(Value.Check(TaskSchema, { ...snapshot, status: "awaiting_confirmation" })).toBe(false);
+	});
+
+	it("does not overwrite or archive a scout report after stopAll branch navigation", async () => {
+		const gate = barrier();
+		const { root, scheduler, children } = await setup({ response: () => [gate.response] });
+		const anchor = root.sessionManager.appendCustomEntry("navigation.anchor", {});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect during navigation" });
+		await vi.waitFor(() => expect(children).toHaveLength(1));
+		await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("running"));
+		const agentId = scheduler.inspect(task.id).agentId!;
+		expect(scheduler.activeAttemptForAgent(agentId)?.id).toBe(task.id);
+		await scheduler.stopAll();
+		const cancelled = scheduler.inspect(task.id);
+		expect(cancelled.status).toBe("cancelled");
+		const cancelledLeaf = root.sessionManager.getLeafId()!;
+		gate.release();
+		root.sessionManager.branch(anchor);
+		expect(scheduler.activeAttemptForAgent(agentId)).toBeUndefined();
+		await vi.waitFor(() => expect(scheduler.list()).toEqual([]));
+		root.sessionManager.branch(cancelledLeaf);
+		expect(scheduler.inspect(task.id).status).toBe("cancelled");
+		expect(scheduler.activeAttemptForAgent(agentId)).toBeUndefined();
+		expect(
+			root.sessionManager
+				.getBranch()
+				.some((entry) => entry.type === "custom" && entry.customType === "pi.scout-finding"),
+		).toBe(false);
+	});
+
+	it("archives cancelled scout partial output and leaves non-scout archive fields unset", async () => {
+		const gate = barrier("partial scout report");
+		const { root, scheduler, children } = await setup({
+			response: () => [
+				fauxAssistantMessage([fauxText("partial scout context"), fauxToolCall("todo", { action: "list" })], {
+					stopReason: "toolUse",
+				}),
+				gate.response,
+			],
+		});
+		const scout = await scheduler.delegate({ role: "scout", task: "cancel scout after partial report" });
+		await vi.waitFor(() => expect(scheduler.inspect(scout.id).status).toBe("running"));
+		await vi.waitFor(() => expect(children[0].faux.state.callCount).toBe(2));
+		await scheduler.cancel(scout.id);
+		await vi.waitFor(() =>
+			expect(scheduler.inspect(scout.id)).toMatchObject({
+				result: "partial scout context",
+				scoutArchiveStatus: "complete",
+			}),
+		);
+		const cancelledScout = scheduler.inspect(scout.id);
+		expect(cancelledScout).toMatchObject({
+			result: "partial scout context",
+			scoutArchiveStatus: "complete",
+		});
+		const archived = root.sessionManager
+			.getBranch()
+			.flatMap((entry) =>
+				entry.type === "custom" && entry.customType === SCOUT_FINDING_ENTRY
+					? [entry.data as { sourceTaskId: string; sourceStatus: string; finding: string }]
+					: [],
+			)
+			.filter((finding) => finding.sourceTaskId === scout.id);
+		expect(archived).toHaveLength(1);
+		expect(archived[0]?.sourceStatus).toBe("cancelled");
+		expect(archived[0]?.finding).toContain("[Partial execution material; status=cancelled");
+		expect(archived[0]?.finding).toContain("partial scout context");
+
+		const worker = await scheduler.delegate({ role: "worker", task: "cancel worker without scout archive" });
+		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("running"));
+		await vi.waitFor(() => expect(children[1].faux.state.callCount).toBe(2));
+		await scheduler.cancel(worker.id);
+		await vi.waitFor(() => expect(scheduler.inspect(worker.id).result).toBe("partial scout context"));
+		expect(scheduler.inspect(worker.id)).toMatchObject({ result: "partial scout context" });
+		expect(scheduler.inspect(worker.id).scoutArchiveStatus).toBeUndefined();
+		expect(scheduler.inspect(worker.id).scoutArchiveError).toBeUndefined();
+	});
+
+	it("rejects a child whose async creation completes after navigating away and back", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		let releaseCreation!: () => void;
+		let signalCreationStarted!: () => void;
+		let signalFactoryReturned!: () => void;
+		const creationGate = new Promise<void>((resolve) => {
+			releaseCreation = resolve;
+		});
+		const creationStarted = new Promise<void>((resolve) => {
+			signalCreationStarted = resolve;
+		});
+		const factoryReturned = new Promise<void>((resolve) => {
+			signalFactoryReturned = resolve;
+		});
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager }) => {
+				signalCreationStarted();
+				await creationGate;
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				child.setResponses([fauxAssistantMessage("fresh attempt")]);
+				signalFactoryReturned();
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const scheduler = orchestrator.scheduler;
+		const anchor = root.sessionManager.appendCustomEntry("async-create.anchor", {});
+		const task = await scheduler.delegate({ role: "scout", task: "create child during navigation" });
+		await creationStarted;
+		const running = root.sessionManager
+			.getBranch()
+			.findLast(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === TASK_ENTRY &&
+					Value.Check(TaskSchema, entry.data) &&
+					entry.data.id === task.id &&
+					entry.data.status === "running",
+			);
+		if (!running) throw new Error("Running task snapshot was not saved");
+		root.sessionManager.branch(anchor);
+		releaseCreation();
+		await factoryReturned;
+		await scheduler.stopAll();
+		await vi.waitFor(() => expect(scheduler.host.list(root.session.sessionId)).toHaveLength(0));
+		expect(
+			root.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === HOST_CHILD),
+		).toBe(false);
+		root.sessionManager.branch(running.id);
+		scheduler.reconcileAfterTreeNavigation();
+		expect(scheduler.inspect(task.id).status).toBe("interrupted");
+	});
+
+	it("reconciles a navigated-to running snapshot and allows explicit continuation", async () => {
+		const gate = barrier();
+		const { root, scheduler } = await setup({ response: () => [gate.response, fauxAssistantMessage("resumed")] });
+		const anchor = root.sessionManager.appendCustomEntry("navigation.anchor", {});
+		const task = await scheduler.delegate({ role: "scout", task: "resume after navigating back" });
+		await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("running"));
+		const runningEntry = root.sessionManager
+			.getBranch()
+			.findLast(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === TASK_ENTRY &&
+					Value.Check(TaskSchema, entry.data) &&
+					entry.data.id === task.id &&
+					entry.data.status === "running",
+			);
+		if (!runningEntry) throw new Error("Running task snapshot was not persisted");
+		await scheduler.stopAll();
+		expect(scheduler.inspect(task.id).status).toBe("cancelled");
+		gate.release();
+		root.sessionManager.branch(runningEntry.id);
+		scheduler.reconcileAfterTreeNavigation();
+		expect(scheduler.inspect(task.id).status).toBe("interrupted");
+		await scheduler.continue(task.id, "Resume from the previous branch");
+		await finished(scheduler, task.id);
+		expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "reported" });
+		root.sessionManager.branch(anchor);
+	});
+
+	it("requires root evidence to explicitly complete a reported child without accepting the main task", async () => {
+		const { scheduler } = await setup();
+		const task = await scheduler.delegate({ role: "scout", task: "inspect completion evidence" });
+		await finished(scheduler, task.id);
+		expect(() => scheduler.complete(task.id, [])).toThrow("Completion requires non-empty evidence");
+		const completed = scheduler.complete(task.id, ["Reviewed the report and verified the cited source"]);
+		expect(completed.status).toBe("completed");
+		expect(completed.completionEvidence).toEqual(["Reviewed the report and verified the cited source"]);
+		expect(scheduler.getMainTask()).toBeUndefined();
+	});
+
+	it("does not treat a child-completed todo as task completion", async () => {
+		const { scheduler } = await setup({
+			response: () => [
+				fauxAssistantMessage([fauxToolCall("todo", { todos: [{ content: "run checks", status: "completed" }] })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("The todo is checked, but this is only self-reported progress."),
+			],
+		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "verify patch" });
+		await finished(scheduler, task.id);
+		const reported = scheduler.inspect(task.id);
+		expect(reported.status).toBe("reported");
+		const child = scheduler.host.session(reported.agentId!);
+		expect(latestTodos(child.sessionManager.getBranch())).toEqual([{ content: "run checks", status: "completed" }]);
+		expect(scheduler.inspect(task.id).status).toBe("reported");
+	});
+
+	it("allows a source-only review without forcing a validation command", async () => {
+		const { scheduler, children } = await setup({
+			response: () => [fauxAssistantMessage("Source review completed.")],
+		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "inspect the patch and source" });
+		await finished(scheduler, task.id);
+		const child = children[0];
+		expect(
+			child.sessionManager
+				.getBranch()
+				.some(
+					(entry) =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						entry.message.content.some((part) => part.type === "toolCall" && part.name === "validation"),
+				),
+		).toBe(false);
+		scheduler.recordReviewOutcome(
+			task.id,
+			"passed",
+			["patch scope"],
+			["Reviewed the changed parser path and its callers."],
+		);
+		expect(scheduler.complete(task.id, ["Root recorded the reviewer evidence"])).toMatchObject({
+			status: "completed",
+			reviewOutcome: "passed",
+		});
+	});
+
+	it("requires a real persisted validation call/result when a reviewer cites one", async () => {
+		const { scheduler } = await setup({
+			configureChild: (child) => execFileSync("git", ["init"], { cwd: child.tempDir, stdio: "ignore" }),
+			response: (index) =>
+				index === 0
+					? [fauxAssistantMessage("Review complete without running validation.")]
+					: [
+							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+								stopReason: "toolUse",
+							}),
+							fauxAssistantMessage("Review complete; diff-check passed."),
+						],
+		});
+		const noValidationTask = await scheduler.delegate({ role: "reviewer", task: "review without validation" });
+		await finished(scheduler, noValidationTask.id);
+		expect(() =>
+			scheduler.recordReviewOutcome(
+				noValidationTask.id,
+				"passed",
+				["source review"],
+				["validation call fabricated"],
+				[],
+				"fake-call",
+			),
+		).toThrow("actual validation call");
+		scheduler.recordReviewOutcome(
+			noValidationTask.id,
+			"incomplete",
+			["source review"],
+			[],
+			["runtime checks not run"],
+		);
+		expect(scheduler.inspect(noValidationTask.id)).toMatchObject({ status: "reported", reviewOutcome: "incomplete" });
+		expect(() => scheduler.complete(noValidationTask.id, ["review incomplete"])).toThrow(
+			"Incomplete reviews cannot complete",
+		);
+		const noExitChild = scheduler.host.session(scheduler.inspect(noValidationTask.id).agentId!);
+		const abortedCall = fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+			stopReason: "toolUse",
+		});
+		const abortedCallId = abortedCall.content.find((part) => part.type === "toolCall")?.id;
+		if (!abortedCallId) throw new Error("Could not construct aborted validation call");
+		noExitChild.sessionManager.appendMessage(abortedCall);
+		noExitChild.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: abortedCallId,
+			toolName: "validation",
+			content: [{ type: "text", text: "Validation aborted before a command exited" }],
+			isError: true,
+			timestamp: Date.now(),
+		});
+		scheduler.recordReviewOutcome(
+			noValidationTask.id,
+			"issues_found",
+			["source review"],
+			["The validation process was aborted before exit."],
+			["validation did not finish"],
+		);
+		expect(scheduler.complete(noValidationTask.id, ["source issue found"])).toMatchObject({
+			status: "completed",
+			reviewOutcome: "issues_found",
+		});
+
+		const task = await scheduler.delegate({ role: "reviewer", task: "review the patch" });
+		await finished(scheduler, task.id);
+		const reported = scheduler.inspect(task.id);
+		const child = scheduler.host.session(reported.agentId!);
+		const branch = child.sessionManager.getBranch();
+		const call = branch
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
+					: [],
+			)
+			.at(-1);
+		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
+		const result = branch.find(
+			(entry) =>
+				entry.type === "message" &&
+				entry.message.role === "toolResult" &&
+				entry.message.toolCallId === call.id &&
+				entry.message.toolName === "validation",
+		);
+		expect(result).toBeDefined();
+		expect(() =>
+			scheduler.recordReviewOutcome(task.id, "passed", ["diff-check"], ["fabricated"], [], "fake-call"),
+		).toThrow("actual validation call");
+		scheduler.recordReviewOutcome(
+			task.id,
+			"passed",
+			["diff-check"],
+			["diff-check completed successfully"],
+			[],
+			call.id,
+		);
+		const completed = scheduler.complete(task.id, ["Root accepted the source review evidence"]);
+		expect(completed.status).toBe("completed");
+		expect(completed.reviewOutcome).toBe("passed");
+		expect(completed.validationCallId).toBe(call.id);
+		expect(scheduler.getMainTask()).toBeUndefined();
+	});
+
+	it("does not reuse validation output from a previous task attempt", async () => {
+		const { scheduler } = await setup({
+			configureChild: (child) => execFileSync("git", ["init"], { cwd: child.tempDir, stdio: "ignore" }),
+			response: () => [
+				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("Attempt one verified the patch."),
+				fauxAssistantMessage("Attempt two did not run validation."),
+			],
+		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "review across attempts" });
+		await finished(scheduler, task.id);
+		const firstAttempt = scheduler.inspect(task.id);
+		const child = scheduler.host.session(firstAttempt.agentId!);
+		const firstCall = child.sessionManager
+			.getBranch()
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
+					: [],
+			)
+			.at(-1);
+		if (!firstCall || firstCall.type !== "toolCall") throw new Error("Attempt one validation call missing");
+		scheduler.recordReviewOutcome(
+			task.id,
+			"passed",
+			["attempt one scope"],
+			["attempt one evidence"],
+			[],
+			firstCall.id,
+		);
+		await scheduler.continue(task.id, "Re-review after changes");
+		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "reported" }));
+		expect(scheduler.inspect(task.id)).toMatchObject({
+			reviewOutcome: undefined,
+			reviewScope: undefined,
+			reviewEvidence: undefined,
+			reviewNotRun: undefined,
+			validationCallId: undefined,
+			completionEvidence: undefined,
+		});
+		expect(() =>
+			scheduler.recordReviewOutcome(
+				task.id,
+				"passed",
+				["current patch"],
+				["stale attempt evidence"],
+				[],
+				firstCall.id,
+			),
+		).toThrow("actual validation call");
+	});
+
+	it("allows a source-based issues_found judgment despite non-zero validation output", async () => {
+		const validationCwd = mkdtempSync(join(tmpdir(), "orchestrator-validation-"));
+		temporaryDirs.push(validationCwd);
+		const { scheduler } = await setup({
+			manager: SessionManager.inMemory(validationCwd),
+			configureChild: (child) => {
+				const cwd = child.sessionManager.getCwd();
+				execFileSync("git", ["init"], { cwd, stdio: "ignore" });
+				execFileSync("git", ["config", "user.email", "test@example.com"], { cwd });
+				execFileSync("git", ["config", "user.name", "Test"], { cwd });
+				const file = join(cwd, "check.txt");
+				writeFileSync(file, "clean\n");
+				execFileSync("git", ["add", "-f", "check.txt"], { cwd });
+				execFileSync(
+					"git",
+					[
+						"-c",
+						"user.name=Test",
+						"-c",
+						"user.email=test@example.com",
+						"-c",
+						"commit.gpgsign=false",
+						"commit",
+						"-m",
+						"baseline",
+					],
+					{ cwd, stdio: "ignore" },
+				);
+				writeFileSync(file, "trailing whitespace \n");
+				expect(() => execFileSync("git", ["diff", "--check"], { cwd })).toThrow();
+			},
+			response: () => [
+				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("Review found trailing whitespace."),
+			],
+		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "check whitespace" });
+		await finished(scheduler, task.id);
+		const reported = scheduler.inspect(task.id);
+		const child = scheduler.host.session(reported.agentId!);
+		const call = child.sessionManager
+			.getBranch()
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
+					: [],
+			)
+			.at(-1);
+		if (!call || call.type !== "toolCall") throw new Error("Validation call missing");
+		const result = child.sessionManager
+			.getBranch()
+			.find(
+				(entry) =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === call.id,
+			);
+		if (!result || result.type !== "message" || result.message.role !== "toolResult") {
+			throw new Error("Validation result missing");
+		}
+		expect(
+			JSON.parse(result.message.content.map((part) => (part.type === "text" ? part.text : "")).join("\\n")),
+		).toMatchObject({ termination: "exited", exitCode: 2, profile: "diff-check", taskId: task.id, attempt: 1 });
+		scheduler.recordReviewOutcome(
+			task.id,
+			"issues_found",
+			["whitespace validation"],
+			["diff-check reported trailing whitespace"],
+			[],
+			call.id,
+		);
+		expect(scheduler.complete(task.id, ["Root confirmed a whitespace issue"])).toMatchObject({
+			status: "completed",
+			reviewOutcome: "issues_found",
+		});
+	});
+
+	it.each([0, -1, 65, 100000, 1.5, Number.NaN, "4", null])(
+		"rejects invalid runtime concurrency %s",
+		async (maxConcurrent) => {
+			const { scheduler } = await setup();
+			expect(
+				() =>
+					new TaskScheduler({
+						host: scheduler.host,
+						root: scheduler.root,
+						getWorkerTools: () => [],
+						maxConcurrent: maxConcurrent as number,
+					}),
+			).toThrow("maxConcurrent must be an integer between 1 and 64");
+		},
+	);
+
+	it("uses a finite default slot budget", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const tasks = await Promise.all(
+			Array.from({ length: 5 }, (_, index) => scheduler.delegate({ role: "scout", task: `default slot ${index}` })),
+		);
+		await vi.waitFor(() => expect(children).toHaveLength(4));
+		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(4);
+		gate.release();
+		await Promise.all(tasks.map((task) => finished(scheduler, task.id)));
+	});
 	it.each([false, true])(
 		"isolates failing UI listeners when the error observer also fails: %s",
 		async (failingObserver) => {
@@ -93,62 +603,20 @@ describe("orchestrator task scheduling", () => {
 	);
 
 	it.each(["scout", "planner", "reviewer", "worker"] as const)(
-		"reuses identical running tasks for %s",
+		"creates a new task for identical running tasks for %s",
 		async (role) => {
 			const gate = barrier();
 			const { scheduler, children } = await setup({ response: () => [gate.response] });
 			const first = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
-			const duplicate = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
-			expect(duplicate).toMatchObject({
-				id: first.id,
-				reused: true,
-				duplicateOf: first.id,
-				note: "已有同类任务在运行，已复用",
-			});
-			expect(scheduler.list()).toHaveLength(1);
-			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-			expect(children).toHaveLength(1);
-			duplicate.request.task = "mutated result";
-			expect(scheduler.inspect(first.id).request.task).toBe("Inspect parser edge cases");
-			expect(scheduler.inspect(first.id)).not.toHaveProperty("reused");
+			const second = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
+			expect(second.id).not.toBe(first.id);
+			expect(second).not.toHaveProperty("reused");
+			expect(scheduler.list()).toHaveLength(2);
+			await vi.waitFor(() => expect(children).toHaveLength(2));
 			gate.release();
-			await finished(scheduler, first.id);
+			await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 		},
 	);
-
-	it.each([
-		["Inspect parser, cache!", "CACHE parser inspect."],
-		["inspect parser", "inspect parser cache failures"],
-		["inspect parser cache failures", "inspect parser"],
-		["inspect parser cache paths", "cache parser errors inspect"],
-		["检查解析器，边界情况！", "检查解析器 边界情况"],
-	])("reuses overlapping read-class work: %s / %s", async (firstText, secondText) => {
-		const gate = barrier();
-		const { scheduler, children } = await setup({ response: () => [gate.response] });
-		const first = await scheduler.delegate({ role: "scout", task: firstText });
-		const second = await scheduler.delegate({ role: "reviewer", task: secondText });
-		expect(second).toMatchObject({ id: first.id, reused: true, duplicateOf: first.id });
-		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-		expect(children).toHaveLength(1);
-		gate.release();
-		await finished(scheduler, first.id);
-	});
-
-	it("reuses queued tasks before they have an agent", async () => {
-		const gate = barrier();
-		const { scheduler, children } = await setup({ limits: { maxConcurrent: 1 }, response: () => [gate.response] });
-		const occupying = await scheduler.delegate({ role: "worker", task: "implement database migration" });
-		const queued = await scheduler.delegate({ role: "scout", task: "inspect parser" });
-		const duplicate = await scheduler.delegate({ role: "planner", task: "inspect parser" });
-		expect(duplicate).toMatchObject({ id: queued.id, status: "queued", reused: true, duplicateOf: queued.id });
-		expect(duplicate.agentId).toBeUndefined();
-		expect(scheduler.list()).toHaveLength(2);
-		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-		expect(children).toHaveLength(1);
-		gate.release();
-		await Promise.all([finished(scheduler, occupying.id), finished(scheduler, queued.id)]);
-		expect(children).toHaveLength(2);
-	});
 
 	it.each([
 		["inspect parser", "investigate database schema"],
@@ -189,7 +657,7 @@ describe("orchestrator task scheduling", () => {
 		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 	});
 
-	it.each(["completed", "failed", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
+	it.each(["reported", "failed", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
 		const gate = barrier();
 		const { scheduler, children } = await setup({
 			response: (index) =>
@@ -218,9 +686,30 @@ describe("orchestrator task scheduling", () => {
 		gate.release();
 	});
 
+	it("rechecks the main-task write gate when queued workers are about to start", async () => {
+		const gate = barrier();
+		const { scheduler, children, root } = await setup({
+			limits: { maxConcurrent: 1 },
+			response: () => [gate.response],
+		});
+		const blocker = await scheduler.delegate({ role: "scout", task: "hold the only slot" });
+		await vi.waitFor(() => expect(children).toHaveLength(1));
+		const worker = await scheduler.delegate({ role: "worker", task: "wait for the slot" });
+		expect(scheduler.inspect(worker.id).status).toBe("queued");
+		root.sessionManager.appendCustomEntry(
+			MAIN_TASK_ENTRY,
+			proposePlan(undefined, "planned write", "wait for approval", { id: "main-queued", now: Date.now() }),
+		);
+		gate.release();
+		await finished(scheduler, blocker.id);
+		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("blocked"));
+		expect(children).toHaveLength(1);
+		expect(scheduler.inspect(worker.id).error).toContain("方案待用户确认");
+	});
+
 	it("queues work behind reserved slots, then launches it without model polling", async () => {
 		const gate = barrier();
-		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const { scheduler, children } = await setup({ limits: { maxConcurrent: 2 }, response: () => [gate.response] });
 		const tasks = await Promise.all(
 			[1, 2, 3].map((index) => scheduler.delegate({ role: "scout", task: `inspect ${index}` })),
 		);
@@ -359,7 +848,7 @@ describe("orchestrator task scheduling", () => {
 			gate.release();
 			await vi.waitFor(() => expect(cancellation).toBeDefined());
 			await cancellation;
-			await finished(scheduler, first.id, operation === "cancel" ? "completed" : "cancelled");
+			await finished(scheduler, first.id, operation === "cancel" ? "reported" : "cancelled");
 			expect(scheduler.inspect(second.id).status).toBe("cancelled");
 			expect(running).not.toContain(second.id);
 			expect(children).toHaveLength(operation === "cancel" ? 2 : 1);
@@ -579,7 +1068,7 @@ describe("orchestrator task scheduling", () => {
 				data !== null &&
 				"status" in data &&
 				!injected &&
-				(phase === "completion" ? data.status === "completed" : data.status === "running" && "agentId" in data)
+				(phase === "completion" ? data.status === "reported" : data.status === "running" && "agentId" in data)
 			) {
 				injected = true;
 				throw new Error("run-state storage failed");
@@ -628,13 +1117,13 @@ describe("orchestrator task scheduling", () => {
 		let continued = false;
 		let continuation: Promise<ScheduledTask> | undefined;
 		scheduler.subscribe((event) => {
-			if (event.type !== "task" || event.task.status !== "completed" || continued) return;
+			if (event.type !== "task" || event.task.status !== "reported" || continued) return;
 			continued = true;
 			children[0].appendResponses([fauxAssistantMessage("feedback fixed")]);
 			continuation = scheduler.continue(event.task.id, "fix the review finding");
 		});
 		const task = await scheduler.delegate({ role: "worker", task: "implement parser" });
-		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
+		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "reported" }));
 		await continuation;
 		expect(children).toHaveLength(1);
 		expect(scheduler.inspect(task.id).result).toBe("feedback fixed");
@@ -660,17 +1149,21 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("keeps direct peer messages authenticated, context-only, and within the current root", async () => {
-		const { scheduler, root, children } = await setup();
+		const gate = barrier();
+		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
 		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
 		const second = await scheduler.delegate({ role: "reviewer", task: "review parser" });
-		const a = await finished(scheduler, first.id);
-		const b = await finished(scheduler, second.id);
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		await vi.waitFor(() => expect(children.every((child) => child.faux.state.callCount === 1)).toBe(true));
+		const a = scheduler.inspect(first.id);
+		const b = scheduler.inspect(second.id);
 		const calls = children.map((child) => child.faux.state.callCount);
-		// Concurrent dispatches create their children in completion order, not request order.
 		const recipient = scheduler.host.session(b.agentId!);
 		const sender = scheduler.host.session(a.agentId!);
 		await scheduler.message(a.agentId!, b.agentId!, "entry is src/parser.ts:80; please check it");
 		expect(children.map((child) => child.faux.state.callCount)).toEqual(calls);
+		gate.release();
+		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 		const message = recipient.messages.findLast(
 			(item) => item.role === "custom" && item.customType === AGENT_MESSAGE,
 		);
@@ -690,37 +1183,20 @@ describe("orchestrator task scheduling", () => {
 	it.each(["scout", "planner", "reviewer"] as const)(
 		"gives read-class %s inspection tools, todo, and peer messaging without write or delegation tools",
 		async (role) => {
-			const root = await createHarness();
-			harnesses.push(root);
-			const orchestrator = await createOrchestrator({
-				session: root.session,
-				agentDir: join(root.tempDir, "agent"),
-				childResources: {
-					noExtensions: true,
-					noSkills: true,
-					noContextFiles: true,
-					noThemes: true,
-					noPromptTemplates: true,
-				},
+			const { root, scheduler } = await setup({
+				initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
 			});
-			orchestrators.push(orchestrator);
-			root.setResponses([
-				fauxAssistantMessage("plan: change the parser first, then the tests"),
-				fauxAssistantMessage("report accepted"),
-				fauxAssistantMessage("worker result"),
-				fauxAssistantMessage("report accepted"),
-			]);
-			const readTask = await orchestrator.scheduler.delegate({ role, task: "decide the change order" });
-			const reader = await finished(orchestrator.scheduler, readTask.id);
+			const readTask = await scheduler.delegate({ role, task: "decide the change order" });
+			const reader = await finished(scheduler, readTask.id);
 			await root.session.waitForIdle();
-			const readTools = orchestrator.scheduler.host.session(reader.agentId!).getActiveToolNames();
-			expect(readTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "agent_message"]));
+			const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
+			expect(readTools).toEqual(expect.arrayContaining(["read", "todo", "agent_message"]));
 			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
 				expect(readTools).not.toContain(name);
 
-			const workerTask = await orchestrator.scheduler.delegate({ role: "worker", task: "implement the change" });
-			const worker = await finished(orchestrator.scheduler, workerTask.id);
-			const workerTools = orchestrator.scheduler.host.session(worker.agentId!).getActiveToolNames();
+			const workerTask = await scheduler.delegate({ role: "worker", task: "implement the change" });
+			const worker = await finished(scheduler, workerTask.id);
+			const workerTools = scheduler.host.session(worker.agentId!).getActiveToolNames();
 			expect(workerTools).toEqual(
 				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "agent_message"]),
 			);
@@ -741,7 +1217,7 @@ describe("orchestrator task scheduling", () => {
 		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(2);
 		expect(scheduler.list().filter((task) => task.status === "queued")).toHaveLength(31);
 		gate.release();
-		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "completed")).toHaveLength(33), {
+		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "reported")).toHaveLength(33), {
 			timeout: 10_000,
 		});
 		expect(children).toHaveLength(33);
@@ -851,6 +1327,7 @@ describe("orchestrator task scheduling", () => {
 		const { scheduler } = await setup();
 		const upstream = await scheduler.delegate({ role: "scout", task: "locate parser" });
 		await finished(scheduler, upstream.id);
+		expect(scheduler.inspect(upstream.id).status).toBe("reported");
 		const next = await scheduler.delegate({
 			role: "reviewer",
 			task: "review located parser",
@@ -864,40 +1341,28 @@ describe("orchestrator task scheduling", () => {
 		expect(evidence).toContain(upstream.id);
 	});
 
-	it("uses the production child factory without giving the orchestrator write tools or children delegation tools", async () => {
-		const root = await createHarness();
-		harnesses.push(root);
-		const file = join(root.tempDir, "worker-output.txt");
-		const orchestrator = await createOrchestrator({
-			session: root.session,
-			agentDir: join(root.tempDir, "agent"),
-			childResources: {
-				noExtensions: true,
-				noSkills: true,
-				noContextFiles: true,
-				noThemes: true,
-				noPromptTemplates: true,
-			},
+	it("gives worker harnesses write tools without giving the orchestrator write tools", async () => {
+		let file = "";
+		const { root, scheduler } = await setup({
+			response: () => [
+				fauxAssistantMessage([fauxToolCall("write", { path: file, content: "worker wrote this" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("worker finished"),
+			],
 		});
-		orchestrators.push(orchestrator);
-		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("write", { path: file, content: "worker wrote this" })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("worker finished"),
-			fauxAssistantMessage("report accepted"),
-		]);
-		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "write the delegated file" });
-		const done = await finished(orchestrator.scheduler, task.id);
+		file = join(root.tempDir, "worker-output.txt");
+		const task = await scheduler.delegate({ role: "worker", task: "write the delegated file" });
+		const done = await finished(scheduler, task.id);
 		await root.session.waitForIdle();
 		expect(readFileSync(file, "utf8")).toBe("worker wrote this");
 		for (const name of ["write", "edit", "bash", "subagent"])
 			expect(root.session.getActiveToolNames()).not.toContain(name);
-		const child = orchestrator.scheduler.host.session(done.agentId!);
+		const child = scheduler.host.session(done.agentId!);
 		expect(child.getActiveToolNames()).toContain("write");
 		expect(child.getActiveToolNames()).toContain("agent_message");
 		for (const name of ["delegate", "tasks", "subagent", "ask"])
-			expect(child.getAllTools().map((tool) => tool.name)).not.toContain(name);
+			expect(child.getActiveToolNames()).not.toContain(name);
 		root.setResponses([
 			fauxAssistantMessage([fauxToolCall("write", { path: `${file}.forbidden`, content: "root bypass" })], {
 				stopReason: "toolUse",

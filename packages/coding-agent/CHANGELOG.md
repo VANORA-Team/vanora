@@ -22,7 +22,11 @@
 - Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
-- Added automatic reuse of overlapping queued or running delegations in the same read/write role class, with `independent: true` for tasks that need a separate conversation. Scouts, planners, and reviewers share inspection tools and `todo`.
+- Added explicit child conversation reuse: every `delegate` call creates a fresh task, and the root reuses a child only by calling `tasks` with `action: "continue"`, so similar task text is never merged automatically. Scouts, planners, and reviewers share inspection tools and `todo`.
+- Added the `child_observe` tool, which pages through child transcripts and prior session evidence on request instead of loading large results at once.
+- Added persistent `findings` and `planner_plan` records. Scouts hold the only findings write access and planners the only plan write access; other read-class roles look them up.
+- Added the reviewer `validation` tool with a fixed command allowlist and a non-writing `check:readonly` profile, verified against structured execution facts. Approved scripts still run repository code with this process's permissions; this is an argument allowlist, not an OS sandbox.
+- Added `orchestrator.maxConcurrent` (default 4, range 1-64) to user and project settings, with an SDK override through `limits.maxConcurrent`.
 - Added main-task confirmation in interactive mode. A proposed plan asks for approval or a rejection reason, and a submitted result asks to accept, rework with feedback, or abandon, using the same question UI as `ask`. The panel's root row shows the main-task state. Dismissing a question keeps the decision pending; pressing Enter on the panel's root row asks again with the current content, and resuming a session asks once when a decision is still waiting.
 
 ### Changed
@@ -44,7 +48,8 @@
 - Child-agent sessions now live under `<sessionDir>/<parent session id>/children/` and no longer appear in the session list or `/resume`. Deleting a parent session removes them too.
 - Interactive mode now runs as the orchestrator by default, and the root session holds no write tools. When `--tools`/`--exclude-tools` filtering drops `delegate`, it falls back to a regular agent.
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
-- Removed the cumulative child-agent creation quota; agent creation is governed by concurrency queuing, with the dispatch safety fuse unchanged.
+- Removed the cumulative child-agent creation quota; agent creation is governed by the configurable concurrency budget, with the dispatch safety fuse unchanged.
+- Separated task execution from acceptance. A child task now ends as `reported` when its agent execution finishes; the root completes it with `tasks` `action: "complete"` plus non-empty evidence, and a reviewer additionally needs a recorded `reviewOutcome` with review evidence. These child-task decisions stay distinct from main-task user acceptance, and child todo checkmarks are labeled self-reported.
 
 ### Removed
 

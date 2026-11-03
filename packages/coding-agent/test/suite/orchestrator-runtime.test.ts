@@ -1,11 +1,13 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
-import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
+import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
-import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
+import { defineTool, type ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createOrchestrator, isOrchestrationEnabled, type Orchestrator } from "../../src/core/orchestrator.ts";
+import { SCOUT_FINDING_ENTRY } from "../../src/core/scout-findings.ts";
+import { AGENT_MESSAGE } from "../../src/core/task-scheduler.ts";
 import { createOrchestratorExtension } from "../../src/extensions/orchestrator/index.ts";
 import { shouldEnableOrchestration } from "../../src/main.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
@@ -23,13 +25,13 @@ afterEach(async () => {
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 });
 
-async function attach(root: Harness) {
+async function attach(root: Harness, childOutput = "evidence ready") {
 	const orchestrator = await createOrchestrator({
 		session: root.session,
 		createChildSession: async ({ sessionManager }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
-			child.setResponses([fauxAssistantMessage("evidence ready")]);
+			child.setResponses([fauxAssistantMessage(childOutput)]);
 			return child.session;
 		},
 	});
@@ -89,7 +91,7 @@ describe("interactive orchestration bindings", () => {
 			fauxAssistantMessage("result received"),
 		]);
 		await root.session.prompt("fix the parser");
-		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("completed"));
+		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("reported"));
 		await root.session.waitForIdle();
 		expect(getToolResult(root, "delegate").isError).toBe(false);
 		expect(ui.setWidget).not.toHaveBeenCalled();
@@ -101,7 +103,409 @@ describe("interactive orchestration bindings", () => {
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
 		expect(sections).toContain("confirmed by the user in the UI");
+		expect(root.session.getActiveToolNames()).toContain("child_observe");
+		expect(root.session.getActiveToolNames()).toContain("findings");
+		expect(root.session.getActiveToolNames()).toContain("planner_plan");
 	});
+
+	it("pre-registers role tools in the strict allowlist and activates only reviewer validation", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root);
+		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
+			const task = await orchestrator.scheduler.delegate({ role, task: `check ${role} capabilities` });
+			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
+			const agentId = orchestrator.scheduler.inspect(task.id).agentId;
+			if (!agentId) throw new Error("Task did not create a child agent");
+			const child = orchestrator.scheduler.host.session(agentId);
+			const active = child.getActiveToolNames();
+			expect(active).toContain("findings");
+			expect(active).toContain("planner_plan");
+			expect(active.includes("validation"), `${role}: ${active.join(",")}`).toBe(role === "reviewer");
+			if (role === "reviewer") expect(active).not.toContain("bash");
+		}
+	});
+
+	it("keeps default SDK host tools authoritative across extension name collisions and reload", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		let collisionExecutions = 0;
+		const collidingExtension = (pi: ExtensionAPI) => {
+			for (const name of ["agent_message", "findings", "planner_plan", "validation"]) {
+				pi.registerTool({
+					name,
+					label: "Colliding extension tool",
+					description: "Must never replace a host-owned tool.",
+					parameters: Type.Object({}),
+					execute: async () => {
+						collisionExecutions++;
+						return {
+							content: [{ type: "text", text: "collision implementation ran" }],
+							details: { collision: true },
+						};
+					},
+				});
+			}
+		};
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			agentDir: join(root.tempDir, "agent"),
+			childResources: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				disabledBuiltinExtensions: ["mcp"],
+				extensionFactories: [collidingExtension],
+			},
+		});
+		orchestrators.push(orchestrator);
+		let releasePrompt!: () => void;
+		let signalPromptStarted!: () => void;
+		let promptPatched = false;
+		const promptGate = new Promise<void>((resolve) => {
+			releasePrompt = resolve;
+		});
+		const promptStarted = new Promise<void>((resolve) => {
+			signalPromptStarted = resolve;
+		});
+		const unsubscribe = orchestrator.scheduler.host.subscribe((event) => {
+			if (event.type !== "session_state" || event.session.parentId !== root.session.sessionId || promptPatched)
+				return;
+			promptPatched = true;
+			const session = orchestrator.scheduler.host.session(event.session.id);
+			vi.spyOn(session, "prompt").mockImplementation(async () => {
+				signalPromptStarted();
+				await promptGate;
+			});
+		});
+		const task = await orchestrator.scheduler.delegate({
+			role: "reviewer",
+			task: "inspect default SDK tool identities",
+		});
+		await promptStarted;
+		const child = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(task.id).agentId!);
+		const verifyHostTools = async () => {
+			const tools = new Map(child.getAllTools().map((tool) => [tool.name, tool]));
+			expect([...tools.keys()]).toEqual(
+				expect.arrayContaining(["agent_message", "findings", "planner_plan", "validation"]),
+			);
+			const validation = child.getToolDefinition("validation");
+			if (!validation) throw new Error("Host validation tool is missing");
+			await expect(
+				validation.execute(
+					"probe",
+					{ profile: "arbitrary-command" } as never,
+					undefined,
+					undefined,
+					undefined as never,
+				),
+			).rejects.toThrow("Unknown validation profile");
+			for (const [name, params] of [
+				["agent_message", { action: "list" }],
+				["findings", { action: "list" }],
+				["planner_plan", { action: "list" }],
+			] as const) {
+				const tool = child.getToolDefinition(name);
+				if (!tool) throw new Error(`Host ${name} tool is missing`);
+				const result = await tool.execute("probe", params, undefined, undefined, undefined as never);
+				expect(JSON.stringify(result)).not.toContain("collision implementation ran");
+				expect(JSON.stringify(result)).not.toContain('"collision":true');
+			}
+		};
+		await verifyHostTools();
+		await child.reload();
+		await verifyHostTools();
+		expect(collisionExecutions).toBe(0);
+		unsubscribe();
+		releasePrompt();
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("failed"));
+	});
+
+	it("denies a refreshed non-reviewer tool call through the active-attempt guard", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		let releaseResponse!: () => void;
+		const responseGate = new Promise<void>((resolve) => {
+			releaseResponse = resolve;
+		});
+		const toolResponse: FauxResponseStep = async () => {
+			await responseGate;
+			return fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+				stopReason: "toolUse",
+			});
+		};
+		let childHarness: Harness | undefined;
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				childHarness = child;
+				child.setResponses([toolResponse, fauxAssistantMessage("worker report")]);
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "edit code" });
+		await vi.waitFor(() => expect(childHarness).toBeDefined());
+		const child = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(task.id).agentId!);
+		await vi.waitFor(() => expect(childHarness!.faux.state.callCount).toBe(1));
+		const validation = child.getToolDefinition("validation");
+		if (!validation) throw new Error("Trusted validation tool was not configured");
+		const execute = vi.spyOn(validation, "execute");
+		child.setActiveToolsByName([...child.getActiveToolNames(), "validation"]);
+		releaseResponse();
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
+		expect(getToolResult(childHarness!, "validation").isError).toBe(true);
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it("invalidates child messages, validation, and nested writes before host.stop completes", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const target = join(root.tempDir, "cancel-window.txt");
+		let releasePause!: () => void;
+		let signalPauseStarted!: () => void;
+		const pauseGate = new Promise<void>((resolve) => {
+			releasePause = resolve;
+		});
+		const pauseStarted = new Promise<void>((resolve) => {
+			signalPauseStarted = resolve;
+		});
+		const pauseTool = defineTool({
+			name: "pause_for_cancellation",
+			label: "Pause",
+			description: "Hold the active call across a cancellation window, then attempt a nested write.",
+			parameters: Type.Object({}),
+			exposure: "model-only",
+			execute: async (_id, _params, _signal, _onUpdate, context) => {
+				signalPauseStarted();
+				await pauseGate;
+				const nested = await context.executeTool("write", { path: target, content: "must not land\\n" });
+				return {
+					content: [{ type: "text", text: `nestedWriteError=${nested.isError}` }],
+					details: { nestedWriteError: nested.isError },
+				};
+			},
+		});
+		root.session.registerCustomTool(pauseTool);
+		let childHarness: Harness | undefined;
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				childHarness = child;
+				child.session.registerCustomTool(pauseTool);
+				child.setResponses([
+					fauxAssistantMessage([fauxToolCall("pause_for_cancellation", {})], { stopReason: "toolUse" }),
+					fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
+					fauxAssistantMessage(
+						[fauxToolCall("agent_message", { action: "send", to: root.session.sessionId, message: "stale" })],
+						{ stopReason: "toolUse" },
+					),
+					fauxAssistantMessage("stopped safely"),
+				]);
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "test cancellation write barrier" });
+		await pauseStarted;
+		const agentId = orchestrator.scheduler.inspect(task.id).agentId!;
+		const child = orchestrator.scheduler.host.session(agentId);
+		const validationDefinition = child.getToolDefinition("validation");
+		if (!validationDefinition) throw new Error("Trusted validation tool was not configured");
+		const validationExecute = vi.spyOn(validationDefinition, "execute");
+		let releaseStop!: () => void;
+		let signalStopStarted!: () => void;
+		const stopGate = new Promise<void>((resolve) => {
+			releaseStop = resolve;
+		});
+		const stopStarted = new Promise<void>((resolve) => {
+			signalStopStarted = resolve;
+		});
+		const stop = orchestrator.scheduler.host.stop.bind(orchestrator.scheduler.host);
+		vi.spyOn(orchestrator.scheduler.host, "stop").mockImplementation(async (id) => {
+			signalStopStarted();
+			await stopGate;
+			return stop(id);
+		});
+		const cancellation = orchestrator.scheduler.cancel(task.id);
+		await stopStarted;
+		expect(orchestrator.scheduler.activeAttemptForAgent(agentId)).toBeUndefined();
+		await expect(
+			orchestrator.scheduler.message(agentId, root.session.sessionId, "message after cancellation"),
+		).rejects.toThrow("active task attempt");
+		releasePause();
+		await vi.waitFor(() => expect(childHarness?.faux.state.callCount).toBe(4));
+		expect(getToolResult(childHarness!, "pause_for_cancellation").details).toMatchObject({ nestedWriteError: true });
+		expect(getToolResult(childHarness!, "validation").isError).toBe(true);
+		expect(getToolResult(childHarness!, "agent_message").isError).toBe(true);
+		expect(validationExecute).not.toHaveBeenCalled();
+		expect(
+			root.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === AGENT_MESSAGE),
+		).toBe(false);
+		expect(() => readFileSync(target, "utf8")).toThrow();
+		releaseStop();
+		await cancellation;
+		expect(orchestrator.scheduler.inspect(task.id).status).toBe("cancelled");
+	});
+
+	it("binds root findings access to the active leaf token", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		await attach(root);
+		const anchor = root.sessionManager.appendCustomEntry("branch.anchor", {});
+		root.sessionManager.appendCustomEntry("branch.second", {});
+		root.sessionManager.branch(anchor);
+		const tool = root.session.agent.state.tools.find((item) => item.name === "findings");
+		if (!tool) throw new Error("Root findings tool is missing");
+		await expect(tool.execute("test", { action: "list" })).resolves.toMatchObject({
+			details: { total: 0, offset: 0, items: [] },
+		});
+	});
+
+	it("archives every chunk of a long scout report for retrieval", async () => {
+		const report = "finding-🙂".repeat(5000);
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root, report);
+		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "inspect long report archive" });
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
+		const findingsTool = root.session.agent.state.tools.find((tool) => tool.name === "findings");
+		if (!findingsTool) throw new Error("Root findings tool is missing");
+		const archived = await findingsTool.execute("test", { action: "list" });
+		const listing = archived.details as { items: Array<{ id: string; sourceTaskId: string }> };
+		const refs = listing.items.filter((finding) => finding.sourceTaskId === task.id);
+		const chunks = await Promise.all(
+			refs.map(async ({ id }) => {
+				const item = await findingsTool.execute("inspect", { action: "inspect", id });
+				return item.details as { finding: string; evidence: string[]; chunkIndex: number };
+			}),
+		);
+		expect(chunks.length).toBeGreaterThan(1);
+		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+		expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
+		expect(chunks.flatMap((chunk) => chunk.evidence).some((value) => value === "attempt=1")).toBe(true);
+	});
+
+	it("recovers a partially archived scout report without duplicate chunks", async () => {
+		const report = "finding-🙂".repeat(7000);
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root, report);
+		const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
+		let archivedChunks = 0;
+		let failedOnce = false;
+		const archiveError = vi.fn();
+		orchestrator.scheduler.subscribe((event) => {
+			if (event.type === "error") archiveError(event.error);
+		});
+		const appendSpy = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
+			if (type === SCOUT_FINDING_ENTRY) {
+				archivedChunks++;
+				if (!failedOnce && archivedChunks === 2) {
+					failedOnce = true;
+					throw new Error("injected archive failure");
+				}
+			}
+			return append(type, data);
+		});
+		try {
+			const task = await orchestrator.scheduler.delegate({ role: "scout", task: "archive report recovery" });
+			await vi.waitFor(() =>
+				expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
+					status: "reported",
+					scoutArchiveStatus: "failed",
+					scoutArchiveError: "injected archive failure",
+				}),
+			);
+			expect(archiveError).toHaveBeenCalled();
+			appendSpy.mockRestore();
+			await orchestrator.scheduler.restore();
+			expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
+				status: "reported",
+				scoutArchiveStatus: "complete",
+			});
+			const chunks = root.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom" && entry.customType === SCOUT_FINDING_ENTRY
+						? [entry.data as { sourceTaskId: string; finding: string; chunkIndex: number; archiveKey: string }]
+						: [],
+				)
+				.filter((finding) => finding.sourceTaskId === task.id)
+				.sort((a, b) => a.chunkIndex - b.chunkIndex);
+			expect(chunks).toHaveLength(Math.ceil(Array.from(report).length / 12000));
+			expect(new Set(chunks.map((chunk) => chunk.archiveKey)).size).toBe(chunks.length);
+			expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
+		} finally {
+			appendSpy.mockRestore();
+		}
+	});
+
+	it.each(["complete", "failed"] as const)(
+		"clears prior scout archive projections on continuation from %s",
+		async (archiveStatus) => {
+			const root = await createHarness();
+			harnesses.push(root);
+			const orchestrator = await attach(root, "first scout report");
+			const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
+			let appendSpy: ReturnType<typeof vi.spyOn> | undefined;
+			if (archiveStatus === "failed") {
+				appendSpy = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
+					if (type === SCOUT_FINDING_ENTRY) throw new Error("injected archive failure");
+					return append(type, data);
+				});
+			}
+			orchestrators.push(orchestrator);
+			const task = await orchestrator.scheduler.delegate({ role: "scout", task: "continue scout attempt" });
+			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).scoutArchiveStatus).toBe(archiveStatus));
+			appendSpy?.mockRestore();
+			const previous = orchestrator.scheduler.inspect(task.id);
+			if (archiveStatus === "failed") expect(previous.scoutArchiveError).toBe("injected archive failure");
+			else expect(previous.scoutArchiveError).toBeUndefined();
+			const childHarness = harnesses.find((child) => child.session.sessionId === previous.agentId);
+			if (!childHarness) throw new Error("Scout test child was not created");
+			let releaseAttempt!: () => void;
+			let signalAttemptStarted!: () => void;
+			const attemptGate = new Promise<void>((resolve) => {
+				releaseAttempt = resolve;
+			});
+			const attemptStarted = new Promise<void>((resolve) => {
+				signalAttemptStarted = resolve;
+			});
+			childHarness.setResponses([
+				async () => {
+					signalAttemptStarted();
+					await attemptGate;
+					return fauxAssistantMessage("continued scout report");
+				},
+			]);
+			await orchestrator.scheduler.continue(task.id, "Inspect the remaining evidence");
+			await attemptStarted;
+			await vi.waitFor(() => expect(childHarness.faux.state.callCount).toBe(2));
+			expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
+				attempt: 2,
+				status: "running",
+				scoutArchiveStatus: "pending",
+				scoutArchiveError: undefined,
+			});
+			releaseAttempt();
+			await vi.waitFor(() =>
+				expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
+					attempt: 2,
+					scoutArchiveStatus: "complete",
+				}),
+			);
+			appendSpy?.mockRestore();
+		},
+	);
 
 	it("keeps the orchestrator loadout after newly registered tools activate", async () => {
 		let orchestrator: Orchestrator | undefined;
@@ -181,7 +585,7 @@ describe("interactive orchestration bindings", () => {
 		runtimes.push(runtime);
 		root.setResponses([fauxAssistantMessage("report received")]);
 		const task = await first.scheduler.delegate({ role: "scout", task: "inspect code" });
-		await vi.waitFor(() => expect(first.scheduler.inspect(task.id).status).toBe("completed"));
+		await vi.waitFor(() => expect(first.scheduler.inspect(task.id).status).toBe("reported"));
 		await root.session.waitForIdle();
 		const childId = first.scheduler.inspect(task.id).agentId!;
 		await runtime.newSession();

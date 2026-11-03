@@ -43,6 +43,27 @@ function entry(task: unknown, id = "entry-1"): CustomEntry {
 	};
 }
 
+describe("session navigation generation", () => {
+	it("changes only on explicit navigation or session identity replacement", () => {
+		const manager = SessionManager.inMemory();
+		const initial = manager.getNavigationGeneration();
+		const anchor = manager.appendCustomEntry("anchor", {});
+		manager.appendMessage({ role: "user", content: "ordinary append", timestamp: Date.now() });
+		expect(manager.getNavigationGeneration()).toBe(initial);
+		manager.branch(anchor);
+		expect(manager.getNavigationGeneration()).toBe(initial + 1);
+		const branchGeneration = manager.getNavigationGeneration();
+		manager.appendCustomEntry("branch.append", {});
+		expect(manager.getNavigationGeneration()).toBe(branchGeneration);
+		manager.resetLeaf();
+		expect(manager.getNavigationGeneration()).toBe(branchGeneration + 1);
+		manager.branchWithSummary(null, "new root branch");
+		expect(manager.getNavigationGeneration()).toBe(branchGeneration + 2);
+		manager.newSession();
+		expect(manager.getNavigationGeneration()).toBe(branchGeneration + 3);
+	});
+});
+
 describe("pure main task transitions", () => {
 	it("proposes a plan with caller-supplied identity and timestamps", () => {
 		expect(proposePlan(undefined, " Fix parser ", " Check tests ", { id: "main-2", now: 300 })).toEqual({
@@ -172,7 +193,10 @@ async function setup(manager?: SessionManager, options: { maxConcurrent?: number
 }
 
 async function completed(scheduler: Orchestrator["scheduler"], task: ScheduledTask) {
-	await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("completed"));
+	await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("reported"));
+	const reported = scheduler.inspect(task.id);
+	if (reported.request.role === "reviewer") return reported;
+	return scheduler.complete(task.id, [`Root reviewed report for task ${task.id}.`]);
 }
 
 async function planned(scheduler: Orchestrator["scheduler"]) {
@@ -230,7 +254,7 @@ describe("planner evidence for the current request", () => {
 		expect(scheduler.acceptResult().planEvidence).toEqual(main.planEvidence);
 	});
 
-	it("does not count a previous request's planner, even after continuing it in the new request", async () => {
+	it("counts a previous request's planner when explicitly continued for the new request", async () => {
 		const { scheduler, root, children } = await setup();
 		startRequest(root, "previous goal");
 		const planner = await planned(scheduler);
@@ -241,7 +265,7 @@ describe("planner evidence for the current request", () => {
 			.appendResponses([fauxAssistantMessage("updated old plan")]);
 		await scheduler.continue(planner.id, "check more details");
 		await completed(scheduler, planner);
-		expect(() => scheduler.proposePlan("new goal", "new plan")).toThrow("当前用户请求");
+		expect(scheduler.proposePlan("new goal", "new plan").planEvidence).toEqual(["planner: updated old plan"]);
 	});
 
 	it.each(["queued", "running"] as const)("does not count a %s planner before completion", async (status) => {

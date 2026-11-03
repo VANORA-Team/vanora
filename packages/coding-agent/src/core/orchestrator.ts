@@ -1,11 +1,18 @@
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AgentSession } from "./agent-session.ts";
+import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
+import { PlannerPlanStore } from "./planner-plan.ts";
+import { ScoutFindingsStore } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
 import { childRoleTools, isOrchestratorTool, TaskScheduler, type TaskSchedulerOptions } from "./task-scheduler.ts";
+import { createChildObserveTool } from "./tools/child-observe.ts";
 import { createAgentMessageTool, createDelegateTool, createTasksTool } from "./tools/delegate.ts";
+import { createPlannerPlanTool } from "./tools/planner-plan.ts";
+import { createFindingsTool } from "./tools/scout-findings.ts";
+import { createValidationTool } from "./tools/validation.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
 const WorkerToolsSchema = Type.Object({ tools: Type.Array(Type.String()) });
@@ -70,9 +77,60 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	let recordedTools = JSON.stringify([...workerTools].sort());
 	root.sessionManager.appendCustomEntry(WORKER_TOOLS_ENTRY, { tools: [...workerTools] });
 	let scheduler: TaskScheduler | undefined;
+	const currentBranchId = () => root.sessionManager.getLeafId() ?? root.sessionId;
+	const findingsStore = new ScoutFindingsStore({
+		sessionManager: root.sessionManager,
+		ownerId: root.sessionId,
+		getBranchId: currentBranchId,
+	});
+	const planStore = new PlannerPlanStore({
+		sessionManager: root.sessionManager,
+		ownerId: root.sessionId,
+		getBranchId: currentBranchId,
+	});
 	const getScheduler = () => {
 		if (!scheduler) throw new Error("Orchestrator is not initialized");
 		return scheduler;
+	};
+	const childIdentity = (agentId: string) => {
+		const task = getScheduler().activeAttemptForAgent(agentId);
+		if (!task) throw new Error("Child has no active attempt bound to the current root navigation");
+		return {
+			role: task.request.role,
+			ownerId: root.sessionId,
+			branchId: currentBranchId(),
+			agentId,
+			taskId: task.id,
+		};
+	};
+	const childToolDefinitions = new Map<string, Map<string, ToolDefinition>>();
+	const childCustomTools = (id: string): ToolDefinition[] => {
+		const identity = () => childIdentity(id);
+		const definitions = new Map<string, ToolDefinition>([
+			["agent_message", createAgentMessageTool(getScheduler, id)],
+			["findings", createFindingsTool(findingsStore, identity)],
+			["planner_plan", createPlannerPlanTool(planStore, identity)],
+			[
+				"validation",
+				createValidationTool(root.sessionManager.getCwd(), {
+					getIdentity: () => {
+						const active = getScheduler().activeAttemptForAgent(id);
+						if (!active || active.request.role !== "reviewer" || !active.agentId)
+							throw new Error("Validation requires the active reviewer task attempt");
+						return {
+							ownerId: active.ownerId,
+							taskId: active.id,
+							agentId: active.agentId,
+							attempt: active.attempt,
+							anchorId: active.anchorId,
+							navigationGeneration: root.sessionManager.getNavigationGeneration(),
+						};
+					},
+				}),
+			],
+		]);
+		childToolDefinitions.set(id, definitions);
+		return [...definitions.values()];
 	};
 	const getWorkerTools = () =>
 		[
@@ -92,7 +150,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		registerSubagentTool: false,
 		restore: false,
 		childToolNames: getWorkerTools,
-		childCustomTools: (id) => [createAgentMessageTool(getScheduler, id)],
+		childCustomTools,
 	});
 	const removeRootToolGuard = root.addToolCallGuard((name) =>
 		isOrchestratorTool(name)
@@ -119,17 +177,150 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			host,
 			root,
 			getWorkerTools,
-			configureAgent: (agent, task) => {
-				const tools = new Set([...childRoleTools(task.request.role, getWorkerTools), "agent_message"]);
-				if (!agent.getAllTools().some((tool) => tool.name === "agent_message")) {
-					agent.registerCustomTool(createAgentMessageTool(getScheduler, agent.sessionId));
+			archiveScoutReport: (task) => {
+				if (!task.agentId || !task.result) return;
+				if (!new Set(["reported", "failed", "cancelled", "interrupted"]).has(task.status)) return;
+				if (!scheduler?.list().some((current) => current.id === task.id && current.agentId === task.agentId))
+					return;
+				const reportCharacters = Array.from(task.result);
+				const chunkSize = 12000;
+				const chunkCount = Math.ceil(reportCharacters.length / chunkSize);
+				const reportId = `${task.id}:${task.attempt}`;
+				for (let index = 0; index < chunkCount; index++) {
+					const reportText = reportCharacters.slice(index * chunkSize, (index + 1) * chunkSize).join("");
+					const finding =
+						task.status === "reported"
+							? reportText
+							: `[Partial execution material; status=${task.status}, not a completed scout conclusion.]\n${reportText}`;
+					findingsStore.append(
+						{
+							role: "scout",
+							ownerId: root.sessionId,
+							branchId: currentBranchId(),
+							agentId: task.agentId,
+							taskId: task.id,
+						},
+						{
+							topic: `Scout report: ${task.request.task.slice(0, 400)} (chunk ${index + 1}/${chunkCount})`,
+							paths: [],
+							finding,
+							evidence: [
+								`Automatically archived from scout output; status=${task.status}`,
+								`taskId=${task.id}`,
+								`attempt=${task.attempt}`,
+								`reportId=${reportId}`,
+								`chunk=${index}/${chunkCount}`,
+							],
+							sourceAttempt: task.attempt,
+							sourceStatus: task.status,
+							reportId,
+							chunkIndex: index,
+							chunkCount,
+							archiveKey: `scout:${task.id}:${task.attempt}:${index}`,
+						},
+					);
 				}
-				agent.setActiveToolsByName(agent.getActiveToolNames().filter((name) => tools.has(name)));
+			},
+			configureAgent: (agent, task) => {
+				const definitions = childToolDefinitions.get(agent.sessionId) ?? new Map<string, ToolDefinition>();
+				childToolDefinitions.set(agent.sessionId, definitions);
+				const ensureTool = (name: string, create: () => ToolDefinition) => {
+					const expected = definitions.get(name) ?? create();
+					definitions.set(name, expected);
+					const registered = agent.getToolDefinition(name);
+					if (registered && registered !== expected)
+						throw new Error(`Child tool name collision for host-owned tool ${name}`);
+					if (!registered) agent.registerCustomTool(expected);
+					if (agent.getToolDefinition(name) !== expected)
+						throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
+				};
+				const identity = () => childIdentity(agent.sessionId);
+				ensureTool("agent_message", () => createAgentMessageTool(getScheduler, agent.sessionId));
+				ensureTool("findings", () => createFindingsTool(findingsStore, identity));
+				ensureTool("planner_plan", () => createPlannerPlanTool(planStore, identity));
+				ensureTool("validation", () =>
+					createValidationTool(root.sessionManager.getCwd(), {
+						getIdentity: () => {
+							const active = getScheduler().activeAttemptForAgent(agent.sessionId);
+							if (!active || active.request.role !== "reviewer" || !active.agentId)
+								throw new Error("Validation requires the active reviewer task attempt");
+							return {
+								ownerId: active.ownerId,
+								taskId: active.id,
+								agentId: active.agentId,
+								attempt: active.attempt,
+								anchorId: active.anchorId,
+								navigationGeneration: root.sessionManager.getNavigationGeneration(),
+							};
+						},
+					}),
+				);
+				const tools = new Set([
+					...childRoleTools(task.request.role, getWorkerTools),
+					"agent_message",
+					"findings",
+					"planner_plan",
+				]);
+				if (task.request.role === "reviewer") tools.add("validation");
+
+				const requiredTools = [
+					"agent_message",
+					"findings",
+					"planner_plan",
+					...(task.request.role === "reviewer" ? ["validation"] : []),
+				];
+				agent.addToolCallGuard((name) => {
+					if (!getScheduler().activeAttemptForAgent(agent.sessionId))
+						return "Child tool calls require an active task attempt bound to the current root navigation.";
+					const expected = definitions.get(name);
+					if (expected && agent.getToolDefinition(name) !== expected)
+						return `Host-owned tool ${name} no longer matches its trusted implementation.`;
+					return !tools.has(name) ? `Tool ${name} is not available to ${task.request.role} tasks.` : undefined;
+				});
+				agent.setActiveToolsByName(
+					[...new Set([...agent.getActiveToolNames(), ...requiredTools])].filter(
+						(name) => tools.has(name) && agent.getAllTools().some((tool) => tool.name === name),
+					),
+				);
 			},
 		});
 		root.registerCustomTool(createDelegateTool(getScheduler));
-		root.registerCustomTool(createTasksTool(getScheduler));
+		root.registerCustomTool(
+			createTasksTool(getScheduler, (planId) => {
+				const plan = planStore.inspect(
+					{
+						role: "orchestrator",
+						ownerId: root.sessionId,
+						branchId: currentBranchId(),
+						agentId: root.sessionId,
+						taskId: "root",
+					},
+					planId,
+				);
+				if (!plan) throw new Error(`Unknown planner plan version or ID: ${planId}`);
+				return `planner_plan id=${plan.id} planId=${plan.planId} version=${plan.version}; sourceOwner=${plan.sourceOwnerId ?? "unknown"}; goal=${plan.goal}; evidence=${plan.evidence.join(" | ")}`;
+			}),
+		);
 		root.registerCustomTool(createAgentMessageTool(getScheduler, root.sessionId));
+		root.registerCustomTool(createChildObserveTool(host, scheduler));
+		root.registerCustomTool(
+			createFindingsTool(findingsStore, () => ({
+				role: "orchestrator",
+				ownerId: root.sessionId,
+				branchId: currentBranchId(),
+				agentId: root.sessionId,
+				taskId: "root",
+			})),
+		);
+		root.registerCustomTool(
+			createPlannerPlanTool(planStore, () => ({
+				role: "orchestrator",
+				ownerId: root.sessionId,
+				branchId: currentBranchId(),
+				agentId: root.sessionId,
+				taskId: "root",
+			})),
+		);
 		refreshTools();
 		await scheduler.restore();
 		return {

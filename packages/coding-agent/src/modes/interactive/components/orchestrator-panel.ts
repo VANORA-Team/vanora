@@ -32,6 +32,7 @@ export interface OrchestratorPanelAgent {
 	role: string;
 	task: string;
 	status: ScheduledTask["status"];
+	reviewOutcome?: ScheduledTask["reviewOutcome"];
 	todos: readonly TodoItem[];
 }
 
@@ -92,6 +93,8 @@ export function statusMarker(status: ScheduledTask["status"]): string {
 			return "⏸";
 		case "running":
 			return "▶";
+		case "reported":
+			return "•";
 		case "completed":
 			return "✓";
 		case "failed":
@@ -110,6 +113,8 @@ export function statusColor(status: ScheduledTask["status"]): ThemeColor {
 		case "queued":
 			return "dim";
 		case "running":
+			return "accent";
+		case "reported":
 			return "accent";
 		case "completed":
 			return "success";
@@ -130,6 +135,8 @@ export function formatTaskStatus(status: ScheduledTask["status"]): string {
 			return t("orchestrator.queued");
 		case "running":
 			return t("orchestrator.running");
+		case "reported":
+			return t("orchestrator.reported");
 		case "completed":
 			return t("orchestrator.completed");
 		case "failed":
@@ -208,7 +215,7 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 			selected,
 			status: agent.status,
 			prefix: agentPrefix,
-			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
+			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role}${agent.reviewOutcome ? ` · ${t(`orchestrator.review.${agent.reviewOutcome}`)}` : ""} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
 		});
 		// Todos hang off their agent's branch, so they stay aligned under the agent row. The trunk is
 		// only drawn while the agent has a following sibling; a closing branch aligns with spaces.
@@ -220,7 +227,7 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 				taskId: agent.taskId,
 				agentIndex: index,
 				prefix: childPrefix,
-				text: `${childPrefix}${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
+				text: `${childPrefix}${todoMarker(todo.status)} ${t("orchestrator.panel.todoSelfReported")} · ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
 			});
 		}
 		if (agent.todos.length > visibleTodos.length) {

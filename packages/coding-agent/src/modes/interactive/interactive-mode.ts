@@ -3664,6 +3664,7 @@ export class InteractiveMode {
 				role: task.request.role,
 				task: task.request.task,
 				status: task.status,
+				reviewOutcome: task.reviewOutcome,
 				todos: session ? latestTodos(session.sessionManager.getBranch()) : [],
 			};
 		});

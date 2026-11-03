@@ -50,6 +50,8 @@ export interface CreateChildSessionOptions {
 	excludeTools?: string[];
 	/** Inherit the parent's history through this entry, instead of starting fresh. */
 	entryId?: string;
+	/** Rejects a child created for an attempt that lost its owning root navigation. */
+	isCurrent?: () => boolean;
 }
 
 export interface HostedSessionFactoryInput {
@@ -255,6 +257,7 @@ export class SessionHost {
 		});
 		if (
 			this.disposing ||
+			options.isCurrent?.() === false ||
 			parentEntry.closed ||
 			parentEntry.closing ||
 			this.sessions.get(options.parentId) !== parentEntry

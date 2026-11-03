@@ -1118,6 +1118,7 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	private navigationGeneration = 0;
 
 	private constructor(
 		cwd: string,
@@ -1145,6 +1146,7 @@ export class SessionManager {
 
 	/** Switch to a different session file (used for resume and branching) */
 	setSessionFile(sessionFile: string): void {
+		this.navigationGeneration++;
 		this._setSessionFile(sessionFile);
 	}
 
@@ -1181,6 +1183,7 @@ export class SessionManager {
 			assertValidSessionId(options.id);
 		}
 		this.sessionId = options?.id ?? createSessionId();
+		this.navigationGeneration++;
 		const timestamp = new Date().toISOString();
 		const header: SessionHeader = {
 			type: "session",
@@ -1572,6 +1575,11 @@ export class SessionManager {
 		return this.leafId;
 	}
 
+	/** Runtime-only token changed by explicit tree navigation or session identity replacement. */
+	getNavigationGeneration(): number {
+		return this.navigationGeneration;
+	}
+
 	getLeafEntry(): SessionEntry | undefined {
 		return this.leafId ? this.byId.get(this.leafId) : undefined;
 	}
@@ -1748,6 +1756,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.navigationGeneration++;
 	}
 
 	/**
@@ -1757,6 +1766,7 @@ export class SessionManager {
 	 */
 	resetLeaf(): void {
 		this.leafId = null;
+		this.navigationGeneration++;
 	}
 
 	/**
@@ -1776,6 +1786,7 @@ export class SessionManager {
 		}
 		const fromId = this.leafId ?? "root";
 		this.leafId = branchFromId;
+		this.navigationGeneration++;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),
@@ -1878,6 +1889,7 @@ export class SessionManager {
 
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 			this.sessionId = newSessionId;
+			this.navigationGeneration++;
 			this.sessionFile = newSessionFile;
 			this._buildIndex();
 
@@ -1910,6 +1922,7 @@ export class SessionManager {
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
+		this.navigationGeneration++;
 		this._buildIndex();
 		return undefined;
 	}

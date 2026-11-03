@@ -2,13 +2,13 @@
 
 Interactive Vanora uses the root conversation as the user-facing orchestrator. It delegates work to independent, persistent child conversations. Print and RPC mode keep their existing behavior; SDK callers can opt in with `createOrchestrator()`.
 
-This covers scheduling and the main task's user confirmation. Coordination across multiple root conversations or workspaces is not implemented yet. Worker dispatch and continuation do not require individual user confirmations. A delegated task reaching `completed` means its agent execution finished, not that the user accepted the main task.
+This covers scheduling and the main task's user confirmation. Coordination across multiple root conversations or workspaces is not implemented yet. Worker dispatch and continuation do not require individual user confirmations. A delegated task reaching `reported` means its agent execution ended, not that the root accepted it. The root can call `tasks` with `action: "complete"`, its `taskId`, and non-empty evidence after checking the report; only a `reported` task with a non-empty report can be completed. Reviewer completion additionally requires a recorded `reviewOutcome` of `passed` or `issues_found` and review evidence; incomplete reviews cannot be completed. A reviewer may cite an actual validation call ID, whose structured execution facts are verified and shown as evidence. Validation results do not mechanically determine the review outcome; source-only reviews are valid when the evidence supports them. Child todo checkmarks are labeled self-reported and unreviewed. These child-task decisions are distinct from main-task user acceptance.
 
 ## Interactive behavior
 
-The orchestrator has inspection, `todo`, `ask`, `delegate`, `tasks`, and `agent_message` tools. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `delegate`. If `delegate` is filtered out (for example with `--tools read` or `--exclude-tools delegate`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
+The orchestrator has inspection, `todo`, `ask`, `delegate`, `tasks`, `agent_message`, `child_observe`, `findings`, and `planner_plan` tools. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `delegate`. If `delegate` is filtered out (for example with `--tools read` or `--exclude-tools delegate`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
 
-The orchestrator delegates code changes and command execution rather than running them itself.
+The orchestrator delegates code changes and command execution rather than running them itself. It may use `child_observe` when prior child work or session evidence could inform the current request; dispatch does not require an inspection step.
 
 A delegation supplies a role, task, relevant context, and acceptance conditions:
 
@@ -25,7 +25,7 @@ The scheduler assigns an agent and returns immediately. Independent tasks run co
 
 Roles specify tool access, not a mandatory workflow:
 
-- `scout`, `planner`, and `reviewer` share the read class: `read`, `grep`, `find`, `ls`, `todo`, and peer messaging; no shell or write tools. Role names retain their purpose: a planner produces the approach and the order of changes, not the implementation.
+- `scout`, `planner`, and `reviewer` have read access (`read`, `grep`, `find`, `ls`, `todo`) plus peer messaging, findings and plan lookup. Scouts alone may write findings; planners alone may write plans. Reviewers additionally get the `validation` command allowlist and never get arbitrary bash. Role names retain their purpose: a planner produces the approach and the order of changes, not the implementation.
 - `worker`: the configured worker tools, excluding user-interaction and delegation tools, plus peer messaging. Workers run tests and other verification commands.
 
 Planning is a delegation choice, not a phase or a mode of the root conversation. The orchestrator picks a role from what the task needs: a worker when the task can be written without design decisions inside the child, a scout when facts are missing, a planner when the work needs trade-offs or an ordering of changes. Simple edits, a handful of one-line changes, and implementing a design the user has already given go straight to a worker; no planner, dialog, or approval step is involved. A planner that returns an approach leaves implementation to a separately delegated worker.
@@ -64,11 +64,7 @@ Deleting a parent session file also removes `<sessionDir>/<parentSessionId>/chil
 
 ## Conversation reuse and context
 
-A task owns its child conversation. `delegate` automatically reuses an overlapping **queued or running** task in the same root's current branch and role class: `scout`, `planner`, and `reviewer` are read-class roles; `worker` is write-class. It returns the existing task snapshot with `reused: true`, `duplicateOf` set to that task's ID, and a reuse note. No new task or agent is created, and the model does not need to maintain IDs for deduplication. Completed, failed, cancelled, interrupted, and blocked tasks are not candidates, so the same goal can be delegated again after an execution ends.
-
-Matching uses only the role class and task text. Text is lowercased, punctuation and symbols become spaces, and whitespace is collapsed. Non-empty normalized texts overlap if either contains the other, or their word sets have a Jaccard similarity of at least 0.6 (shared words divided by all distinct words). Word order does not affect that score. Context, acceptance conditions, and dependencies are not merged into a reused task.
-
-Pass `independent: true` when work genuinely needs its own conversation, such as independent investigations of the same target or different context, constraints, or dependencies. This bypasses deduplication for that request; it does not change concurrency limits or tool access. Different targets and different read/write classes remain separate without this flag.
+A task owns its child conversation. Every `delegate` call creates a fresh task. Use `child_observe` when existing child conversations or prior work may be relevant; inspect transcript pages as needed. The root decides whether to call `tasks.continue` for an existing conversation; similar text is never merged automatically.
 
 To give review feedback or retry a particular conversation, use `tasks` with `action: "continue"`, the existing `taskId`, and a message. The assigned agent ID and its history are preserved.
 
@@ -84,7 +80,7 @@ If both a task's starting-state write and its failure-state write fail, the curr
 
 Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are persistent conversations, so navigating a root branch does not rewind an existing child's history.
 
-Task scheduling has no cumulative agent-creation quota. It uses a concurrency queue (two running tasks by default) and a dispatch safety fuse (256 task dispatches/continuations per root conversation). Excess concurrent work waits in the queue; reaching the dispatch fuse rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These safeguards are enforced in the runtime, not described to the model as a budget to optimize.
+Task scheduling has no cumulative agent-creation quota. Interactive users can set `orchestrator.maxConcurrent` in user or project settings JSON (default 4, range 1–64); the interactive runtime passes it to the scheduler. SDK callers can override it with `limits.maxConcurrent`. It uses a concurrency queue and a dispatch safety fuse (256 task dispatches/continuations per root conversation). Excess concurrent work waits in the queue; reaching the dispatch fuse rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These safeguards are enforced in the runtime, not described to the model as a budget to optimize.
 
 ## SDK
 
@@ -111,6 +107,6 @@ The scheduler also exposes `delegate`, `continue`, `inspect`, `list`, `cancel`, 
 
 ## Security boundary
 
-Tool selection and authenticated message routing prevent ordinary model calls from changing roles or creating recursive agents. They are **not an operating-system sandbox**. Trusted extensions and host-owned tool implementations execute in-process; workers with shell access have the environment's normal permissions. OS filesystem/network isolation and the main-task authorization workflow are separate work, not guarantees of this scheduler.
+Tool selection and authenticated message routing prevent ordinary model calls from changing roles or creating recursive agents. The reviewer's fixed command profiles are an argument allowlist, **not an operating-system sandbox**. The check profile avoids Biome's auto-write mode, but approved test files and project scripts execute repository code with this process's permissions; they may have side effects. Other trusted extensions and host-owned tool implementations also execute in-process, and workers with shell access have the environment's normal permissions. No filesystem/network isolation or general read-only guarantee is provided by this scheduler.
 
 See [SDK](sdk.md), [Extensions](extensions.md), and [Session Format](session-format.md) for the underlying lifecycle and persistence APIs.

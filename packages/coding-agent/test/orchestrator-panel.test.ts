@@ -92,6 +92,23 @@ describe("orchestrator panel", () => {
 		expect(selected[1]?.text.startsWith("›")).toBe(false);
 	});
 
+	test("labels todos as unreviewed child-reported progress and shows review outcome", () => {
+		const rows = buildAgentRows({
+			agents: [
+				agent({
+					taskId: "review-1",
+					role: "reviewer",
+					status: "completed",
+					reviewOutcome: "issues_found",
+					todos: [{ content: "run checks", status: "completed" }],
+				}),
+			],
+			selectedIndex: 0,
+		});
+		expect(rows.find((row) => row.kind === "agent")?.text).toContain(t("orchestrator.review.issues_found"));
+		expect(rows.find((row) => row.kind === "todo")?.text).toContain(t("orchestrator.panel.todoSelfReported"));
+	});
+
 	test("shows the main-task status on the root row", () => {
 		const base = { agents: [agent({ taskId: "task-1" })], selectedIndex: 0 };
 		expect(buildAgentRows({ ...base, mainTaskStatus: "pending_approval" })[0]?.text).toBe(
@@ -161,8 +178,12 @@ describe("orchestrator panel", () => {
 
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
 		// The trunk stays in the branch column, so the todo rows hang off the agent's connector.
-		expect(todos).toEqual([" │  [x] read the failure", "    [ ] apply the fix"]);
+		expect(todos).toEqual([
+			` │  [x] ${t("orchestrator.panel.todoSelfReported")} · read the failure`,
+			`    [ ] ${t("orchestrator.panel.todoSelfReported")} · apply the fix`,
+		]);
 		expect(todos[0]?.indexOf("[x]")).toBe(4);
+		expect(todos[0]).toContain(t("orchestrator.panel.todoSelfReported"));
 		expect(todos[0]?.indexOf("│")).toBe(agentRows[0]?.text.indexOf("├"));
 	});
 
@@ -331,7 +352,10 @@ describe("orchestrator panel", () => {
 			selectedIndex: 0,
 		});
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
-		expect(todos).toEqual(["    [x] read the failure", "    [>] apply the fix"]);
+		expect(todos).toEqual([
+			`    [x] ${t("orchestrator.panel.todoSelfReported")} · read the failure`,
+			`    [>] ${t("orchestrator.panel.todoSelfReported")} · apply the fix`,
+		]);
 	});
 
 	test("marks only the selected agent row", () => {

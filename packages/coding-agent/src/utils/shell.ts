@@ -217,7 +217,7 @@ export function killTrackedDetachedChildren(): void {
 /**
  * Kill a process and all its children (cross-platform)
  */
-export function killProcessTree(pid: number): void {
+export function killProcessTree(pid: number): boolean {
 	if (process.platform === "win32") {
 		// Use the trusted System32 executable so cleanup does not depend on PATH.
 		try {
@@ -232,8 +232,10 @@ export function killProcessTree(pid: number): void {
 			);
 			// A failed spawn emits "error" asynchronously; consume it to avoid crashing Node.
 			child.once("error", () => {});
+			return true;
 		} catch {
 			// Ignore errors if taskkill fails.
+			return false;
 		}
 	} else {
 		if (process.platform === "darwin") {
@@ -252,12 +254,15 @@ export function killProcessTree(pid: number): void {
 		// Use SIGKILL on Unix/Linux/Mac
 		try {
 			process.kill(-pid, "SIGKILL");
+			return true;
 		} catch {
 			// Fallback to killing just the child if process group kill fails
 			try {
 				process.kill(pid, "SIGKILL");
+				return true;
 			} catch {
 				// Process already dead
+				return false;
 			}
 		}
 	}
