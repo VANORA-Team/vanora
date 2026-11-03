@@ -1,16 +1,59 @@
 import { StringEnum } from "@vanora/ai";
+import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import type { ToolInfo } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import type { SessionHost } from "../session-host.ts";
 import { ChildSchema, HOST_CHILD, HOST_RESULT, ReportSchema, readHostState } from "../session-host-state.ts";
 import { type SessionEntry, SessionManager } from "../session-manager.ts";
-import { type ScheduledTask, TASK_ENTRY, type TaskScheduler, TaskSchema } from "../task-scheduler.ts";
+import { type ScheduledTask, TASK_ENTRY, type TaskRole, type TaskScheduler, TaskSchema } from "../task-scheduler.ts";
 import { latestTodos as latestTodoList } from "../todo.ts";
 
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 20;
 const MAX_TRANSCRIPT_RECORD_CHARS = 3000;
+
+export type ChildAttemptState = "active_attempt" | "inactive_attempt" | "unknown";
+
+export interface ChildRolePolicy {
+	role: TaskRole;
+	allowedToolNames: string[];
+	actionRules: Array<{ toolName: string; allowedActions: string[] }>;
+}
+
+export interface ChildObserveCapabilityProvider {
+	getRolePolicy(role: TaskRole): ChildRolePolicy;
+	getAttemptState(task: ScheduledTask): ChildAttemptState;
+	getRootTools(): ToolInfo[];
+}
+
+export interface ToolMetadata {
+	name: string;
+	description: string;
+	exposure?: ToolInfo["exposure"];
+	namespace?: ToolInfo["namespace"];
+	annotations?: ToolInfo["annotations"];
+	sourceInfo?: ToolInfo["sourceInfo"];
+	parameters?: ToolInfo["parameters"];
+}
+
+interface ChildCapabilities {
+	subject: "child" | "new_worker";
+	metadataSource: "live" | "historical" | "unknown";
+	metadataScope: "child_registry" | "last_request" | "root_candidates" | "none";
+	tools: ToolMetadata[];
+	requestedToolName: string | null;
+	metadataMissingNames: string[];
+	rolePolicy: ChildRolePolicy | null;
+	logicalActiveNames: string[] | null;
+	nestedCallableNames: string[] | null;
+	lastRequestDeclaredNames: string[] | null;
+	attemptState: ChildAttemptState | "not_created";
+	expectedRoleTools: string[] | null;
+	expectedRoleToolsAreAvailabilityGuarantee: false;
+	perCallAuthorizationRequired: true;
+}
 
 function childReferences(scheduler: TaskScheduler): Map<string, string> {
 	const references = new Map<string, string>();
@@ -93,13 +136,148 @@ function transcriptEntries(entries: SessionEntry[]): Array<Record<string, unknow
 	return records;
 }
 
+function projectToolMetadata(
+	info: ToolInfo | { name: string; description: string; parameters?: ToolInfo["parameters"] },
+	includeParameters: boolean,
+): ToolMetadata {
+	if (!("exposure" in info)) {
+		return {
+			name: info.name,
+			description: info.description,
+			...(includeParameters && info.parameters ? { parameters: info.parameters } : {}),
+		};
+	}
+	return {
+		name: info.name,
+		description: info.description,
+		exposure: info.exposure,
+		...(info.namespace ? { namespace: info.namespace } : {}),
+		...(info.annotations ? { annotations: info.annotations } : {}),
+		...(info.sourceInfo ? { sourceInfo: info.sourceInfo } : {}),
+		...(includeParameters ? { parameters: info.parameters } : {}),
+	};
+}
+
+function childCapabilities(
+	manager: SessionManager,
+	runtime: ReturnType<SessionHost["session"]> | undefined,
+	task: ScheduledTask | undefined,
+	provider: ChildObserveCapabilityProvider,
+	toolName?: string,
+): ChildCapabilities {
+	const rolePolicy = task ? provider.getRolePolicy(task.request.role) : null;
+	const declaredTools = getCurrentTools(manager.buildSessionContext().messages);
+	const lastRequestDeclaredNames = declaredTools.length > 0 ? declaredTools.map((tool) => tool.name) : null;
+	const requested = (name: string) => toolName === undefined || toolName === name;
+	const expectedRoleTools = rolePolicy?.allowedToolNames ?? null;
+	const base = {
+		requestedToolName: toolName ?? null,
+		rolePolicy,
+		expectedRoleTools,
+		expectedRoleToolsAreAvailabilityGuarantee: false as const,
+		perCallAuthorizationRequired: true as const,
+	};
+
+	if (runtime) {
+		const registry = runtime.getAllTools().filter((tool) => tool.exposure !== "hidden" && requested(tool.name));
+		const allNames = new Set(
+			runtime
+				.getAllTools()
+				.filter((tool) => tool.exposure !== "hidden")
+				.map((tool) => tool.name),
+		);
+		const missing = [
+			...(toolName && !allNames.has(toolName) ? [toolName] : []),
+			...(expectedRoleTools?.filter((name) => !allNames.has(name)) ?? []),
+		];
+		return {
+			...base,
+			subject: "child",
+			metadataSource: "live",
+			metadataScope: "child_registry",
+			tools: registry.map((tool) => projectToolMetadata(tool, toolName !== undefined)),
+			metadataMissingNames: [...new Set(missing)],
+			logicalActiveNames: runtime.getActiveToolNames(),
+			nestedCallableNames: runtime.getCallableToolNames(),
+			lastRequestDeclaredNames,
+			attemptState: task ? provider.getAttemptState(task) : "unknown",
+		};
+	}
+
+	if (declaredTools.length > 0) {
+		const names = new Set(declaredTools.map((tool) => tool.name));
+		return {
+			...base,
+			subject: "child",
+			metadataSource: "historical",
+			metadataScope: "last_request",
+			tools: declaredTools
+				.filter((tool) => requested(tool.name))
+				.map((tool) => projectToolMetadata(tool, toolName !== undefined)),
+			metadataMissingNames: toolName && !names.has(toolName) ? [toolName] : [],
+			logicalActiveNames: null,
+			nestedCallableNames: null,
+			lastRequestDeclaredNames,
+			attemptState: task ? provider.getAttemptState(task) : "unknown",
+		};
+	}
+
+	return {
+		...base,
+		subject: "child",
+		metadataSource: "unknown",
+		metadataScope: "none",
+		tools: [],
+		metadataMissingNames: toolName ? [toolName] : [],
+		logicalActiveNames: null,
+		nestedCallableNames: null,
+		lastRequestDeclaredNames: null,
+		attemptState: task ? provider.getAttemptState(task) : "unknown",
+	};
+}
+
+function prospectiveWorkerCapabilities(provider: ChildObserveCapabilityProvider, toolName?: string): ChildCapabilities {
+	const rolePolicy = provider.getRolePolicy("worker");
+	const candidates = new Map(
+		provider
+			.getRootTools()
+			.filter((tool) => tool.exposure !== "hidden" && rolePolicy.allowedToolNames.includes(tool.name))
+			.map((tool) => [tool.name, tool]),
+	);
+	const missing = rolePolicy.allowedToolNames.filter((name) => !candidates.has(name));
+	if (toolName && !candidates.has(toolName)) missing.push(toolName);
+	const names = toolName ? (candidates.has(toolName) ? [toolName] : []) : [...candidates.keys()];
+	return {
+		subject: "new_worker",
+		metadataSource: names.length > 0 ? "live" : "unknown",
+		metadataScope: "root_candidates",
+		tools: names.map((name) => projectToolMetadata(candidates.get(name)!, toolName !== undefined)),
+		requestedToolName: toolName ?? null,
+		metadataMissingNames: [...new Set(missing)],
+		rolePolicy,
+		logicalActiveNames: null,
+		nestedCallableNames: null,
+		lastRequestDeclaredNames: null,
+		attemptState: "not_created",
+		expectedRoleTools: rolePolicy.allowedToolNames,
+		expectedRoleToolsAreAvailabilityGuarantee: false,
+		perCallAuthorizationRequired: true,
+	};
+}
+
 /** Root-only read access to associated child sessions and their persisted observable transcript. */
-export function createChildObserveTool(host: SessionHost, scheduler: TaskScheduler) {
+export function createChildObserveTool(
+	host: SessionHost,
+	scheduler: TaskScheduler,
+	capabilityProvider: ChildObserveCapabilityProvider,
+) {
 	const parameters = Type.Object(
 		{
 			action: StringEnum(["list", "inspect"] as const),
 			sessionId: Type.Optional(Type.String()),
 			taskId: Type.Optional(Type.String()),
+			prospectiveWorker: Type.Optional(Type.Literal(true)),
+			toolName: Type.Optional(Type.String({ minLength: 1 })),
 			offset: Type.Optional(Type.Integer({ minimum: 0 })),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
 			resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -114,7 +292,7 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 		name: "child_observe",
 		label: "Child observe",
 		description:
-			"Inspect this root's child references and observable records. Listing reads lightweight snapshots without reopening child runtimes. Inspect uses persisted read-only sessions, does not run extensions or models, and never infers task equivalence. Transcript pages are bounded; large records and task reports return fragment instructions, then use fragmentEntryId/resultOffset to continue until nextOffset is null. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
+			"List concise child task summaries and pagination, then inspect relevant children or prospective worker capabilities. Child inspection uses live runtime metadata when loaded; otherwise it reads only recorded tool declarations from a read-only session without reopening runtimes or running extensions/models. Historical and root-candidate metadata are not availability guarantees. Parameters are returned only when toolName is supplied. Transcript pages are bounded; large records and task reports return fragment instructions. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
 		exposure: "model-only",
 		parameters,
 		async execute(_toolCallId, params, signal) {
@@ -125,8 +303,8 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 				if (
 					params.sessionId ||
 					params.taskId ||
-					params.offset !== undefined ||
-					params.limit !== undefined ||
+					params.prospectiveWorker ||
+					params.toolName ||
 					params.resultOffset !== undefined ||
 					params.resultLimit !== undefined ||
 					params.fragmentEntryId ||
@@ -137,7 +315,7 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 				}
 				const hosted = new Map(host.list(scheduler.root.sessionId).map((child) => [child.id, child]));
 				const ids = new Set([...references.keys(), ...hosted.keys(), ...tasksByAgent.keys()]);
-				const children = [...ids].map((id) => {
+				const summaries = [...ids].map((id) => {
 					const snapshot = tasksByAgent.get(id);
 					const task = snapshot?.task;
 					const info = hosted.get(id);
@@ -145,18 +323,61 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 						taskId: task?.id ?? null,
 						agentId: id,
 						role: task?.request.role ?? null,
-						status: task?.status ?? info?.result?.status ?? info?.execution ?? "unavailable",
+						task: task?.request.task.slice(0, 400) ?? null,
+						status: task?.status ?? null,
 						attempt: task?.attempt ?? null,
-						currentBranchVisible: snapshot?.currentBranchVisible ?? false,
-						metadataAvailable: Boolean(task),
+						onCurrentBranch: snapshot?.currentBranchVisible ?? false,
+						runtimeState: info ? (info.closed ? "closed" : "loaded") : "not_loaded",
 					};
 				});
-				return { content: [{ type: "text", text: JSON.stringify(children) }], details: children };
+				const offset = params.offset ?? 0;
+				const limit = params.limit ?? DEFAULT_PAGE_SIZE;
+				if (limit > MAX_PAGE_SIZE) throw new Error(`limit must not exceed ${MAX_PAGE_SIZE}`);
+				const children = summaries.slice(offset, offset + limit);
+				const details = {
+					children,
+					pagination: {
+						offset,
+						limit,
+						total: summaries.length,
+						nextOffset: offset + children.length < summaries.length ? offset + children.length : null,
+					},
+					newWorkerCapabilitiesQuery: { action: "inspect", prospectiveWorker: true },
+				};
+				return { content: [{ type: "text", text: JSON.stringify(details) }], details };
 			}
 
-			if (Boolean(params.sessionId) === Boolean(params.taskId)) {
-				throw new Error("inspect requires exactly one of sessionId or taskId");
+			const selectors =
+				Number(Boolean(params.sessionId)) +
+				Number(Boolean(params.taskId)) +
+				Number(Boolean(params.prospectiveWorker));
+			if (selectors !== 1)
+				throw new Error("inspect requires exactly one of sessionId, taskId, or prospectiveWorker=true");
+			if (params.prospectiveWorker) {
+				if (
+					params.offset !== undefined ||
+					params.limit !== undefined ||
+					params.resultOffset !== undefined ||
+					params.resultLimit !== undefined ||
+					params.fragmentEntryId ||
+					params.fragmentOffset !== undefined ||
+					params.fragmentLimit !== undefined
+				)
+					throw new Error("prospective worker inspection does not accept transcript parameters");
+				const capabilities = prospectiveWorkerCapabilities(capabilityProvider, params.toolName);
+				return { content: [{ type: "text", text: JSON.stringify({ capabilities }) }], details: { capabilities } };
 			}
+			if (
+				params.toolName &&
+				(params.offset !== undefined ||
+					params.limit !== undefined ||
+					params.resultOffset !== undefined ||
+					params.resultLimit !== undefined ||
+					params.fragmentEntryId ||
+					params.fragmentOffset !== undefined ||
+					params.fragmentLimit !== undefined)
+			)
+				throw new Error("toolName inspection does not accept transcript parameters");
 			if (params.resultOffset !== undefined && !params.taskId && !params.sessionId)
 				throw new Error("result fragments require taskId or sessionId");
 			if (params.fragmentEntryId && (params.fragmentOffset === undefined || params.fragmentLimit === undefined))
@@ -168,11 +389,35 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 			if (params.taskId && !task) throw new Error("Task does not belong to the current root session");
 			const id = task?.agentId ?? params.sessionId;
 			if (!id) throw new Error("Task has no associated child session");
+			const hosted = host.list(scheduler.root.sessionId).find((child) => child.id === id);
+			const runtime = hosted && !hosted.closed ? host.session(id) : undefined;
 			const sessionManager = readonlyChildSession(host, scheduler, id, references);
 			const taskSnapshot = tasksByAgent.get(id);
 			task ??= taskSnapshot?.task;
-			const hosted = host.list(scheduler.root.sessionId).find((child) => child.id === id);
 			const state = readHostState(sessionManager.getEntries());
+			const capabilities = childCapabilities(sessionManager, runtime, task, capabilityProvider, params.toolName);
+			if (params.toolName) {
+				const details = {
+					task: task
+						? {
+								taskId: task.id,
+								agentId: id,
+								role: task.request.role,
+								status: task.status,
+								attempt: task.attempt,
+							}
+						: null,
+					session: {
+						id,
+						parentId: state?.parentId,
+						stage: state?.stage ?? hosted?.stage ?? "working",
+						execution: state?.execution ?? hosted?.execution ?? "idle",
+						closed: hosted?.closed ?? true,
+					},
+					capabilities,
+				};
+				return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+			}
 			const reportEntry = sessionManager
 				.getEntries()
 				.findLast((entry) => entry.type === "custom" && entry.customType === HOST_RESULT);
@@ -251,6 +496,7 @@ export function createChildObserveTool(host: SessionHost, scheduler: TaskSchedul
 							scoutArchiveError: task.scoutArchiveError,
 						}
 					: null,
+				capabilities,
 				session: {
 					id,
 					parentId: state?.parentId,

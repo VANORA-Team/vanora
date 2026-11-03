@@ -36,6 +36,10 @@ export type PlannerPlan = Static<typeof PlannerPlanSchema>;
 
 export type PlannerRole = "planner" | "scout" | "worker" | "reviewer" | "orchestrator";
 
+export function plannerPlanActions(role: PlannerRole): readonly string[] {
+	return role === "planner" ? ["write", "list", "inspect"] : ["list", "inspect"];
+}
+
 export interface PlannerPlanIdentity {
 	role: PlannerRole;
 	ownerId: string;
@@ -79,7 +83,7 @@ export class PlannerPlanStore {
 
 	write(identity: PlannerPlanIdentity, input: NewPlannerPlan, planId?: string): PlannerPlan {
 		this.assertIdentity(identity);
-		if (identity.role !== "planner") throw new Error("Only planners may write plans");
+		if (!plannerPlanActions(identity.role).includes("write")) throw new Error("Only planners may write plans");
 		const normalized = {
 			goal: input.goal.trim(),
 			steps: structuredClone(input.steps),

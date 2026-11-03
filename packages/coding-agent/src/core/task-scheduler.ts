@@ -82,8 +82,6 @@ export type TaskDelegationResult = ScheduledTask & { reused?: true; duplicateOf?
 export interface TaskSchedulerOptions {
 	host: SessionHost;
 	root: AgentSession;
-	/** Child execution slot budget; legacy SDK `limits.maxConcurrent` maps here. Defaults to four. */
-	maxConcurrent?: number;
 	maxDispatches?: number;
 	maxMessages?: number;
 	/** Called for newly created and restored children, before any work is scheduled. */
@@ -172,7 +170,6 @@ export class TaskScheduler {
 	private disposal?: Promise<void>;
 	private messageCount = 0;
 	private dispatchCount = 0;
-	private readonly maxConcurrent: number;
 	private readonly maxDispatches: number;
 	private readonly maxMessages: number;
 
@@ -180,12 +177,8 @@ export class TaskScheduler {
 		this.options = options;
 		this.host = options.host;
 		this.root = options.root;
-		this.maxConcurrent = options.maxConcurrent === undefined ? 4 : options.maxConcurrent;
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
-		if (!Number.isSafeInteger(this.maxConcurrent) || this.maxConcurrent < 1 || this.maxConcurrent > 64) {
-			throw new Error("maxConcurrent must be an integer between 1 and 64");
-		}
 		for (const limit of [this.maxDispatches, this.maxMessages]) {
 			if (!Number.isSafeInteger(limit) || limit < 1)
 				throw new Error("Scheduler safety limits must be positive integers");
@@ -274,10 +267,19 @@ export class TaskScheduler {
 
 	activeAttemptForAgent(agentId: string): ScheduledTask | undefined {
 		for (const binding of this.attemptBindings.values()) {
-			if (binding.agentId !== agentId || !this.isActiveAttemptBindingCurrent(binding)) continue;
-			return this.list().find((task) => task.id === binding.taskId && task.status === "running");
+			if (binding.agentId !== agentId) continue;
+			const task = this.list().find((candidate) => candidate.id === binding.taskId);
+			if (task && this.getChildAttemptState(task) === "active_attempt") return task;
 		}
 		return undefined;
+	}
+
+	getChildAttemptState(task: ScheduledTask): "active_attempt" | "inactive_attempt" | "unknown" {
+		if (!task.agentId) return "unknown";
+		const binding = this.attemptBindings.get(task.id);
+		if (!binding || binding.agentId !== task.agentId)
+			return task.status === "running" ? "unknown" : "inactive_attempt";
+		return this.isActiveAttemptBindingCurrent(binding) ? "active_attempt" : "inactive_attempt";
 	}
 
 	proposePlan(goal: string, plan: string, savedPlanEvidence?: string, grill?: string): MainTask {
@@ -741,14 +743,7 @@ export class TaskScheduler {
 	private pump(): void {
 		if (this.disposed || this.suspended || this.stopping || this.storageFailed) return;
 		for (const { id } of this.list()) {
-			if (
-				this.disposed ||
-				this.suspended ||
-				this.stopping ||
-				this.storageFailed ||
-				this.active.size >= this.maxConcurrent
-			)
-				break;
+			if (this.disposed || this.suspended || this.stopping || this.storageFailed) break;
 			// A previous notification may have changed this task or the active branch.
 			const task = this.list().find((item) => item.id === id);
 			if (!task || task.status !== "queued" || this.active.has(task.id)) continue;

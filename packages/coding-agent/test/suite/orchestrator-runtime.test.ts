@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -103,6 +104,11 @@ describe("interactive orchestration bindings", () => {
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
 		expect(sections).toContain("confirmed by the user in the UI");
+		expect(sections).toContain("Before creating a worker, call child_observe list");
+		expect(sections).toContain("This is model guidance, not a machine-enforced gate.");
+		expect(root.session.getToolDefinition("delegate")?.description).toContain(
+			"Before creating a worker, call child_observe list",
+		);
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("findings");
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
@@ -123,7 +129,167 @@ describe("interactive orchestration bindings", () => {
 			expect(active).toContain("planner_plan");
 			expect(active.includes("validation"), `${role}: ${active.join(",")}`).toBe(role === "reviewer");
 			if (role === "reviewer") expect(active).not.toContain("bash");
+			const observe = root.session.getToolDefinition("child_observe");
+			if (!observe) throw new Error("child_observe tool is missing");
+			const inspected = await observe.execute(
+				`inspect-${role}`,
+				{ action: "inspect", taskId: task.id },
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const capabilities = (
+				inspected.details as {
+					capabilities: {
+						rolePolicy: {
+							allowedToolNames: string[];
+							actionRules: Array<{ toolName: string; allowedActions: string[] }>;
+						};
+						expectedRoleToolsAreAvailabilityGuarantee: false;
+						attemptState: string;
+					};
+				}
+			).capabilities;
+			expect(capabilities.rolePolicy.allowedToolNames.includes("validation")).toBe(role === "reviewer");
+			expect(
+				capabilities.rolePolicy.actionRules
+					.find((rule) => rule.toolName === "findings")
+					?.allowedActions.includes("write"),
+			).toBe(role === "scout");
+			expect(
+				capabilities.rolePolicy.actionRules
+					.find((rule) => rule.toolName === "planner_plan")
+					?.allowedActions.includes("write"),
+			).toBe(role === "planner");
+			expect(capabilities.expectedRoleToolsAreAvailabilityGuarantee).toBe(false);
+			expect(capabilities.attemptState).toBe("inactive_attempt");
 		}
+	});
+
+	it("reports future worker capabilities only from current root-side metadata", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root);
+		const observe = root.session.getToolDefinition("child_observe");
+		if (!observe) throw new Error("child_observe tool is missing");
+		const result = await observe.execute(
+			"prospective-worker",
+			{ action: "inspect", prospectiveWorker: true },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(result.details).toMatchObject({
+			capabilities: {
+				subject: "new_worker",
+				metadataSource: "live",
+				metadataScope: "root_candidates",
+				attemptState: "not_created",
+				logicalActiveNames: null,
+				nestedCallableNames: null,
+				lastRequestDeclaredNames: null,
+				expectedRoleToolsAreAvailabilityGuarantee: false,
+				perCallAuthorizationRequired: true,
+			},
+		});
+		const detail = await observe.execute(
+			"prospective-write-schema",
+			{ action: "inspect", prospectiveWorker: true, toolName: "write" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(detail.details).toMatchObject({
+			capabilities: { tools: [{ name: "write", parameters: { type: "object" } }], requestedToolName: "write" },
+		});
+		expect(orchestrator.scheduler.list()).toEqual([]);
+	});
+
+	it("separates child registry, active, callable, recorded, and provider tool declarations", async () => {
+		const capabilityExtension = (pi: ExtensionAPI) => {
+			for (const tool of [
+				{ name: "hidden_capability", exposure: "hidden" as const },
+				{ name: "model_only_capability", exposure: "model-only" as const },
+				{ name: "inactive_codemode", exposure: "codemode" as const },
+				{ name: "inactive_deferred", exposure: "deferred" as const },
+				{ name: "prepared_hidden", exposure: "direct" as const },
+			]) {
+				pi.registerTool({
+					name: tool.name,
+					label: tool.name,
+					description: `Metadata for ${tool.name}`,
+					parameters: Type.Object({}),
+					exposure: tool.exposure,
+					...(tool.name === "prepared_hidden"
+						? { prepareLoadout: () => ({ hiddenDeclarations: ["prepared_hidden"] }) }
+						: {}),
+					execute: async () => ({ content: [{ type: "text", text: "unused" }], details: {} }),
+				});
+			}
+		};
+		const root = await createHarness({ extensionFactories: [capabilityExtension] });
+		harnesses.push(root);
+		let childHarness: Harness | undefined;
+		let actualProviderDeclarations: string[] = [];
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager }) => {
+				const child = await createHarness({ sessionManager, extensionFactories: [capabilityExtension] });
+				childHarness = child;
+				harnesses.push(child);
+				child.setResponses([
+					async (context) => {
+						actualProviderDeclarations = getCurrentTools(context.messages).map((tool) => tool.name);
+						return fauxAssistantMessage("capabilities checked");
+					},
+				]);
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "check runtime tool metadata" });
+		await vi.waitFor(() =>
+			expect(
+				orchestrator.scheduler.inspect(task.id),
+				JSON.stringify(orchestrator.scheduler.inspect(task.id)),
+			).toMatchObject({
+				status: "reported",
+			}),
+		);
+		const observe = root.session.getToolDefinition("child_observe");
+		if (!observe) throw new Error("child_observe tool is missing");
+		const result = await observe.execute(
+			"live-tool-capabilities",
+			{ action: "inspect", taskId: task.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const capabilities = (
+			result.details as {
+				capabilities: {
+					tools: Array<{ name: string; exposure?: string }>;
+					logicalActiveNames: string[];
+					nestedCallableNames: string[];
+					lastRequestDeclaredNames: string[] | null;
+				};
+			}
+		).capabilities;
+		const registryNames = capabilities.tools.map((tool) => tool.name);
+		expect(registryNames).toContain("inactive_codemode");
+		expect(registryNames).toContain("inactive_deferred");
+		expect(registryNames).toContain("model_only_capability");
+		expect(registryNames).not.toContain("hidden_capability");
+		expect(capabilities.logicalActiveNames).toContain("model_only_capability");
+		expect(capabilities.logicalActiveNames).toContain("prepared_hidden");
+		expect(capabilities.nestedCallableNames).toContain("inactive_codemode");
+		expect(capabilities.nestedCallableNames).toContain("inactive_deferred");
+		expect(capabilities.nestedCallableNames).not.toContain("model_only_capability");
+		expect(capabilities.nestedCallableNames).not.toContain("hidden_capability");
+		expect(actualProviderDeclarations).not.toContain("prepared_hidden");
+		// This is the recorded transcript declaration snapshot, not a reconstruction of prepareLoadout's provider projection.
+		expect(capabilities.lastRequestDeclaredNames).toContain("prepared_hidden");
+		expect(childHarness).toBeDefined();
 	});
 
 	it("keeps default SDK host tools authoritative across extension name collisions and reload", async () => {

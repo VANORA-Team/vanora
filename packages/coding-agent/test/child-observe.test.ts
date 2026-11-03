@@ -1,13 +1,20 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { fauxAssistantMessage } from "vanora/ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
+import { plannerPlanActions } from "../src/core/planner-plan.ts";
+import { scoutFindingActions } from "../src/core/scout-findings.ts";
 import { SessionHost } from "../src/core/session-host.ts";
 import { HOST_CHILD, HOST_RESULT } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { type ScheduledTask, TASK_ENTRY, TaskScheduler } from "../src/core/task-scheduler.ts";
-import { createChildObserveTool } from "../src/core/tools/child-observe.ts";
+import { type ScheduledTask, TASK_ENTRY, type TaskRole, TaskScheduler } from "../src/core/task-scheduler.ts";
+import {
+	type ChildObserveCapabilityProvider,
+	type ChildRolePolicy,
+	createChildObserveTool,
+} from "../src/core/tools/child-observe.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -36,7 +43,43 @@ async function setup() {
 	);
 	const scheduler = new TaskScheduler({ host, root: root.session, getWorkerTools: () => [] });
 	cleanups.push(() => scheduler.dispose());
-	return { root, host, children, scheduler, tool: createChildObserveTool(host, scheduler) };
+	const capabilityProvider: ChildObserveCapabilityProvider = {
+		getRolePolicy(role: TaskRole): ChildRolePolicy {
+			const base =
+				role === "scout" || role === "reviewer"
+					? ["read", "grep", "find", "ls", "todo"]
+					: role === "planner"
+						? ["todo"]
+						: [];
+			const allowedToolNames = [
+				...new Set([
+					...base,
+					"agent_message",
+					"findings",
+					"planner_plan",
+					...(role === "reviewer" ? ["validation"] : []),
+				]),
+			];
+			return {
+				role,
+				allowedToolNames,
+				actionRules: [
+					{ toolName: "findings", allowedActions: [...scoutFindingActions(role)] },
+					{ toolName: "planner_plan", allowedActions: [...plannerPlanActions(role)] },
+				],
+			};
+		},
+		getAttemptState: (task) => scheduler.getChildAttemptState(task),
+		getRootTools: () => root.session.getAllTools(),
+	};
+	return {
+		root,
+		host,
+		children,
+		scheduler,
+		capabilityProvider,
+		tool: createChildObserveTool(host, scheduler, capabilityProvider),
+	};
 }
 
 type ChildObserveTool = ReturnType<typeof createChildObserveTool>;
@@ -96,17 +139,22 @@ describe("child observe tool", () => {
 		});
 
 		const listed = await callTool(tool, "list", { action: "list" });
-		expect(listed.details).toEqual([
-			{
-				taskId: "task-1",
-				agentId: child.id,
-				role: "worker",
-				status: "failed",
-				attempt: 2,
-				currentBranchVisible: true,
-				metadataAvailable: true,
-			},
-		]);
+		expect(listed.details).toEqual({
+			children: [
+				{
+					taskId: "task-1",
+					agentId: child.id,
+					role: "worker",
+					task: "Implement a parser",
+					status: "failed",
+					attempt: 2,
+					onCurrentBranch: true,
+					runtimeState: "loaded",
+				},
+			],
+			pagination: { offset: 0, limit: 10, total: 1, nextOffset: null },
+			newWorkerCapabilitiesQuery: { action: "inspect", prospectiveWorker: true },
+		});
 
 		const first = await callTool(tool, "inspect-first", { action: "inspect", taskId: "task-1", limit: 1 });
 		expect(first.details).toMatchObject({
@@ -117,7 +165,48 @@ describe("child observe tool", () => {
 				attempt: 2,
 				result: { total: 10000, offset: 0, nextOffset: 4000 },
 			},
+			capabilities: {
+				subject: "child",
+				metadataSource: "live",
+				metadataScope: "child_registry",
+				attemptState: "inactive_attempt",
+			},
 			transcript: { total: 7, nextOffset: 1, entries: [{ message: { role: "user" } }] },
+		});
+		const liveCapabilities = (
+			first.details as {
+				capabilities: {
+					tools: Array<{ name: string; parameters?: unknown; exposure?: string }>;
+					nestedCallableNames: string[];
+					logicalActiveNames: string[];
+				};
+			}
+		).capabilities;
+		expect(liveCapabilities.tools.find((tool) => tool.name === "read")).not.toHaveProperty("parameters");
+		expect(liveCapabilities.logicalActiveNames).toContain("read");
+		expect(liveCapabilities.nestedCallableNames).toContain("read");
+		const modelOnly = liveCapabilities.tools.find((tool) => tool.exposure === "model-only");
+		if (modelOnly) expect(liveCapabilities.nestedCallableNames).not.toContain(modelOnly.name);
+		const readDetail = await callTool(tool, "read-schema", { action: "inspect", taskId: "task-1", toolName: "read" });
+		expect(readDetail.details).toMatchObject({
+			capabilities: { requestedToolName: "read", tools: [{ name: "read", parameters: { type: "object" } }] },
+		});
+		expect(readDetail.details).not.toHaveProperty("transcript");
+		const missingTool = await callTool(tool, "unknown-schema", {
+			action: "inspect",
+			taskId: "task-1",
+			toolName: "not_registered",
+		});
+		expect(missingTool.details).toMatchObject({
+			capabilities: {
+				tools: [],
+				metadataMissingNames: expect.arrayContaining([
+					"not_registered",
+					"agent_message",
+					"findings",
+					"planner_plan",
+				]),
+			},
 		});
 		const second = await callTool(tool, "inspect-second", {
 			action: "inspect",
@@ -164,6 +253,29 @@ describe("child observe tool", () => {
 		expect(scheduler.list()).toHaveLength(1);
 	});
 
+	it("reports prospective worker candidates without inventing child availability or metadata", async () => {
+		const { tool } = await setup();
+		const result = await callTool(tool, "prospective", { action: "inspect", prospectiveWorker: true });
+		expect(result.details).toMatchObject({
+			capabilities: {
+				subject: "new_worker",
+				metadataScope: "root_candidates",
+				metadataSource: "unknown",
+				attemptState: "not_created",
+				expectedRoleToolsAreAvailabilityGuarantee: false,
+				perCallAuthorizationRequired: true,
+				tools: [],
+				metadataMissingNames: expect.arrayContaining(["agent_message", "findings", "planner_plan"]),
+			},
+		});
+		await expect(
+			callTool(tool, "invalid-selectors", { action: "inspect", prospectiveWorker: true, sessionId: "child" }),
+		).rejects.toThrow("exactly one");
+		await expect(callTool(tool, "invalid-list", { action: "list", offset: 0, toolName: "read" })).rejects.toThrow(
+			"list does not accept inspect parameters",
+		);
+	});
+
 	it("paginates a large persisted host result by sessionId without repeating the full output", async () => {
 		const { root, host, children, tool } = await setup();
 		const child = await host.create({ parentId: root.session.sessionId });
@@ -202,11 +314,31 @@ describe("child observe tool", () => {
 		const first = await setup();
 		first.root.sessionManager.appendMessage({ role: "user", content: "Root request", timestamp: Date.now() });
 		const ownedChild = await first.host.create({ parentId: first.root.session.sessionId });
-		first.host.session(ownedChild.id).sessionManager.appendMessage({
+		const ownedSession = first.host.session(ownedChild.id);
+		ownedSession.sessionManager.appendMessage({
 			role: "user",
 			content: "Persistent child message",
 			timestamp: Date.now(),
 		});
+		const activeNames = new Set(ownedSession.getActiveToolNames());
+		ownedSession.sessionManager.appendMessage({
+			role: "system",
+			content: "Recorded formal tool declaration",
+			toolsAdded: ownedSession
+				.getAllTools()
+				.filter((tool) => activeNames.has(tool.name) && tool.exposure !== "hidden")
+				.map(({ name, description, parameters }) => ({ name, description, parameters })),
+			timestamp: Date.now(),
+		});
+		const unknownChild = await first.host.create({ parentId: first.root.session.sessionId });
+		const unknownManager = first.host.session(unknownChild.id).sessionManager;
+		unknownManager.appendMessage({
+			role: "system",
+			content: "Remove all formal declarations for the historical-unknown fixture",
+			toolsRemoved: getCurrentTools(unknownManager.buildSessionContext().messages).map(({ name }) => ({ name })),
+			timestamp: Date.now(),
+		});
+		await first.host.close(unknownChild.id);
 		const externalRoot = await createHarness();
 		cleanups.push(() => externalRoot.cleanup());
 		first.host.attach(externalRoot.session);
@@ -217,8 +349,10 @@ describe("child observe tool", () => {
 			sessionManager: SessionManager.open(first.root.sessionManager.getSessionFile()!),
 		});
 		cleanups.push(() => restoredRoot.cleanup());
+		let restoredFactoryCalls = 0;
 		const restoredHost = new SessionHost({
 			createSession: async ({ sessionManager }) => {
+				restoredFactoryCalls++;
 				const child = await createHarness({ sessionManager });
 				cleanups.push(() => child.cleanup());
 				return child.session;
@@ -228,17 +362,47 @@ describe("child observe tool", () => {
 		cleanups.push(() => restoredHost.dispose());
 		const scheduler = new TaskScheduler({ host: restoredHost, root: restoredRoot.session, getWorkerTools: () => [] });
 		cleanups.push(() => scheduler.dispose());
-		const tool = createChildObserveTool(restoredHost, scheduler);
+		const tool = createChildObserveTool(restoredHost, scheduler, first.capabilityProvider);
 		const listed = await callTool(tool, "list", { action: "list" });
-		expect(listed.details).toMatchObject([
-			{ agentId: ownedChild.id, status: "unavailable", metadataAvailable: false },
-		]);
+		expect(listed.details).toMatchObject({
+			children: [
+				{ agentId: ownedChild.id, status: null, runtimeState: "not_loaded" },
+				{ agentId: unknownChild.id, status: null, runtimeState: "not_loaded" },
+			],
+			pagination: { total: 2, nextOffset: null },
+		});
 		const beforeInspect = restoredHost.list(restoredRoot.session.sessionId);
 		const inspected = await callTool(tool, "persisted-inspect", { action: "inspect", sessionId: ownedChild.id });
 		expect(inspected.details).toMatchObject({
 			session: { id: ownedChild.id, parentId: restoredRoot.session.sessionId },
 		});
 		expect(restoredHost.list(restoredRoot.session.sessionId)).toEqual(beforeInspect);
+		expect(inspected.details).toMatchObject({
+			capabilities: {
+				metadataSource: "historical",
+				metadataScope: "last_request",
+				logicalActiveNames: null,
+				nestedCallableNames: null,
+			},
+		});
+		const historicalTools = (inspected.details as { capabilities: { tools: Array<Record<string, unknown>> } })
+			.capabilities.tools;
+		expect(historicalTools.length).toBeGreaterThan(0);
+		expect(historicalTools[0]).not.toHaveProperty("exposure");
+		const unknown = await callTool(tool, "historical-unknown", { action: "inspect", sessionId: unknownChild.id });
+		expect(unknown.details).toMatchObject({
+			capabilities: {
+				metadataSource: "unknown",
+				metadataScope: "none",
+				rolePolicy: null,
+				expectedRoleTools: null,
+				lastRequestDeclaredNames: null,
+				logicalActiveNames: null,
+				nestedCallableNames: null,
+				tools: [],
+			},
+		});
+		expect(restoredFactoryCalls).toBe(0);
 		await expect(callTool(tool, "foreign", { action: "inspect", sessionId: foreignChild.id })).rejects.toThrow(
 			"not a child of the current root session",
 		);

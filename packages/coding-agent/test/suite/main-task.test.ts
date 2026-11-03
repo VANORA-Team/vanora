@@ -172,14 +172,13 @@ afterEach(async () => {
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 });
 
-async function setup(manager?: SessionManager, options: { maxConcurrent?: number; response?: FauxResponseStep } = {}) {
+async function setup(manager?: SessionManager, options: { response?: FauxResponseStep } = {}) {
 	const root = await createHarness({ sessionManager: manager });
 	harnesses.push(root);
 	root.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("report received")));
 	const children: Harness[] = [];
 	const orchestrator = await createOrchestrator({
 		session: root.session,
-		limits: { maxConcurrent: options.maxConcurrent ?? 2 },
 		createChildSession: async ({ sessionManager }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
@@ -273,17 +272,23 @@ describe("planner evidence for the current request", () => {
 
 	it.each(["queued", "running"] as const)("does not count a %s planner before completion", async (status) => {
 		const gate = plannerBarrier();
-		const { scheduler, root, children } = await setup(undefined, { maxConcurrent: 1, response: gate.response });
+		const { scheduler, root, children } = await setup(undefined, { response: gate.response });
 		startRequest(root, "plan the current goal");
+		let blocker: ScheduledTask | undefined;
 		if (status === "queued") {
-			await scheduler.delegate({ role: "worker", task: "occupy the only slot" });
+			blocker = await scheduler.delegate({ role: "worker", task: "hold dependency" });
 			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
 		}
-		const planner = await scheduler.delegate({ role: "planner", task: "design the approach" });
+		const planner = await scheduler.delegate({
+			role: "planner",
+			task: "design the approach",
+			...(blocker ? { dependsOn: [blocker.id] } : {}),
+		});
 		expect(scheduler.inspect(planner.id).status).toBe(status);
 		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("待 planner 完成");
 		expect(scheduler.getMainTask()).toBeUndefined();
 		gate.release();
+		if (blocker) await completed(scheduler, blocker);
 		await completed(scheduler, planner);
 		expect(scheduler.proposePlan("goal", "plan", undefined, "grill summary").planEvidence).toEqual([
 			"planner: planner finished",

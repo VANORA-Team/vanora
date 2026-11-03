@@ -184,12 +184,10 @@ describe("generated configuration schemas", () => {
 		}
 	});
 
-	it("enforces orchestrator concurrency bounds in the published and runtime schemas", () => {
-		const validator = Compile(SettingsSchema);
-		for (const value of [1, 4, 64]) expect(validator.Check({ orchestrator: { maxConcurrent: value } })).toBe(true);
-		for (const value of [0, -1, 65, 100000, 1.5, "4", null]) {
-			expect(validator.Check({ orchestrator: { maxConcurrent: value } }), String(value)).toBe(false);
-		}
+	it("does not publish a child concurrency setting", () => {
+		const schema = JSON.parse(renderConfigSchemas().get("schemas/settings.schema.json") ?? "");
+		expect(schema.properties).not.toHaveProperty("orchestrator");
+		expect(SettingsSchema.properties).not.toHaveProperty("orchestrator");
 	});
 
 	it("rejects settings values that runtime accessors reject", () => {

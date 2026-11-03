@@ -238,13 +238,6 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.followUpMode,
 			}),
 		),
-		orchestrator: Type.Optional(
-			Type.Object({
-				maxConcurrent: Type.Optional(
-					Type.Integer({ minimum: 1, maximum: 64, default: SETTINGS_DEFAULTS.orchestrator.maxConcurrent }),
-				),
-			}),
-		),
 		theme: Type.Optional(Type.String()),
 		compaction: Type.Optional(CompactionSettingsSchema),
 		branchSummary: Type.Optional(BranchSummarySettingsSchema),

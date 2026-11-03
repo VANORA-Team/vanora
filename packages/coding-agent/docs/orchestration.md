@@ -21,7 +21,7 @@ A delegation supplies a role, task, relevant context, and acceptance conditions:
 }
 ```
 
-The scheduler assigns an agent and returns immediately. Independent tasks run concurrently; excess work waits in a queue. Optional `dependsOn` task IDs delay execution until all dependencies finish successfully. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence.
+The scheduler assigns an agent and returns immediately. Independent tasks run concurrently without a scheduler concurrency cap. Optional `dependsOn` task IDs delay execution until all dependencies finish successfully. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence.
 
 Roles specify tool access, not a mandatory workflow:
 
@@ -65,7 +65,7 @@ Deleting a parent session file also removes `<sessionDir>/<parentSessionId>/chil
 
 ## Conversation reuse and context
 
-A task owns its child conversation. Every `delegate` call creates a fresh task. Use `child_observe` when existing child conversations or prior work may be relevant; inspect transcript pages as needed. The root decides whether to call `tasks.continue` for an existing conversation; similar text is never merged automatically.
+A task owns its child conversation. Before creating a worker, the root should call `child_observe` `list` to review concise child task summaries, then inspect relevant history and capabilities as needed. `inspect` can also report prospective worker candidates from root-side tool metadata; pass `toolName` to retrieve one parameter schema. Historical declarations and root candidates are not guarantees that a child runtime can use a tool: role policy, live active/callable names, last recorded declarations, and per-call guards are reported separately. The root model decides whether to use `tasks.continue` for an existing conversation or `delegate` for a new one; there is no text-matching or inspection gate in the scheduler.
 
 To give review feedback or retry a particular conversation, use `tasks` with `action: "continue"`, the existing `taskId`, and a message. The assigned agent ID and its history are preserved.
 
@@ -81,7 +81,7 @@ If both a task's starting-state write and its failure-state write fail, the curr
 
 Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are persistent conversations, so navigating a root branch does not rewind an existing child's history.
 
-Task scheduling has no cumulative agent-creation quota. Interactive users can set `orchestrator.maxConcurrent` in user or project settings JSON (default 4, range 1–64); the interactive runtime passes it to the scheduler. SDK callers can override it with `limits.maxConcurrent`. It uses a concurrency queue and a dispatch safety fuse (256 task dispatches/continuations per root conversation). Excess concurrent work waits in the queue; reaching the dispatch fuse rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These safeguards are enforced in the runtime, not described to the model as a budget to optimize.
+Task scheduling has no cumulative agent-creation quota or concurrency cap. Every independent ready task can start; dependencies, approval gates, and per-child single-run protection still control execution. A dispatch safety fuse allows 256 task dispatches/continuations per root conversation; reaching it rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These are runtime safeguards, not a concurrency budget to optimize.
 
 ## SDK
 
@@ -91,7 +91,6 @@ import { createAgentSession, createOrchestrator } from "vanora";
 const { session } = await createAgentSession();
 const orchestrator = await createOrchestrator({
   session,
-  limits: { maxConcurrent: 2 },
 });
 
 try {

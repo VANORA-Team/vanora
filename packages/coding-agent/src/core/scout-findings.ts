@@ -26,6 +26,10 @@ export interface ScoutFinding {
 
 export type ScoutRole = "scout" | "planner" | "worker" | "reviewer" | "orchestrator";
 
+export function scoutFindingActions(role: ScoutRole): readonly string[] {
+	return role === "scout" ? ["list", "search", "inspect", "write"] : ["list", "search", "inspect"];
+}
+
 export interface ScoutFindingsIdentity {
 	role: ScoutRole;
 	ownerId: string;
@@ -61,7 +65,7 @@ export class ScoutFindingsStore {
 		>,
 	): ScoutFinding {
 		this.assertIdentity(identity);
-		if (identity.role !== "scout") throw new Error("Only scouts may write findings");
+		if (!scoutFindingActions(identity.role).includes("write")) throw new Error("Only scouts may write findings");
 		if (input.archiveKey) {
 			const previous = this.readCurrentBranch().find((item) => item.archiveKey === input.archiveKey);
 			if (previous) return previous;

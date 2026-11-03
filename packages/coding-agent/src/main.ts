@@ -886,7 +886,6 @@ export async function main(args: string[], options?: MainOptions) {
 			orchestrator = await createOrchestrator({
 				session: created.session,
 				agentDir,
-				limits: { maxConcurrent: created.session.settingsManager.getSettings().orchestrator?.maxConcurrent },
 				childResources: {
 					additionalExtensionPaths: resolvedExtensionPaths,
 					additionalSkillPaths: resolvedSkillPaths,

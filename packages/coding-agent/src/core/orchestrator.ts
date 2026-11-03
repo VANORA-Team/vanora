@@ -3,12 +3,22 @@ import { Value } from "typebox/value";
 import type { AgentSession } from "./agent-session.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
-import { PlannerPlanStore } from "./planner-plan.ts";
-import { ScoutFindingsStore } from "./scout-findings.ts";
+import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
+import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
-import { childRoleTools, isOrchestratorTool, TaskScheduler, type TaskSchedulerOptions } from "./task-scheduler.ts";
-import { createChildObserveTool } from "./tools/child-observe.ts";
+import {
+	childRoleTools,
+	isOrchestratorTool,
+	type TaskRole,
+	TaskScheduler,
+	type TaskSchedulerOptions,
+} from "./task-scheduler.ts";
+import {
+	type ChildObserveCapabilityProvider,
+	type ChildRolePolicy,
+	createChildObserveTool,
+} from "./tools/child-observe.ts";
 import { createAgentMessageTool, createDelegateTool, createTasksTool } from "./tools/delegate.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
@@ -16,6 +26,21 @@ import { createValidationTool } from "./tools/validation.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
 const WorkerToolsSchema = Type.Object({ tools: Type.Array(Type.String()) });
+
+function childHostTools(role: TaskRole): string[] {
+	return ["agent_message", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
+}
+
+function getChildRolePolicy(role: TaskRole, getWorkerTools: () => string[]): ChildRolePolicy {
+	return {
+		role,
+		allowedToolNames: [...new Set([...childRoleTools(role, getWorkerTools), ...childHostTools(role)])],
+		actionRules: [
+			{ toolName: "findings", allowedActions: [...scoutFindingActions(role)] },
+			{ toolName: "planner_plan", allowedActions: [...plannerPlanActions(role)] },
+		],
+	};
+}
 
 /**
  * Whether the root tool selection leaves the `delegate` tool enabled. Interactive mode uses this
@@ -40,7 +65,7 @@ export interface OrchestratorOptions {
 	agentDir?: string;
 	childResources?: CreateSessionHostOptions["childResources"];
 	createChildSession?: CreateSessionHostOptions["createChildSession"];
-	limits?: Pick<TaskSchedulerOptions, "maxConcurrent" | "maxDispatches" | "maxMessages">;
+	limits?: Pick<TaskSchedulerOptions, "maxDispatches" | "maxMessages">;
 }
 
 export interface Orchestrator {
@@ -255,22 +280,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						},
 					}),
 				);
-				const tools = new Set([
-					...childRoleTools(task.request.role, getWorkerTools),
-					"agent_message",
-					"findings",
-					"planner_plan",
-				]);
-				if (task.request.role === "reviewer") tools.add("validation");
-
-				const requiredTools = [
-					"agent_message",
-					"findings",
-					"planner_plan",
-					...(task.request.role === "reviewer" ? ["validation"] : []),
-				];
+				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
+				const tools = new Set(policy.allowedToolNames);
+				const requiredTools = childHostTools(task.request.role);
 				agent.addToolCallGuard((name) => {
-					if (!getScheduler().activeAttemptForAgent(agent.sessionId))
+					const activeTask = getScheduler().activeAttemptForAgent(agent.sessionId);
+					if (!activeTask || getScheduler().getChildAttemptState(activeTask) !== "active_attempt")
 						return "Child tool calls require an active task attempt bound to the current root navigation.";
 					const expected = definitions.get(name);
 					if (expected && agent.getToolDefinition(name) !== expected)
@@ -302,7 +317,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}),
 		);
 		root.registerCustomTool(createAgentMessageTool(getScheduler, root.sessionId));
-		root.registerCustomTool(createChildObserveTool(host, scheduler));
+		const capabilityProvider: ChildObserveCapabilityProvider = {
+			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),
+			getAttemptState: (task) => getScheduler().getChildAttemptState(task),
+			getRootTools: () => root.getAllTools(),
+		};
+		root.registerCustomTool(createChildObserveTool(host, scheduler, capabilityProvider));
 		root.registerCustomTool(
 			createFindingsTool(findingsStore, () => ({
 				role: "orchestrator",

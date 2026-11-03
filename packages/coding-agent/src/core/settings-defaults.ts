@@ -6,7 +6,6 @@ export const SETTINGS_DEFAULTS = {
 	sessionShareDestination: "auto",
 	steeringMode: "one-at-a-time",
 	followUpMode: "one-at-a-time",
-	orchestrator: { maxConcurrent: 4 },
 	compaction: {
 		enabled: true,
 		reserveTokens: 16384,

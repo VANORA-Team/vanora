@@ -16,7 +16,6 @@ import {
 	type ScheduledTask,
 	TASK_ENTRY,
 	TASK_REPORT,
-	TaskScheduler,
 	TaskSchema,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
@@ -558,33 +557,6 @@ describe("orchestrator task scheduling", () => {
 		});
 	});
 
-	it.each([0, -1, 65, 100000, 1.5, Number.NaN, "4", null])(
-		"rejects invalid runtime concurrency %s",
-		async (maxConcurrent) => {
-			const { scheduler } = await setup();
-			expect(
-				() =>
-					new TaskScheduler({
-						host: scheduler.host,
-						root: scheduler.root,
-						getWorkerTools: () => [],
-						maxConcurrent: maxConcurrent as number,
-					}),
-			).toThrow("maxConcurrent must be an integer between 1 and 64");
-		},
-	);
-
-	it("uses a finite default slot budget", async () => {
-		const gate = barrier();
-		const { scheduler, children } = await setup({ response: () => [gate.response] });
-		const tasks = await Promise.all(
-			Array.from({ length: 5 }, (_, index) => scheduler.delegate({ role: "scout", task: `default slot ${index}` })),
-		);
-		await vi.waitFor(() => expect(children).toHaveLength(4));
-		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(4);
-		gate.release();
-		await Promise.all(tasks.map((task) => finished(scheduler, task.id)));
-	});
 	it.each([false, true])(
 		"isolates failing UI listeners when the error observer also fails: %s",
 		async (failingObserver) => {
@@ -689,15 +661,12 @@ describe("orchestrator task scheduling", () => {
 		gate.release();
 	});
 
-	it("rechecks the main-task write gate when queued workers are about to start", async () => {
+	it("rechecks the main-task write gate when a dependency is about to release", async () => {
 		const gate = barrier();
-		const { scheduler, children, root } = await setup({
-			limits: { maxConcurrent: 1 },
-			response: () => [gate.response],
-		});
-		const blocker = await scheduler.delegate({ role: "scout", task: "hold the only slot" });
+		const { scheduler, children, root } = await setup({ response: () => [gate.response] });
+		const blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
 		await vi.waitFor(() => expect(children).toHaveLength(1));
-		const worker = await scheduler.delegate({ role: "worker", task: "wait for the slot" });
+		const worker = await scheduler.delegate({ role: "worker", task: "wait for dependency", dependsOn: [blocker.id] });
 		expect(scheduler.inspect(worker.id).status).toBe("queued");
 		root.sessionManager.appendCustomEntry(
 			MAIN_TASK_ENTRY,
@@ -710,25 +679,29 @@ describe("orchestrator task scheduling", () => {
 		expect(scheduler.inspect(worker.id).error).toContain("方案待用户确认");
 	});
 
-	it("queues work behind reserved slots, then launches it without model polling", async () => {
+	it("starts dependency-blocked work without model polling when dependencies report", async () => {
 		const gate = barrier();
-		const { scheduler, children } = await setup({ limits: { maxConcurrent: 2 }, response: () => [gate.response] });
+		const { scheduler, children } = await setup({
+			response: (index) => (index === 0 ? [gate.response] : [fauxAssistantMessage("done")]),
+		});
+		const blocker = await scheduler.delegate({ role: "scout", task: "inspect upstream" });
+		await vi.waitFor(() => expect(children).toHaveLength(1));
 		const tasks = await Promise.all(
-			[1, 2, 3].map((index) => scheduler.delegate({ role: "scout", task: `inspect ${index}` })),
+			[1, 2].map((index) =>
+				scheduler.delegate({ role: "scout", task: `inspect ${index}`, dependsOn: [blocker.id] }),
+			),
 		);
-		await vi.waitFor(() => expect(children).toHaveLength(2));
-		expect(scheduler.inspect(tasks[2].id).status).toBe("queued");
+		expect(tasks.map((task) => scheduler.inspect(task.id).status)).toEqual(["queued", "queued"]);
 		gate.release();
-		await Promise.all(tasks.map((task) => finished(scheduler, task.id)));
+		await Promise.all([finished(scheduler, blocker.id), ...tasks.map((task) => finished(scheduler, task.id))]);
 		expect(children).toHaveLength(3);
 	});
 
-	it("reserves capacity before a running listener delegates more work", async () => {
+	it("reserves the running task before a listener delegates more work", async () => {
 		const gate = barrier();
 		let running = 0;
 		let peak = 0;
 		const { scheduler, children } = await setup({
-			limits: { maxConcurrent: 1 },
 			response: () => [
 				async (context, options, state, model) => {
 					running++;
@@ -752,20 +725,19 @@ describe("orchestrator task scheduling", () => {
 		const first = await scheduler.delegate({ role: "scout", task: "initial inspection" });
 		const second = await nested!;
 		try {
-			await vi.waitFor(() => expect(running).toBeGreaterThan(0));
-			expect(scheduler.inspect(second.id).status).toBe("queued");
-			expect(children).toHaveLength(1);
-			expect(running).toBe(1);
+			await vi.waitFor(() => expect(running).toBe(2));
+			expect(scheduler.inspect(second.id).status).toBe("running");
+			expect(children).toHaveLength(2);
 		} finally {
 			gate.release();
 		}
 		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 		expect(children).toHaveLength(2);
-		expect(peak).toBe(1);
+		expect(peak).toBe(2);
 	});
 
-	it.each(["cancel", "stopAll"] as const)("settles a slot when a running listener calls %s", async (operation) => {
-		const { scheduler, children, root } = await setup({ limits: { maxConcurrent: 1 } });
+	it.each(["cancel", "stopAll"] as const)("settles a run when a running listener calls %s", async (operation) => {
+		const { scheduler, children, root } = await setup();
 		let cancellation: Promise<unknown> | undefined;
 		let cancelled = false;
 		scheduler.subscribe((event) => {
@@ -784,7 +756,7 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("does not send work cancelled by the child-identity notification", async () => {
-		const { scheduler, children } = await setup({ limits: { maxConcurrent: 1 } });
+		const { scheduler, children } = await setup();
 		let cancellation: Promise<ScheduledTask> | undefined;
 		scheduler.subscribe((event) => {
 			if (event.type === "task" && event.task.status === "running" && event.task.agentId && !cancellation) {
@@ -829,7 +801,6 @@ describe("orchestrator task scheduling", () => {
 		async (operation) => {
 			const gate = barrier();
 			const { scheduler, children } = await setup({
-				limits: { maxConcurrent: 3 },
 				response: (index) => (index === 0 ? [gate.response] : [fauxAssistantMessage("done")]),
 			});
 			const upstream = await scheduler.delegate({ role: "scout", task: "upstream inspection" });
@@ -858,16 +829,16 @@ describe("orchestrator task scheduling", () => {
 		},
 	);
 
-	it.each(["delegate", "slot release"] as const)(
-		"releases reservations after a running-state write fails during %s",
+	it.each(["delegate", "dependency release"] as const)(
+		"cleans up active state after a running-state write fails during %s",
 		async (trigger) => {
 			const gate = barrier();
 			const { scheduler, children, root } = await setup({
-				limits: { maxConcurrent: 1 },
-				response: () => (trigger === "slot release" ? [gate.response] : [fauxAssistantMessage("done")]),
+				response: () => (trigger === "dependency release" ? [gate.response] : [fauxAssistantMessage("done")]),
 			});
-			if (trigger === "slot release") {
-				await scheduler.delegate({ role: "scout", task: "occupy the slot" });
+			let blocker: ScheduledTask | undefined;
+			if (trigger === "dependency release") {
+				blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
 				await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
 			}
 			const errors = vi.fn();
@@ -891,12 +862,17 @@ describe("orchestrator task scheduling", () => {
 				return append(type, data);
 			});
 			try {
-				const dispatch = scheduler.delegate({ role: "scout", task: "cannot start" });
+				const dispatch = scheduler.delegate({
+					role: "scout",
+					task: "cannot start",
+					...(blocker ? { dependsOn: [blocker.id] } : {}),
+				});
 				if (trigger === "delegate") {
 					await expect(dispatch).rejects.toThrow("running-state storage failed");
 				} else {
 					const task = await dispatch;
 					gate.release();
+					if (blocker) await finished(scheduler, blocker.id);
 					await finished(scheduler, task.id, "failed");
 					await vi.waitFor(() => expect(errors).toHaveBeenCalledWith("running-state storage failed"));
 				}
@@ -917,7 +893,7 @@ describe("orchestrator task scheduling", () => {
 		},
 	);
 
-	it.each(["delegate", "slot release"] as const)(
+	it.each(["delegate", "dependency release"] as const)(
 		"locks dispatch until runtime recreation when start and failure writes both fail during %s",
 		async (trigger) => {
 			const gate = barrier();
@@ -926,12 +902,11 @@ describe("orchestrator task scheduling", () => {
 			harnesses.push(directory);
 			const original = await setup({
 				manager: SessionManager.create(directory.tempDir, join(directory.tempDir, "sessions")),
-				limits: { maxConcurrent: 1 },
 				response: () => [
 					async (context, options, state, model) => {
 						const text = context.messages.map(getMessageText).join("\n");
 						providerCalls.push(text);
-						return text.includes("hold the slot")
+						return text.includes("hold dependency")
 							? gate.response(context, options, state, model)
 							: fauxAssistantMessage("done");
 					},
@@ -941,8 +916,9 @@ describe("orchestrator task scheduling", () => {
 			const earlier = await scheduler.delegate({ role: "scout", task: "earlier inspection" });
 			await finished(scheduler, earlier.id);
 			await root.session.waitForIdle();
-			if (trigger === "slot release") {
-				await scheduler.delegate({ role: "scout", task: "hold the slot" });
+			let blocker: ScheduledTask | undefined;
+			if (trigger === "dependency release") {
+				blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
 				await vi.waitFor(() => expect(providerCalls).toHaveLength(2));
 			}
 			const errors = vi.fn();
@@ -965,12 +941,17 @@ describe("orchestrator task scheduling", () => {
 				return append(type, data);
 			});
 			try {
-				const dispatch = scheduler.delegate({ role: "scout", task: "rejected inspection A" });
+				const dispatch = scheduler.delegate({
+					role: "scout",
+					task: "rejected inspection A",
+					...(blocker ? { dependsOn: [blocker.id] } : {}),
+				});
 				if (trigger === "delegate") {
 					await expect(dispatch).rejects.toThrow("persistent storage failure");
 				} else {
 					await dispatch;
 					gate.release();
+					if (blocker) await finished(scheduler, blocker.id);
 					await vi.waitFor(() => expect(failedWrites).toBe(2));
 				}
 				// Let reservation cleanup and its follow-up pump run while storage still fails.
@@ -1008,7 +989,7 @@ describe("orchestrator task scheduling", () => {
 				scheduler.delegate({ role: "scout", task: "cannot unlock through cancellation" }),
 			).rejects.toThrow("recreate");
 			await original.orchestrator.dispose();
-			const recovered = await setup({ manager: snapshot, limits: { maxConcurrent: 1 } });
+			const recovered = await setup({ manager: snapshot });
 			expect(recovered.scheduler.inspect(task.id).status).toBe("interrupted");
 			const next = await recovered.scheduler.delegate({ role: "scout", task: "work after recreation" });
 			await finished(recovered.scheduler, next.id);
@@ -1024,7 +1005,7 @@ describe("orchestrator task scheduling", () => {
 	);
 
 	it("settles cancellation and disposal errors while storage remains unavailable", async () => {
-		const { scheduler, root, children, orchestrator } = await setup({ limits: { maxConcurrent: 1 } });
+		const { scheduler, root, children, orchestrator } = await setup();
 		const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
 		let failedWrites = 0;
 		const storage = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
@@ -1060,36 +1041,39 @@ describe("orchestrator task scheduling", () => {
 		}
 	});
 
-	it.each(["child identity", "completion"] as const)("releases the slot when saving %s fails", async (phase) => {
-		const { scheduler, children, root } = await setup({ limits: { maxConcurrent: 1 } });
-		const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
-		let injected = false;
-		const storage = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
-			if (
-				type === TASK_ENTRY &&
-				typeof data === "object" &&
-				data !== null &&
-				"status" in data &&
-				!injected &&
-				(phase === "completion" ? data.status === "reported" : data.status === "running" && "agentId" in data)
-			) {
-				injected = true;
-				throw new Error("run-state storage failed");
+	it.each(["child identity", "completion"] as const)(
+		"cleans up the active run when saving %s fails",
+		async (phase) => {
+			const { scheduler, children, root } = await setup();
+			const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
+			let injected = false;
+			const storage = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
+				if (
+					type === TASK_ENTRY &&
+					typeof data === "object" &&
+					data !== null &&
+					"status" in data &&
+					!injected &&
+					(phase === "completion" ? data.status === "reported" : data.status === "running" && "agentId" in data)
+				) {
+					injected = true;
+					throw new Error("run-state storage failed");
+				}
+				return append(type, data);
+			});
+			try {
+				const task = await scheduler.delegate({ role: "scout", task: "failed persistence" });
+				await finished(scheduler, task.id, "failed");
+				expect(children[0].faux.state.callCount).toBe(phase === "completion" ? 1 : 0);
+			} finally {
+				storage.mockRestore();
 			}
-			return append(type, data);
-		});
-		try {
-			const task = await scheduler.delegate({ role: "scout", task: "failed persistence" });
-			await finished(scheduler, task.id, "failed");
-			expect(children[0].faux.state.callCount).toBe(phase === "completion" ? 1 : 0);
-		} finally {
-			storage.mockRestore();
-		}
-		const next = await scheduler.delegate({ role: "scout", task: "work after run failure" });
-		await finished(scheduler, next.id);
-		expect(injected).toBe(true);
-		expect(children).toHaveLength(2);
-	});
+			const next = await scheduler.delegate({ role: "scout", task: "work after run failure" });
+			await finished(scheduler, next.id);
+			expect(injected).toBe(true);
+			expect(children).toHaveLength(2);
+		},
+	);
 
 	it("continues the same agent after review and transfers only the explicit task context", async () => {
 		const { root, scheduler, children } = await setup();
@@ -1115,7 +1099,7 @@ describe("orchestrator task scheduling", () => {
 		expect(text).not.toContain("private user context");
 	});
 
-	it("queues immediate feedback behind the previous run's slot release", async () => {
+	it("queues immediate feedback behind the same task's active attempt", async () => {
 		const { scheduler, children } = await setup();
 		let continued = false;
 		let continuation: Promise<ScheduledTask> | undefined;
@@ -1222,28 +1206,21 @@ describe("orchestrator task scheduling", () => {
 			expect(plannerTools).not.toContain(name);
 	});
 
-	it("creates more than 32 agents without a cumulative quota while respecting concurrency", async () => {
+	it("starts at least 65 independent children concurrently and converges on cancellation", async () => {
 		const gate = barrier();
-		const { scheduler, children } = await setup({ limits: { maxConcurrent: 2 }, response: () => [gate.response] });
-		const tasks = await Promise.all(
-			Array.from({ length: 33 }, () =>
-				scheduler.delegate({ role: "scout", task: "independent inspection", independent: true }),
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		await Promise.all(
+			Array.from({ length: 65 }, (_, index) =>
+				scheduler.delegate({ role: "scout", task: `independent inspection ${index}`, independent: true }),
 			),
 		);
-		await vi.waitFor(() => expect(children).toHaveLength(2));
-		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(2);
-		expect(scheduler.list().filter((task) => task.status === "queued")).toHaveLength(31);
+		await vi.waitFor(() => expect(children).toHaveLength(65));
+		await vi.waitFor(() => expect(children.filter((child) => child.faux.state.callCount === 1)).toHaveLength(65));
+		expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(65);
+		await scheduler.stopAll();
+		expect(scheduler.list().filter((task) => task.status === "cancelled")).toHaveLength(65);
+		expect(children).toHaveLength(65);
 		gate.release();
-		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "reported")).toHaveLength(33), {
-			timeout: 10_000,
-		});
-		expect(children).toHaveLength(33);
-		const first = scheduler.host.session(scheduler.inspect(tasks[0].id).agentId!);
-		const original = children.find((child) => child.session === first)!;
-		original.appendResponses([fauxAssistantMessage("more evidence")]);
-		await scheduler.continue(tasks[0].id, "inspect the error path too");
-		await finished(scheduler, tasks[0].id);
-		expect(children).toHaveLength(33);
 	});
 
 	it("dispatches and continues workers without a per-worker confirmation flow", async () => {
@@ -1257,6 +1234,23 @@ describe("orchestrator task scheduling", () => {
 		expect(root.session.systemPrompt).not.toContain("require explicit user confirmation");
 	});
 
+	it("keeps the cumulative peer-message safety fuse while allowing unrestricted dispatch concurrency", async () => {
+		const gate = barrier();
+		const { scheduler } = await setup({ limits: { maxMessages: 1 }, response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: "first independent task" });
+		const second = await scheduler.delegate({ role: "scout", task: "second independent task" });
+		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(2));
+		await vi.waitFor(() =>
+			expect(scheduler.inspect(first.id).agentId && scheduler.inspect(second.id).agentId).toBeTruthy(),
+		);
+		await scheduler.message(scheduler.root.sessionId, scheduler.inspect(first.id).agentId!, "context only");
+		await expect(
+			scheduler.message(scheduler.root.sessionId, scheduler.inspect(second.id).agentId!, "too many messages"),
+		).rejects.toThrow("Message safety limit reached");
+		await scheduler.stopAll();
+		gate.release();
+	});
+
 	it("reserves dispatch limits atomically across simultaneous requests", async () => {
 		const { scheduler } = await setup({ limits: { maxDispatches: 1 } });
 		const results = await Promise.allSettled(
@@ -1268,12 +1262,9 @@ describe("orchestrator task scheduling", () => {
 
 	it("stops running and queued tasks without waking the root with cancellation reports", async () => {
 		const gate = barrier();
-		const { scheduler, root, children } = await setup({
-			limits: { maxConcurrent: 1 },
-			response: () => [gate.response],
-		});
+		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
 		const first = await scheduler.delegate({ role: "scout", task: "long inspection" });
-		const second = await scheduler.delegate({ role: "scout", task: "queued inspection" });
+		const second = await scheduler.delegate({ role: "scout", task: "dependent inspection", dependsOn: [first.id] });
 		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
 		await scheduler.stopAll();
 		expect(scheduler.inspect(first.id).status).toBe("cancelled");
@@ -1391,15 +1382,18 @@ describe("orchestrator task scheduling", () => {
 		expect(getToolResult(root, "write").isError).toBe(true);
 	});
 
-	it("restores pending tasks as interrupted without replaying queued work", async () => {
+	it("restores pending tasks as interrupted without replaying concurrent work", async () => {
 		const gate = barrier();
 		const storage = await createHarness();
 		harnesses.push(storage);
 		const manager = SessionManager.create(storage.tempDir, join(storage.tempDir, "sessions"));
-		const original = await setup({ manager, limits: { maxConcurrent: 1 }, response: () => [gate.response] });
+		const original = await setup({ manager, response: () => [gate.response] });
 		const first = await original.scheduler.delegate({ role: "scout", task: "running inspection" });
-		const second = await original.scheduler.delegate({ role: "scout", task: "queued inspection" });
-		await vi.waitFor(() => expect(original.children[0]?.faux.state.callCount).toBe(1));
+		const second = await original.scheduler.delegate({ role: "scout", task: "concurrent inspection" });
+		await vi.waitFor(() => expect(original.children).toHaveLength(2));
+		await vi.waitFor(() =>
+			expect(original.children.filter((child) => child.faux.state.callCount === 1)).toHaveLength(2),
+		);
 		const snapshot = SessionManager.inMemory(
 			storage.tempDir,
 			undefined,
@@ -1410,8 +1404,8 @@ describe("orchestrator task scheduling", () => {
 		const recovered = await setup({ manager: snapshot });
 		expect(recovered.scheduler.inspect(first.id).status).toBe("interrupted");
 		expect(recovered.scheduler.inspect(second.id).status).toBe("interrupted");
-		expect(recovered.children).toHaveLength(1);
-		expect(recovered.children[0].faux.state.callCount).toBe(0);
+		expect(recovered.children).toHaveLength(2);
+		expect(recovered.children.every((child) => child.faux.state.callCount === 0)).toBe(true);
 		expect(recovered.root.faux.state.callCount).toBe(0);
 	});
 
