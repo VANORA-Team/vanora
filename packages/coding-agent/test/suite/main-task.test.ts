@@ -235,19 +235,19 @@ describe("planner evidence for the current request", () => {
 	it("rejects proposals without a completed planner but leaves direct worker dispatch unchanged", async () => {
 		const { scheduler, root } = await setup();
 		startRequest(root, "apply the supplied change directly");
-		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
 		expect(scheduler.getMainTask()).toBeUndefined();
 		await completed(scheduler, await scheduler.delegate({ role: "worker", task: "apply the supplied change" }));
 		await completed(scheduler, await scheduler.delegate({ role: "scout", task: "inspect the result" }));
-		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
 	});
 
 	it("persists the completed current-request planner's output as plan evidence", async () => {
 		const { scheduler, root } = await setup();
 		startRequest(root, "design the parser change");
 		const planner = await planned(scheduler);
-		const main = scheduler.proposePlan("parser change", "implement the approach");
-		expect(main.planEvidence).toEqual([`planner: ${planner.result}`]);
+		const main = scheduler.proposePlan("parser change", "implement the approach", undefined, "grill summary");
+		expect(main.planEvidence).toEqual([`planner: ${planner.result}`, "grill: grill summary"]);
 		expect(readMainTask(root.sessionManager.getBranch())?.planEvidence).toEqual(main.planEvidence);
 		scheduler.approvePlan();
 		scheduler.submitResult();
@@ -259,13 +259,16 @@ describe("planner evidence for the current request", () => {
 		startRequest(root, "previous goal");
 		const planner = await planned(scheduler);
 		startRequest(root, "different goal");
-		expect(() => scheduler.proposePlan("new goal", "new plan")).toThrow("当前用户请求");
+		expect(() => scheduler.proposePlan("new goal", "new plan", undefined, "grill summary")).toThrow("当前用户请求");
 		children
 			.find((child) => child.session.sessionId === planner.agentId)!
 			.appendResponses([fauxAssistantMessage("updated old plan")]);
 		await scheduler.continue(planner.id, "check more details");
 		await completed(scheduler, planner);
-		expect(scheduler.proposePlan("new goal", "new plan").planEvidence).toEqual(["planner: updated old plan"]);
+		expect(scheduler.proposePlan("new goal", "new plan", undefined, "grill summary").planEvidence).toEqual([
+			"planner: updated old plan",
+			"grill: grill summary",
+		]);
 	});
 
 	it.each(["queued", "running"] as const)("does not count a %s planner before completion", async (status) => {
@@ -278,11 +281,14 @@ describe("planner evidence for the current request", () => {
 		}
 		const planner = await scheduler.delegate({ role: "planner", task: "design the approach" });
 		expect(scheduler.inspect(planner.id).status).toBe(status);
-		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("待 planner 完成");
+		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("待 planner 完成");
 		expect(scheduler.getMainTask()).toBeUndefined();
 		gate.release();
 		await completed(scheduler, planner);
-		expect(scheduler.proposePlan("goal", "plan").planEvidence).toEqual(["planner: planner finished"]);
+		expect(scheduler.proposePlan("goal", "plan", undefined, "grill summary").planEvidence).toEqual([
+			"planner: planner finished",
+			"grill: grill summary",
+		]);
 	});
 
 	it("excludes a planner created before the latest user message even if it finishes afterward", async () => {
@@ -294,7 +300,7 @@ describe("planner evidence for the current request", () => {
 		startRequest(root, "new request");
 		gate.release();
 		await completed(scheduler, planner);
-		expect(() => scheduler.proposePlan("new request", "plan")).toThrow("当前用户请求");
+		expect(() => scheduler.proposePlan("new request", "plan", undefined, "grill summary")).toThrow("当前用户请求");
 	});
 
 	it("ignores completed planner work on an abandoned branch", async () => {
@@ -304,7 +310,7 @@ describe("planner evidence for the current request", () => {
 		await planned(scheduler);
 		root.sessionManager.branch(beforePlanner);
 		root.session.refreshContext();
-		expect(() => scheduler.proposePlan("goal", "plan")).toThrow("先派 planner");
+		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
 	});
 });
 
@@ -317,7 +323,7 @@ describe("main task persistence and write gate", () => {
 			if (event.type === "main_task_changed") states.push(event.task.status);
 		});
 		expect(scheduler.getMainTask()).toBeUndefined();
-		const main = scheduler.proposePlan("Fix parser", "Implement and test");
+		const main = scheduler.proposePlan("Fix parser", "Implement and test", undefined, "grill summary");
 		await expect(scheduler.delegate({ role: "worker", task: "implement parser", independent: true })).rejects.toThrow(
 			"方案待用户确认",
 		);
@@ -354,7 +360,7 @@ describe("main task persistence and write gate", () => {
 			"awaiting_acceptance",
 			"accepted",
 		]);
-		expect(scheduler.proposePlan("Next goal", "Next plan").id).not.toBe(main.id);
+		expect(scheduler.proposePlan("Next goal", "Next plan", undefined, "grill summary").id).not.toBe(main.id);
 	});
 
 	it.each(["pending_approval", "running", "awaiting_acceptance"] as const)(
@@ -362,12 +368,19 @@ describe("main task persistence and write gate", () => {
 		async (status) => {
 			const { scheduler, root } = await setup();
 			await planned(scheduler);
-			const main = scheduler.proposePlan("Existing parser goal", "existing plan");
+			const main = scheduler.proposePlan("Existing parser goal", "existing plan", undefined, "grill summary");
 			if (status !== "pending_approval") scheduler.approvePlan();
 			if (status === "awaiting_acceptance") scheduler.submitResult();
 			root.setResponses([
 				fauxAssistantMessage(
-					[fauxToolCall("tasks", { action: "propose", goal: "Competing goal", plan: "competing plan" })],
+					[
+						fauxToolCall("tasks", {
+							action: "propose",
+							goal: "Competing goal",
+							plan: "competing plan",
+							grill: "challenged the scope assumption",
+						}),
+					],
 					{ stopReason: "toolUse" },
 				),
 				fauxAssistantMessage("cannot start another main task"),
@@ -383,18 +396,55 @@ describe("main task persistence and write gate", () => {
 		},
 	);
 
+	it.each([undefined, "", "   "] as const)("rejects a proposal without a grill summary: %j", async (grill) => {
+		const { scheduler } = await setup();
+		await planned(scheduler);
+		expect(() => scheduler.proposePlan("goal", "plan", undefined, grill)).toThrow("propose requires grill");
+		expect(scheduler.getMainTask()).toBeUndefined();
+	});
+
+	it("rejects a model proposal without a grill summary", async () => {
+		const { root, scheduler } = await setup();
+		await planned(scheduler);
+		root.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("tasks", { action: "propose", goal: "Fix parser", plan: "Test empty input" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("cannot propose without grilling"),
+		]);
+		await root.session.prompt("propose a plan");
+		expect(getToolResult(root, "tasks").isError).toBe(true);
+		expect(JSON.stringify(getToolResult(root, "tasks").content)).toContain("propose requires grill");
+		expect(scheduler.getMainTask()).toBeUndefined();
+	});
+
+	it("records the grill summary in plan evidence for both proposal paths", async () => {
+		const { scheduler } = await setup();
+		await planned(scheduler);
+		expect(scheduler.proposePlan("goal", "plan", undefined, "  challenged scope  ").planEvidence).toEqual([
+			"planner: evidence ready",
+			"grill: challenged scope",
+		]);
+		scheduler.rejectPlan();
+		expect(scheduler.proposePlan("goal", "plan", "saved plan evidence", "challenged scope").planEvidence).toEqual([
+			"saved plan evidence",
+			"grill: challenged scope",
+		]);
+	});
+
 	it("rejects a plan without creating a new main task and permits a later proposal", async () => {
 		const { scheduler } = await setup();
 		await planned(scheduler);
-		const main = scheduler.proposePlan("goal", "plan");
+		const main = scheduler.proposePlan("goal", "plan", undefined, "grill summary");
 		expect(scheduler.rejectPlan()).toMatchObject({ id: main.id, status: "rejected" });
-		expect(scheduler.proposePlan("revised goal", "new plan").id).not.toBe(main.id);
+		expect(scheduler.proposePlan("revised goal", "new plan", undefined, "grill summary").id).not.toBe(main.id);
 	});
 
 	it("uses the current branch rather than a newer approval on an abandoned branch", async () => {
 		const { scheduler, root } = await setup();
 		await planned(scheduler);
-		scheduler.proposePlan("goal", "plan");
+		scheduler.proposePlan("goal", "plan", undefined, "grill summary");
 		const beforeApproval = root.sessionManager.getLeafId()!;
 		scheduler.approvePlan();
 		root.sessionManager.branch(beforeApproval);
@@ -407,7 +457,7 @@ describe("main task persistence and write gate", () => {
 		harnesses.push(directory);
 		const original = await setup(SessionManager.create(directory.tempDir, join(directory.tempDir, "sessions")));
 		await planned(original.scheduler);
-		const main = original.scheduler.proposePlan("goal", "plan");
+		const main = original.scheduler.proposePlan("goal", "plan", undefined, "grill summary");
 		const manager = SessionManager.inMemory(
 			original.root.tempDir,
 			undefined,
@@ -427,7 +477,7 @@ describe("main task persistence and write gate", () => {
 	it("does not publish or apply a transition whose persistence fails", async () => {
 		const { scheduler, root } = await setup();
 		await planned(scheduler);
-		const main = scheduler.proposePlan("goal", "plan");
+		const main = scheduler.proposePlan("goal", "plan", undefined, "grill summary");
 		const events = vi.fn();
 		scheduler.subscribe(events);
 		const storage = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementationOnce(() => {
@@ -448,7 +498,7 @@ describe("main task persistence and write gate", () => {
 		scheduler.subscribe((event) => {
 			if (event.type === "main_task_changed") event.task.goal = "listener mutation";
 		});
-		const main = scheduler.proposePlan("original goal", "plan");
+		const main = scheduler.proposePlan("original goal", "plan", undefined, "grill summary");
 		main.goal = "caller mutation";
 		expect(scheduler.getMainTask()?.goal).toBe("original goal");
 	});
@@ -462,7 +512,14 @@ describe("main task persistence and write gate", () => {
 			async () => {
 				await completed(scheduler, scheduler.list().find((task) => task.request.role === "planner")!);
 				return fauxAssistantMessage(
-					[fauxToolCall("tasks", { action: "propose", goal: "Fix parser", plan: "Test empty input" })],
+					[
+						fauxToolCall("tasks", {
+							action: "propose",
+							goal: "Fix parser",
+							plan: "Test empty input",
+							grill: "challenged the empty-input assumption",
+						}),
+					],
 					{ stopReason: "toolUse" },
 				);
 			},

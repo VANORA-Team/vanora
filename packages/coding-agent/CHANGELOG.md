@@ -22,7 +22,8 @@
 - Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
-- Added explicit child conversation reuse: every `delegate` call creates a fresh task, and the root reuses a child only by calling `tasks` with `action: "continue"`, so similar task text is never merged automatically. Scouts, planners, and reviewers share inspection tools and `todo`.
+- Added a required `grill` summary to `tasks.propose`, recording the assumptions challenged with the user; the approval dialog shows it.
+- Added explicit child conversation reuse: every `delegate` call creates a fresh task, and the root reuses a child only by calling `tasks` with `action: "continue"`, so similar task text is never merged automatically. Scouts and reviewers share inspection tools and `todo`; planners work from findings.
 - Added the `child_observe` tool, which pages through child transcripts and prior session evidence on request instead of loading large results at once.
 - Added persistent `findings` and `planner_plan` records. Scouts hold the only findings write access and planners the only plan write access; other read-class roles look them up.
 - Added the reviewer `validation` tool with a fixed command allowlist and a non-writing `check:readonly` profile, verified against structured execution facts. Approved scripts still run repository code with this process's permissions; this is an argument allowlist, not an OS sandbox.
@@ -50,6 +51,7 @@
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
 - Removed the cumulative child-agent creation quota; agent creation is governed by the configurable concurrency budget, with the dispatch safety fuse unchanged.
 - Separated task execution from acceptance. A child task now ends as `reported` when its agent execution finishes; the root completes it with `tasks` `action: "complete"` plus non-empty evidence, and a reviewer additionally needs a recorded `reviewOutcome` with review evidence. These child-task decisions stay distinct from main-task user acceptance, and child todo checkmarks are labeled self-reported.
+- The `planner` role no longer has file-reading tools and works from findings instead.
 
 ### Removed
 

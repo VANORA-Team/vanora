@@ -72,7 +72,10 @@ async function setup(
 		session: root.session,
 		limits: options.limits,
 		createChildSession: async ({ sessionManager }) => {
-			const child = await createHarness({ sessionManager });
+			const child = await createHarness({
+				sessionManager,
+				initialActiveToolNames: options.initialActiveToolNames,
+			});
 			harnesses.push(child);
 			options.configureChild?.(child);
 			child.setResponses(options.response?.(children.length) ?? [fauxAssistantMessage("child result")]);
@@ -1180,7 +1183,7 @@ describe("orchestrator task scheduling", () => {
 		}
 	});
 
-	it.each(["scout", "planner", "reviewer"] as const)(
+	it.each(["scout", "reviewer"] as const)(
 		"gives read-class %s inspection tools, todo, and peer messaging without write or delegation tools",
 		async (role) => {
 			const { root, scheduler } = await setup({
@@ -1190,7 +1193,7 @@ describe("orchestrator task scheduling", () => {
 			const reader = await finished(scheduler, readTask.id);
 			await root.session.waitForIdle();
 			const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
-			expect(readTools).toEqual(expect.arrayContaining(["read", "todo", "agent_message"]));
+			expect(readTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "agent_message"]));
 			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
 				expect(readTools).not.toContain(name);
 
@@ -1204,6 +1207,20 @@ describe("orchestrator task scheduling", () => {
 				expect(workerTools).not.toContain(name);
 		},
 	);
+
+	it("gives the planner todo and peer messaging but no file-reading tools", async () => {
+		const { root, scheduler } = await setup({
+			initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
+		});
+		const plannerTask = await scheduler.delegate({ role: "planner", task: "decide the change order" });
+		const planner = await finished(scheduler, plannerTask.id);
+		await root.session.waitForIdle();
+		const plannerTools = scheduler.host.session(planner.agentId!).getActiveToolNames();
+		expect(plannerTools).toEqual(expect.arrayContaining(["todo", "agent_message"]));
+		for (const name of ["read", "grep", "find", "ls"]) expect(plannerTools).not.toContain(name);
+		for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
+			expect(plannerTools).not.toContain(name);
+	});
 
 	it("creates more than 32 agents without a cumulative quota while respecting concurrency", async () => {
 		const gate = barrier();

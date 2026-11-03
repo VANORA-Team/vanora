@@ -51,7 +51,7 @@ export function createTasksTool(
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Inspect delegated tasks, continue the same conversation with feedback, cancel work, record reviewer outcomes, or explicitly mark a reported child task complete after checking its evidence. Reviewer outcomes (passed/issues_found/incomplete) are root judgments separate from command exit status; record scope, evidence, checks not run, and optionally cite an actual validation call ID. An incomplete review remains reported and cannot complete. Child completion is root-owned and distinct from main-task user acceptance. Before using propose, provide current-request planner evidence or an explicit saved plannerPlanId; the main-task approval remains required. Approval and acceptance are host-owned. Use list to recover child task identities, not for polling.",
+			"Inspect delegated tasks, continue the same conversation with feedback, cancel work, record reviewer outcomes, or explicitly mark a reported child task complete after checking its evidence. Reviewer outcomes (passed/issues_found/incomplete) are root judgments separate from command exit status; record scope, evidence, checks not run, and optionally cite an actual validation call ID. An incomplete review remains reported and cannot complete. Child completion is root-owned and distinct from main-task user acceptance. Before using propose, provide current-request planner evidence or an explicit saved plannerPlanId; the main-task approval remains required. propose also requires a grill summary of the assumptions you challenged with the user via ask, one question at a time with a recommended answer; facts must be resolved by a scout rather than asked of the user. Approval and acceptance are host-owned. Use list to recover child task identities, not for polling.",
 		exposure: "model-only",
 		parameters: Type.Object({
 			action: StringEnum([
@@ -66,6 +66,7 @@ export function createTasksTool(
 			] as const),
 			goal: Type.Optional(Type.String({ minLength: 1 })),
 			plan: Type.Optional(Type.String({ minLength: 1 })),
+			grill: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
 			plannerPlanId: Type.Optional(Type.String({ minLength: 1 })),
 			summary: Type.Optional(Type.String()),
 			evidence: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 50 })),
@@ -83,12 +84,17 @@ export function createTasksTool(
 			signal?.throwIfAborted();
 			const scheduler = getScheduler();
 			if (params.action === "propose" || params.action === "submit") {
+				if (params.action === "propose" && !params.grill?.trim())
+					throw new Error(
+						"propose requires grill: record the assumptions you challenged with the user and their answers",
+					);
 				const task =
 					params.action === "propose"
 						? scheduler.proposePlan(
 								params.goal ?? "",
 								params.plan ?? "",
 								params.plannerPlanId ? resolveSavedPlanEvidence?.(params.plannerPlanId) : undefined,
+								params.grill,
 							)
 						: scheduler.submitResult({
 								summary: params.summary ?? undefined,

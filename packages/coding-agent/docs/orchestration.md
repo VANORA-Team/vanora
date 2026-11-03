@@ -25,10 +25,11 @@ The scheduler assigns an agent and returns immediately. Independent tasks run co
 
 Roles specify tool access, not a mandatory workflow:
 
-- `scout`, `planner`, and `reviewer` have read access (`read`, `grep`, `find`, `ls`, `todo`) plus peer messaging, findings and plan lookup. Scouts alone may write findings; planners alone may write plans. Reviewers additionally get the `validation` command allowlist and never get arbitrary bash. Role names retain their purpose: a planner produces the approach and the order of changes, not the implementation.
+- `scout` and `reviewer` have read access (`read`, `grep`, `find`, `ls`, `todo`) plus peer messaging, findings and plan lookup. Scouts alone may write findings. Reviewers additionally get the `validation` command allowlist and never get arbitrary bash.
+- `planner`: `todo` plus peer messaging, findings and plan lookup, and no file-reading tools. Planners alone may write plans. A planner produces the approach and the order of changes, not the implementation.
 - `worker`: the configured worker tools, excluding user-interaction and delegation tools, plus peer messaging. Workers run tests and other verification commands.
 
-Planning is a delegation choice, not a phase or a mode of the root conversation. The orchestrator picks a role from what the task needs: a worker when the task can be written without design decisions inside the child, a scout when facts are missing, a planner when the work needs trade-offs or an ordering of changes. Simple edits, a handful of one-line changes, and implementing a design the user has already given go straight to a worker; no planner, dialog, or approval step is involved. A planner that returns an approach leaves implementation to a separately delegated worker.
+Planning is a delegation choice, not a phase or a mode of the root conversation. The orchestrator picks a role from what the task needs: a worker when the task can be written without design decisions inside the child, a scout when facts are missing, a planner when the work needs trade-offs or an ordering of changes. Simple edits, a handful of one-line changes, and implementing a design the user has already given go straight to a worker; no planner, dialog, or approval step is involved. A planner that returns an approach leaves implementation to a separately delegated worker. A planner works from findings, so facts are established by a scout first. Before proposing a plan, the orchestrator grills the user one question at a time with a recommended answer, and records the outcome in the `grill` argument of `tasks.propose`.
 
 Only the orchestrator can delegate. Children cannot recursively create agents or ask the user directly. They report decisions and blockers to the orchestrator.
 
