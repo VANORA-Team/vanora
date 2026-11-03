@@ -151,7 +151,27 @@ describe("InteractiveMode compaction events", () => {
 			defaultEditor: {},
 			statusContainer: { clear: vi.fn() },
 			chatContainer: { clear: vi.fn() },
-			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]) },
+			sessionManager: {
+				buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]),
+				buildDisplayEntries: vi.fn().mockReturnValue([
+					{
+						type: "message",
+						id: "old",
+						parentId: null,
+						timestamp: "2025-01-01T00:00:00Z",
+						message: { role: "user", content: "old", timestamp: 1 },
+					},
+					previousCompaction,
+					{
+						type: "message",
+						id: "kept",
+						parentId: "previous",
+						timestamp: "2025-01-02T00:00:00Z",
+						message: { role: "user", content: "kept", timestamp: 2 },
+					},
+					latestCompaction,
+				]),
+			},
 			renderSessionEntries: vi.fn(),
 			addMessageToChat: vi.fn(),
 			addCompactionCostNotice: vi.fn(),
@@ -163,18 +183,28 @@ describe("InteractiveMode compaction events", () => {
 			ui: { requestRender: vi.fn(), terminal: { setProgress: vi.fn() } },
 		};
 
+		const rebuildChatFromDisplayEntries = Reflect.get(InteractiveMode.prototype, "rebuildChatFromDisplayEntries") as (
+			this: typeof fakeThis,
+		) => void;
+		Reflect.set(fakeThis, "rebuildChatFromDisplayEntries", () => rebuildChatFromDisplayEntries.call(fakeThis));
 		const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
 			this: typeof fakeThis,
-			event: {
-				type: "compaction_end";
-				reason: "manual" | "threshold" | "overflow";
-				result: { tokensBefore: number; summary: string; usage?: Usage } | undefined;
-				aborted: boolean;
-				willRetry: boolean;
-				errorMessage?: string;
-			},
+			event:
+				| {
+						type: "entry_appended";
+						entry: typeof latestCompaction;
+				  }
+				| {
+						type: "compaction_end";
+						reason: "manual" | "threshold" | "overflow";
+						result: { tokensBefore: number; summary: string; usage?: Usage } | undefined;
+						aborted: boolean;
+						willRetry: boolean;
+						errorMessage?: string;
+				  },
 		) => Promise<void>;
 
+		await handleEvent.call(fakeThis, { type: "entry_appended", entry: latestCompaction });
 		await handleEvent.call(fakeThis, {
 			type: "compaction_end",
 			reason: "manual",
@@ -187,22 +217,67 @@ describe("InteractiveMode compaction events", () => {
 			willRetry: false,
 		});
 
-		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([previousCompaction]);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
-			expect.objectContaining({
-				role: "compactionSummary",
-				tokensBefore: 123,
-				summary: "summary",
-			}),
-		);
-		expect(fakeThis.addCompactionCostNotice).toHaveBeenCalledWith({
-			type: "compaction_cost",
-			kind: "compaction",
-			usage,
-		});
+		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(2);
+		expect(fakeThis.renderSessionEntries).toHaveBeenCalledTimes(2);
+		for (const [entries] of fakeThis.renderSessionEntries.mock.calls) {
+			expect(entries).toEqual([
+				expect.objectContaining({ id: "old" }),
+				previousCompaction,
+				expect.objectContaining({ id: "kept" }),
+				latestCompaction,
+			]);
+		}
+		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
+		expect(fakeThis.addCompactionCostNotice).not.toHaveBeenCalled();
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+	});
+
+	test("renders full history on initial load", () => {
+		const displayEntries: SessionEntry[] = [
+			{
+				type: "compaction",
+				id: "summary",
+				parentId: "later",
+				timestamp: "2025-01-01T00:00:00Z",
+				summary: "summary",
+				firstKeptEntryId: "kept",
+				tokensBefore: 10,
+			},
+			{
+				type: "message",
+				id: "old",
+				parentId: null,
+				timestamp: "2025-01-01T00:00:00Z",
+				message: { role: "user", content: "old", timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: "kept",
+				parentId: "summary",
+				timestamp: "2025-01-02T00:00:00Z",
+				message: { role: "user", content: "kept", timestamp: 2 },
+			},
+		];
+		const fakeThis = {
+			sessionManager: {
+				buildDisplayEntries: vi.fn().mockReturnValue(displayEntries),
+				getEntries: vi.fn().mockReturnValue([]),
+			},
+			renderSessionEntries: vi.fn(),
+			renderProjectTrustWarningIfNeeded: vi.fn(),
+			showStatus: vi.fn(),
+		};
+		const renderInitialMessages = Reflect.get(InteractiveMode.prototype, "renderInitialMessages") as (
+			this: typeof fakeThis,
+		) => void;
+
+		renderInitialMessages.call(fakeThis);
+
+		expect(fakeThis.sessionManager.buildDisplayEntries).toHaveBeenCalledOnce();
+		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith(displayEntries, {
+			updateFooter: true,
+			populateHistory: true,
+		});
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {

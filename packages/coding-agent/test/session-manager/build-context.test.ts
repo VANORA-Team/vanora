@@ -7,6 +7,7 @@ import {
 	type CustomEntry,
 	type ModelChangeEntry,
 	type SessionEntry,
+	SessionManager,
 	type SessionMessageEntry,
 	type ThinkingLevelChangeEntry,
 } from "../../src/core/session-manager.ts";
@@ -124,6 +125,42 @@ describe("buildSessionContext", () => {
 	});
 
 	describe("with compaction", () => {
+		it("builds display entries with summaries at their kept-entry boundaries", () => {
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "old"),
+				msg("2", "1", "assistant", "old response"),
+				msg("3", "2", "user", "kept"),
+				compaction("4", "3", "first summary", "2"),
+				msg("5", "4", "assistant", "response"),
+				msg("6", "5", "user", "new kept"),
+				compaction("7", "6", "second summary", "5"),
+				msg("8", "7", "assistant", "latest"),
+			];
+			const session = SessionManager.inMemory("/project", undefined, entries);
+
+			expect(session.buildDisplayEntries().map((entry) => entry.id)).toEqual([
+				"1",
+				"4",
+				"2",
+				"3",
+				"7",
+				"5",
+				"6",
+				"8",
+			]);
+			expect(session.buildContextEntries().map((entry) => entry.id)).toEqual(["7", "5", "6", "8"]);
+		});
+
+		it("keeps compactions at their raw position when their kept entry is not on the branch", () => {
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "old"),
+				compaction("2", "1", "summary", "missing"),
+				msg("3", "2", "assistant", "response"),
+			];
+			const session = SessionManager.inMemory("/project", undefined, entries);
+
+			expect(session.buildDisplayEntries().map((entry) => entry.id)).toEqual(["1", "2", "3"]);
+		});
 		it("includes summary before kept messages", () => {
 			const entries: SessionEntry[] = [
 				msg("1", null, "user", "first"),

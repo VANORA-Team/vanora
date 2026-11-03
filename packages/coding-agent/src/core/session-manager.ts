@@ -1661,6 +1661,32 @@ export class SessionManager {
 		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
 	}
 
+	/** Build the full transcript; unlike model context, this retains summarized entries. */
+	buildDisplayEntries(): SessionEntry[] {
+		const branch = this.getBranch();
+		const branchIds = new Set(branch.map((entry) => entry.id));
+		const insertBefore = new Map<string, CompactionEntry[]>();
+		const fallbackCompactions = new Set<string>();
+
+		for (const entry of branch) {
+			if (entry.type !== "compaction") continue;
+			if (!branchIds.has(entry.firstKeptEntryId)) {
+				fallbackCompactions.add(entry.id);
+				continue;
+			}
+			const compactions = insertBefore.get(entry.firstKeptEntryId) ?? [];
+			compactions.push(entry);
+			insertBefore.set(entry.firstKeptEntryId, compactions);
+		}
+
+		const displayEntries: SessionEntry[] = [];
+		for (const entry of branch) {
+			displayEntries.push(...(insertBefore.get(entry.id) ?? []));
+			if (entry.type !== "compaction" || fallbackCompactions.has(entry.id)) displayEntries.push(entry);
+		}
+		return displayEntries;
+	}
+
 	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.

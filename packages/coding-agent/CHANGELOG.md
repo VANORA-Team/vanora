@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- Kept pre-compaction messages visible in the interactive transcript, with the compaction summary at the point where retained history resumes.
 - Fixed the read-only child transcript never taking keyboard focus. A click that a control inside the transcript handled focused that control or the document instead of the pane, so the frame never tinted and the pane's key routing was bypassed. A click on the conversation frame's own border now focuses the pane too.
 - Fixed the jump-to-latest label ignoring clicks while the child transcript streamed. The click was re-hit against the geometry of every box the press travelled through, including the scrolling document, so any content change dropped it; only the pane's own box is pinned now.
 - Fixed drag selection ignoring a pressed pointer motion that a terminal reports as `move` instead of `drag` in the input pane and the orchestration panel, matching the conversation pane.
