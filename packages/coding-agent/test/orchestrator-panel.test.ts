@@ -7,6 +7,7 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { MainTaskStatus } from "../src/core/main-task.ts";
 import { AgentTranscriptView, planAgentTranscript } from "../src/modes/interactive/components/agent-transcript.ts";
 import {
+	agentStatusTier,
 	buildAgentRows,
 	buildMetricsCells,
 	formatContextPercent,
@@ -15,6 +16,7 @@ import {
 	nextSelectableRowIndex,
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
+	orderAgentsByStatus,
 	rowIndexAt,
 	statusColor,
 	statusMarker,
@@ -277,7 +279,8 @@ describe("orchestrator panel", () => {
 	});
 
 	test("shows the state as a single character and never as a word", () => {
-		const statuses = ["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"] as const;
+		// The fixture is already in status-tier order, which is the order the panel emits.
+		const statuses = ["queued", "running", "blocked", "completed", "failed", "cancelled", "interrupted"] as const;
 		const rows = buildAgentRows(
 			{
 				agents: statuses.map((status, index) => agent({ taskId: `task-${index}`, status })),
@@ -325,7 +328,8 @@ describe("orchestrator panel", () => {
 	});
 
 	test("keeps the state characters visible in a narrow panel", () => {
-		const statuses = ["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"] as const;
+		// The fixture is already in status-tier order, which is the order the panel emits.
+		const statuses = ["queued", "running", "blocked", "completed", "failed", "cancelled", "interrupted"] as const;
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(
 			statuses.map((status, index) => agent({ taskId: `task-${index}`, status, task: "x".repeat(80) })),
@@ -816,6 +820,207 @@ describe("orchestrator panel", () => {
 		panel.setMetrics({ ttftMs: 40, contextPercent: 55, tokensPerSecond: 9 });
 		expect(footer()).toContain("CTX 55%");
 		expect(footer()).toContain("TTFT 40ms");
+	});
+
+	test("tiers every task state for ordering", () => {
+		expect(agentStatusTier("running")).toBe(0);
+		expect(agentStatusTier("queued")).toBe(0);
+		expect(agentStatusTier("created")).toBe(1);
+		expect(agentStatusTier("blocked")).toBe(1);
+		for (const status of ["completed", "cancelled", "failed", "interrupted", "reported"] as const) {
+			expect(agentStatusTier(status)).toBe(2);
+		}
+	});
+
+	test("orders agents by tier without mutating the input", () => {
+		const input = [
+			agent({ taskId: "a", status: "completed" }),
+			agent({ taskId: "b", status: "running" }),
+			agent({ taskId: "c", status: "blocked" }),
+			agent({ taskId: "d", status: "queued" }),
+			agent({ taskId: "e", status: "failed" }),
+			agent({ taskId: "f", status: "created" }),
+		];
+		const snapshot = input.map((entry) => entry.taskId);
+
+		const ordered = orderAgentsByStatus(input);
+
+		expect(ordered.map((entry) => entry.taskId)).toEqual(["b", "d", "c", "f", "a", "e"]);
+		// The tier sort is stable, so same-tier agents keep the order they arrived in.
+		expect(ordered.filter((entry) => agentStatusTier(entry.status) === 0).map((entry) => entry.taskId)).toEqual([
+			"b",
+			"d",
+		]);
+		expect(ordered.filter((entry) => agentStatusTier(entry.status) === 2).map((entry) => entry.taskId)).toEqual([
+			"a",
+			"e",
+		]);
+		expect(input.map((entry) => entry.taskId)).toEqual(snapshot);
+	});
+
+	test("emits tier-ordered flat rows without group headers when grouping is off", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "done", status: "completed", worktreeId: "wt-1" }),
+					agent({ taskId: "active", status: "running", worktreeId: "wt-2" }),
+				],
+				selectedIndex: 0,
+				// Supplying the snapshot list alone must not turn grouping on.
+				worktrees: [
+					{ id: "wt-1", name: "first" },
+					{ id: "wt-2", name: "second" },
+				],
+			},
+			undefined,
+		);
+		expect(rows.some((row) => row.kind === "agentGroup")).toBe(false);
+		expect(rows.filter((row) => row.kind === "agent").map((row) => row.taskId)).toEqual(["active", "done"]);
+	});
+
+	test("groups agents under worktree headers with per-group closing branches", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "wt1-a", worktreeId: "wt-1" }),
+					agent({ taskId: "wt1-b", worktreeId: "wt-1", status: "completed" }),
+					agent({ taskId: "wt2-a", worktreeId: "wt-2" }),
+					agent({ taskId: "root-a" }),
+				],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [
+					{ id: "wt-1", name: "first" },
+					{ id: "wt-2", name: "second" },
+				],
+			},
+			undefined,
+		);
+		expect(rows[0]?.kind).toBe("main");
+		const headers = rows.filter((row) => row.kind === "agentGroup");
+		expect(headers.length).toBe(3);
+		for (const header of headers) {
+			expect(header.prefix).toBe("  ");
+			expect(header.text.startsWith("  ")).toBe(true);
+			expect(header.worktreeId).toBeTruthy();
+		}
+		for (const row of rows.filter((candidate) => candidate.kind === "agent")) {
+			// Agent rows keep the 3-cell connector: cursor, branch, space.
+			expect(visibleWidth(row.prefix)).toBe(3);
+			expect(row.text.slice(0, 3)).toMatch(/^[ ›][├└] $/);
+		}
+		// The last agent of every group closes its own tree.
+		for (const worktreeId of ["root", "wt-1", "wt-2"]) {
+			const headerIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === worktreeId);
+			expect(headerIndex).toBeGreaterThan(0);
+			const nextHeaderIndex = rows.findIndex((row, index) => index > headerIndex && row.kind === "agentGroup");
+			const groupRows = rows
+				.slice(headerIndex + 1, nextHeaderIndex < 0 ? rows.length : nextHeaderIndex)
+				.filter((row) => row.kind === "agent");
+			expect(groupRows.length).toBeGreaterThan(0);
+			expect(groupRows.at(-1)?.text.slice(0, 3)).toMatch(/^[ ›]└ $/);
+		}
+	});
+
+	test("orders groups root first, then active, then inactive, then empty", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "idle", worktreeId: "wt-idle", status: "completed" }),
+					agent({ taskId: "busy", worktreeId: "wt-busy", status: "running" }),
+					agent({ taskId: "root-idle", status: "completed" }),
+				],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [
+					{ id: "wt-busy", name: "busy" },
+					{ id: "wt-idle", name: "idle" },
+					{ id: "wt-empty", name: "empty" },
+				],
+			},
+			undefined,
+		);
+		const headers = rows.filter((row) => row.kind === "agentGroup");
+		expect(headers.map((row) => row.worktreeId)).toEqual(["root", "wt-busy", "wt-idle", "wt-empty"]);
+	});
+
+	test("renders an empty group for an unreferenced worktree", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", worktreeId: "wt-1" })],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [
+					{ id: "wt-1", name: "first" },
+					{ id: "wt-empty", name: "empty" },
+				],
+			},
+			undefined,
+		);
+		const headerIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === "wt-empty");
+		expect(headerIndex).toBeGreaterThan(0);
+		expect(rows[headerIndex]?.text).toBe("  empty");
+		// The next row after an empty group header is the trailing hint, not an agent.
+		expect(rows[headerIndex + 1]?.kind).toBe("empty");
+	});
+
+	test("keeps the cursor and description on the same task after reordering", () => {
+		const agents = [
+			agent({ taskId: "task-done", status: "completed", task: "finished work" }),
+			agent({ taskId: "task-live", status: "running", task: "active work" }),
+		];
+		// The selected slot still names task-done, which sorts last in the emitted rows.
+		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-done");
+		const selectedRows = rows.filter((row) => row.kind === "agent" && row.selected === true);
+
+		expect(selectedRows).toHaveLength(1);
+		expect(selectedRows[0]?.taskId).toBe("task-done");
+		expect(selectedRows[0]?.text.startsWith("›")).toBe(true);
+		// The selection and its full description stay on the same agent row, with no extra row.
+		expect(selectedRows[0]?.text.endsWith("finished work")).toBe(true);
+		expect(rows.filter((row) => row.taskId === "task-done").map((row) => row.kind)).toEqual(["agent"]);
+	});
+
+	test("keeps the selection when a group header is clicked", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setWorktreeProvider(
+			async () => [],
+			() => false,
+		);
+		panel.setAgents([agent({ taskId: "task-1" })]);
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		const headerLine = lines.findIndex((line) => line.trim() === t("orchestrator.worktree.root"));
+		expect(headerLine).toBeGreaterThan(0);
+
+		panel.handleMouse(mouseEvent(headerLine));
+
+		expect(panel.getSelectedTaskId()).toBe("task-1");
+	});
+
+	test("falls back to the raw worktree id and localizes the root label", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", worktreeId: "wt-unknown" }), agent({ taskId: "task-2" })],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [{ id: "wt-known", name: "known" }],
+			},
+			undefined,
+		);
+		const labels = rows.filter((row) => row.kind === "agentGroup").map((row) => row.text);
+		expect(labels).toContain("  wt-unknown");
+		expect(labels).toContain(`  ${t("orchestrator.worktree.root")}`);
+
+		setLocale("zh");
+		try {
+			const localized = buildAgentRows(
+				{ agents: [agent({ taskId: "task-1" })], selectedIndex: 0, groupByWorktree: true, worktrees: [] },
+				undefined,
+			);
+			expect(localized.find((row) => row.kind === "agentGroup")?.text).toBe("  根 worktree");
+		} finally {
+			setLocale("en");
+		}
 	});
 });
 

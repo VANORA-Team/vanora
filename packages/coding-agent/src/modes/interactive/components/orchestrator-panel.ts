@@ -65,10 +65,24 @@ export interface OrchestratorPanelInput {
 	/** Main-task state shown on the root row; absent before the first goal. */
 	mainTaskStatus?: MainTaskStatus;
 	maxTodosPerAgent?: number;
+	/** Group the agent rows by worktree; enabled by the host when a worktree provider exists. */
+	groupByWorktree?: boolean;
+	/** Cached worktree snapshot list, used for group labels and empty groups. */
+	worktrees?: readonly { readonly id: string; readonly name: string }[];
 }
 
 export interface OrchestratorPanelRow {
-	kind: "tabs" | "main" | "agent" | "todo" | "empty" | "worktree" | "worktreeMeta" | "worktreeDetail" | "assignment";
+	kind:
+		| "tabs"
+		| "main"
+		| "agent"
+		| "agentGroup"
+		| "todo"
+		| "empty"
+		| "worktree"
+		| "worktreeMeta"
+		| "worktreeDetail"
+		| "assignment";
 	text: string;
 	/**
 	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
@@ -182,6 +196,32 @@ export function formatAssignmentStatus(status: Assignment["status"]): string {
 	}
 }
 
+/**
+ * Status tiers for agent ordering: active work first, then waiting agents, then finished ones.
+ * The switch is exhaustive on the union, so a new status fails typecheck rather than falling into a tier.
+ */
+export function agentStatusTier(status: Assignment["status"]): 0 | 1 | 2 {
+	switch (status) {
+		case "running":
+		case "queued":
+			return 0;
+		case "created":
+		case "blocked":
+			return 1;
+		case "completed":
+		case "failed":
+		case "cancelled":
+		case "interrupted":
+		case "reported":
+			return 2;
+	}
+}
+
+/** Stable tier sort: agents in the same tier keep their input order, and the input stays untouched. */
+export function orderAgentsByStatus(agents: readonly OrchestratorPanelAgent[]): OrchestratorPanelAgent[] {
+	return [...agents].sort((a, b) => agentStatusTier(a.status) - agentStatusTier(b.status));
+}
+
 /** Main-task states that own the conversation; `off` has no row label. */
 export function formatMainTaskStatus(status: MainTaskStatus): string | undefined {
 	switch (status) {
@@ -211,6 +251,44 @@ function panelHint(): string {
 	].join(separator);
 }
 
+interface AgentGroup {
+	worktreeId: string;
+	agents: OrchestratorPanelAgent[];
+}
+
+/** One group per referenced worktree, ordered root-first, then active groups, then the rest. */
+function buildAgentGroups(
+	ordered: readonly OrchestratorPanelAgent[],
+	worktrees: readonly { readonly id: string; readonly name: string }[],
+): AgentGroup[] {
+	const groups = new Map<string, OrchestratorPanelAgent[]>();
+	for (const agent of ordered) {
+		const worktreeId = agent.worktreeId ?? "root";
+		const group = groups.get(worktreeId);
+		if (group) group.push(agent);
+		else groups.set(worktreeId, [agent]);
+	}
+	const hasActiveAgent = (agents: readonly OrchestratorPanelAgent[]): boolean =>
+		agents.some((agent) => agentStatusTier(agent.status) === 0);
+	const rank = (group: AgentGroup): number => (group.worktreeId === "root" ? 0 : hasActiveAgent(group.agents) ? 1 : 2);
+	const grouped = [...groups].map(([worktreeId, agents]) => ({ worktreeId, agents }));
+	// The sort is stable, so groups of the same rank keep their first-appearance order.
+	grouped.sort((left, right) => rank(left) - rank(right));
+	for (const worktree of worktrees) {
+		if (!groups.has(worktree.id)) grouped.push({ worktreeId: worktree.id, agents: [] });
+	}
+	return grouped;
+}
+
+/** Group label: the translated root label, else the cached worktree name, else the raw id. */
+function agentGroupLabel(
+	worktreeId: string,
+	worktrees: readonly { readonly id: string; readonly name: string }[],
+): string {
+	if (worktreeId === "root") return t("orchestrator.worktree.root");
+	return worktrees.find((worktree) => worktree.id === worktreeId)?.name ?? worktreeId;
+}
+
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
 export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: string): OrchestratorPanelRow[] {
 	// The first row always returns to the main conversation, so the panel is never a dead end while
@@ -232,11 +310,13 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 
 	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
 	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
-	for (const [index, agent] of input.agents.entries()) {
-		// The last agent closes the tree, so its branch ends instead of continuing downwards.
-		const last = index === input.agents.length - 1;
+	// The selection names an input agent, while the rows are emitted in status-tier order.
+	const selectedAgent = input.mainSelected === true ? undefined : input.agents[selectedIndex];
+	const ordered = orderAgentsByStatus(input.agents);
+	const worktrees = input.worktrees ?? [];
+	const emitAgent = (agent: OrchestratorPanelAgent, index: number, last: boolean): void => {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
-		const selected = input.mainSelected !== true && index === selectedIndex;
+		const selected = selectedAgent !== undefined && agent === selectedAgent;
 		const cursor = selected ? "›" : CURSOR_COLUMN;
 		// The state stays a single colored character: the word would eat the width the task needs.
 		const agentPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK} `;
@@ -274,6 +354,22 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 				text: `${childPrefix}${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
 			});
 		}
+	};
+	if (input.groupByWorktree === true) {
+		for (const group of buildAgentGroups(ordered, worktrees)) {
+			rows.push({
+				kind: "agentGroup",
+				worktreeId: group.worktreeId,
+				prefix: "  ",
+				text: `  ${agentGroupLabel(group.worktreeId, worktrees)}`,
+			});
+			// Each group closes its own tree, so the last agent of every group ends the branch.
+			for (const [index, agent] of group.agents.entries()) {
+				emitAgent(agent, index, index === group.agents.length - 1);
+			}
+		}
+	} else {
+		for (const [index, agent] of ordered.entries()) emitAgent(agent, index, index === ordered.length - 1);
 	}
 	rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 	return rows;
@@ -709,7 +805,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.worktrees = [];
 			this.worktreeError = undefined;
 			this.worktreesLoading = false;
-		} else if (this.view === "worktrees") {
+		} else if (this.view === "worktrees" || this.view === "agents") {
 			this.refreshWorktrees(true);
 		}
 	}
@@ -794,6 +890,9 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				selectedIndex: Math.max(0, this.selectedAgentIndex()),
 				mainSelected: this.mainSelected,
 				mainTaskStatus: this.mainTaskStatus,
+				// Grouping is enabled by the host wiring a provider, not by how many worktrees exist yet.
+				groupByWorktree: this.worktreeProvider !== undefined,
+				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
 			},
 			this.getSelectedTaskId(),
 		);
@@ -811,7 +910,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	private refreshWorktrees(immediate = false): void {
-		if (!this.worktreeProvider || this.view !== "worktrees") return;
+		if (!this.worktreeProvider || (this.view !== "worktrees" && this.view !== "agents")) return;
 		if (this.worktreeRefreshTimer) clearTimeout(this.worktreeRefreshTimer);
 		const generation = ++this.worktreeRefreshGeneration;
 		this.worktreesLoading = true;
@@ -822,7 +921,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				this.worktreeRefreshTimer = undefined;
 				void this.worktreeProvider?.()
 					.then((worktrees) => {
-						if (generation !== this.worktreeRefreshGeneration || this.view !== "worktrees") return;
+						if (
+							generation !== this.worktreeRefreshGeneration ||
+							(this.view !== "worktrees" && this.view !== "agents")
+						)
+							return;
 						this.worktreeError = undefined;
 						this.worktreesLoading = false;
 						this.applyWorktrees(worktrees);
@@ -850,7 +953,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.worktreeError = undefined;
 		this.textSelection.clear();
 		this.rowsView.scrollTo(0);
-		if (view === "worktrees") this.refreshWorktrees(true);
+		this.refreshWorktrees(true);
 		this.invalidate();
 		this.onUpdate?.();
 	}
@@ -941,7 +1044,9 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			if (this.mainSelected) {
 				if (this.agents.length === 0) return;
 				this.mainSelected = false;
-				if (this.selectedAgentIndex() < 0) this.selectedTaskId = this.agents[0]?.taskId;
+				// The first rendered agent follows the group order, which differs from the input order.
+				const firstAgent = this.selectionRows().find((row) => row.kind === "agent");
+				if (this.selectedAgentIndex() < 0) this.selectedTaskId = firstAgent?.taskId ?? this.agents[0]?.taskId;
 				this.selectionChanged();
 				return;
 			}
@@ -1094,6 +1199,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.setMainSelected();
 			return true;
 		}
+		// Group headers are labels, not entries: clicking one leaves the selection alone.
+		if (row.kind === "agentGroup") return false;
 		if ((row.kind === "worktree" || row.kind === "worktreeMeta") && row.worktreeIndex !== undefined) {
 			if (row.worktreeIndex === this.selectedWorktreeIndex) return false;
 			this.selectedWorktreeIndex = row.worktreeIndex;
@@ -1144,7 +1251,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				lines.push(...this.renderMainRow(row, lineWidth));
 				continue;
 			}
-			if (row.kind === "tabs") {
+			if (row.kind === "tabs" || row.kind === "agentGroup") {
 				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("accent", line));
 				continue;
 			}
