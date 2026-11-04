@@ -27,7 +27,7 @@ export function createWorktreeTool(manager: WorktreeManager, options: WorktreeTo
 		name: "worktree",
 		label: "Manage worktrees",
 		description:
-			"List, inspect, create, integrate, or remove a Git worktree. Create uses a new branch from `baseRef` (default HEAD) under the configured worktree root; `path` is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target integration worktree; do not retry while that rebase is active. Remove refuses dirty or ignored files, keeps the branch, and never stops agents.",
+			"List, inspect, create, integrate, or remove a Git worktree. Create uses a new branch from `baseRef` (default HEAD) under the configured worktree root; `path` is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target worktree; do not retry while that rebase is active. Remove refuses dirty or ignored files, keeps the branch, and never stops agents.",
 		promptSnippet: "Manage isolated Git worktrees for task assignments and integration.",
 		exposure: "model-only",
 		parameters,
