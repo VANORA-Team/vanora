@@ -322,8 +322,14 @@ async function runProcess(
 
 const parameters = Type.Object(
 	{
-		profile: StringEnum(VALIDATION_PROFILES),
-		testFile: Type.Optional(Type.String()),
+		profile: StringEnum(VALIDATION_PROFILES, { description: "Approved validation profile to run." }),
+		testFile: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description:
+					"Required when profile is test; one normalized repository-relative .test.ts path under an approved package test directory. Omit for check and diff-check.",
+			}),
+		),
 		worktreeId: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: false },
@@ -335,7 +341,7 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 		name: "validation",
 		label: "Run validation",
 		description:
-			"Run one approved repository validation profile: `check` (npm run check:readonly, which runs the repository check chain without Biome auto-writing), `diff-check` (git diff --check), or `test` (one .test.ts file under an approved package test directory). Validation follows the active assignment's worktree; an explicit worktreeId must match it. This is a command allowlist, not an OS sandbox: approved test files and project scripts execute repository code with this process's permissions and may have side effects. Only a small explicit environment allowlist is inherited; this does not guarantee isolation. Output is capped at 64 KiB and each run has a hard five-minute timeout.",
+			"Run one approved repository validation profile: `check` (npm run check:readonly, which runs the repository check chain without Biome auto-writing), `diff-check` (git diff --check), or `test` (requires `testFile`: one normalized repository-relative .test.ts file under an approved package test directory). Do not pass testFile for check or diff-check. Validation follows the active assignment's worktree; an explicit worktreeId must match it. This is a command allowlist, not an OS sandbox: approved test files and project scripts execute repository code with this process's permissions and may have side effects. Only a small explicit environment allowlist is inherited; this does not guarantee isolation. Output is capped at 64 KiB and each run has a hard five-minute timeout.",
 		promptSnippet:
 			"Run an allowlisted repository validation profile; project code may have side effects and this is not an OS sandbox.",
 		exposure: "model-only",
@@ -372,13 +378,13 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 				throw new Error("Could not resolve the validation repository root");
 			}
 			const root = await realpath(rootResult.stdout.trim());
-			const command = await approvedCommand(root, params.profile, params.testFile);
-			if (params.profile !== "test" && params.testFile !== undefined) {
+			if (params.profile !== "test" && "testFile" in params) {
 				throw new Error(`${params.profile} does not accept testFile`);
 			}
 			if (params.profile === "test" && params.testFile === undefined) {
 				throw new Error("test profile requires testFile");
 			}
+			const command = await approvedCommand(root, params.profile, params.testFile);
 			const snapshotBefore = await captureWorkingTreeSnapshot(root);
 			const result = await runProcess(command, signal, options);
 			const snapshotAfter = await captureWorkingTreeSnapshot(root);

@@ -96,6 +96,18 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "x",
 		description: "Cancel the selected orchestration agent",
 	},
+	"app.orchestrator.worktree.create": {
+		defaultKeys: "c",
+		description: "Create a worktree from the orchestration panel",
+	},
+	"app.orchestrator.worktree.integrate": {
+		defaultKeys: "i",
+		description: "Rebase another worktree onto the selected worktree",
+	},
+	"app.orchestrator.worktree.remove": {
+		defaultKeys: "d",
+		description: "Remove the selected worktree",
+	},
 	"app.orchestrator.agentView.back": {
 		defaultKeys: "escape",
 		description: "Leave the read-only agent transcript",

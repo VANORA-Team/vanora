@@ -1,4 +1,3 @@
-import { StringEnum } from "@vanora/ai";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -13,6 +12,7 @@ import { latestTodos as latestTodoList } from "../todo.ts";
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 20;
 const MAX_TRANSCRIPT_RECORD_CHARS = 3000;
+const CHILD_LIST_TASK_PREVIEW_LENGTH = 160;
 
 export type ChildAttemptState = "active_attempt" | "inactive_attempt" | "unknown";
 
@@ -265,34 +265,135 @@ function prospectiveWorkerCapabilities(provider: ChildObserveCapabilityProvider,
 	};
 }
 
+function rejectUnexpectedFields(action: string, params: object, allowedFields: readonly string[]): void {
+	const unexpected = Object.keys(params).filter(
+		(field) =>
+			field !== "action" &&
+			!allowedFields.includes(field) &&
+			(params as Record<string, unknown>)[field] !== undefined,
+	);
+	if (unexpected.length > 0) throw new Error(`${action} does not accept field(s): ${unexpected.join(", ")}`);
+}
+
+const listParameters = Type.Object(
+	{
+		action: Type.Literal("list"),
+		offset: Type.Optional(Type.Integer({ minimum: 0 })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+	},
+	{ additionalProperties: false },
+);
+const inspectSessionTranscriptParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		sessionId: Type.String({ minLength: 1 }),
+		offset: Type.Optional(Type.Integer({ minimum: 0 })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
+		resultLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
+	},
+	{ additionalProperties: false },
+);
+const inspectSessionFragmentParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		sessionId: Type.String({ minLength: 1 }),
+		offset: Type.Optional(Type.Integer({ minimum: 0 })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
+		resultLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
+		fragmentEntryId: Type.String({ minLength: 1 }),
+		fragmentOffset: Type.Integer({ minimum: 0 }),
+		fragmentLimit: Type.Integer({ minimum: 1, maximum: 8000 }),
+	},
+	{ additionalProperties: false },
+);
+const inspectTaskTranscriptParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		taskId: Type.String({ minLength: 1 }),
+		offset: Type.Optional(Type.Integer({ minimum: 0 })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
+		resultLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
+	},
+	{ additionalProperties: false },
+);
+const inspectTaskFragmentParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		taskId: Type.String({ minLength: 1 }),
+		offset: Type.Optional(Type.Integer({ minimum: 0 })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
+		resultLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
+		fragmentEntryId: Type.String({ minLength: 1 }),
+		fragmentOffset: Type.Integer({ minimum: 0 }),
+		fragmentLimit: Type.Integer({ minimum: 1, maximum: 8000 }),
+	},
+	{ additionalProperties: false },
+);
+const inspectSessionToolParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		sessionId: Type.String({ minLength: 1 }),
+		toolName: Type.String({ minLength: 1 }),
+	},
+	{ additionalProperties: false },
+);
+const inspectTaskToolParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		taskId: Type.String({ minLength: 1 }),
+		toolName: Type.String({ minLength: 1 }),
+	},
+	{ additionalProperties: false },
+);
+const inspectProspectiveWorkerParameters = Type.Object(
+	{
+		action: Type.Literal("inspect"),
+		prospectiveWorker: Type.Literal(true),
+		toolName: Type.Optional(Type.String({ minLength: 1 })),
+	},
+	{ additionalProperties: false },
+);
+const parameters = Type.Union([
+	listParameters,
+	inspectSessionTranscriptParameters,
+	inspectSessionFragmentParameters,
+	inspectTaskTranscriptParameters,
+	inspectTaskFragmentParameters,
+	inspectSessionToolParameters,
+	inspectTaskToolParameters,
+	inspectProspectiveWorkerParameters,
+]);
+
+interface ChildObserveInspectParameters {
+	action: "inspect";
+	sessionId?: string;
+	taskId?: string;
+	prospectiveWorker?: true;
+	toolName?: string;
+	offset?: number;
+	limit?: number;
+	resultOffset?: number;
+	resultLimit?: number;
+	fragmentEntryId?: string;
+	fragmentOffset?: number;
+	fragmentLimit?: number;
+}
+
 /** Root-only read access to associated child sessions and their persisted observable transcript. */
 export function createChildObserveTool(
 	host: SessionHost,
 	scheduler: TaskScheduler,
 	capabilityProvider: ChildObserveCapabilityProvider,
 ) {
-	const parameters = Type.Object(
-		{
-			action: StringEnum(["list", "inspect"] as const),
-			sessionId: Type.Optional(Type.String()),
-			taskId: Type.Optional(Type.String()),
-			prospectiveWorker: Type.Optional(Type.Literal(true)),
-			toolName: Type.Optional(Type.String({ minLength: 1 })),
-			offset: Type.Optional(Type.Integer({ minimum: 0 })),
-			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
-			resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
-			resultLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
-			fragmentEntryId: Type.Optional(Type.String()),
-			fragmentOffset: Type.Optional(Type.Integer({ minimum: 0 })),
-			fragmentLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8000 })),
-		},
-		{ additionalProperties: false },
-	);
 	return defineTool<typeof parameters, unknown>({
 		name: "child_observe",
 		label: "Child observe",
 		description:
-			"List concise child task summaries and pagination, then inspect relevant children or prospective worker capabilities. Child inspection uses live runtime metadata when loaded; otherwise it reads only recorded tool declarations from a read-only session without reopening runtimes or running extensions/models. Historical and root-candidate metadata are not availability guarantees. Parameters are returned only when toolName is supplied. Transcript pages are bounded; large records and task reports return fragment instructions. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
+			"`list` returns short child IDs, roles, statuses, and task previews. Use `inspect` with exactly one of sessionId, taskId, or prospectiveWorker=true to read a child transcript or optional capability metadata. Capability inspection is informational only and is not a dispatch prerequisite. Add toolName to inspect one tool's metadata; transcript pagination fields cannot be combined with toolName. Transcript pages are bounded; large records and task reports return fragment instructions. For a fragment, provide fragmentEntryId, fragmentOffset, and fragmentLimit together. Child inspection uses live runtime metadata when loaded; otherwise it reads only recorded tool declarations from a read-only session without reopening runtimes or running extensions/models. Historical and root-candidate metadata are not availability guarantees. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
 		exposure: "model-only",
 		parameters,
 		async execute(_toolCallId, params, signal) {
@@ -300,19 +401,7 @@ export function createChildObserveTool(
 			const references = childReferences(scheduler);
 			const tasksByAgent = childTasks(scheduler);
 			if (params.action === "list") {
-				if (
-					params.sessionId ||
-					params.taskId ||
-					params.prospectiveWorker ||
-					params.toolName ||
-					params.resultOffset !== undefined ||
-					params.resultLimit !== undefined ||
-					params.fragmentEntryId ||
-					params.fragmentOffset !== undefined ||
-					params.fragmentLimit !== undefined
-				) {
-					throw new Error("list does not accept inspect parameters");
-				}
+				rejectUnexpectedFields(params.action, params, ["offset", "limit"]);
 				const hosted = new Map(host.list(scheduler.root.sessionId).map((child) => [child.id, child]));
 				const ids = new Set([...references.keys(), ...hosted.keys(), ...tasksByAgent.keys()]);
 				const summaries = [...ids].map((id) => {
@@ -323,7 +412,8 @@ export function createChildObserveTool(
 						taskId: task?.id ?? null,
 						agentId: id,
 						role: task?.request.role ?? null,
-						task: task?.request.task.slice(0, 400) ?? null,
+						task: task?.request.task.slice(0, CHILD_LIST_TASK_PREVIEW_LENGTH) ?? null,
+						taskTruncated: Boolean(task && task.request.task.length > CHILD_LIST_TASK_PREVIEW_LENGTH),
 						status: task?.status ?? null,
 						attempt: task?.attempt ?? null,
 						onCurrentBranch: snapshot?.currentBranchVisible ?? false,
@@ -342,61 +432,80 @@ export function createChildObserveTool(
 						total: summaries.length,
 						nextOffset: offset + children.length < summaries.length ? offset + children.length : null,
 					},
-					newWorkerCapabilitiesQuery: { action: "inspect", prospectiveWorker: true },
 				};
 				return { content: [{ type: "text", text: JSON.stringify(details) }], details };
 			}
 
+			const inspectParams = params as ChildObserveInspectParameters;
 			const selectors =
-				Number(Boolean(params.sessionId)) +
-				Number(Boolean(params.taskId)) +
-				Number(Boolean(params.prospectiveWorker));
+				Number(Boolean(inspectParams.sessionId)) +
+				Number(Boolean(inspectParams.taskId)) +
+				Number(Boolean(inspectParams.prospectiveWorker));
 			if (selectors !== 1)
 				throw new Error("inspect requires exactly one of sessionId, taskId, or prospectiveWorker=true");
-			if (params.prospectiveWorker) {
-				if (
-					params.offset !== undefined ||
-					params.limit !== undefined ||
-					params.resultOffset !== undefined ||
-					params.resultLimit !== undefined ||
-					params.fragmentEntryId ||
-					params.fragmentOffset !== undefined ||
-					params.fragmentLimit !== undefined
-				)
-					throw new Error("prospective worker inspection does not accept transcript parameters");
-				const capabilities = prospectiveWorkerCapabilities(capabilityProvider, params.toolName);
+			if (inspectParams.prospectiveWorker) {
+				rejectUnexpectedFields(params.action, params, ["prospectiveWorker", "toolName"]);
+				const capabilities = prospectiveWorkerCapabilities(capabilityProvider, inspectParams.toolName);
 				return { content: [{ type: "text", text: JSON.stringify({ capabilities }) }], details: { capabilities } };
 			}
+			const selectorField = inspectParams.sessionId ? "sessionId" : "taskId";
+			if (inspectParams.toolName) {
+				rejectUnexpectedFields(params.action, params, [selectorField, "toolName"]);
+			} else {
+				rejectUnexpectedFields(params.action, params, [
+					selectorField,
+					"offset",
+					"limit",
+					"resultOffset",
+					"resultLimit",
+					"fragmentEntryId",
+					"fragmentOffset",
+					"fragmentLimit",
+				]);
+			}
 			if (
-				params.toolName &&
-				(params.offset !== undefined ||
-					params.limit !== undefined ||
-					params.resultOffset !== undefined ||
-					params.resultLimit !== undefined ||
-					params.fragmentEntryId ||
-					params.fragmentOffset !== undefined ||
-					params.fragmentLimit !== undefined)
+				inspectParams.toolName &&
+				(inspectParams.offset !== undefined ||
+					inspectParams.limit !== undefined ||
+					inspectParams.resultOffset !== undefined ||
+					inspectParams.resultLimit !== undefined ||
+					inspectParams.fragmentEntryId ||
+					inspectParams.fragmentOffset !== undefined ||
+					inspectParams.fragmentLimit !== undefined)
 			)
 				throw new Error("toolName inspection does not accept transcript parameters");
-			if (params.resultOffset !== undefined && !params.taskId && !params.sessionId)
-				throw new Error("result fragments require taskId or sessionId");
-			if (params.fragmentEntryId && (params.fragmentOffset === undefined || params.fragmentLimit === undefined))
-				throw new Error("entry fragments require fragmentOffset and fragmentLimit");
-			let task = params.taskId
-				? (scheduler.list().find((candidate) => candidate.id === params.taskId) ??
-					[...tasksByAgent.values()].find((snapshot) => snapshot.task.id === params.taskId)?.task)
+			const hasFragmentParameter =
+				inspectParams.fragmentEntryId !== undefined ||
+				inspectParams.fragmentOffset !== undefined ||
+				inspectParams.fragmentLimit !== undefined;
+			if (
+				hasFragmentParameter &&
+				(!inspectParams.fragmentEntryId ||
+					inspectParams.fragmentOffset === undefined ||
+					inspectParams.fragmentLimit === undefined)
+			)
+				throw new Error("entry fragments require fragmentEntryId, fragmentOffset, and fragmentLimit together");
+			let task = inspectParams.taskId
+				? (scheduler.list().find((candidate) => candidate.id === inspectParams.taskId) ??
+					[...tasksByAgent.values()].find((snapshot) => snapshot.task.id === inspectParams.taskId)?.task)
 				: undefined;
-			if (params.taskId && !task) throw new Error("Task does not belong to the current root session");
-			const id = task?.agentId ?? params.sessionId;
-			if (!id) throw new Error("Task has no associated child agent");
+			if (inspectParams.taskId && !task) throw new Error("Task does not belong to the current root session");
+			const id = task?.agentId ?? inspectParams.sessionId;
+			if (!id) throw new Error("Task has no associated child session");
 			const hosted = host.list(scheduler.root.sessionId).find((child) => child.id === id);
 			const runtime = hosted && !hosted.closed ? host.session(id) : undefined;
 			const sessionManager = readonlyChildSession(host, scheduler, id, references);
 			const taskSnapshot = tasksByAgent.get(id);
 			task ??= taskSnapshot?.task;
 			const state = readHostState(sessionManager.getEntries());
-			const capabilities = childCapabilities(sessionManager, runtime, task, capabilityProvider, params.toolName);
-			if (params.toolName) {
+			const capabilities = childCapabilities(
+				sessionManager,
+				runtime,
+				task,
+				capabilityProvider,
+				inspectParams.toolName,
+			);
+			if (inspectParams.toolName) {
 				const details = {
 					task: task
 						? {
@@ -426,8 +535,8 @@ export function createChildObserveTool(
 					? reportEntry.data.result
 					: undefined;
 			const records = transcriptEntries(sessionManager.getBranch());
-			const offset = params.offset ?? 0;
-			const limit = params.limit ?? DEFAULT_PAGE_SIZE;
+			const offset = inspectParams.offset ?? 0;
+			const limit = inspectParams.limit ?? DEFAULT_PAGE_SIZE;
 			if (limit > MAX_PAGE_SIZE) throw new Error(`limit must not exceed ${MAX_PAGE_SIZE}`);
 			const page = records.slice(offset, offset + limit).map((record) => {
 				const serialized = JSON.stringify(record);
@@ -442,21 +551,21 @@ export function createChildObserveTool(
 			});
 			const executionResult = savedResult ?? hosted?.result;
 			const reportCharacters = Array.from(task?.result ?? executionResult?.output ?? "");
-			const resultOffset = params.resultOffset ?? 0;
-			const resultLimit = params.resultLimit ?? 4000;
+			const resultOffset = inspectParams.resultOffset ?? 0;
+			const resultLimit = inspectParams.resultLimit ?? 4000;
 			const resultChunk = reportCharacters.slice(resultOffset, resultOffset + resultLimit).join("");
 			const resultNextOffset =
 				resultOffset + Math.min(resultLimit, reportCharacters.length - resultOffset) < reportCharacters.length
 					? resultOffset + Math.min(resultLimit, reportCharacters.length - resultOffset)
 					: null;
-			const fragmentRecord = params.fragmentEntryId
-				? records.find((record) => record.entryId === params.fragmentEntryId)
+			const fragmentRecord = inspectParams.fragmentEntryId
+				? records.find((record) => record.entryId === inspectParams.fragmentEntryId)
 				: undefined;
-			if (params.fragmentEntryId && !fragmentRecord) throw new Error("Transcript entry was not found");
+			if (inspectParams.fragmentEntryId && !fragmentRecord) throw new Error("Transcript entry was not found");
 			const fragmentText = fragmentRecord ? JSON.stringify(fragmentRecord) : undefined;
 			const fragmentCharacters = fragmentText ? Array.from(fragmentText) : [];
-			const fragmentOffset = params.fragmentOffset ?? 0;
-			const fragmentLimit = params.fragmentLimit ?? 4000;
+			const fragmentOffset = inspectParams.fragmentOffset ?? 0;
+			const fragmentLimit = inspectParams.fragmentLimit ?? 4000;
 			const errors = new Set<string>();
 			if (hosted?.result?.error) errors.add(hosted.result.error);
 			if (savedResult?.error) errors.add(savedResult.error);
@@ -522,9 +631,9 @@ export function createChildObserveTool(
 					executionError: [...errors],
 				},
 				todo: latestTodoList(sessionManager.getBranch()),
-				transcript: params.fragmentEntryId
+				transcript: inspectParams.fragmentEntryId
 					? {
-							entryId: params.fragmentEntryId,
+							entryId: inspectParams.fragmentEntryId,
 							offset: fragmentOffset,
 							limit: fragmentLimit,
 							total: fragmentCharacters.length,

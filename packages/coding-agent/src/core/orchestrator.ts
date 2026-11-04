@@ -24,7 +24,7 @@ import { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from 
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
 import { createValidationTool } from "./tools/validation.ts";
-import { createWorktreeTool } from "./tools/worktree.ts";
+import { createWorktreeControlSurface, createWorktreeTool, type WorktreeControlSurface } from "./tools/worktree.ts";
 import { WorktreeManager } from "./worktree-manager.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
@@ -109,6 +109,8 @@ export interface OrchestratorOptions {
 
 export interface Orchestrator {
 	scheduler: TaskScheduler;
+	/** Read and manage registered worktrees through scheduler-aware lifecycle guards. */
+	worktrees?: WorktreeControlSurface;
 	/** Capture newly registered worker tools, then keep the root on its orchestration loadout. */
 	refreshTools(): void;
 	dispose(): Promise<void>;
@@ -223,17 +225,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			resolveWorktree,
 		});
 	const childToolDefinitions = new Map<string, Map<string, ToolDefinition>>();
-	const childCustomTools = (id: string): ToolDefinition[] => {
-		const identity = () => childIdentity(id);
-		const definitions = new Map<string, ToolDefinition>([
-			["agent_message", createAgentMessageTool(getScheduler, id)],
-			["findings", createFindingsTool(findingsStore, identity)],
-			["planner_plan", createPlannerPlanTool(planStore, identity)],
-			["validation", childValidationTool(id)],
-		]);
-		childToolDefinitions.set(id, definitions);
-		return [...definitions.values()];
-	};
 	const getWorkerTools = () =>
 		[
 			...new Set([
@@ -252,7 +243,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		registerSubagentTool: false,
 		restore: false,
 		childToolNames: getWorkerTools,
-		childCustomTools,
 	});
 	const removeRootToolGuard = root.addToolCallGuard((name) =>
 		isOrchestratorTool(name)
@@ -341,8 +331,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				};
 				const identity = () => childIdentity(agent.sessionId);
 				ensureTool("agent_message", () => createAgentMessageTool(getScheduler, agent.sessionId));
-				ensureTool("findings", () => createFindingsTool(findingsStore, identity));
-				ensureTool("planner_plan", () => createPlannerPlanTool(planStore, identity));
+				const findingActions =
+					task.request.role === "scout"
+						? (["write", "list", "search", "inspect"] as const)
+						: (["list", "search", "inspect"] as const);
+				ensureTool("findings", () => createFindingsTool(findingsStore, identity, findingActions));
+				ensureTool("planner_plan", () =>
+					createPlannerPlanTool(planStore, identity, plannerPlanActions(task.request.role)),
+				);
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
 				const tools = new Set(policy.allowedToolNames);
@@ -363,7 +359,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
-		root.registerCustomTool(createTaskSubagentTool(getScheduler));
+		root.registerCustomTool(
+			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
+		);
 		root.registerCustomTool(createTasksTool(getScheduler, (path) => inspectPlannerArtifact(path)));
 		root.registerCustomTool(createAgentMessageTool(getScheduler, root.sessionId));
 		const capabilityProvider: ChildObserveCapabilityProvider = {
@@ -373,24 +371,31 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		};
 		root.registerCustomTool(createChildObserveTool(host, scheduler, capabilityProvider));
 		root.registerCustomTool(
-			createFindingsTool(findingsStore, () => ({
-				role: "orchestrator",
-				ownerId: root.sessionId,
-				branchId: currentBranchId(),
-				agentId: root.sessionId,
-				taskId: "root",
-			})),
+			createFindingsTool(
+				findingsStore,
+				() => ({
+					role: "orchestrator",
+					ownerId: root.sessionId,
+					branchId: currentBranchId(),
+					agentId: root.sessionId,
+					taskId: "root",
+				}),
+				["list", "search", "inspect"],
+			),
 		);
 		root.registerCustomTool(createPlannerPlanTool(planStore, rootPlanIdentity, plannerPlanActions("orchestrator")));
+		let worktrees: WorktreeControlSurface | undefined;
 		if (worktreeManager) {
-			root.registerCustomTool(
-				createWorktreeTool(worktreeManager, { isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id) }),
-			);
+			worktrees = createWorktreeControlSurface(worktreeManager, {
+				isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id),
+			});
+			root.registerCustomTool(createWorktreeTool(worktrees));
 		}
 		refreshTools();
 		await scheduler.restore();
 		return {
 			scheduler,
+			...(worktrees ? { worktrees } : {}),
 			refreshTools,
 			async dispose() {
 				removeRootToolGuard();

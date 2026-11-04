@@ -12,6 +12,11 @@ import {
 } from "@vanora/tui";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 import { t } from "../../../core/i18n/index.ts";
+import {
+	formatOrchestrationActivityCall,
+	formatOrchestrationActivityError,
+	formatOrchestrationActivityOutcome,
+} from "../orchestration-activity.ts";
 
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
@@ -175,19 +180,28 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private formatCompactActivity(): string {
-		let text = formatToolCallWithArgs(this.toolName, this.args, theme, false);
+		const activity = formatOrchestrationActivityCall(this.toolName, this.args) ?? this.toolName;
+		const title = theme.fg("toolTitle", theme.bold(activity));
 		if (!this.result) {
-			if (this.executionStarted) text += `\n${theme.fg("warning", "running")}`;
-			return text;
+			if (this.executionStarted) return `${title}\n${theme.fg("warning", "running")}`;
+			return title;
 		}
 
 		const status = this.isPartial ? "running" : this.result.isError ? "failed" : "complete";
 		const color = this.isPartial ? "warning" : this.result.isError ? "error" : "success";
+		const output = this.getTextOutput();
+		const outcome = this.result.isError
+			? formatOrchestrationActivityError(this.result.details, output)
+			: formatOrchestrationActivityOutcome(this.toolName, this.args, this.result.details, output);
 		const duration =
 			!this.isPartial && this.result.durationMs !== undefined
 				? ` · ${formatToolDuration(this.result.durationMs)}`
 				: "";
-		return `${text}\n${theme.fg(color, `${status}${duration}`)}`;
+		const errorDetailHint =
+			this.result.isError && outcome
+				? ` ${theme.fg("muted", `(${keyHint("app.tools.expand", t("common.toExpand"))})`)}`
+				: "";
+		return `${title}\n${theme.fg(color, `${status}${outcome ? ` · ${outcome}` : ""}${duration}`)}${errorDetailHint}`;
 	}
 
 	private createResultRegion(component: Component): MouseRegion {

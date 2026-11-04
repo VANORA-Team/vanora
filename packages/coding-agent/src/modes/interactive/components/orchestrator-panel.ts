@@ -18,6 +18,7 @@ import { t } from "../../../core/i18n/index.ts";
 import type { MainTaskStatus } from "../../../core/main-task.ts";
 import type { ScheduledTask } from "../../../core/task-scheduler.ts";
 import { type TodoItem, todoMarker } from "../../../core/todo.ts";
+import type { WorktreeSnapshot } from "../../../core/worktree-manager.ts";
 import { type ThemeColor, theme } from "../theme/theme.ts";
 import { keyHint, keyHints } from "./keybinding-hints.ts";
 
@@ -29,12 +30,32 @@ export interface OrchestratorPanelMetrics {
 
 export interface OrchestratorPanelAgent {
 	taskId: string;
+	agentId?: string;
+	worktreeId?: string;
 	role: string;
 	task: string;
 	status: ScheduledTask["status"];
 	reviewOutcome?: ScheduledTask["reviewOutcome"];
 	todos: readonly TodoItem[];
 }
+
+export interface OrchestratorPanelWorktreeControls {
+	list(): Promise<WorktreeSnapshot[]>;
+	isInUse(id: string): boolean;
+	create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot>;
+	integrate(
+		sourceId: string,
+		targetId: string,
+	): Promise<{
+		state: "rebased" | "already_integrated" | "conflict";
+		sourceId: string;
+		targetId: string;
+		message: string;
+	}>;
+	remove(id: string): Promise<void>;
+}
+
+type OrchestratorPanelView = "agents" | "worktrees";
 
 export interface OrchestratorPanelInput {
 	agents: readonly OrchestratorPanelAgent[];
@@ -47,7 +68,7 @@ export interface OrchestratorPanelInput {
 }
 
 export interface OrchestratorPanelRow {
-	kind: "main" | "agent" | "todo" | "empty";
+	kind: "tabs" | "main" | "agent" | "todo" | "empty" | "worktree" | "worktreeMeta" | "worktreeDetail" | "assignment";
 	text: string;
 	/**
 	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
@@ -55,16 +76,22 @@ export interface OrchestratorPanelRow {
 	 */
 	prefix: string;
 	taskId?: string;
+	worktreeId?: string;
 	agentIndex?: number;
+	worktreeIndex?: number;
 	selected?: boolean;
 	status?: ScheduledTask["status"];
 	/** Continuation line of the selected agent's full task description. */
 	isTaskDescription?: boolean;
+	tabTargets?: Array<{ start: number; end: number; view: OrchestratorPanelView }>;
 }
 
 const MAX_TASK_LENGTH = 48;
 const MAX_TODO_LENGTH = 56;
 const DEFAULT_MAX_TODOS = 4;
+const MAX_WORKTREE_NAME_LENGTH = 20;
+const MAX_BRANCH_LENGTH = 24;
+const MAX_ASSIGNMENT_TASK_LENGTH = 32;
 /** Tree connectors, so the root row reads as the parent of the agents below it. */
 const BRANCH = "├";
 const LAST_BRANCH = "└";
@@ -187,10 +214,7 @@ function panelHint(): string {
 }
 
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
-export function buildAgentRows(
-	input: OrchestratorPanelInput,
-	selectedTaskId: string | undefined,
-): OrchestratorPanelRow[] {
+export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: string): OrchestratorPanelRow[] {
 	// The first row always returns to the main conversation, so the panel is never a dead end while
 	// a child transcript is open. Its trailing status describes the main task, when there is one.
 	const mainStatus = input.mainTaskStatus ? formatMainTaskStatus(input.mainTaskStatus) : undefined;
@@ -265,6 +289,155 @@ export function buildAgentRows(
 	return rows;
 }
 
+interface OrchestratorPanelWorktreeInput {
+	worktrees: readonly WorktreeSnapshot[];
+	agents: readonly OrchestratorPanelAgent[];
+	selectedIndex: number;
+	isInUse: (worktreeId: string) => boolean | undefined;
+}
+
+function formatShortHead(head: string): string {
+	return head.length > 12 ? head.slice(0, 12) : head;
+}
+
+function worktreeDisplayName(worktree: WorktreeSnapshot): string {
+	return worktree.primary ? t("orchestrator.worktree.root") : worktree.name;
+}
+
+function worktreeAssignments(worktreeId: string, agents: readonly OrchestratorPanelAgent[]): OrchestratorPanelAgent[] {
+	return agents.filter((agent) => (agent.worktreeId ?? "root") === worktreeId);
+}
+
+function worktreeActionBlockReason(
+	worktree: WorktreeSnapshot,
+	isInUse: (worktreeId: string) => boolean | undefined,
+	action: "integrate" | "remove",
+): string | undefined {
+	if (action === "remove" && worktree.primary) return t("orchestrator.worktree.cannotRemoveRoot");
+	const inUse = isInUse(worktree.id);
+	if (inUse === undefined) return t("orchestrator.worktree.cannotVerifyUsage");
+	if (inUse) return t("orchestrator.worktree.inUse");
+	if (worktree.dirty) return t("orchestrator.worktree.dirty", { count: worktree.changedFiles });
+	if (action === "integrate" && !worktree.branch) return t("orchestrator.worktree.detached");
+	return undefined;
+}
+
+/** Build a root-first worktree list and details for the selected checkout. */
+export function buildWorktreeRows(input: OrchestratorPanelWorktreeInput): OrchestratorPanelRow[] {
+	if (input.worktrees.length === 0) {
+		return [
+			{ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.worktree.empty")}` },
+			{
+				kind: "empty",
+				prefix: "  ",
+				text: `  ${keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create"))}`,
+			},
+		];
+	}
+	const worktrees = [...input.worktrees].sort((left, right) => Number(right.primary) - Number(left.primary));
+	const selectedIndex = Math.max(0, Math.min(worktrees.length - 1, input.selectedIndex));
+	const rows: OrchestratorPanelRow[] = [];
+	for (const [index, worktree] of worktrees.entries()) {
+		const assignments = worktreeAssignments(worktree.id, input.agents);
+		const dirtyLabel = worktree.dirty
+			? t("orchestrator.worktree.changed", { count: worktree.changedFiles })
+			: t("orchestrator.worktree.clean");
+		rows.push({
+			kind: "worktree",
+			worktreeId: worktree.id,
+			worktreeIndex: index,
+			selected: index === selectedIndex,
+			prefix: "  ",
+			text: `${index === selectedIndex ? "›" : " "} ${truncateText(cleanText(worktreeDisplayName(worktree)), MAX_WORKTREE_NAME_LENGTH)} · ${truncateText(cleanText(worktree.branch ?? t("orchestrator.worktree.detachedBranch")), MAX_BRANCH_LENGTH)}`,
+		});
+		rows.push({
+			kind: "worktreeMeta",
+			worktreeId: worktree.id,
+			worktreeIndex: index,
+			prefix: "   ",
+			text: `   ${dirtyLabel} · ${t("orchestrator.worktree.assignmentCount", { count: assignments.length })}`,
+		});
+	}
+
+	const selected = worktrees[selectedIndex];
+	if (!selected) return rows;
+	const assignments = worktreeAssignments(selected.id, input.agents);
+	rows.push({ kind: "worktreeDetail", prefix: "  ", text: "  ─────────────────────────" });
+	rows.push({
+		kind: "worktreeDetail",
+		worktreeId: selected.id,
+		prefix: "  ",
+		text: `  ${t("orchestrator.worktree.detail", { name: cleanText(worktreeDisplayName(selected)) })}`,
+	});
+	rows.push({
+		kind: "worktreeDetail",
+		worktreeId: selected.id,
+		prefix: "  ",
+		text: `  ${t("orchestrator.worktree.head", { head: formatShortHead(selected.head) })}`,
+	});
+	rows.push({
+		kind: "worktreeDetail",
+		worktreeId: selected.id,
+		prefix: "  ",
+		text: `  ${t("orchestrator.worktree.path", { path: cleanText(selected.path) })}`,
+	});
+	rows.push({
+		kind: "worktreeDetail",
+		worktreeId: selected.id,
+		prefix: "  ",
+		text: `  ${t("orchestrator.worktree.assignments", { count: assignments.length })}`,
+	});
+	if (assignments.length === 0) {
+		rows.push({
+			kind: "empty",
+			worktreeId: selected.id,
+			prefix: "   ",
+			text: `   ${t("orchestrator.worktree.noAssignments")}`,
+		});
+	} else {
+		for (const assignment of assignments) {
+			const task = truncateText(cleanText(assignment.task), MAX_ASSIGNMENT_TASK_LENGTH);
+			rows.push({
+				kind: "assignment",
+				taskId: assignment.taskId,
+				worktreeId: selected.id,
+				status: assignment.status,
+				prefix: "   ",
+				text: `   ${assignment.role} ${statusMarker(assignment.status)} ${formatTaskStatus(assignment.status)} · ${task}`,
+			});
+			if (assignment.agentId) {
+				rows.push({
+					kind: "worktreeDetail",
+					taskId: assignment.taskId,
+					worktreeId: selected.id,
+					prefix: "    ",
+					text: `    ${t("orchestrator.worktree.agent", { id: assignment.agentId.slice(0, 8) })}`,
+				});
+			}
+		}
+	}
+
+	const integrateReason = worktreeActionBlockReason(selected, input.isInUse, "integrate");
+	const removeReason = worktreeActionBlockReason(selected, input.isInUse, "remove");
+	rows.push({ kind: "worktreeDetail", prefix: "  ", text: "  ─────────────────────────" });
+	rows.push({
+		kind: "worktreeDetail",
+		prefix: "  ",
+		text: `  ${keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create"))}`,
+	});
+	rows.push({
+		kind: "worktreeDetail",
+		prefix: "  ",
+		text: `  ${integrateReason ?? keyHint("app.orchestrator.worktree.integrate", t("orchestrator.worktree.hint.integrate"))}`,
+	});
+	rows.push({
+		kind: "worktreeDetail",
+		prefix: "  ",
+		text: `  ${removeReason ?? keyHint("app.orchestrator.worktree.remove", t("orchestrator.worktree.hint.remove"))}`,
+	});
+	return rows;
+}
+
 /**
  * Wrap one row to the panel width while repeating its tree prefix, so a wrapped row keeps drawing
  * the same connector column instead of truncating the task text with an ellipsis. The prefix holds
@@ -290,7 +463,11 @@ export function wrapRowText(row: OrchestratorPanelRow, width: number): string[] 
  * Next agent row in `direction`, skipping description and other non-agent rows. Returns -1 when no
  * agent row lies in that direction, so callers can apply their own boundary behavior.
  */
-export function nextSelectableRowIndex(rows: OrchestratorPanelRow[], fromIndex: number, direction: 1 | -1): number {
+export function nextSelectableRowIndex(
+	rows: readonly OrchestratorPanelRow[],
+	fromIndex: number,
+	direction: 1 | -1,
+): number {
 	for (let index = fromIndex + direction; index >= 0 && index < rows.length; index += direction) {
 		const row = rows[index];
 		if (row?.kind === "agent" && row.isTaskDescription !== true) return index;
@@ -379,7 +556,8 @@ class OrchestratorMetricsComponent implements Component {
 	}
 
 	render(width: number): string[] {
-		return [this.build(width)];
+		const line = this.build(width);
+		return line ? [line] : [];
 	}
 }
 
@@ -393,14 +571,22 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private agents: OrchestratorPanelAgent[] = [];
 	/** In-memory only: the task id that owns the cursor and the one expanded description. */
 	private selectedTaskId: string | undefined;
+	private view: OrchestratorPanelView = "agents";
+	private worktrees: WorktreeSnapshot[] = [];
+	private selectedWorktreeIndex = 0;
 	/** True while the main session row, not an agent row, is the highlighted entry. */
 	private mainSelected = false;
 	private _focused = false;
 	private metrics: OrchestratorPanelMetrics | undefined;
 	private mainTaskStatus: MainTaskStatus | undefined;
 	private dataProvider?: () => OrchestratorPanelAgent[];
+	private worktreeProvider?: () => Promise<WorktreeSnapshot[]>;
+	private worktreeInUseProvider?: (id: string) => boolean;
 	private metricsProvider?: () => OrchestratorPanelMetrics | undefined;
 	private mainTaskProvider?: () => MainTaskStatus | undefined;
+	private worktreeRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	private worktreeRefreshGeneration = 0;
+	private worktreesLoading = false;
 	private readonly rowsView: ScrollView;
 	private readonly metricsView: OrchestratorMetricsComponent;
 	private pressedRow: OrchestratorPanelRow | undefined;
@@ -420,6 +606,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Cancel the running turn, if there is one, without leaving the panel. */
 	onCancelTurn?: () => void;
 	onCopy?: () => void;
+	onWorktreeError?: (message: string) => void;
+	onWorktreeBlocked?: (message: string) => void;
+	onCreateWorktree?: () => void;
+	onIntegrateWorktree?: (sourceId: string) => void;
+	onRemoveWorktree?: (worktreeId: string) => void;
 
 	constructor() {
 		super();
@@ -459,6 +650,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			scrollBy: (direction) => this.rowsView.scrollBy(direction) !== direction,
 		});
 		this.metricsView = new OrchestratorMetricsComponent((width) => {
+			if (this.view === "worktrees") {
+				this.sourceMetrics = "";
+				return "";
+			}
 			this.sourceMetrics = theme.fg("muted", renderMetricsLine(this.currentMetrics(), width));
 			return this.textSelection.range
 				? (this.textSelection.highlightLines([this.sourceMetrics], this.sourceRows.length)[0] ?? "")
@@ -509,6 +704,26 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.dataProvider = provider;
 	}
 
+	/** Worktree snapshots and usage checks are owned by the orchestrator, not the renderer. */
+	setWorktreeProvider(
+		provider: (() => Promise<WorktreeSnapshot[]>) | undefined,
+		isInUse: ((id: string) => boolean) | undefined,
+	): void {
+		this.worktreeProvider = provider;
+		this.worktreeInUseProvider = isInUse;
+		this.worktreeRefreshGeneration++;
+		if (this.worktreeRefreshTimer) clearTimeout(this.worktreeRefreshTimer);
+		this.worktreeRefreshTimer = undefined;
+		if (!provider) {
+			if (this.view === "worktrees") this.setView("agents");
+			this.worktrees = [];
+			this.worktreeError = undefined;
+			this.worktreesLoading = false;
+		} else if (this.view === "worktrees") {
+			this.refreshWorktrees(true);
+		}
+	}
+
 	/**
 	 * The host owns which session the footer describes (root, or the open read-only child view), so
 	 * the panel only pulls from this provider on refresh and never inspects sessions itself.
@@ -547,8 +762,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			if (this.mainTaskStatus !== status) this.textSelection.clear();
 			this.mainTaskStatus = status;
 		}
+		if (this.view === "worktrees") this.refreshWorktrees();
 		this.invalidate();
 		this.onUpdate?.();
+	}
+
+	/** Refresh worktree status after a completed create, integration, or removal action. */
+	refreshWorktreesNow(): void {
+		this.refreshWorktrees(true);
 	}
 
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
@@ -588,6 +809,117 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		);
 	}
 
+	private applyWorktrees(worktrees: readonly WorktreeSnapshot[]): void {
+		const previousId = this.worktrees[this.selectedWorktreeIndex]?.id;
+		if (JSON.stringify(this.worktrees) !== JSON.stringify(worktrees)) this.textSelection.clear();
+		this.worktrees = [...worktrees].sort((left, right) => Number(right.primary) - Number(left.primary));
+		const preservedIndex = previousId ? this.worktrees.findIndex((worktree) => worktree.id === previousId) : -1;
+		this.selectedWorktreeIndex =
+			preservedIndex >= 0
+				? preservedIndex
+				: Math.min(this.selectedWorktreeIndex, Math.max(0, this.worktrees.length - 1));
+	}
+
+	private refreshWorktrees(immediate = false): void {
+		if (!this.worktreeProvider || this.view !== "worktrees") return;
+		if (this.worktreeRefreshTimer) clearTimeout(this.worktreeRefreshTimer);
+		const generation = ++this.worktreeRefreshGeneration;
+		this.worktreesLoading = true;
+		this.invalidate();
+		this.onUpdate?.();
+		this.worktreeRefreshTimer = setTimeout(
+			() => {
+				this.worktreeRefreshTimer = undefined;
+				void this.worktreeProvider?.()
+					.then((worktrees) => {
+						if (generation !== this.worktreeRefreshGeneration || this.view !== "worktrees") return;
+						this.worktreeError = undefined;
+						this.worktreesLoading = false;
+						this.applyWorktrees(worktrees);
+						this.invalidate();
+						this.onUpdate?.();
+					})
+					.catch((error: unknown) => {
+						if (generation !== this.worktreeRefreshGeneration) return;
+						this.worktreeError = error instanceof Error ? error.message : String(error);
+						this.worktreesLoading = false;
+						this.invalidate();
+						this.onWorktreeError?.(this.worktreeError);
+						this.onUpdate?.();
+					});
+			},
+			immediate ? 0 : 200,
+		);
+	}
+
+	private worktreeError: string | undefined;
+
+	private setView(view: OrchestratorPanelView): void {
+		if (view === this.view || (view === "worktrees" && !this.worktreeProvider)) return;
+		this.view = view;
+		this.worktreeError = undefined;
+		this.textSelection.clear();
+		this.rowsView.scrollTo(0);
+		if (view === "worktrees") this.refreshWorktrees(true);
+		this.invalidate();
+		this.onUpdate?.();
+	}
+
+	private toggleView(): void {
+		this.setView(this.view === "agents" ? "worktrees" : "agents");
+	}
+
+	private panelRows(): OrchestratorPanelRow[] {
+		const content =
+			this.view === "agents"
+				? this.selectionRows()
+				: buildWorktreeRows({
+						worktrees: this.worktrees,
+						agents: this.agents,
+						selectedIndex: this.selectedWorktreeIndex,
+						isInUse: (id) => this.isWorktreeInUse(id),
+					});
+		if (this.view === "worktrees" && this.worktreesLoading && this.worktrees.length === 0) {
+			content.splice(0, content.length, {
+				kind: "empty",
+				prefix: "  ",
+				text: `  ${t("orchestrator.worktree.loading")}`,
+			});
+		}
+		if (this.view === "worktrees" && this.worktreeError) {
+			content.unshift({ kind: "empty", prefix: "  ", text: `  ${t("orchestrator.worktree.loadFailed")}` });
+		}
+		if (!this.worktreeProvider) return content;
+		const agentsTab = t("orchestrator.panel.agentsTab");
+		const worktreesTab = t("orchestrator.panel.worktreesTab");
+		const agentsSegment = this.view === "agents" ? `[${agentsTab}]` : ` ${agentsTab} `;
+		const separator = "   ";
+		const worktreesSegment = this.view === "worktrees" ? `[${worktreesTab}]` : ` ${worktreesTab} `;
+		const switchHint = keyHint("tui.input.tab", t("orchestrator.panel.switchView"));
+		const tabText = `  ${agentsSegment}${separator}${worktreesSegment} · ${switchHint}`;
+		const agentsStart = 2;
+		const worktreesStart = agentsStart + visibleWidth(agentsSegment + separator);
+		const tabRow: OrchestratorPanelRow = {
+			kind: "tabs",
+			prefix: "  ",
+			text: tabText,
+			tabTargets: [
+				{ start: agentsStart, end: worktreesStart - visibleWidth(separator), view: "agents" },
+				{ start: worktreesStart, end: worktreesStart + visibleWidth(worktreesSegment), view: "worktrees" },
+			],
+		};
+		return [tabRow, ...content];
+	}
+
+	private isWorktreeInUse(id: string): boolean | undefined {
+		if (!this.worktreeInUseProvider) return undefined;
+		try {
+			return this.worktreeInUseProvider(id);
+		} catch {
+			return undefined;
+		}
+	}
+
 	getSelectedTaskId(): string | undefined {
 		if (this.mainSelected) return undefined;
 		return this.agents.some((agent) => agent.taskId === this.selectedTaskId) ? this.selectedTaskId : undefined;
@@ -595,6 +927,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
+		if (kb.matches(data, "tui.input.tab")) {
+			this.toggleView();
+			return;
+		}
+		if (this.view === "worktrees") {
+			this.handleWorktreeInput(data);
+			return;
+		}
 		if (kb.matches(data, "tui.select.up")) {
 			if (this.mainSelected) return;
 			const rows = this.selectionRows();
@@ -643,6 +983,43 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 	}
 
+	private handleWorktreeInput(data: string): void {
+		const kb = getKeybindings();
+		if (kb.matches(data, "tui.select.up")) {
+			if (this.selectedWorktreeIndex > 0) {
+				this.selectedWorktreeIndex--;
+				this.selectionChanged();
+			}
+		} else if (kb.matches(data, "tui.select.down")) {
+			if (this.selectedWorktreeIndex < this.worktrees.length - 1) {
+				this.selectedWorktreeIndex++;
+				this.selectionChanged();
+			}
+		} else if (kb.matches(data, "app.orchestrator.worktree.create")) {
+			this.onCreateWorktree?.();
+		} else if (kb.matches(data, "app.orchestrator.worktree.integrate")) {
+			const worktree = this.worktrees[this.selectedWorktreeIndex];
+			if (worktree) {
+				const reason = worktreeActionBlockReason(worktree, (id) => this.isWorktreeInUse(id), "integrate");
+				if (reason) this.onWorktreeBlocked?.(reason);
+				else this.onIntegrateWorktree?.(worktree.id);
+			}
+		} else if (kb.matches(data, "app.orchestrator.worktree.remove")) {
+			const worktree = this.worktrees[this.selectedWorktreeIndex];
+			if (worktree) {
+				const reason = worktreeActionBlockReason(worktree, (id) => this.isWorktreeInUse(id), "remove");
+				if (reason) this.onWorktreeBlocked?.(reason);
+				else this.onRemoveWorktree?.(worktree.id);
+			}
+		} else if (kb.matches(data, "app.message.copy")) {
+			this.onCopy?.();
+		} else if (kb.matches(data, "app.interrupt")) {
+			this.onCancelTurn?.();
+		} else if (kb.matches(data, "tui.select.cancel")) {
+			this.onClose?.();
+		}
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		const result = this.handlePanelMouse(event);
 		if (!result) return undefined;
@@ -675,7 +1052,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		if (event.type === "press") {
 			const row = this.rowAt(event.y);
 			this.pressedRow = row;
-			if (row) this.selectRow(row);
+			if (row && row.kind !== "tabs") this.selectRow(row);
 			this.textSelection.press(event);
 			return { handled: true, focus: true, capture: true, selectionCapture: true };
 		}
@@ -683,7 +1060,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		const pressed = this.pressedRow;
 		this.pressedRow = undefined;
 		const row = pressed ?? this.rowAt(event.y);
-		const changed = row ? this.selectRow(row) : false;
+		const changed = row ? this.selectRow(row, event.x) : false;
 		// A row that opens another view hands the keyboard to that view, so the panel must not take
 		// focus back after the click dispatched the action.
 		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
@@ -709,20 +1086,33 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Rows start at the panel's top edge, so the panel-local y is the rows viewport y. */
 	private rowAt(y: number): OrchestratorPanelRow | undefined {
 		if (y < 0 || y >= this.rowsView.viewportHeight) return undefined;
-		const rows = this.selectionRows();
+		const rows = this.panelRows();
 		const index = this.rowIndexAtLine(rows, Math.floor(y) + Math.max(0, Math.trunc(this.rowsView.scrollTop)));
 		const row = index === undefined ? undefined : rows[index];
 		return row?.kind === "empty" ? undefined : row;
 	}
 
-	private selectRow(row: OrchestratorPanelRow): boolean {
+	private selectRow(row: OrchestratorPanelRow, x = 0): boolean {
+		if (row.kind === "tabs") {
+			const target = row.tabTargets?.find((range) => x >= range.start && x < range.end);
+			if (!target || target.view === this.view) return false;
+			this.setView(target.view);
+			return true;
+		}
 		if (row.kind === "main") {
 			if (this.mainSelected) return false;
 			this.setMainSelected();
 			return true;
 		}
-		// Description rows carry their parent agent's taskId, so a click there selects the parent.
-		if (row.taskId === undefined) return false;
+		if ((row.kind === "worktree" || row.kind === "worktreeMeta") && row.worktreeIndex !== undefined) {
+			if (row.worktreeIndex === this.selectedWorktreeIndex) return false;
+			this.selectedWorktreeIndex = row.worktreeIndex;
+			this.selectionChanged();
+			return true;
+		}
+		// Agent todo/description rows carry their parent taskId. Worktree assignment details do not
+		// change the hidden Agents selection while the Worktrees view is open.
+		if (this.view !== "agents" || row.agentIndex === undefined || row.taskId === undefined) return false;
 		if (row.taskId === this.selectedTaskId && !this.mainSelected) return false;
 		this.selectedTaskId = row.taskId;
 		this.mainSelected = false;
@@ -755,7 +1145,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		this.renderedWidth = lineWidth;
 		const lines: string[] = [];
-		for (const row of this.selectionRows()) {
+		for (const row of this.panelRows()) {
 			if (row.isTaskDescription) {
 				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("dim", line));
 				continue;
@@ -768,11 +1158,28 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				lines.push(...this.renderMainRow(row, lineWidth));
 				continue;
 			}
-			const color: ThemeColor = row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : "text";
+			if (row.kind === "tabs") {
+				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("accent", line));
+				continue;
+			}
+			if (row.kind === "worktree" || row.kind === "assignment") {
+				lines.push(...this.renderWorktreeRow(row, lineWidth));
+				continue;
+			}
+			const color: ThemeColor =
+				row.kind === "empty" ? "muted" : row.kind === "todo" || row.kind === "worktreeMeta" ? "dim" : "text";
 			for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg(color, line));
 		}
 		this.sourceRows = lines;
 		return this.textSelection.range ? this.textSelection.highlightLines(lines, 0) : lines;
+	}
+
+	private renderWorktreeRow(row: OrchestratorPanelRow, width: number): string[] {
+		const color: ThemeColor = row.kind === "assignment" && row.status ? statusColor(row.status) : "text";
+		return wrapRowText(row, width).map((line) => {
+			const styled = theme.fg(row.selected ? "accent" : color, line);
+			return row.selected && this._focused ? theme.bg("selectedBg", styled) : styled;
+		});
 	}
 
 	private renderMainRow(row: OrchestratorPanelRow, width: number): string[] {

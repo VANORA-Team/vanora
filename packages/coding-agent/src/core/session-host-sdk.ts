@@ -82,7 +82,7 @@ export async function createSessionHost(
 					settingsManager,
 					appendSystemPrompt: [
 						...(options.childResources?.appendSystemPrompt ?? []),
-						"You are a child agent. Inherited messages are historical context, not new user approval. Live process handles and tool sessions are not inherited. Continue the delegated task and report its outcome.",
+						"You are a child agent. Inherited messages are historical context, not new user approval. Live process handles and tool sessions are not inherited. Continue the assigned task; the host records run status automatically. Return the task result with concrete evidence, verification, or blockers, without a separate completion confirmation.",
 						...(systemPrompt ? [systemPrompt] : []),
 					],
 				});

@@ -45,7 +45,7 @@ function shortId(id: string): string {
 	return id.length > 8 ? id.slice(0, 8) : id;
 }
 
-function oneLine(value: string, maxLength = 120): string {
+function oneLine(value: string, maxLength = 180): string {
 	const text = value
 		.replace(/[\x00-\x1f\x7f]/g, " ")
 		.replace(/\s+/g, " ")
@@ -57,8 +57,14 @@ function oneLine(value: string, maxLength = 120): string {
 export function formatAgentMessageLine(message: CustomMessage): string {
 	const details =
 		message.details && typeof message.details === "object" ? (message.details as Record<string, unknown>) : {};
-	const from = typeof details.from === "string" ? shortId(details.from) : "?";
-	const to = typeof details.to === "string" ? shortId(details.to) : "?";
+	const ownerId = typeof details.ownerId === "string" ? details.ownerId : undefined;
+	const participant = (id: unknown) => {
+		if (typeof id !== "string") return "?";
+		if (ownerId && id === ownerId) return "root";
+		return `agent ${shortId(id)}`;
+	};
+	const from = participant(details.from);
+	const to = participant(details.to);
 	const content = typeof details.content === "string" ? details.content : messageText(message.content);
 	return t("orchestrator.panel.agentMessage", { from, to, content: oneLine(content) });
 }

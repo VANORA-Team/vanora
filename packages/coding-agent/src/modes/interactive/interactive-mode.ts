@@ -179,6 +179,7 @@ import {
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
 	type OrchestratorPanelMetrics,
+	type OrchestratorPanelWorktreeControls,
 } from "./components/orchestrator-panel.ts";
 import { PromptInput } from "./components/prompt-input.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
@@ -1172,6 +1173,11 @@ export class InteractiveMode {
 				.cancel(taskId)
 				.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 		};
+		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
+		this.orchestratorPanel.onWorktreeBlocked = (message) => this.showStatus(message);
+		this.orchestratorPanel.onCreateWorktree = () => void this.createWorktreeFromPanel();
+		this.orchestratorPanel.onIntegrateWorktree = (sourceId) => void this.integrateWorktreeFromPanel(sourceId);
+		this.orchestratorPanel.onRemoveWorktree = (worktreeId) => void this.removeWorktreeFromPanel(worktreeId);
 		this.bindOrchestratorPanel();
 		this.orchestratorPanel.refresh();
 		const viewport = createChatViewport({
@@ -3632,6 +3638,11 @@ export class InteractiveMode {
 	private bindOrchestratorPanel(): void {
 		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
 		const orchestrator = this.runtimeHost.orchestrator;
+		const worktrees = this.orchestratorWorktreeControls();
+		this.orchestratorPanel?.setWorktreeProvider(
+			worktrees ? () => this.orchestratorWorktreeControls()?.list() ?? Promise.resolve([]) : undefined,
+			worktrees ? (id) => this.orchestratorWorktreeControls()?.isInUse(id) ?? true : undefined,
+		);
 		if (!orchestrator) return;
 		const refresh = () => this.orchestratorPanel?.refresh();
 		this.orchestratorPanelUnsubscribes.push(
@@ -3671,6 +3682,126 @@ export class InteractiveMode {
 		);
 	}
 
+	private orchestratorWorktreeControls(): OrchestratorPanelWorktreeControls | undefined {
+		return this.runtimeHost.orchestrator?.worktrees;
+	}
+
+	private async createWorktreeFromPanel(): Promise<void> {
+		const controls = this.orchestratorWorktreeControls();
+		if (!controls) return;
+		const name = await this.showExtensionInput(
+			t("orchestrator.worktree.createTitle"),
+			t("orchestrator.worktree.createPlaceholder"),
+		);
+		const trimmedName = name?.trim();
+		if (!trimmedName) return;
+		try {
+			const worktree = await controls.create({ name: trimmedName });
+			this.showStatus(
+				t("orchestrator.worktree.created", { name: worktree.name, branch: worktree.branch ?? "detached" }),
+			);
+			this.orchestratorPanel?.refreshWorktreesNow();
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async integrateWorktreeFromPanel(sourceId: string): Promise<void> {
+		const controls = this.orchestratorWorktreeControls();
+		if (!controls) return;
+		try {
+			const worktrees = await controls.list();
+			const source = worktrees.find((worktree) => worktree.id === sourceId);
+			if (!source) throw new Error(t("orchestrator.worktree.missing"));
+			this.assertWorktreeMutationAllowed(source, controls, "integrate");
+			const sourceName = source.primary ? t("orchestrator.worktree.root") : source.name;
+			const targets = worktrees.filter(
+				(worktree) =>
+					worktree.id !== source.id &&
+					worktree.branch !== undefined &&
+					!worktree.dirty &&
+					!controls.isInUse(worktree.id),
+			);
+			if (targets.length === 0) throw new Error(t("orchestrator.worktree.noIntegrateTargets"));
+			const labels = targets.map(
+				(target) =>
+					`${target.primary ? t("orchestrator.worktree.root") : target.name} · ${target.branch} [${target.id}]`,
+			);
+			const selected = await this.showExtensionSelector(t("orchestrator.worktree.integrateTitle"), labels);
+			if (!selected) return;
+			const target = targets[labels.indexOf(selected)];
+			if (!target) return;
+			const targetName = target.primary ? t("orchestrator.worktree.root") : target.name;
+			const confirmed = await this.showExtensionConfirm(
+				t("orchestrator.worktree.integrateConfirmTitle"),
+				t("orchestrator.worktree.integrateConfirm", {
+					target: targetName,
+					targetBranch: target.branch ?? "detached",
+					source: sourceName,
+					sourceBranch: source.branch ?? "detached",
+				}),
+			);
+			if (!confirmed) return;
+			const latest = await controls.list();
+			const latestSource = latest.find((worktree) => worktree.id === source.id);
+			const latestTarget = latest.find((worktree) => worktree.id === target.id);
+			if (!latestSource || !latestTarget) throw new Error(t("orchestrator.worktree.missing"));
+			this.assertWorktreeMutationAllowed(latestSource, controls, "integrate");
+			this.assertWorktreeMutationAllowed(latestTarget, controls, "integrate");
+			const result = await controls.integrate(source.id, target.id);
+			if (result.state === "conflict") {
+				this.showError(result.message);
+			} else if (result.state === "already_integrated") {
+				this.showStatus(t("orchestrator.worktree.alreadyIntegrated", { source: sourceName, target: targetName }));
+			} else {
+				this.showStatus(t("orchestrator.worktree.integrated", { source: sourceName, target: targetName }));
+			}
+			this.orchestratorPanel?.refreshWorktreesNow();
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async removeWorktreeFromPanel(worktreeId: string): Promise<void> {
+		const controls = this.orchestratorWorktreeControls();
+		if (!controls) return;
+		try {
+			const worktree = (await controls.list()).find((candidate) => candidate.id === worktreeId);
+			if (!worktree) throw new Error(t("orchestrator.worktree.missing"));
+			this.assertWorktreeMutationAllowed(worktree, controls, "remove");
+			const confirmed = await this.showExtensionConfirm(
+				t("orchestrator.worktree.removeTitle"),
+				t("orchestrator.worktree.removeConfirm", {
+					name: worktree.name,
+					branch: worktree.branch ?? "detached",
+					path: worktree.path,
+				}),
+			);
+			if (!confirmed) return;
+			const latest = (await controls.list()).find((candidate) => candidate.id === worktreeId);
+			if (!latest) throw new Error(t("orchestrator.worktree.missing"));
+			this.assertWorktreeMutationAllowed(latest, controls, "remove");
+			await controls.remove(worktreeId);
+			this.showStatus(
+				t("orchestrator.worktree.removed", { name: worktree.name, branch: worktree.branch ?? "detached" }),
+			);
+			this.orchestratorPanel?.refreshWorktreesNow();
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private assertWorktreeMutationAllowed(
+		worktree: { id: string; primary: boolean; branch?: string; dirty: boolean; changedFiles: number },
+		controls: OrchestratorPanelWorktreeControls,
+		action: "integrate" | "remove",
+	): void {
+		if (action === "remove" && worktree.primary) throw new Error(t("orchestrator.worktree.cannotRemoveRoot"));
+		if (controls.isInUse(worktree.id)) throw new Error(t("orchestrator.worktree.inUse"));
+		if (worktree.dirty) throw new Error(t("orchestrator.worktree.dirty", { count: worktree.changedFiles }));
+		if (action === "integrate" && !worktree.branch) throw new Error(t("orchestrator.worktree.detached"));
+	}
+
 	/** Read task state and each child's todo list only when an event asks for a refresh. */
 	private collectOrchestratorAgents(): OrchestratorPanelAgent[] {
 		const orchestrator = this.runtimeHost.orchestrator;
@@ -3679,6 +3810,8 @@ export class InteractiveMode {
 			const session = findTaskSession(orchestrator, task.id);
 			return {
 				taskId: task.id,
+				...(task.agentId ? { agentId: task.agentId } : {}),
+				worktreeId: task.worktreeId ?? task.request.worktreeId ?? "root",
 				role: task.request.role,
 				task: task.request.task,
 				status: task.status,

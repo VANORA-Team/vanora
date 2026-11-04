@@ -882,11 +882,11 @@ export class TaskScheduler {
 		return this.inspectTaskGroup(id);
 	}
 
-	/** Worktrees remain in use while their assigned children are awaiting, queued, or running. */
+	/** Omitted worktree IDs inherit the root session's cwd, so treat those assignments as using root. */
 	isWorktreeInUse(worktreeId: string): boolean {
 		return this.list().some(
 			(task) =>
-				task.worktreeId === worktreeId &&
+				(task.worktreeId === worktreeId || (worktreeId === "root" && task.worktreeId === undefined)) &&
 				(this.active.has(task.id) || ["created", "queued", "running"].includes(task.status)),
 		);
 	}

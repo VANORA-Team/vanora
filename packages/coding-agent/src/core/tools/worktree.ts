@@ -1,61 +1,180 @@
-import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { defineTool } from "../extensions/types.ts";
-import type { WorktreeManager } from "../worktree-manager.ts";
+import { WorktreeManager, type WorktreeSnapshot } from "../worktree-manager.ts";
 
-const parameters = Type.Object(
-	{
-		action: StringEnum(["list", "inspect", "create", "integrate", "remove"] as const),
-		id: Type.Optional(Type.String()),
-		name: Type.Optional(Type.String()),
-		branch: Type.Optional(Type.String()),
-		baseRef: Type.Optional(Type.String()),
-		path: Type.Optional(Type.String()),
-		sourceId: Type.Optional(Type.String()),
-		targetId: Type.Optional(Type.String()),
-	},
-	{ additionalProperties: false },
-);
+const parameters = Type.Union([
+	Type.Object(
+		{
+			action: Type.Literal("list"),
+			offset: Type.Optional(Type.Integer({ minimum: 0 })),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object({ action: Type.Literal("inspect"), id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+	Type.Object(
+		{
+			action: Type.Literal("create"),
+			name: Type.String({ minLength: 1, maxLength: 160 }),
+			branch: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+			baseRef: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+			path: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			action: Type.Literal("integrate"),
+			sourceId: Type.String({ minLength: 1 }),
+			targetId: Type.String({ minLength: 1 }),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object({ action: Type.Literal("remove"), id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+]);
+
+function rejectUnexpectedFields(action: string, params: object, allowedFields: readonly string[]): void {
+	const unexpected = Object.keys(params).filter(
+		(field) =>
+			field !== "action" &&
+			!allowedFields.includes(field) &&
+			(params as Record<string, unknown>)[field] !== undefined,
+	);
+	if (unexpected.length > 0) throw new Error(`${action} does not accept field(s): ${unexpected.join(", ")}`);
+}
+
+export interface WorktreeIntegrationResult {
+	state: "rebased" | "already_integrated" | "conflict";
+	sourceId: string;
+	targetId: string;
+	message: string;
+}
+
+interface WorktreeLifecycle {
+	list(): Promise<WorktreeSnapshot[]>;
+	inspect(id: string): Promise<WorktreeSnapshot>;
+	create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot>;
+	integrate(sourceId: string, targetId: string): Promise<WorktreeIntegrationResult>;
+	remove(id: string): Promise<void>;
+}
+
+export interface WorktreeControlSurface extends WorktreeLifecycle {
+	isInUse(id: string): boolean;
+}
 
 export interface WorktreeToolOptions {
 	isWorktreeInUse?: (id: string) => boolean | Promise<boolean>;
 }
 
+export interface WorktreeControlSurfaceOptions {
+	isWorktreeInUse?: (id: string) => boolean;
+}
+
+function createWorktreeLifecycle(
+	manager: WorktreeManager,
+	isWorktreeInUse: WorktreeToolOptions["isWorktreeInUse"],
+): WorktreeLifecycle {
+	return {
+		list: () => manager.list(),
+		inspect: (id) => manager.inspect(id),
+		create: (input) => manager.create(input),
+		async integrate(sourceId, targetId) {
+			for (const id of [sourceId, targetId]) {
+				if (await isWorktreeInUse?.(id)) {
+					throw new Error(`Cannot integrate worktree ${id} while it is used by an active agent`);
+				}
+			}
+			return manager.integrate(sourceId, targetId);
+		},
+		async remove(id) {
+			if (await isWorktreeInUse?.(id)) {
+				throw new Error(`Worktree ${id} is used by a running agent`);
+			}
+			await manager.remove(id);
+		},
+	};
+}
+
+/** Share lifecycle operations and active-use guards between the tool and the interactive UI. */
+export function createWorktreeControlSurface(
+	manager: WorktreeManager,
+	options: WorktreeControlSurfaceOptions = {},
+): WorktreeControlSurface {
+	const lifecycle = createWorktreeLifecycle(manager, options.isWorktreeInUse);
+	return {
+		...lifecycle,
+		isInUse: (id) => options.isWorktreeInUse?.(id) ?? false,
+	};
+}
+
 /** Create model-facing worktree lifecycle operations backed by Git worktrees. */
-export function createWorktreeTool(manager: WorktreeManager, options: WorktreeToolOptions = {}) {
+export function createWorktreeTool(
+	manager: WorktreeManager,
+	options?: WorktreeToolOptions,
+): ReturnType<typeof defineWorktreeTool>;
+export function createWorktreeTool(controls: WorktreeControlSurface): ReturnType<typeof defineWorktreeTool>;
+export function createWorktreeTool(
+	managerOrControls: WorktreeManager | WorktreeControlSurface,
+	options: WorktreeToolOptions = {},
+) {
+	const controls =
+		managerOrControls instanceof WorktreeManager
+			? createWorktreeLifecycle(managerOrControls, options.isWorktreeInUse)
+			: managerOrControls;
+	return defineWorktreeTool(controls);
+}
+
+function defineWorktreeTool(controls: WorktreeLifecycle) {
 	return defineTool<typeof parameters, unknown>({
 		name: "worktree",
 		label: "Manage worktrees",
 		description:
-			"List, inspect, create, integrate, or remove a Git worktree. Create uses a new branch from `baseRef` (default HEAD) under the configured worktree root; `path` is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target worktree; do not retry while that rebase is active. Remove refuses dirty or ignored files, keeps the branch, and never stops agents.",
+			"Use paginated `list` with optional offset/limit, `inspect` or `remove` with id, `create` with name and optional branch/baseRef/path, or `integrate` with sourceId and targetId. List shows short summaries; inspect returns path and commit details. Create uses a new branch from baseRef (default HEAD) under the configured worktree root; path is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target worktree; do not retry while that rebase is active. Remove refuses dirty or ignored files, keeps the branch, and never stops agents.",
 		promptSnippet: "Manage isolated Git worktrees for task assignments and integration.",
 		exposure: "model-only",
 		parameters,
 		async execute(_toolCallId, params) {
 			switch (params.action) {
 				case "list": {
-					const worktrees = await manager.list();
+					rejectUnexpectedFields(params.action, params, ["offset", "limit"]);
+					const allWorktrees = await controls.list();
+					const offset = params.offset ?? 0;
+					const limit = params.limit ?? 10;
+					const worktrees = allWorktrees.slice(offset, offset + limit);
+					const summaries = worktrees.map((worktree) => ({
+						id: worktree.id,
+						name: worktree.name,
+						branch: worktree.branch,
+						primary: worktree.primary,
+						dirty: worktree.dirty,
+						changedFiles: worktree.changedFiles,
+					}));
+					const pagination = {
+						offset,
+						limit,
+						total: allWorktrees.length,
+						nextOffset: offset + worktrees.length < allWorktrees.length ? offset + worktrees.length : null,
+					};
+					const text =
+						allWorktrees.length === 0
+							? "No Git worktrees found."
+							: worktrees.length === 0
+								? `No worktrees in this page (${allWorktrees.length} total).`
+								: `Showing worktrees ${offset + 1}-${offset + worktrees.length} of ${allWorktrees.length}:\n${worktrees
+										.map(
+											(worktree) =>
+												`[${worktree.id}] ${worktree.name} · ${worktree.branch ?? "detached"} · ${worktree.dirty ? `${worktree.changedFiles} changed` : "clean"}`,
+										)
+										.join("\n")}`;
 					return {
-						content: [
-							{
-								type: "text",
-								text:
-									worktrees.length === 0
-										? "No Git worktrees found."
-										: worktrees
-												.map(
-													(worktree) =>
-														`[${worktree.id}] ${worktree.name} · ${worktree.branch ?? "detached"} · ${worktree.dirty ? `${worktree.changedFiles} changed` : "clean"}`,
-												)
-												.join("\n"),
-							},
-						],
-						details: { worktrees },
+						content: [{ type: "text", text }],
+						details: { worktrees: summaries, pagination },
 					};
 				}
 				case "inspect": {
+					rejectUnexpectedFields(params.action, params, ["id"]);
 					if (!params.id) throw new Error("inspect requires id");
-					const worktree = await manager.inspect(params.id);
+					const worktree = await controls.inspect(params.id);
 					return {
 						content: [
 							{
@@ -67,8 +186,9 @@ export function createWorktreeTool(manager: WorktreeManager, options: WorktreeTo
 					};
 				}
 				case "create": {
+					rejectUnexpectedFields(params.action, params, ["name", "branch", "baseRef", "path"]);
 					if (!params.name) throw new Error("create requires name");
-					const worktree = await manager.create({
+					const worktree = await controls.create({
 						name: params.name,
 						...(params.branch ? { branch: params.branch } : {}),
 						...(params.baseRef ? { baseRef: params.baseRef } : {}),
@@ -85,13 +205,9 @@ export function createWorktreeTool(manager: WorktreeManager, options: WorktreeTo
 					};
 				}
 				case "integrate": {
+					rejectUnexpectedFields(params.action, params, ["sourceId", "targetId"]);
 					if (!params.sourceId || !params.targetId) throw new Error("integrate requires sourceId and targetId");
-					for (const id of [params.sourceId, params.targetId]) {
-						if (await options.isWorktreeInUse?.(id)) {
-							throw new Error(`Cannot integrate worktree ${id} while it is used by an active agent`);
-						}
-					}
-					const result = await manager.integrate(params.sourceId, params.targetId);
+					const result = await controls.integrate(params.sourceId, params.targetId);
 					return {
 						content: [{ type: "text", text: `${result.state}: ${result.message}` }],
 						details: result,
@@ -99,11 +215,9 @@ export function createWorktreeTool(manager: WorktreeManager, options: WorktreeTo
 					};
 				}
 				case "remove": {
+					rejectUnexpectedFields(params.action, params, ["id"]);
 					if (!params.id) throw new Error("remove requires id");
-					if (await options.isWorktreeInUse?.(params.id)) {
-						throw new Error(`Worktree ${params.id} is used by a running agent`);
-					}
-					await manager.remove(params.id);
+					await controls.remove(params.id);
 					return {
 						content: [{ type: "text", text: `Removed worktree ${params.id}; its branch was kept.` }],
 						details: { id: params.id, removed: true },
