@@ -2,11 +2,27 @@ import { t } from "../../core/i18n/index.ts";
 import type { CustomMessage } from "../../core/messages.ts";
 import { AGENT_MESSAGE, TASK_REPORT } from "../../core/task-scheduler.ts";
 
-/** Orchestration plumbing stays out of the transcript; reports are visible through the side panel. */
-const HIDDEN_ORCHESTRATION_TOOLS = new Set(["delegate", "tasks", "todo"]);
+/** Todo remains a transcript implementation detail; other orchestration calls have compact rows. */
+const HIDDEN_ORCHESTRATION_TOOLS = new Set(["todo"]);
+const COMPACT_ORCHESTRATION_TOOLS = new Set([
+	"subagent",
+	"tasks",
+	"agent_message",
+	"child_observe",
+	"findings",
+	"planner_plan",
+	"worktree",
+	"create_goal",
+	"get_goal",
+	"update_goal",
+]);
 
 export function isHiddenOrchestrationTool(toolName: string): boolean {
 	return HIDDEN_ORCHESTRATION_TOOLS.has(toolName);
+}
+
+export function isCompactOrchestrationTool(toolName: string): boolean {
+	return COMPACT_ORCHESTRATION_TOOLS.has(toolName);
 }
 
 export function isHiddenOrchestrationMessage(customType: string): boolean {

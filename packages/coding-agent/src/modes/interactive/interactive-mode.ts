@@ -98,7 +98,7 @@ import type {
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
-import { goalUsage, parseTokenBudget, statusLine } from "../../core/goal.ts";
+import { statusLine } from "../../core/goal.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { applyLanguageSetting, type LanguageSetting, t, tPlural } from "../../core/i18n/index.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
@@ -128,8 +128,9 @@ import { getBuiltinSlashCommands } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import { latestTodos } from "../../core/todo.ts";
+import { ToolExecutionUpdateAccumulator } from "../../core/tool-update-accumulator.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
-import type { TruncationResult } from "../../core/tools/truncate.ts";
+import { DEFAULT_MAX_BYTES, type TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { addMcpServerConfig, loadMcpConfig } from "../../extensions/mcp/config.ts";
@@ -223,6 +224,7 @@ import { getModelSearchText } from "./model-search.ts";
 import {
 	formatAgentMessageLine,
 	isAgentMessage,
+	isCompactOrchestrationTool,
 	isHiddenOrchestrationMessage,
 	isHiddenOrchestrationTool,
 } from "./orchestrator-chat.ts";
@@ -638,6 +640,7 @@ export class InteractiveMode {
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
+	private readonly toolUpdateAccumulator = new ToolExecutionUpdateAccumulator({ maxTextChars: DEFAULT_MAX_BYTES });
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
@@ -2502,6 +2505,7 @@ export class InteractiveMode {
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
+		this.toolUpdateAccumulator.clear();
 		this.renderInitialMessages();
 	}
 
@@ -3775,7 +3779,7 @@ export class InteractiveMode {
 			return;
 		}
 		if (decision.kind === "abandon") {
-			scheduler.rejectResult();
+			scheduler.abandonResult();
 			this.showStatus(t("orchestrator.mainTask.abandoned"));
 			return;
 		}
@@ -3944,6 +3948,7 @@ export class InteractiveMode {
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 								outputPad: this.outputPad,
+								compactActivity: isCompactOrchestrationTool(content.name),
 							},
 							this.getRegisteredToolDefinition(content.name),
 							this.ui,
@@ -4317,6 +4322,7 @@ export class InteractiveMode {
 		switch (event.type) {
 			case "agent_start":
 				this.pendingTools.clear();
+				this.toolUpdateAccumulator.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
 				if (this.retryEscapeHandler) {
@@ -4428,6 +4434,7 @@ export class InteractiveMode {
 										showImages: this.settingsManager.getShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 										outputPad: this.outputPad,
+										compactActivity: isCompactOrchestrationTool(content.name),
 									},
 									this.getRegisteredToolDefinition(content.name),
 									this.ui,
@@ -4476,6 +4483,7 @@ export class InteractiveMode {
 							});
 						}
 						this.pendingTools.clear();
+						this.toolUpdateAccumulator.clear();
 						this.maybeSuggestBugReport(this.streamingMessage);
 					} else {
 						// Args are now complete - trigger diff computation for edit tools
@@ -4501,6 +4509,7 @@ export class InteractiveMode {
 				// Nested calls (from codemode scripts) are shown inside their parent's row.
 				if (event.parentToolCallId) break;
 				let component = this.pendingTools.get(event.toolCallId);
+				this.toolUpdateAccumulator.delete(event.toolCallId);
 				if (!component) {
 					component = new ToolExecutionComponent(
 						event.toolName,
@@ -4510,6 +4519,7 @@ export class InteractiveMode {
 							showImages: this.settingsManager.getShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 							outputPad: this.outputPad,
+							compactActivity: isCompactOrchestrationTool(event.toolName),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
@@ -4528,7 +4538,8 @@ export class InteractiveMode {
 				if (isHiddenOrchestrationTool(event.toolName)) break;
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.partialResult, isError: false }, true);
+					const result = this.toolUpdateAccumulator.update(event.toolCallId, event.partialResult);
+					component.updateResult({ ...result, isError: false }, true);
 					this.ui.requestRender();
 				}
 				break;
@@ -4539,7 +4550,8 @@ export class InteractiveMode {
 				if (event.isError) this.maybeShowInstallChangeWarning();
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+					const result = this.toolUpdateAccumulator.finish(event.toolCallId, event.result);
+					component.updateResult({ ...result, isError: event.isError, durationMs: event.durationMs });
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
@@ -4558,6 +4570,7 @@ export class InteractiveMode {
 				}
 				this.activeAssistantBlock = undefined;
 				this.pendingTools.clear();
+				this.toolUpdateAccumulator.clear();
 				this.orchestratorPanel?.refresh();
 
 				this.ui.requestRender();
@@ -4953,6 +4966,7 @@ export class InteractiveMode {
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
 		this.pendingTools.clear();
+		this.toolUpdateAccumulator.clear();
 		this.activeAssistantBlock = undefined;
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 		// Cache misses are not persisted, unlike successful cache-warming usage.
@@ -5000,6 +5014,7 @@ export class InteractiveMode {
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 								outputPad: this.outputPad,
+								compactActivity: isCompactOrchestrationTool(content.name),
 							},
 							this.getRegisteredToolDefinition(content.name),
 							this.ui,
@@ -7702,8 +7717,8 @@ export class InteractiveMode {
 			const goal = this.session.getGoalState();
 			this.chatContainer.addChild(new Spacer(1));
 			const line = goal
-				? `${statusLine(goal)}\nObjective: ${goal.objective}\nUsage: ${goalUsage(goal)}`
-				: "No goal is set. Usage: /goal [set] [--tokens 50k] <objective>";
+				? `${statusLine(goal)}\nObjective: ${goal.objective}`
+				: "No goal is set. Usage: /goal [set] <objective>";
 			this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", line), 1, 0));
 			this.ui.requestRender();
 			return;
@@ -7735,11 +7750,6 @@ export class InteractiveMode {
 		}
 
 		if (args === "resume") {
-			const goal = this.session.getGoalState();
-			if (goal?.status === "budget_limited") {
-				this.showWarning("Goal token budget is exhausted; set a new goal to continue.");
-				return;
-			}
 			const resumed = await this.session.resumeGoal();
 			this.updateGoalStatus();
 			if (resumed) this.showStatus("Goal resumed.");
@@ -7747,17 +7757,12 @@ export class InteractiveMode {
 			return;
 		}
 
-		const objectiveInput = args.startsWith("set ") ? args.slice(4).trim() : args;
-		const parsed = parseTokenBudget(objectiveInput);
-		if (parsed.error) {
-			this.showWarning(parsed.error);
+		const objective = args.startsWith("set ") ? args.slice(4).trim() : args;
+		if (!objective) {
+			this.showWarning("Usage: /goal [set] <objective>");
 			return;
 		}
-		if (!parsed.objective) {
-			this.showWarning("Usage: /goal [set] [--tokens 50k] <objective>");
-			return;
-		}
-		await this.session.setGoal(parsed.objective, parsed.tokenBudget);
+		await this.session.setGoal(objective);
 		this.updateGoalStatus();
 	}
 

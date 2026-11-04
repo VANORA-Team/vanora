@@ -1,11 +1,14 @@
 import type { ChildProcess } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { killProcessTree } from "../../utils/shell.ts";
 import { defineTool } from "../extensions/types.ts";
+import type { ResolvedWorktree } from "../worktree-manager.ts";
 
 export const VALIDATION_PROFILES = ["check", "diff-check", "test"] as const;
 export type ValidationProfile = (typeof VALIDATION_PROFILES)[number];
@@ -54,6 +57,7 @@ export interface ValidationIdentity {
 	taskId: string;
 	agentId: string;
 	attempt: number;
+	worktreeId?: string;
 	anchorId?: string;
 	navigationGeneration?: number;
 }
@@ -61,7 +65,15 @@ export interface ValidationIdentity {
 interface ValidationToolOptions {
 	spawnProcess?: typeof spawn;
 	killTree?: (pid: number) => undefined | boolean;
-	getIdentity?: () => ValidationIdentity;
+	getIdentity?: () => ValidationIdentity | undefined;
+	resolveWorktree?: (worktreeId: string) => Promise<ResolvedWorktree | undefined>;
+}
+
+interface WorkingTreeSnapshot {
+	head: string;
+	fingerprint: string;
+	dirty: boolean;
+	changedFiles: number;
 }
 
 function safeEnvironment(): NodeJS.ProcessEnv {
@@ -112,6 +124,53 @@ function approvedCommand(
 					cwd,
 				},
 	);
+}
+
+function runGit(root: string, args: string[]) {
+	return spawnSync("git", ["-C", root, ...args], {
+		encoding: "buffer",
+		shell: false,
+		env: safeEnvironment(),
+		maxBuffer: 128 * 1024 * 1024,
+	});
+}
+
+async function gitCommonDir(root: string): Promise<string> {
+	const result = runGit(root, ["rev-parse", "--git-common-dir"]);
+	if (result.status !== 0 || !result.stdout) throw new Error(`Could not resolve Git directory for ${root}`);
+	return realpath(resolve(root, result.stdout.toString("utf8").trim()));
+}
+
+async function captureWorkingTreeSnapshot(root: string): Promise<WorkingTreeSnapshot> {
+	const headResult = runGit(root, ["rev-parse", "--verify", "HEAD"]);
+	if (headResult.status !== 0 || !headResult.stdout) throw new Error(`Could not read HEAD in ${root}`);
+	const status = runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+	if (status.status !== 0) throw new Error(`Could not inspect working tree ${root}`);
+	const diff = runGit(root, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"]);
+	if (diff.status !== 0) throw new Error(`Could not fingerprint tracked changes in ${root}`);
+	const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard", "-z"]);
+	if (untracked.status !== 0) throw new Error(`Could not list untracked files in ${root}`);
+	const hash = createHash("sha256");
+	hash.update(headResult.stdout);
+	hash.update(status.stdout);
+	hash.update(diff.stdout);
+	const untrackedPaths = untracked.stdout.toString("utf8").split("\0").filter(Boolean);
+	for (const path of untrackedPaths) {
+		const fullPath = resolve(root, path);
+		hash.update(path);
+		const info = await lstat(fullPath);
+		if (info.isSymbolicLink()) hash.update(await readlink(fullPath));
+		else if (info.isFile()) {
+			for await (const chunk of createReadStream(fullPath)) hash.update(chunk);
+		} else hash.update(`${info.mode}:${info.size}:${info.mtimeMs}`);
+	}
+	const statusText = status.stdout.toString("utf8");
+	return {
+		head: headResult.stdout.toString("utf8").trim(),
+		fingerprint: hash.digest("hex"),
+		dirty: status.stdout.length > 0,
+		changedFiles: statusText.split("\0").filter(Boolean).length,
+	};
 }
 
 async function runProcess(
@@ -265,6 +324,7 @@ const parameters = Type.Object(
 	{
 		profile: StringEnum(VALIDATION_PROFILES),
 		testFile: Type.Optional(Type.String()),
+		worktreeId: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: false },
 );
@@ -275,7 +335,7 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 		name: "validation",
 		label: "Run validation",
 		description:
-			"Run one approved repository validation profile: `check` (npm run check:readonly, which runs the repository check chain without Biome auto-writing), `diff-check` (git diff --check), or `test` (one .test.ts file under an approved package test directory). This is a command allowlist, not an OS sandbox: approved test files and project scripts execute repository code with this process's permissions and may have side effects. Only a small explicit environment allowlist is inherited; this does not guarantee isolation. Output is capped at 64 KiB and each run has a hard five-minute timeout.",
+			"Run one approved repository validation profile: `check` (npm run check:readonly, which runs the repository check chain without Biome auto-writing), `diff-check` (git diff --check), or `test` (one .test.ts file under an approved package test directory). Validation follows the active assignment's worktree; an explicit worktreeId must match it. This is a command allowlist, not an OS sandbox: approved test files and project scripts execute repository code with this process's permissions and may have side effects. Only a small explicit environment allowlist is inherited; this does not guarantee isolation. Output is capped at 64 KiB and each run has a hard five-minute timeout.",
 		promptSnippet:
 			"Run an allowlisted repository validation profile; project code may have side effects and this is not an OS sandbox.",
 		exposure: "model-only",
@@ -283,7 +343,26 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 		async execute(toolCallId, params, signal) {
 			const startedAt = new Date().toISOString();
 			const identity = options.getIdentity?.();
-			const requestedRoot = await realpath(repoPath);
+			if (!VALIDATION_PROFILES.includes(params.profile)) throw new Error("Unknown validation profile");
+			if (params.worktreeId && params.worktreeId !== identity?.worktreeId) {
+				throw new Error("worktreeId must match the active task assignment");
+			}
+			const worktreeId = identity?.worktreeId;
+			const primaryRoot = await realpath(repoPath);
+			let requestedRoot = primaryRoot;
+			if (worktreeId) {
+				if (!options.resolveWorktree) throw new Error("This validation tool cannot resolve worktree ids");
+				const worktree = await options.resolveWorktree(worktreeId);
+				if (!worktree || worktree.id !== worktreeId) throw new Error(`Unknown or missing worktree: ${worktreeId}`);
+				requestedRoot = await realpath(worktree.cwd);
+				const [primaryCommonDir, worktreeCommonDir] = await Promise.all([
+					gitCommonDir(primaryRoot),
+					gitCommonDir(requestedRoot),
+				]);
+				if (primaryCommonDir !== worktreeCommonDir) {
+					throw new Error(`Worktree ${worktreeId} belongs to a different Git repository`);
+				}
+			}
 			const rootResult = spawnSync("git", ["-C", requestedRoot, "rev-parse", "--show-toplevel"], {
 				encoding: "utf8",
 				shell: false,
@@ -300,13 +379,25 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 			if (params.profile === "test" && params.testFile === undefined) {
 				throw new Error("test profile requires testFile");
 			}
+			const snapshotBefore = await captureWorkingTreeSnapshot(root);
 			const result = await runProcess(command, signal, options);
+			const snapshotAfter = await captureWorkingTreeSnapshot(root);
+			const snapshotStable =
+				snapshotBefore.head === snapshotAfter.head && snapshotBefore.fingerprint === snapshotAfter.fingerprint;
 			const facts = {
 				executionId: toolCallId,
 				...(identity ?? {}),
+				...(worktreeId ? { worktreeId } : {}),
 				profile: params.profile,
 				cwd: command.cwd,
 				argv: [command.executable, ...command.args],
+				headBefore: snapshotBefore.head,
+				headAfter: snapshotAfter.head,
+				workingTreeFingerprintBefore: snapshotBefore.fingerprint,
+				workingTreeFingerprintAfter: snapshotAfter.fingerprint,
+				snapshotStable,
+				workingTreeDirty: snapshotBefore.dirty,
+				workingTreeChangedFiles: snapshotBefore.changedFiles,
 				startedAt,
 				finishedAt: new Date().toISOString(),
 				termination: result.termination,
@@ -317,9 +408,14 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 			};
 			const details = { ...facts, output: result.output };
 			return {
-				content: [{ type: "text", text: JSON.stringify(details) }],
+				content: [
+					{
+						type: "text",
+						text: `validation ${params.profile}: ${result.termination}, exit ${result.exitCode ?? "unknown"}${snapshotStable ? "" : "; worktree changed during validation"}${result.truncated ? "; output truncated" : ""}`,
+					},
+				],
 				details,
-				isError: result.termination !== "exited" || result.exitCode !== 0,
+				isError: result.termination !== "exited" || result.exitCode !== 0 || !snapshotStable,
 			};
 		},
 	});

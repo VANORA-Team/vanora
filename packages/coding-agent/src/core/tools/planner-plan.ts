@@ -1,13 +1,43 @@
 import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
-import type { PlannerPlan, PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
+import type { PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
+
+const VerificationSchema = Type.Object(
+	{
+		command: Type.String({ minLength: 1, maxLength: 2000 }),
+		expected: Type.String({ minLength: 1, maxLength: 4000 }),
+	},
+	{ additionalProperties: false },
+);
 
 const StepInputSchema = Type.Object(
 	{
 		id: Type.String({ minLength: 1, maxLength: 100 }),
-		description: Type.String({ minLength: 1, maxLength: 4000 }),
+		readiness: StringEnum(["ready", "needs_root_decision"] as const),
+		rootDecisionIds: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 }),
+		goal: Type.String({ minLength: 1, maxLength: 4000 }),
+		files: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 }),
+		symbols: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 }),
+		instructions: Type.String({ minLength: 1, maxLength: 4000 }),
+		scope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
+		constraints: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
 		dependencies: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 }),
+		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
+		verification: Type.Array(VerificationSchema, { maxItems: 100 }),
+	},
+	{ additionalProperties: false },
+);
+
+const RootDecisionSchema = Type.Object(
+	{
+		id: Type.String({ minLength: 1, maxLength: 100 }),
+		kind: StringEnum(["missing_evidence", "ambiguous_intent"] as const),
+		issue: Type.String({ minLength: 1, maxLength: 4000 }),
+		whyBlocked: Type.String({ minLength: 1, maxLength: 4000 }),
+		rootAction: StringEnum(["gather_evidence", "clarify_intent"] as const),
+		requiredInput: Type.String({ minLength: 1, maxLength: 4000 }),
+		evidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
 	},
 	{ additionalProperties: false },
 );
@@ -20,47 +50,97 @@ export function createPlannerPlanTool(
 		name: "planner_plan",
 		label: "Planner plan",
 		description:
-			"Create an append-only plan or a new version on the current root-session branch. Only the planner identity that owns this tool may write; every role may list or inspect plans. Persisting a plan does not approve it or authorize task execution. Use list/inspect to cite earlier plans.",
+			"Write a worker-ready Markdown snapshot under .vanora/plans. Each step must name exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification. Mark unresolved steps needs_root_decision and link rootDecisionIds; those steps and their dependent steps cannot be dispatched, while unrelated ready steps remain executable. Record evidence gaps or ambiguous intent as root decisions instead of delegating choices to workers. Same title overwrites; normalized filename collisions get a numeric suffix. List is concise; inspect reads the full plan. Saving does not approve the main task.",
+		promptGuidelines: [
+			"A ready step must provide all files/symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. If one of these decisions is unsupported by findings or user intent is ambiguous, mark only that step needs_root_decision, associate its rootDecisionIds, and state the required input; do not guess or assign the decision to a worker.",
+			"Keep independent supported steps ready so the root can dispatch them. Steps that depend on blocked steps inherit those blockers. Do not add agent or worktree selection fields; the root owns execution placement.",
+		],
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
 				action: StringEnum(["write", "list", "inspect"] as const),
-				planId: Type.Optional(Type.String({ minLength: 1 })),
-				id: Type.Optional(Type.String({ minLength: 1 })),
+				path: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
 				goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 				steps: Type.Optional(Type.Array(StepInputSchema, { minItems: 1, maxItems: 200 })),
+				rootDecisions: Type.Optional(Type.Array(RootDecisionSchema, { maxItems: 100 })),
 				risks: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 				evidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+				offset: Type.Optional(Type.Integer({ minimum: 0 })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
 			},
 			{ additionalProperties: false },
 		),
-		async execute(_id, params, signal): Promise<AgentToolResult<PlannerPlan | PlannerPlan[] | undefined>> {
+		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
 			signal?.throwIfAborted();
 			const caller = typeof identity === "function" ? identity() : identity;
-			let result: PlannerPlan | PlannerPlan[] | undefined;
 			switch (params.action) {
-				case "write":
-					if (!params.goal || !params.steps || !params.risks || !params.evidence) {
-						throw new Error("write requires goal, steps, risks, and evidence");
+				case "write": {
+					if (params.path || params.offset !== undefined || params.limit !== undefined) {
+						throw new Error("write accepts only plan fields");
 					}
-					result = store.write(
-						caller,
-						{ goal: params.goal, steps: params.steps, risks: params.risks, evidence: params.evidence },
-						params.planId,
-					);
-					break;
-				case "list":
-					if (params.id || params.goal || params.steps || params.risks || params.evidence || params.planId) {
-						throw new Error("list accepts no plan fields");
+					if (!params.goal || !params.steps || !params.rootDecisions || !params.risks || !params.evidence) {
+						throw new Error("write requires goal, steps, rootDecisions, risks, and evidence");
 					}
-					result = store.list(caller);
-					break;
-				case "inspect":
-					if (!params.id) throw new Error("inspect requires id");
-					result = store.inspect(caller, params.id);
-					break;
+					const plan = store.write(caller, {
+						goal: params.goal,
+						steps: params.steps,
+						rootDecisions: params.rootDecisions,
+						risks: params.risks,
+						evidence: params.evidence,
+					});
+					const summary = {
+						title: plan.title,
+						path: plan.path,
+						updatedAt: plan.updatedAt,
+						status: plan.status,
+						steps: plan.steps.length,
+						blockedSteps: plan.steps.filter((step) => step.readiness === "needs_root_decision").length,
+					};
+					return { content: [{ type: "text", text: JSON.stringify(summary) }], details: summary };
+				}
+				case "list": {
+					if (
+						params.path ||
+						params.goal ||
+						params.steps ||
+						params.rootDecisions ||
+						params.risks ||
+						params.evidence
+					) {
+						throw new Error("list accepts only pagination fields");
+					}
+					const plans = store.list(caller);
+					const offset = params.offset ?? 0;
+					const limit = params.limit ?? 20;
+					const items = plans.slice(offset, offset + limit);
+					const page = {
+						total: plans.length,
+						offset,
+						limit,
+						nextOffset: offset + items.length < plans.length ? offset + items.length : null,
+						items,
+					};
+					return { content: [{ type: "text", text: JSON.stringify(page) }], details: page };
+				}
+				case "inspect": {
+					if (!params.path) throw new Error("inspect requires path");
+					if (
+						params.goal ||
+						params.steps ||
+						params.rootDecisions ||
+						params.risks ||
+						params.evidence ||
+						params.offset !== undefined ||
+						params.limit !== undefined
+					) {
+						throw new Error("inspect accepts only path");
+					}
+					const plan = store.inspect(caller, params.path);
+					return plan
+						? { content: [{ type: "text", text: plan.markdown }], details: plan }
+						: { content: [{ type: "text", text: "null" }], details: undefined };
+				}
 			}
-			return { content: [{ type: "text", text: JSON.stringify(result ?? null) }], details: result };
 		},
 	});
 }

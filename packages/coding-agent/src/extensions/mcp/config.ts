@@ -70,6 +70,8 @@ export interface LoadedMcpConfig {
 	errors: string[];
 	/** The project `mcp.json` when the project is trusted, where `/mcp` saves project overrides. */
 	projectConfig?: string;
+	/** The project config belongs to a trusted parent session and is read-only in this session. */
+	projectConfigReadOnly?: boolean;
 }
 
 const OVERRIDE_KEYS = ["enabled", "exposure", "toolExposure"];
@@ -143,16 +145,25 @@ function readConfigFile(path: string, scope: "global" | "project", state: McpCon
  * Load global and (when trusted) project MCP configuration. Disabled servers are included with
  * `enabled: false`, so they can be enabled again.
  */
-export function loadMcpConfig(options: { agentDir: string; cwd: string; projectTrusted: boolean }): LoadedMcpConfig {
+export function loadMcpConfig(options: {
+	agentDir: string;
+	cwd: string;
+	projectTrusted: boolean;
+	projectResourceRoot?: string;
+	projectReadOnly?: boolean;
+}): LoadedMcpConfig {
 	const state: McpConfigState = { servers: new Map(), errors: [] };
 	readConfigFile(join(options.agentDir, "mcp.json"), "global", state);
-	const projectConfig = options.projectTrusted ? join(options.cwd, CONFIG_DIR_NAME, "mcp.json") : undefined;
+	const projectConfig = options.projectTrusted
+		? join(options.projectResourceRoot ?? options.cwd, CONFIG_DIR_NAME, "mcp.json")
+		: undefined;
 	if (projectConfig) readConfigFile(projectConfig, "project", state);
 	return {
 		servers: [...state.servers.values()],
 		...(state.autoEnableCodemode === undefined ? {} : { autoEnableCodemode: state.autoEnableCodemode }),
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
+		...(projectConfig && options.projectReadOnly ? { projectConfigReadOnly: true } : {}),
 	};
 }
 
@@ -171,8 +182,11 @@ export function updateMcpServerConfig(
 	path: string,
 	name: string,
 	patch: McpServerConfigPatch,
-	options: { override?: boolean } = {},
+	options: { override?: boolean; readOnly?: boolean } = {},
 ): void {
+	if (options.readOnly) {
+		throw new Error("Project MCP configuration is inherited read-only; refusing to modify it.");
+	}
 	editMcpServers(path, (servers, parsed) => {
 		let server = servers?.[name];
 		if (server === undefined && options.override) {

@@ -2446,6 +2446,39 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			expect(result.installFailures).toEqual([]);
 		});
 
+		it("does not install a missing package into an inherited read-only project root", async () => {
+			const projectResourceRoot = join(tempDir, "trusted-project");
+			const childCwd = join(tempDir, "worktree");
+			const projectConfigDir = join(projectResourceRoot, ".vanora");
+			mkdirSync(projectConfigDir, { recursive: true });
+			mkdirSync(childCwd, { recursive: true });
+			writeFileSync(join(projectConfigDir, "settings.json"), JSON.stringify({ packages: ["npm:missing-package"] }));
+			const inheritedSettings = SettingsManager.create(childCwd, agentDir, {
+				projectTrusted: true,
+				projectResourceRoot,
+				projectSettingsReadOnly: true,
+			});
+			const inheritedPackageManager = new DefaultPackageManager({
+				cwd: childCwd,
+				projectResourceRoot,
+				agentDir,
+				settingsManager: inheritedSettings,
+			});
+			const onMissing = vi.fn(async () => "install" as const);
+
+			const result = await inheritedPackageManager.resolve(onMissing);
+
+			expect(onMissing).not.toHaveBeenCalled();
+			expect(result.installFailures).toEqual([
+				{
+					source: "npm:missing-package",
+					scope: "project",
+					message: "Project package storage is inherited read-only; skipping installation",
+				},
+			]);
+			expect(existsSync(join(projectResourceRoot, ".vanora", "npm"))).toBe(false);
+		});
+
 		it("should keep a missing source an error when the caller asks for one", async () => {
 			settingsManager.setProjectPackages(["npm:missing-package"]);
 

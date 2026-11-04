@@ -368,6 +368,8 @@ export class ExtensionRunner {
 	private uiContext: ExtensionUIContext;
 	private mode: ExtensionMode = "print";
 	private cwd: string;
+	private projectResourceRoot: string;
+	private projectResourcesReadOnly: boolean;
 	private sessionManager: SessionManager;
 	private modelRegistry: ModelRegistry;
 	private errorListeners: Set<ExtensionErrorListener> = new Set();
@@ -406,11 +408,15 @@ export class ExtensionRunner {
 		cwd: string,
 		sessionManager: SessionManager,
 		modelRegistry: ModelRegistry,
+		projectResourceRoot = cwd,
+		projectResourcesReadOnly = false,
 	) {
 		this.extensions = extensions;
 		this.runtime = runtime;
 		this.uiContext = noOpUIContext;
 		this.cwd = cwd;
+		this.projectResourceRoot = projectResourceRoot;
+		this.projectResourcesReadOnly = projectResourcesReadOnly;
 		this.sessionManager = sessionManager;
 		this.modelRegistry = modelRegistry;
 	}
@@ -902,6 +908,14 @@ export class ExtensionRunner {
 			get cwd() {
 				runner.assertActive();
 				return runner.cwd;
+			},
+			get projectResourceRoot() {
+				runner.assertActive();
+				return runner.projectResourceRoot;
+			},
+			get projectResourcesReadOnly() {
+				runner.assertActive();
+				return runner.projectResourcesReadOnly;
 			},
 			get sessionManager() {
 				runner.assertActive();

@@ -1,5 +1,7 @@
 import { getAgentDir } from "../config.ts";
+import { canonicalizePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
+import { findGitPaths } from "./footer-data-provider.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions } from "./resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "./sdk.ts";
@@ -35,15 +37,28 @@ export async function createSessionHost(
 			options.createChildSession ??
 			(async ({ sessionManager, parent, tools, excludeTools, systemPrompt }) => {
 				const cwd = sessionManager.getCwd();
+				const childGit = findGitPaths(cwd);
+				const parentResourceRoot = parent
+					? (parent.settingsManager.getProjectResourceRoot() ?? parent.sessionManager.getCwd())
+					: undefined;
+				const parentGit = parentResourceRoot ? findGitPaths(parentResourceRoot) : null;
+				const inheritProjectResources =
+					parent?.settingsManager.isProjectTrusted() === true &&
+					childGit !== null &&
+					parentGit !== null &&
+					canonicalizePath(childGit.commonGitDir) === canonicalizePath(parentGit.commonGitDir);
+				const projectResourceRoot = inheritProjectResources && parentResourceRoot ? parentResourceRoot : cwd;
+				const projectSettingsReadOnly =
+					inheritProjectResources && canonicalizePath(cwd) !== canonicalizePath(projectResourceRoot);
 				const settingsManager = SettingsManager.create(cwd, agentDir, {
-					projectTrusted:
-						parent !== undefined &&
-						cwd === parent.sessionManager.getCwd() &&
-						parent.settingsManager.isProjectTrusted(),
+					projectTrusted: inheritProjectResources,
+					projectResourceRoot,
+					projectSettingsReadOnly,
 				});
 				const resourceLoader = new DefaultResourceLoader({
 					...options.childResources,
 					cwd,
+					projectResourceRoot,
 					agentDir,
 					settingsManager,
 					appendSystemPrompt: [

@@ -92,7 +92,7 @@ describe("orchestrator panel", () => {
 		expect(selected[1]?.text.startsWith("›")).toBe(false);
 	});
 
-	test("labels todos as unreviewed child-reported progress and shows review outcome", () => {
+	test("shows task todos and review outcome without a child self-report label", () => {
 		const rows = buildAgentRows({
 			agents: [
 				agent({
@@ -106,7 +106,7 @@ describe("orchestrator panel", () => {
 			selectedIndex: 0,
 		});
 		expect(rows.find((row) => row.kind === "agent")?.text).toContain(t("orchestrator.review.issues_found"));
-		expect(rows.find((row) => row.kind === "todo")?.text).toContain(t("orchestrator.panel.todoSelfReported"));
+		expect(rows.find((row) => row.kind === "todo")?.text).toBe("    [x] run checks");
 	});
 
 	test("shows the main-task status on the root row", () => {
@@ -178,12 +178,9 @@ describe("orchestrator panel", () => {
 
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
 		// The trunk stays in the branch column, so the todo rows hang off the agent's connector.
-		expect(todos).toEqual([
-			` │  [x] ${t("orchestrator.panel.todoSelfReported")} · read the failure`,
-			`    [ ] ${t("orchestrator.panel.todoSelfReported")} · apply the fix`,
-		]);
+		expect(todos).toEqual([" │  [x] read the failure", "    [ ] apply the fix"]);
 		expect(todos[0]?.indexOf("[x]")).toBe(4);
-		expect(todos[0]).toContain(t("orchestrator.panel.todoSelfReported"));
+		expect(todos.join("\n")).not.toMatch(/self-reported|自报|未审核/);
 		expect(todos[0]?.indexOf("│")).toBe(agentRows[0]?.text.indexOf("├"));
 	});
 
@@ -352,10 +349,7 @@ describe("orchestrator panel", () => {
 			selectedIndex: 0,
 		});
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
-		expect(todos).toEqual([
-			`    [x] ${t("orchestrator.panel.todoSelfReported")} · read the failure`,
-			`    [>] ${t("orchestrator.panel.todoSelfReported")} · apply the fix`,
-		]);
+		expect(todos).toEqual(["    [x] read the failure", "    [>] apply the fix"]);
 	});
 
 	test("marks only the selected agent row", () => {

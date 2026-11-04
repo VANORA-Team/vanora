@@ -13,6 +13,7 @@ import type {
 	AgentTool,
 	AgentToolCallOutcome,
 	AgentToolResult,
+	AgentToolUpdate,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
 	ToolExecutionMode,
@@ -104,7 +105,7 @@ import type { ModelRoute, ModelRouteRequest, VirtualModelDefinition } from "../v
 
 export type { ExecOptions, ExecResult } from "../exec.ts";
 export type { BuildSystemPromptOptions, NormalizedBuildSystemPromptOptions } from "../system-prompt.ts";
-export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
+export type { AgentToolResult, AgentToolUpdate, AgentToolUpdateCallback, ToolExecutionMode };
 export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
 
 // ============================================================================
@@ -363,6 +364,10 @@ export interface ExtensionContext {
 	hasUI: boolean;
 	/** Current working directory */
 	cwd: string;
+	/** Project configuration/resource root, which can differ from cwd in a linked worktree child. */
+	projectResourceRoot?: string;
+	/** Whether project configuration is inherited from another session and must not be modified. */
+	projectResourcesReadOnly?: boolean;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
 	/** Model registry for API key resolution */
@@ -1138,7 +1143,7 @@ export interface ToolExecutionUpdateEvent {
 	toolCallId: string;
 	toolName: string;
 	args: any;
-	partialResult: any;
+	partialResult: AgentToolUpdate<unknown>;
 	/** Set when another tool (for example a codemode script) made this call. */
 	parentToolCallId?: string;
 }

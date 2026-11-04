@@ -3,7 +3,7 @@
  * execute.lazy.ts so the sandbox runtime only loads when a script runs.
  */
 
-import type { AgentTool, AgentToolCallOutcome, AgentToolResult } from "@vanora/agent";
+import type { AgentTool, AgentToolCallOutcome, AgentToolResult, AgentToolUpdate } from "@vanora/agent";
 import type {
 	AnyModel,
 	ClassifierContext,
@@ -493,7 +493,7 @@ export async function executeCodemode(
 	toolCallId: string,
 	input: CodemodeToolInput,
 	signal: AbortSignal | undefined,
-	onUpdate: ((result: AgentToolResult<CodemodeToolDetails>) => void) | undefined,
+	onUpdate: ((result: AgentToolUpdate<CodemodeToolDetails>) => void) | undefined,
 	ctx: ExtensionToolContext | undefined,
 	options: CodemodeToolOptions = {},
 ): Promise<AgentToolResult<CodemodeToolDetails>> {
@@ -512,7 +512,12 @@ export async function executeCodemode(
 	};
 
 	const snapshot = (): CodemodeToolDetails => ({ calls: calls.map((call) => ({ ...call })) });
-	const publish = () => onUpdate?.({ content: [], details: snapshot() });
+	const publish = (changedCall?: CodemodeNestedCall) =>
+		onUpdate?.({
+			updateMode: "delta",
+			content: [],
+			details: { calls: changedCall ? [{ ...changedCall }] : [], callsDelta: true },
+		});
 	// Show the script as running before its first nested call, so the row's timer starts.
 	publish();
 
@@ -533,7 +538,7 @@ export async function executeCodemode(
 				status: "running",
 			};
 			calls.push(record);
-			publish();
+			publish(record);
 			const callStartedAt = performance.now();
 			// Only tools from ctx.tools are callable, so ctx is set here.
 			if (!ctx) throw new Error("Tool calls need a session");
@@ -546,7 +551,7 @@ export async function executeCodemode(
 			} else {
 				record.status = "ok";
 			}
-			publish();
+			publish(record);
 			return toScriptValue(tool, outcome);
 		},
 	}));
@@ -743,7 +748,7 @@ function createModelGlobals(
 	models: CodemodeModelRuntime,
 	toolCallId: string,
 	calls: CodemodeNestedCall[],
-	publish: () => void,
+	publish: (changedCall?: CodemodeNestedCall) => void,
 	addUsage: (usage: Usage) => void,
 	addGeneratedImages: (count: number) => void,
 ): CodemodeTool[] {
@@ -796,7 +801,7 @@ function createModelGlobals(
 			status: "running",
 		};
 		calls.push(record);
-		publish();
+		publish(record);
 		const startedAt = performance.now();
 		const result = await limit(() => run(resolved, checked));
 		record.durationMs = performance.now() - startedAt;
@@ -806,7 +811,7 @@ function createModelGlobals(
 			record.cost = result.usage.cost.total;
 			addUsage(result.usage);
 		}
-		publish();
+		publish(record);
 		return result;
 	};
 	const implementations: Record<string, CodemodeTool["execute"]> = {

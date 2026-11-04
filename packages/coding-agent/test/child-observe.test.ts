@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { plannerPlanActions } from "../src/core/planner-plan.ts";
 import { scoutFindingActions } from "../src/core/scout-findings.ts";
 import { SessionHost } from "../src/core/session-host.ts";
-import { HOST_CHILD, HOST_RESULT } from "../src/core/session-host-state.ts";
+import { HOST_CHILD, HOST_REPORT, HOST_RESULT } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { type ScheduledTask, TASK_ENTRY, type TaskRole, TaskScheduler } from "../src/core/task-scheduler.ts";
 import {
@@ -308,6 +308,90 @@ describe("child observe tool", () => {
 			expect(JSON.stringify(page.details)).not.toContain(output);
 		}
 		expect(pages.join("")).toBe(output);
+	});
+
+	it("delivers a bounded child completion preview while keeping the full transcript inspectable", async () => {
+		const { root, host, children, tool } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		const output = `BEGIN🙂\n${"m".repeat(6000)}\nUNIQUE_MIDDLE_MARKER\n${"n".repeat(6000)}\nEND🙂`;
+		children[0].setResponses([fauxAssistantMessage(output)]);
+		root.setResponses([fauxAssistantMessage("Continue from the completion preview.")]);
+		const delivered = new Promise<void>((resolve) => {
+			const unsubscribe = root.session.subscribe((event) => {
+				if (event.type === "agent_settled") {
+					unsubscribe();
+					resolve();
+				}
+			});
+		});
+
+		await host.send(child.id, "Complete the child task", { recipientId: root.session.sessionId, background: true });
+		await host.wait(child.id);
+		await delivered;
+
+		const report = root.sessionManager
+			.getEntries()
+			.findLast((entry) => entry.type === "custom_message" && entry.customType === HOST_REPORT);
+		if (report?.type !== "custom_message") throw new Error("Expected a child completion report");
+		const reportText =
+			typeof report.content === "string"
+				? report.content
+				: report.content.map((block) => ("text" in block ? block.text : "")).join("");
+		const payload = JSON.parse(reportText.slice(reportText.indexOf("\n") + 1)) as {
+			sessionId: string;
+			agentId: string;
+			deliveryId: string;
+			status: string;
+			summary: string;
+			summaryTruncated: boolean;
+		};
+		expect(payload).toMatchObject({
+			sessionId: child.id,
+			agentId: child.id,
+			deliveryId: expect.any(String),
+			status: "completed",
+			summaryTruncated: true,
+		});
+		expect(payload.summary.length).toBeLessThanOrEqual(2000);
+		expect(payload.summary).toContain("BEGIN🙂");
+		expect(payload.summary).toContain("END🙂");
+		expect(payload.summary).not.toContain("UNIQUE_MIDDLE_MARKER");
+		expect(reportText.length).toBeLessThan(3000);
+
+		const savedResult = children[0].sessionManager
+			.getEntries()
+			.findLast((entry) => entry.type === "custom" && entry.customType === HOST_RESULT);
+		if (savedResult?.type !== "custom") throw new Error("Expected a persisted child result");
+		expect(savedResult.data).toMatchObject({ result: { output } });
+
+		const inspected = await callTool(tool, "completion-transcript", {
+			action: "inspect",
+			sessionId: child.id,
+			limit: 10,
+		});
+		const transcript = (inspected.details as { transcript: { entries: Array<{ entryId: string; type: string }> } })
+			.transcript;
+		const largeRecord = transcript.entries.find((entry) => entry.type === "large_record");
+		if (!largeRecord) throw new Error("Expected the child answer to be available as a transcript fragment");
+		const fragments: string[] = [];
+		let fragmentOffset = 0;
+		while (true) {
+			const fragment = await callTool(tool, `completion-fragment-${fragmentOffset}`, {
+				action: "inspect",
+				sessionId: child.id,
+				fragmentEntryId: largeRecord.entryId,
+				fragmentOffset,
+				fragmentLimit: 8000,
+			});
+			const page = (fragment.details as { transcript: { text: string; nextOffset: number | null } }).transcript;
+			fragments.push(page.text);
+			if (page.nextOffset === null) break;
+			fragmentOffset = page.nextOffset;
+		}
+		const answerRecord = JSON.parse(fragments.join("")) as {
+			message: { content: Array<{ type: string; text?: string }> };
+		};
+		expect(answerRecord.message.content.find((block) => block.type === "text")?.text).toBe(output);
 	});
 
 	it("lists persisted child references after restoration and rejects another root's child", async () => {

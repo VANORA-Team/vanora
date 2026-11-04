@@ -1,4 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
@@ -7,16 +9,28 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
 import { defineTool, type ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createOrchestrator, isOrchestrationEnabled, type Orchestrator } from "../../src/core/orchestrator.ts";
-import { SCOUT_FINDING_ENTRY } from "../../src/core/scout-findings.ts";
-import { AGENT_MESSAGE } from "../../src/core/task-scheduler.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
+import {
+	AGENT_MESSAGE,
+	type AssignmentPacket,
+	type TaskRequest,
+	type TaskRole,
+} from "../../src/core/task-scheduler.ts";
 import { createOrchestratorExtension } from "../../src/extensions/orchestrator/index.ts";
 import { shouldEnableOrchestration } from "../../src/main.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
-import { createHarness, createTestUiContext, getToolResult, type Harness } from "./harness.ts";
+import {
+	createHarness as createHarnessBase,
+	createTestUiContext,
+	getToolResult,
+	type Harness,
+	type HarnessOptions,
+} from "./harness.ts";
 
 const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
 const runtimes: AgentSessionRuntime[] = [];
+const projectDirs: string[] = [];
 
 beforeAll(() => initTheme("dark"));
 
@@ -24,7 +38,84 @@ afterEach(async () => {
 	for (const runtime of runtimes.splice(0)) await runtime.dispose();
 	for (const orchestrator of orchestrators.splice(0)) await orchestrator.dispose();
 	for (const harness of harnesses.splice(0)) harness.cleanup();
+	for (const directory of projectDirs.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
+
+function projectSessionManager(): SessionManager {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-project-"));
+	projectDirs.push(cwd);
+	return SessionManager.inMemory(cwd);
+}
+
+function createHarness(options: HarnessOptions = {}): Promise<Harness> {
+	return createHarnessBase({ ...options, sessionManager: options.sessionManager ?? projectSessionManager() });
+}
+
+function runGit(cwd: string, args: string[]): string {
+	const result = spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+	if (result.status !== 0) throw new Error(result.stderr || `git ${args[0]} failed`);
+	return result.stdout.trim();
+}
+
+function getFindingsTool(root: Harness) {
+	const tool = root.session.agent.state.tools.find((item) => item.name === "findings");
+	if (!tool) throw new Error("Root findings tool is missing");
+	return tool;
+}
+
+function runFindingsTool(root: Harness, params: Record<string, unknown>) {
+	return getFindingsTool(root).execute("test", params as never, undefined, undefined);
+}
+
+function testAssignmentPacket(role: TaskRole, task: string): AssignmentPacket {
+	switch (role) {
+		case "scout":
+			return {
+				role,
+				question: task,
+				targets: ["packages/coding-agent/src"],
+				evidenceRequirements: ["report concrete evidence"],
+				findingsTopic: task.slice(0, 180),
+				deliverable: "persistent_findings_with_concrete_evidence",
+			};
+		case "planner":
+			return {
+				role,
+				goal: task,
+				scope: [task],
+				inputs: [`root request: ${task}`],
+				requiredOutputs: ["planner_plan with closed steps and blockers"],
+			};
+		case "worker":
+			return {
+				role,
+				goal: task,
+				files: ["packages/coding-agent/src/example.ts"],
+				symbols: [],
+				instructions: task,
+				scope: [task],
+				constraints: ["Do not expand the assigned scope"],
+				acceptance: [task],
+				verification: [{ command: "npm run check", expected: "passes" }],
+			};
+		case "reviewer":
+			return {
+				role,
+				target: task,
+				scope: [task],
+				acceptance: [task],
+				evidenceRequirements: ["cite concrete code or validation evidence"],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			};
+	}
+}
+
+function withTestPacket(request: TaskRequest): TaskRequest {
+	return {
+		...request,
+		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, request.task),
+	};
+}
 
 async function attach(root: Harness, childOutput = "evidence ready") {
 	const orchestrator = await createOrchestrator({
@@ -36,8 +127,14 @@ async function attach(root: Harness, childOutput = "evidence ready") {
 			return child.session;
 		},
 	});
+	withTestPackets(orchestrator);
 	orchestrators.push(orchestrator);
 	return orchestrator;
+}
+
+function withTestPackets(orchestrator: Orchestrator) {
+	const delegate = orchestrator.scheduler.delegate.bind(orchestrator.scheduler);
+	orchestrator.scheduler.delegate = (request, signal) => delegate(withTestPacket(request), signal);
 }
 
 function services(root: Harness) {
@@ -52,32 +149,96 @@ function services(root: Harness) {
 }
 
 describe("orchestration tool selection", () => {
-	it("turns interactive orchestration off only when the delegate tool is filtered out", () => {
+	it("turns interactive orchestration off when task tools are filtered out", () => {
 		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["delegate"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["tasks"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagent"] })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "delegate"] })).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks", "subagent"] })).toBe(true);
 		expect(shouldEnableOrchestration("print", {})).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
-		expect(isOrchestrationEnabled({ excludeTools: ["delegate"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["subagent"] })).toBe(false);
 	});
 
-	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["delegate"] }])(
-		"refuses to install orchestration when the session filters delegate: %o",
+	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["tasks"] }, { excludedToolNames: ["subagent"] }])(
+		"refuses to install orchestration when the session filters tasks: %o",
 		async (selection) => {
 			const root = await createHarness(selection);
 			harnesses.push(root);
-			await expect(createOrchestrator({ session: root.session })).rejects.toThrow("requires the delegate tool");
-			expect(root.session.getActiveToolNames()).not.toContain("delegate");
+			await expect(createOrchestrator({ session: root.session })).rejects.toThrow(
+				"requires the tasks and subagent tools",
+			);
+			expect(root.session.getActiveToolNames()).not.toContain("tasks");
+			expect(root.session.getActiveToolNames()).not.toContain("subagent");
 			expect(root.session.getAllTools().map((tool) => tool.name)).not.toContain("delegate");
 		},
 	);
 });
 
 describe("interactive orchestration bindings", () => {
-	it("dispatches workers without confirmation or plan dialogs and leaves task UI to the panel", async () => {
+	it("keeps worktree control at the root and binds assignments to their selected worktree", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-worktree-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const worktreeTool = root.session.getToolDefinition("worktree");
+		if (!worktreeTool) throw new Error("Root worktree tool is missing");
+		const created = await worktreeTool.execute(
+			"create-worktree",
+			{ action: "create", name: "Authentication", branch: "agent/auth" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const worktree = (created.details as { worktree: { id: string; path: string } }).worktree;
+		const task = orchestrator.scheduler.createTaskGroup({ task: "Implement the authentication module" });
+		const assignment = await orchestrator.scheduler.createAssignment(task.id, {
+			role: "worker",
+			worktreeId: worktree.id,
+			assignmentPacket: testAssignmentPacket("worker", "Implement the authentication module"),
+		});
+		if (!assignment.agentId) throw new Error("Assignment has no child agent");
+		const child = orchestrator.scheduler.host.session(assignment.agentId);
+		expect(child.sessionManager.getCwd()).toBe(worktree.path);
+		expect(child.getToolDefinition("worktree")).toBeUndefined();
+		await expect(
+			worktreeTool.execute(
+				"remove-active-worktree",
+				{ action: "remove", id: worktree.id },
+				undefined,
+				undefined,
+				undefined as never,
+			),
+		).rejects.toThrow("running agent");
+		await orchestrator.scheduler.sendAssignment(assignment.id);
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(assignment.id).status).toBe("completed"));
+		await worktreeTool.execute(
+			"remove-completed-worktree",
+			{ action: "remove", id: worktree.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		await expect(orchestrator.scheduler.continue(assignment.id, "Continue the same assignment")).rejects.toThrow(
+			`Cannot resolve worktree ${worktree.id}`,
+		);
+		await orchestrator.scheduler.closeAssignment(assignment.id);
+	});
+
+	it("creates and sends a worker assignment without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });
 		harnesses.push(root);
@@ -85,16 +246,39 @@ describe("interactive orchestration bindings", () => {
 		const ui = createTestUiContext({ setWidget: vi.fn(), setStatus: vi.fn(), confirm: vi.fn(), select: vi.fn() });
 		await root.session.bindExtensions({ mode: "tui", uiContext: ui });
 		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("delegate", { role: "worker", task: "fix the parser" })], {
+			fauxAssistantMessage([fauxToolCall("tasks", { action: "create", task: "fix the parser" })], {
 				stopReason: "toolUse",
 			}),
+			async () => {
+				const task = orchestrator!.scheduler.listTaskGroups()[0];
+				if (!task) throw new Error("Task group was not created");
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("subagent", {
+							action: "create",
+							taskId: task.id,
+							role: "worker",
+							assignmentPacket: testAssignmentPacket("worker", "fix the parser"),
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			async () => {
+				const assignment = orchestrator!.scheduler.list()[0];
+				if (!assignment) throw new Error("Task assignment was not created");
+				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", assignmentId: assignment.id })], {
+					stopReason: "toolUse",
+				});
+			},
 			fauxAssistantMessage("dispatched"),
 			fauxAssistantMessage("result received"),
 		]);
 		await root.session.prompt("fix the parser");
-		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("reported"));
+		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("completed"));
 		await root.session.waitForIdle();
-		expect(getToolResult(root, "delegate").isError).toBe(false);
+		expect(getToolResult(root, "tasks").isError).toBe(false);
+		expect(getToolResult(root, "subagent").isError).toBe(false);
 		expect(ui.setWidget).not.toHaveBeenCalled();
 		expect(ui.setStatus).not.toHaveBeenCalled();
 		expect(ui.confirm).not.toHaveBeenCalled();
@@ -103,13 +287,16 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("confirmed by the user in the UI");
-		expect(sections).toContain("Before creating a worker, call child_observe list");
-		expect(sections).toContain("This is model guidance, not a machine-enforced gate.");
-		expect(root.session.getToolDefinition("delegate")?.description).toContain(
-			"Before creating a worker, call child_observe list",
-		);
+		expect(sections).toContain("tasks.create");
+		expect(sections).toContain("subagent.create");
+		expect(sections).toContain("subagent.send");
+		expect(sections).toContain("Do not ask children to self-report completion");
+		expect(sections).toContain("Worker packets must state goal, allowed files or symbols, concrete instructions");
+		expect(sections).toContain("keep the affected worker unassigned");
+		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
+		expect(root.session.getActiveToolNames()).toContain("tasks");
+		expect(root.session.getActiveToolNames()).toContain("subagent");
 		expect(root.session.getActiveToolNames()).toContain("findings");
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
 	});
@@ -120,7 +307,7 @@ describe("interactive orchestration bindings", () => {
 		const orchestrator = await attach(root);
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
 			const task = await orchestrator.scheduler.delegate({ role, task: `check ${role} capabilities` });
-			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
+			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
 			const agentId = orchestrator.scheduler.inspect(task.id).agentId;
 			if (!agentId) throw new Error("Task did not create a child agent");
 			const child = orchestrator.scheduler.host.session(agentId);
@@ -246,6 +433,7 @@ describe("interactive orchestration bindings", () => {
 				return child.session;
 			},
 		});
+		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
 		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "check runtime tool metadata" });
 		await vi.waitFor(() =>
@@ -253,7 +441,7 @@ describe("interactive orchestration bindings", () => {
 				orchestrator.scheduler.inspect(task.id),
 				JSON.stringify(orchestrator.scheduler.inspect(task.id)),
 			).toMatchObject({
-				status: "reported",
+				status: "completed",
 			}),
 		);
 		const observe = root.session.getToolDefinition("child_observe");
@@ -326,6 +514,7 @@ describe("interactive orchestration bindings", () => {
 				extensionFactories: [collidingExtension],
 			},
 		});
+		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
 		let releasePrompt!: () => void;
 		let signalPromptStarted!: () => void;
@@ -413,6 +602,7 @@ describe("interactive orchestration bindings", () => {
 				return child.session;
 			},
 		});
+		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
 		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "edit code" });
 		await vi.waitFor(() => expect(childHarness).toBeDefined());
@@ -423,7 +613,7 @@ describe("interactive orchestration bindings", () => {
 		const execute = vi.spyOn(validation, "execute");
 		child.setActiveToolsByName([...child.getActiveToolNames(), "validation"]);
 		releaseResponse();
-		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
 		expect(getToolResult(childHarness!, "validation").isError).toBe(true);
 		expect(execute).not.toHaveBeenCalled();
 	});
@@ -477,6 +667,7 @@ describe("interactive orchestration bindings", () => {
 				return child.session;
 			},
 		});
+		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
 		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "test cancellation write barrier" });
 		await pauseStarted;
@@ -523,34 +714,30 @@ describe("interactive orchestration bindings", () => {
 	});
 
 	it("binds root findings access to the active leaf token", async () => {
-		const root = await createHarness();
+		const root = await createHarness({ sessionManager: projectSessionManager() });
 		harnesses.push(root);
 		await attach(root);
 		const anchor = root.sessionManager.appendCustomEntry("branch.anchor", {});
 		root.sessionManager.appendCustomEntry("branch.second", {});
 		root.sessionManager.branch(anchor);
-		const tool = root.session.agent.state.tools.find((item) => item.name === "findings");
-		if (!tool) throw new Error("Root findings tool is missing");
-		await expect(tool.execute("test", { action: "list" })).resolves.toMatchObject({
-			details: { total: 0, offset: 0, items: [] },
+		await expect(runFindingsTool(root, { action: "list" })).resolves.toMatchObject({
+			details: { total: 0, offset: 0, limit: 20, items: [] },
 		});
 	});
 
 	it("archives every chunk of a long scout report for retrieval", async () => {
 		const report = "finding-🙂".repeat(5000);
-		const root = await createHarness();
+		const root = await createHarness({ sessionManager: projectSessionManager() });
 		harnesses.push(root);
 		const orchestrator = await attach(root, report);
 		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "inspect long report archive" });
-		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("reported"));
-		const findingsTool = root.session.agent.state.tools.find((tool) => tool.name === "findings");
-		if (!findingsTool) throw new Error("Root findings tool is missing");
-		const archived = await findingsTool.execute("test", { action: "list" });
-		const listing = archived.details as { items: Array<{ id: string; sourceTaskId: string }> };
-		const refs = listing.items.filter((finding) => finding.sourceTaskId === task.id);
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
+		const archived = await runFindingsTool(root, { action: "list" });
+		const listing = archived.details as { items: Array<{ path: string; title: string }> };
+		const refs = listing.items.filter((finding) => finding.title.includes("inspect long report archive"));
 		const chunks = await Promise.all(
-			refs.map(async ({ id }) => {
-				const item = await findingsTool.execute("inspect", { action: "inspect", id });
+			refs.map(async ({ path }) => {
+				const item = await runFindingsTool(root, { action: "inspect", path });
 				return item.details as { finding: string; evidence: string[]; chunkIndex: number };
 			}),
 		);
@@ -560,118 +747,100 @@ describe("interactive orchestration bindings", () => {
 		expect(chunks.flatMap((chunk) => chunk.evidence).some((value) => value === "attempt=1")).toBe(true);
 	});
 
-	it("recovers a partially archived scout report without duplicate chunks", async () => {
+	it("keeps a completed scout archive unchanged when restoring the scheduler", async () => {
 		const report = "finding-🙂".repeat(7000);
-		const root = await createHarness();
+		const root = await createHarness({ sessionManager: projectSessionManager() });
 		harnesses.push(root);
 		const orchestrator = await attach(root, report);
-		const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
-		let archivedChunks = 0;
-		let failedOnce = false;
-		const archiveError = vi.fn();
-		orchestrator.scheduler.subscribe((event) => {
-			if (event.type === "error") archiveError(event.error);
-		});
-		const appendSpy = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
-			if (type === SCOUT_FINDING_ENTRY) {
-				archivedChunks++;
-				if (!failedOnce && archivedChunks === 2) {
-					failedOnce = true;
-					throw new Error("injected archive failure");
-				}
-			}
-			return append(type, data);
-		});
-		try {
-			const task = await orchestrator.scheduler.delegate({ role: "scout", task: "archive report recovery" });
-			await vi.waitFor(() =>
-				expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
-					status: "reported",
-					scoutArchiveStatus: "failed",
-					scoutArchiveError: "injected archive failure",
-				}),
-			);
-			expect(archiveError).toHaveBeenCalled();
-			appendSpy.mockRestore();
-			await orchestrator.scheduler.restore();
+		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "archive report recovery" });
+		await vi.waitFor(() =>
 			expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
-				status: "reported",
+				status: "completed",
 				scoutArchiveStatus: "complete",
-			});
-			const chunks = root.sessionManager
-				.getBranch()
-				.flatMap((entry) =>
-					entry.type === "custom" && entry.customType === SCOUT_FINDING_ENTRY
-						? [entry.data as { sourceTaskId: string; finding: string; chunkIndex: number; archiveKey: string }]
-						: [],
-				)
-				.filter((finding) => finding.sourceTaskId === task.id)
-				.sort((a, b) => a.chunkIndex - b.chunkIndex);
-			expect(chunks).toHaveLength(Math.ceil(Array.from(report).length / 12000));
-			expect(new Set(chunks.map((chunk) => chunk.archiveKey)).size).toBe(chunks.length);
-			expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
-		} finally {
-			appendSpy.mockRestore();
-		}
+			}),
+		);
+		const listBefore = await runFindingsTool(root, { action: "list" });
+		const refsBefore = (listBefore.details as { items: Array<{ path: string; title: string }> }).items.filter(
+			(item) => item.title.includes("archive report recovery"),
+		);
+		await orchestrator.scheduler.restore();
+		await orchestrator.scheduler.restore();
+		const listAfter = await runFindingsTool(root, { action: "list" });
+		const refsAfter = (listAfter.details as { items: Array<{ path: string; title: string }> }).items.filter((item) =>
+			item.title.includes("archive report recovery"),
+		);
+		expect(refsAfter.map((item) => item.path)).toEqual(refsBefore.map((item) => item.path));
+		const chunks = await Promise.all(
+			refsAfter.map(async ({ path }) => {
+				const item = await runFindingsTool(root, { action: "inspect", path });
+				return item.details as { finding: string; chunkIndex: number };
+			}),
+		);
+		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+		expect(chunks).toHaveLength(Math.ceil(Array.from(report).length / 12000));
+		expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
 	});
 
-	it.each(["complete", "failed"] as const)(
-		"clears prior scout archive projections on continuation from %s",
-		async (archiveStatus) => {
-			const root = await createHarness();
-			harnesses.push(root);
-			const orchestrator = await attach(root, "first scout report");
-			const append = root.sessionManager.appendCustomEntry.bind(root.sessionManager);
-			let appendSpy: ReturnType<typeof vi.spyOn> | undefined;
-			if (archiveStatus === "failed") {
-				appendSpy = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
-					if (type === SCOUT_FINDING_ENTRY) throw new Error("injected archive failure");
-					return append(type, data);
-				});
-			}
-			orchestrators.push(orchestrator);
-			const task = await orchestrator.scheduler.delegate({ role: "scout", task: "continue scout attempt" });
-			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).scoutArchiveStatus).toBe(archiveStatus));
-			appendSpy?.mockRestore();
-			const previous = orchestrator.scheduler.inspect(task.id);
-			if (archiveStatus === "failed") expect(previous.scoutArchiveError).toBe("injected archive failure");
-			else expect(previous.scoutArchiveError).toBeUndefined();
-			const childHarness = harnesses.find((child) => child.session.sessionId === previous.agentId);
-			if (!childHarness) throw new Error("Scout test child was not created");
-			let releaseAttempt!: () => void;
-			let signalAttemptStarted!: () => void;
-			const attemptGate = new Promise<void>((resolve) => {
-				releaseAttempt = resolve;
-			});
-			const attemptStarted = new Promise<void>((resolve) => {
-				signalAttemptStarted = resolve;
-			});
-			childHarness.setResponses([
-				async () => {
-					signalAttemptStarted();
-					await attemptGate;
-					return fauxAssistantMessage("continued scout report");
-				},
-			]);
-			await orchestrator.scheduler.continue(task.id, "Inspect the remaining evidence");
-			await attemptStarted;
-			await vi.waitFor(() => expect(childHarness.faux.state.callCount).toBe(2));
+	it("keeps each scout attempt as a separate persistent finding", async () => {
+		const root = await createHarness({ sessionManager: projectSessionManager() });
+		harnesses.push(root);
+		const orchestrator = await attach(root, "first scout report");
+		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "continue scout attempt" });
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).scoutArchiveStatus).toBe("complete"));
+		const previous = orchestrator.scheduler.inspect(task.id);
+		expect(previous.scoutArchiveError).toBeUndefined();
+		const initialList = await runFindingsTool(root, { action: "list" });
+		const initialItems = (initialList.details as { items: Array<{ path: string; title: string }> }).items.filter(
+			(item) => item.title.includes("continue scout attempt"),
+		);
+		expect(initialItems).toHaveLength(1);
+		const childHarness = harnesses.find((child) => child.session.sessionId === previous.agentId);
+		if (!childHarness) throw new Error("Scout test child was not created");
+		let releaseAttempt!: () => void;
+		let signalAttemptStarted!: () => void;
+		const attemptGate = new Promise<void>((resolve) => {
+			releaseAttempt = resolve;
+		});
+		const attemptStarted = new Promise<void>((resolve) => {
+			signalAttemptStarted = resolve;
+		});
+		childHarness.setResponses([
+			async () => {
+				signalAttemptStarted();
+				await attemptGate;
+				return fauxAssistantMessage("continued scout report");
+			},
+		]);
+		await orchestrator.scheduler.continue(task.id, "Inspect the remaining evidence");
+		await attemptStarted;
+		await vi.waitFor(() => expect(childHarness.faux.state.callCount).toBe(2));
+		expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
+			attempt: 2,
+			status: "running",
+			scoutArchiveStatus: "pending",
+			scoutArchiveError: undefined,
+		});
+		releaseAttempt();
+		await vi.waitFor(() =>
 			expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
 				attempt: 2,
-				status: "running",
-				scoutArchiveStatus: "pending",
-				scoutArchiveError: undefined,
-			});
-			releaseAttempt();
-			await vi.waitFor(() =>
-				expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
-					attempt: 2,
-					scoutArchiveStatus: "complete",
-				}),
-			);
-			appendSpy?.mockRestore();
-		},
-	);
+				scoutArchiveStatus: "complete",
+			}),
+		);
+		const finalList = await runFindingsTool(root, { action: "list" });
+		const finalItems = (finalList.details as { items: Array<{ path: string; title: string }> }).items.filter((item) =>
+			item.title.includes("continue scout attempt"),
+		);
+		expect(finalItems).toHaveLength(2);
+		const attempts = await Promise.all(
+			finalItems.map(async ({ path }) => {
+				const result = await runFindingsTool(root, { action: "inspect", path });
+				return result.details as { sourceAttempt: number; finding: string };
+			}),
+		);
+		expect(attempts.map((item) => item.sourceAttempt).sort()).toEqual([1, 2]);
+		expect(attempts.map((item) => item.finding).sort()).toEqual(["continued scout report", "first scout report"]);
+	});
 
 	it("keeps the orchestrator loadout after newly registered tools activate", async () => {
 		let orchestrator: Orchestrator | undefined;
@@ -684,7 +853,9 @@ describe("interactive orchestration bindings", () => {
 		await root.session.prompt("continue");
 		expect(root.session.getActiveToolNames()).not.toContain("write");
 		expect(root.session.getActiveToolNames()).not.toContain("bash");
-		expect(root.session.getActiveToolNames()).toContain("delegate");
+		expect(root.session.getActiveToolNames()).not.toContain("delegate");
+		expect(root.session.getActiveToolNames()).toContain("tasks");
+		expect(root.session.getActiveToolNames()).toContain("subagent");
 	});
 
 	it("blocks nested write and edit calls from the root", async () => {
@@ -751,7 +922,7 @@ describe("interactive orchestration bindings", () => {
 		runtimes.push(runtime);
 		root.setResponses([fauxAssistantMessage("report received")]);
 		const task = await first.scheduler.delegate({ role: "scout", task: "inspect code" });
-		await vi.waitFor(() => expect(first.scheduler.inspect(task.id).status).toBe("reported"));
+		await vi.waitFor(() => expect(first.scheduler.inspect(task.id).status).toBe("completed"));
 		await root.session.waitForIdle();
 		const childId = first.scheduler.inspect(task.id).agentId!;
 		await runtime.newSession();

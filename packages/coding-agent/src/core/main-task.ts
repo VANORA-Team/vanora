@@ -15,8 +15,8 @@ const MainTaskStatusSchema = Type.Union([
 export type MainTaskStatus = Static<typeof MainTaskStatusSchema>;
 
 const MainTaskResultSchema = Type.Object({
-	summary: Type.Optional(Type.String()),
-	evidence: Type.Optional(Type.Array(Type.String())),
+	summary: Type.String({ minLength: 1 }),
+	evidence: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
 	open: Type.Optional(Type.Array(Type.String())),
 });
 export type MainTaskResult = Static<typeof MainTaskResultSchema>;
@@ -78,7 +78,8 @@ export function rejectPlan(task: MainTask | undefined, now: number): MainTask {
 }
 
 export function submitResult(task: MainTask | undefined, result: MainTaskResult, now: number): MainTask {
-	if (!Value.Check(MainTaskResultSchema, result)) throw new Error("Invalid main task result");
+	if (!Value.Check(MainTaskResultSchema, result))
+		throw new Error("Main task submission requires a non-empty summary and at least one evidence item");
 	return { ...transition(task, "running", "awaiting_acceptance", now), result: structuredClone(result) };
 }
 
@@ -86,7 +87,14 @@ export function acceptResult(task: MainTask | undefined, now: number): MainTask 
 	return transition(task, "awaiting_acceptance", "accepted", now);
 }
 
-/** Rework keeps the same identity and submitted evidence; delivery of feedback is a UI concern. */
+/** Rework keeps the same identity and clears the prior submission; feedback delivery is a UI concern. */
 export function rejectResult(task: MainTask | undefined, now: number): MainTask {
-	return transition(task, "awaiting_acceptance", "running", now);
+	const updated = transition(task, "awaiting_acceptance", "running", now);
+	updated.result = undefined;
+	return updated;
+}
+
+/** Abandoning ends this main task; it must not reopen writing as a rework transition would. */
+export function abandonResult(task: MainTask | undefined, now: number): MainTask {
+	return transition(task, "awaiting_acceptance", "rejected", now);
 }

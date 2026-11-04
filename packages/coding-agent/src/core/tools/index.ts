@@ -87,6 +87,7 @@ export {
 	truncateLine,
 	truncateTail,
 } from "./truncate.ts";
+export { createWorktreeTool, type WorktreeToolOptions } from "./worktree.ts";
 export {
 	createWriteTool,
 	createWriteToolDefinition,

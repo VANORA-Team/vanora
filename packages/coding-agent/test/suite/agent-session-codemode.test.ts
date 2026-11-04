@@ -240,6 +240,16 @@ describe("AgentSession codemode tool", () => {
 			["stats", "ok"],
 		]);
 		expect(details.calls.every((call) => call.id.startsWith(`${result.toolCallId}/`))).toBe(true);
+		const progress = harness.eventsOfType("tool_execution_update").filter((event) => event.toolName === "codemode");
+		expect(progress.length).toBeGreaterThan(0);
+		for (const event of progress) {
+			const partialDetails = event.partialResult.details as CodemodeToolDetails;
+			expect(partialDetails.callsDelta).toBe(true);
+			expect(partialDetails.calls.length).toBeLessThanOrEqual(1);
+		}
+		const end = harness.eventsOfType("tool_execution_end").find((event) => event.toolName === "codemode");
+		if (!end) throw new Error("Expected codemode end event");
+		expect((end.result.details as CodemodeToolDetails).calls).toHaveLength(3);
 		// Nested calls never become transcript tool results; their events carry the parent id.
 		const toolResults = harness.session.messages.filter((message) => message.role === "toolResult");
 		expect(toolResults).toHaveLength(1);

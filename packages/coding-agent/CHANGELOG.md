@@ -5,6 +5,8 @@
 ### Breaking Changes
 
 - Removed Bun runtime and package-manager support, including Bun standalone executable releases. Use Node.js with npm, pnpm, or Yarn.
+- Removed goal token and elapsed-time accounting. `/goal` and `AgentSession.setGoal()` no longer accept goal budgets.
+- Replaced the model-facing `delegate` lifecycle with separate `tasks` and `subagent` tools. `createDelegateTool` is no longer exported; use `tasks.create`, `subagent.create`, and `subagent.send`.
 
 ### Added
 
@@ -14,21 +16,22 @@
 - Added the core `ask` tool, enabled by default next to `read`, `bash`, `edit`, and `write`. The model asks a question with concrete options and receives selected labels or custom answer text, and a question can allow multiple selections. Interactive mode shows one tab per question with a submit step. `ctx.ui.ask()` exposes the same interaction to extensions, and RPC mode sends the whole question set as one `ask` request and receives the selected labels as `answers`.
 
 - Device-code login (for example GitHub Copilot) now opens the verification page and copies the code when you press Enter. Providers can turn either action off with `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` ([#9282](https://github.com/earendil-works/pi/issues/9282), [#9301](https://github.com/earendil-works/pi/pull/9301))
-- Added native goal mode: `/goal` sets a persistent objective, the session continues automatically, token budgets are enforced, and `get_goal`/`update_goal`/`create_goal` are declared only while a goal is active
+- Added native goal mode: `/goal` sets a persistent objective that continues automatically until it is paused or completed, and `get_goal`/`update_goal`/`create_goal` are declared only while a goal is active
 - Added the core `todo` tool, enabled by default next to `read`, `bash`, `edit`, and `write`. The model keeps the whole list per call, at most one item can be `in_progress`, and the footer shows progress. The list lives in the tool results, so resume, branching, and compaction keep it correct without extra state
 
-- Added orchestration: the root session acts as the orchestrator and hands work to persistent child agents with the `delegate`, `tasks`, and `agent_message` tools. Tasks queue, wait on dependencies, cancel, and resume, and child agents can message each other directly.
+- Added orchestration: the root session creates logical tasks with `tasks`, assigns persistent child agents with `subagent`, and routes peer messages with `agent_message`. Assignments wait on dependencies, cancel, resume, or close independently.
 - Added an orchestration panel in place of the session list: a tree of the orchestrator, the child agents, and their todos, with the current session's time to first token, context usage, and tokens per second at the bottom. The panel takes mouse clicks and keys.
 - Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
 - Added a required `grill` summary to `tasks.propose`, recording the assumptions challenged with the user; the approval dialog shows it.
-- Added explicit child conversation reuse: every `delegate` call creates a fresh task, and the root reuses a child only by calling `tasks` with `action: "continue"`, so similar task text is never merged automatically. Scouts and reviewers share inspection tools and `todo`; planners work from findings.
-- Added the `child_observe` tool, which pages through child transcripts and prior session evidence on request instead of loading large results at once.
-- Added persistent `findings` and `planner_plan` records. Scouts hold the only findings write access and planners the only plan write access; other read-class roles look them up.
-- Planner plan writes now persist structured session records and overwrite a Markdown snapshot at `.vanora/plans/<goal-slug>.md` under the project directory.
+- Added explicit task and agent lifecycles: a task can have multiple assignments, and `subagent.send` continues the same agent conversation. Scouts and reviewers share inspection tools; planners work from persisted findings.
+- Added the read-only `child_observe` tool for inspecting child transcripts and tool history on request.
+- Added persistent Markdown files for `findings` and `planner_plan`. Scouts hold the only findings write access and planners the only plan write access; other roles can look them up.
+- Planner plans are decision-closed Markdown snapshots under `.vanora/plans/<goal-slug>.md`. Rewriting the same title replaces its snapshot; a different title with the same normalized slug gets a numeric suffix. Ready steps name their exact scope and acceptance conditions; blocked steps and their dependents cannot be assigned.
+- Added root-managed Git worktrees. The orchestrator chooses worktree boundaries and assigns agents to them; integration rebases the target onto the source branch without a merge commit.
 - Added the reviewer `validation` tool with a fixed command allowlist and a non-writing `check:readonly` profile, verified against structured execution facts. Approved scripts still run repository code with this process's permissions; this is an argument allowlist, not an OS sandbox.
-- `child_observe` now summarizes child tasks and distinguishes live effective tool capabilities from historical or unknown declarations; orchestration guidance asks the root to inspect relevant child work before deciding whether to continue or delegate.
+- `child_observe` distinguishes live effective tool capabilities from historical or unknown declarations. Agent completion is recorded by the scheduler; child self-report and mandatory review gates are not required.
 - Added main-task confirmation in interactive mode. A proposed plan asks for approval or a rejection reason, and a submitted result asks to accept, rework with feedback, or abandon, using the same question UI as `ask`. The panel's root row shows the main-task state. Dismissing a question keeps the decision pending; pressing Enter on the panel's root row asks again with the current content, and resuming a session asks once when a decision is still waiting.
 
 ### Changed
@@ -48,10 +51,11 @@
 - `pi update` for installs from the pi.dev installer no longer passes `--min-release-age=0` to `npm ci`. The release lockfile pins every package, so the flag had no effect, and security scanners that block it stopped the update ([#11262](https://github.com/earendil-works/pi/issues/11262))
 - `/model` and `/scoped-models` now show a model's name next to its ID when the name adds words the ID lacks, such as a renamed `models.json` override ([#5916](https://github.com/earendil-works/pi/issues/5916), [#11347](https://github.com/earendil-works/pi/pull/11347))
 - Child-agent sessions now live under `<sessionDir>/<parent session id>/children/` and no longer appear in the session list or `/resume`. Deleting a parent session removes them too.
-- Interactive mode now runs as the orchestrator by default, and the root session holds no write tools. When `--tools`/`--exclude-tools` filtering drops `delegate`, it falls back to a regular agent.
+- Interactive mode now runs as the orchestrator by default, and the root session holds no implementation tools. When `--tools`/`--exclude-tools` filtering drops `tasks` or `subagent`, it falls back to a regular agent.
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
 - Removed the child-agent concurrency cap; ready tasks run concurrently, with the dispatch and peer-message safety fuses unchanged.
-- Separated task execution from acceptance. A child task now ends as `reported` when its agent execution finishes; the root completes it with `tasks` `action: "complete"` plus non-empty evidence, and a reviewer additionally needs a recorded `reviewOutcome` with review evidence. These child-task decisions stay distinct from main-task user acceptance, and child todo checkmarks are labeled self-reported.
+- Separated assignment completion from main-task acceptance. Agent runs finish as `completed` or `failed` without a child self-report or mandatory reviewer gate. The root submits the overall result for user acceptance only after linked assignments settle.
+- Orchestration tool rows show compact actions and statuses. Partial tool updates are accumulated from deltas rather than repeatedly sending full output snapshots.
 - The `planner` role no longer has file-reading tools and works from findings instead.
 
 ### Removed

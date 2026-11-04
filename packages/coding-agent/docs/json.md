@@ -106,13 +106,19 @@ The top-level `usage` is the latest cumulative provider-reported usage for the a
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult` | The tool reported a partial result. |
 | `tool_execution_end` | `toolCallId`, `toolName`, `result`, `isError`, `durationMs` | Tool execution finished. `durationMs` is how long the tool's `execute()` took, measured with a monotonic clock; absent when the tool did not run. |
 
-Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest partial result supplied by the tool. Whether it replaces or extends an earlier update depends on that tool's result contract.
+Use `toolCallId` to correlate and accumulate updates. An update without `updateMode` is a complete partial snapshot. When `partialResult.updateMode` is `"delta"`, apply its new content in order; adjacent text chunks extend the last text block, while image blocks are appended. This keeps streamed output linear in the output size instead of repeating a growing snapshot. Tool-specific `details` follow that tool's documented contract. Codemode marks changed nested calls with `callsDelta` and they are merged by nested call ID.
+
+`tool_execution_end.result` is always the authoritative complete result for the call. Replace accumulated progress with it and discard the call's accumulator. In TypeScript, `ToolExecutionUpdateAccumulator` from `vanora` implements this by `toolCallId`.
+
+Codemode progress is delta-based: `partialResult.details.calls` contains only calls changed in that update and `callsDelta` is `true`. Merge those entries by call ID. The final `tool_execution_end.result.details.calls` contains the complete snapshot.
 
 ```json
 {"type":"tool_execution_start","toolCallId":"call_abc123","toolName":"bash","args":{"command":"ls -la"}}
-{"type":"tool_execution_update","toolCallId":"call_abc123","toolName":"bash","args":{"command":"ls -la"},"partialResult":{"content":[{"type":"text","text":"partial output"}],"details":{}}}
+{"type":"tool_execution_update","toolCallId":"call_abc123","toolName":"bash","args":{"command":"ls -la"},"partialResult":{"updateMode":"delta","content":[{"type":"text","text":"new output chunk"}],"details":{}}}
 {"type":"tool_execution_end","toolCallId":"call_abc123","toolName":"bash","result":{"content":[{"type":"text","text":"complete output"}],"details":{}},"isError":false}
 ```
+
+The built-in `bash` and `powershell` tools emit output chunks as deltas. The final result still contains the model-facing output snapshot, truncation details, and the full-output path when output exceeds its limits.
 
 ## Queue and state events
 

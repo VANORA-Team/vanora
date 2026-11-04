@@ -101,6 +101,8 @@ export interface CodemodeNestedCall {
 
 export interface CodemodeToolDetails {
 	calls: CodemodeNestedCall[];
+	/** Partial updates carry only the call that changed; final results carry the full call list. */
+	callsDelta?: boolean;
 	/** Temp file with the full text output, when the output was truncated. */
 	fullOutputPath?: string;
 }

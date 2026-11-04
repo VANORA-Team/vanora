@@ -15,7 +15,7 @@ describe("native goal session", () => {
 				fauxAssistantMessage("done"),
 			]);
 
-			await harness.session.setGoal("ship the feature", 100_000);
+			await harness.session.setGoal("ship the feature");
 
 			expect(harness.session.getGoalState()?.status).toBe("complete");
 			expect(harness.session.getActiveToolNames()).not.toContain("update_goal");
@@ -39,16 +39,43 @@ describe("native goal session", () => {
 
 	test("restores goal state from the active branch", async () => {
 		const sessionManager = SessionManager.inMemory();
-		const goal = { ...createGoalState("restored goal", 2_000), tokensUsed: 500 };
+		const goal = createGoalState("restored goal");
 		sessionManager.appendCustomEntry(GOAL_ENTRY_TYPE, { goal, statusBarEnabled: true });
 
 		const harness = await createHarness({ sessionManager });
 		try {
-			expect(harness.session.getGoalState()).toMatchObject({ id: goal.id, status: "active", tokensUsed: 500 });
-			expect(harness.session.getGoalStatusLine()).toBe("Pursuing goal (500 / 2K)");
+			expect(harness.session.getGoalState()).toEqual(goal);
+			expect(harness.session.getGoalStatusLine()).toBe("Pursuing goal");
 			expect(harness.session.getActiveToolNames()).toEqual(
 				expect.arrayContaining(["create_goal", "get_goal", "update_goal"]),
 			);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test.each(["active", "budget_limited"] as const)("restores legacy %s goals as paused", async (status) => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendCustomEntry(GOAL_ENTRY_TYPE, {
+			goal: {
+				version: 1,
+				id: "legacy-goal",
+				objective: "finish the feature",
+				status,
+				tokenBudget: 100,
+				tokensUsed: 100,
+				timeUsedSeconds: 20,
+				createdAt: 1,
+				updatedAt: 2,
+			},
+			statusBarEnabled: true,
+		});
+
+		const harness = await createHarness({ sessionManager });
+		try {
+			expect(harness.session.getGoalState()).toMatchObject({ id: "legacy-goal", status: "paused" });
+			expect(harness.session.getActiveToolNames()).not.toContain("get_goal");
+			expect(harness.session.getGoalStatusLine()).toBe("Goal paused (/goal resume)");
 		} finally {
 			harness.cleanup();
 		}

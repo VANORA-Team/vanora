@@ -147,6 +147,7 @@ export interface PackageManager {
 
 interface PackageManagerOptions {
 	cwd: string;
+	projectResourceRoot?: string;
 	agentDir: string;
 	settingsManager: SettingsManager;
 	/** Names of built-in extensions, resolved as `builtin:<name>` extension resources. */
@@ -827,6 +828,7 @@ function applyAutoloadDisabledPatterns(allPaths: string[], patterns: string[], b
 
 export class DefaultPackageManager implements PackageManager {
 	private cwd: string;
+	private projectResourceRoot: string;
 	private agentDir: string;
 	private settingsManager: SettingsManager;
 	private builtinExtensions: string[];
@@ -836,6 +838,9 @@ export class DefaultPackageManager implements PackageManager {
 
 	constructor(options: PackageManagerOptions) {
 		this.cwd = resolvePath(options.cwd);
+		this.projectResourceRoot = resolvePath(
+			options.projectResourceRoot ?? options.settingsManager.getProjectResourceRoot() ?? this.cwd,
+		);
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager;
 		this.builtinExtensions = options.builtinExtensions ?? [];
@@ -952,7 +957,7 @@ export class DefaultPackageManager implements PackageManager {
 		const installFailures = await this.resolvePackageSources(packageSources, accumulator, onMissing);
 
 		const globalBaseDir = this.agentDir;
-		const projectBaseDir = join(this.cwd, CONFIG_DIR_NAME);
+		const projectBaseDir = join(this.projectResourceRoot, CONFIG_DIR_NAME);
 
 		for (const resourceType of RESOURCE_TYPES) {
 			const target = this.getTargetMap(accumulator, resourceType);
@@ -1052,7 +1057,7 @@ export class DefaultPackageManager implements PackageManager {
 	async install(source: string, options?: { local?: boolean }): Promise<void> {
 		const parsed = this.parseSource(source);
 		const scope: SourceScope = options?.local ? "project" : "user";
-		this.assertProjectTrustedForScope(scope);
+		this.assertProjectWritableForScope(scope);
 		await this.withProgress("install", source, `Installing ${source}...`, async () => {
 			if (parsed.type === "npm") {
 				await this.installNpm(parsed, scope, false);
@@ -1081,7 +1086,7 @@ export class DefaultPackageManager implements PackageManager {
 	async remove(source: string, options?: { local?: boolean }): Promise<void> {
 		const parsed = this.parseSource(source);
 		const scope: SourceScope = options?.local ? "project" : "user";
-		this.assertProjectTrustedForScope(scope);
+		this.assertProjectWritableForScope(scope);
 		await this.withProgress("remove", source, `Removing ${source}...`, async () => {
 			if (parsed.type === "npm") {
 				await this.uninstallNpm(parsed, scope);
@@ -1119,6 +1124,12 @@ export class DefaultPackageManager implements PackageManager {
 		for (const pkg of projectSettings.packages ?? []) {
 			const sourceStr = typeof pkg === "string" ? pkg : pkg.source;
 			if (identity && this.getPackageIdentity(sourceStr, "project") !== identity) continue;
+			if (this.settingsManager.isProjectSettingsReadOnly()) {
+				if (source) {
+					throw new Error("Project package storage is inherited read-only; refusing to update project packages");
+				}
+				continue;
+			}
 			matched = true;
 			updateSources.push({ source: sourceStr, scope: "project" });
 		}
@@ -1317,6 +1328,14 @@ export class DefaultPackageManager implements PackageManager {
 			}
 
 			const installMissing = async (): Promise<boolean> => {
+				if (resolvedScope === "project" && this.settingsManager.isProjectSettingsReadOnly()) {
+					installFailures.push({
+						source: resolvedSource,
+						scope: resolvedScope,
+						message: "Project package storage is inherited read-only; skipping installation",
+					});
+					return false;
+				}
 				if (isOfflineModeEnabled()) return false;
 				if (onMissing) {
 					const action = await onMissing(resolvedSource);
@@ -1805,6 +1824,13 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
+	private assertProjectWritableForScope(scope: SourceScope): void {
+		this.assertProjectTrustedForScope(scope);
+		if (scope === "project" && this.settingsManager.isProjectSettingsReadOnly()) {
+			throw new Error("Project package storage is inherited read-only; refusing to modify project packages");
+		}
+	}
+
 	private getNpmCommand(): { command: string; args: string[] } {
 		const configuredCommand = this.settingsManager.getNpmCommand();
 		if (!configuredCommand || configuredCommand.length === 0) {
@@ -2111,7 +2137,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(this.cwd, CONFIG_DIR_NAME, "npm");
+			return join(this.projectResourceRoot, CONFIG_DIR_NAME, "npm");
 		}
 		return join(this.agentDir, "npm");
 	}
@@ -2147,7 +2173,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(this.cwd, CONFIG_DIR_NAME, "npm", "node_modules", source.name);
+			return join(this.projectResourceRoot, CONFIG_DIR_NAME, "npm", "node_modules", source.name);
 		}
 		return join(this.agentDir, "npm", "node_modules", source.name);
 	}
@@ -2187,7 +2213,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(this.cwd, CONFIG_DIR_NAME, "git");
+			return join(this.projectResourceRoot, CONFIG_DIR_NAME, "git");
 		}
 		return join(this.agentDir, "git");
 	}
@@ -2213,7 +2239,7 @@ export class DefaultPackageManager implements PackageManager {
 	private getBaseDirForScope(scope: SourceScope): string {
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(this.cwd, CONFIG_DIR_NAME);
+			return join(this.projectResourceRoot, CONFIG_DIR_NAME);
 		}
 		if (scope === "user") {
 			return this.agentDir;
@@ -2476,7 +2502,9 @@ export class DefaultPackageManager implements PackageManager {
 		const userAgentsSkillsDir = join(getHomeDir(), ".agents", "skills");
 		const projectTrusted = this.settingsManager.isProjectTrusted();
 		const projectAgentsSkillDirs = projectTrusted
-			? collectAncestorAgentsSkillDirs(this.cwd).filter((dir) => resolve(dir) !== resolve(userAgentsSkillsDir))
+			? collectAncestorAgentsSkillDirs(this.projectResourceRoot).filter(
+					(dir) => resolve(dir) !== resolve(userAgentsSkillsDir),
+				)
 			: [];
 
 		const addResources = (

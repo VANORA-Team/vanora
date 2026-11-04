@@ -116,10 +116,6 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 				windowsHide: true,
 			});
-			if (commandFromStdin) {
-				child.stdin?.on("error", () => {});
-				child.stdin?.end(command);
-			}
 			if (child.pid) trackDetachedChildPid(child.pid);
 			let timedOut = false;
 			let timeoutHandle: NodeJS.Timeout | undefined;
@@ -138,6 +134,12 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				// Stream stdout and stderr.
 				child.stdout?.on("data", onData);
 				child.stderr?.on("data", onData);
+				// Attach output listeners before writing stdin so short-lived commands cannot
+				// exit before their output handlers are installed.
+				if (commandFromStdin) {
+					child.stdin?.on("error", () => {});
+					child.stdin?.end(command);
+				}
 				// Handle abort signal by killing the entire process tree.
 				if (signal) {
 					if (signal.aborted) onAbort();
@@ -276,20 +278,18 @@ export function createShellToolDefinition(
 			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
-			let updateDirty = false;
+			let pendingOutput = "";
 			let lastUpdateAt = 0;
 
 			const emitOutputUpdate = () => {
-				if (!onUpdate || !updateDirty) return;
-				updateDirty = false;
+				if (!onUpdate || !pendingOutput) return;
 				lastUpdateAt = Date.now();
-				const snapshot = output.snapshot({ persistIfTruncated: true });
+				const delta = pendingOutput;
+				pendingOutput = "";
 				onUpdate({
-					content: [{ type: "text", text: snapshot.content || "" }],
-					details: {
-						truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
-						fullOutputPath: snapshot.fullOutputPath,
-					},
+					updateMode: "delta",
+					content: [{ type: "text", text: delta }],
+					details: undefined,
 				});
 			};
 
@@ -302,7 +302,6 @@ export function createShellToolDefinition(
 
 			const scheduleOutputUpdate = () => {
 				if (!onUpdate) return;
-				updateDirty = true;
 				const delay = BASH_UPDATE_THROTTLE_MS - (Date.now() - lastUpdateAt);
 				if (delay <= 0) {
 					clearUpdateTimer();
@@ -321,13 +320,16 @@ export function createShellToolDefinition(
 
 			const handleData = (data: Buffer) => {
 				if (!acceptingOutput) return;
-				output.append(data);
+				const decoded = output.append(data);
+				if (!onUpdate || !decoded) return;
+				pendingOutput += decoded;
 				scheduleOutputUpdate();
 			};
 
 			const finishOutput = async () => {
 				acceptingOutput = false;
-				output.finish();
+				const finalDelta = output.finish();
+				if (onUpdate) pendingOutput += finalDelta;
 				clearUpdateTimer();
 				emitOutputUpdate();
 				const snapshot = output.snapshot({ persistIfTruncated: true });

@@ -13,6 +13,7 @@ import type {
 	AgentToolCall,
 	AgentToolCallOutcome,
 	AgentToolResult,
+	AgentToolUpdate,
 	AgentToolUpdateCallback,
 } from "@vanora/agent";
 import type { JsonObject, NestedToolCallRecord, NestedToolCalls, TextContent, Usage } from "@vanora/ai";
@@ -115,7 +116,7 @@ export type NestedToolExecutionEvent =
 			toolCallId: string;
 			toolName: string;
 			args: unknown;
-			partialResult: AgentToolResult<unknown>;
+			partialResult: AgentToolUpdate<unknown>;
 			parentToolCallId: string;
 	  }
 	| {
@@ -138,7 +139,7 @@ export interface NestedToolCallHost {
 		toolCall: AgentToolCall,
 		parentToolCallId: string,
 		signal: AbortSignal | undefined,
-		onUpdate: (partialResult: AgentToolResult<unknown>) => Promise<void>,
+		onUpdate: (partialResult: AgentToolUpdate<unknown>) => Promise<void>,
 	): Promise<AgentToolCallOutcome>;
 	emit(event: NestedToolExecutionEvent): Promise<void>;
 }

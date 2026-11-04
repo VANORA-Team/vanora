@@ -61,13 +61,14 @@ export class OutputAccumulator {
 		this.tempFilePrefix = options.tempFilePrefix ?? "pi-output";
 	}
 
-	append(data: Buffer): void {
+	append(data: Buffer): string {
 		if (this.finished) {
 			throw new Error("Cannot append to a finished output accumulator");
 		}
 
 		this.totalRawBytes += data.length;
-		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
+		const decoded = this.decoder.decode(data, { stream: true });
+		this.appendDecodedText(decoded);
 
 		if (this.tempFileStream || this.shouldUseTempFile()) {
 			this.ensureTempFile();
@@ -75,17 +76,20 @@ export class OutputAccumulator {
 		} else if (data.length > 0) {
 			this.rawChunks.push(data);
 		}
+		return decoded;
 	}
 
-	finish(): void {
+	finish(): string {
 		if (this.finished) {
-			return;
+			return "";
 		}
 		this.finished = true;
-		this.appendDecodedText(this.decoder.decode());
+		const decoded = this.decoder.decode();
+		this.appendDecodedText(decoded);
 		if (this.shouldUseTempFile()) {
 			this.ensureTempFile();
 		}
+		return decoded;
 	}
 
 	snapshot(options: { persistIfTruncated?: boolean } = {}): OutputSnapshot {

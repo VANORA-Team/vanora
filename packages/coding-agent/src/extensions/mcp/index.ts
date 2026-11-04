@@ -285,6 +285,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		let configErrors: string[] = [];
 		/** The trusted project's `mcp.json`, where `/mcp` saves project overrides of global servers. */
 		let projectConfig: string | undefined;
+		let projectConfigReadOnly = false;
 		/** Registered servers that `mcp.json` overrides, shown in `/mcp`. */
 		let overridden: string[] = [];
 		let autoEnableCodemode = true;
@@ -662,6 +663,14 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const saveConfig = (server: McpServer, patch: McpServerConfigPatch, inProject = false): string | undefined => {
 			const override = inProject ? projectConfig : server.entry.override;
 			const entry = override ? { ...server.entry, override } : server.entry;
+			if (
+				projectConfigReadOnly &&
+				(inProject ||
+					entry.scope === "project" ||
+					(projectConfig !== undefined && entry.override === projectConfig))
+			) {
+				return "Project MCP configuration is inherited read-only; refusing to modify it.";
+			}
 			if (entry.scope !== "extension") {
 				try {
 					updateConfig(entry, patch);
@@ -832,7 +841,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 							? t("mcp.savedScope", { scope: entry.scope })
 							: t("mcp.savedConfig");
 			// Global servers without an override can be turned on or off for the trusted project alone.
-			const inProject = entry.scope === "global" && !entry.override && projectConfig !== undefined;
+			const inProject =
+				entry.scope === "global" && !entry.override && projectConfig !== undefined && !projectConfigReadOnly;
 			const inProjectSaved = t("mcp.savedProject");
 			const items: SelectItem[] = [];
 			if (!isEnabled(server)) {
@@ -1123,6 +1133,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const loaded = (options.loadConfig ?? defaultLoadConfig)(ctx);
 			configErrors = loaded.errors;
 			projectConfig = loaded.projectConfig;
+			projectConfigReadOnly = loaded.projectConfigReadOnly ?? false;
 			autoEnableCodemode = loaded.autoEnableCodemode ?? true;
 			warnedUnreachable = false;
 			waitedForStartup = false;
@@ -1349,7 +1360,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 }
 
 function defaultLoadConfig(ctx: ExtensionContext): LoadedMcpConfig {
-	return loadMcpConfig({ agentDir: getAgentDir(), cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+	return loadMcpConfig({
+		agentDir: getAgentDir(),
+		cwd: ctx.cwd,
+		projectTrusted: ctx.isProjectTrusted(),
+		projectResourceRoot: ctx.projectResourceRoot,
+		projectReadOnly: ctx.projectResourcesReadOnly,
+	});
 }
 
 export default createMcpExtension();

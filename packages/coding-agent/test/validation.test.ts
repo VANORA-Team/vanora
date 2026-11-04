@@ -1,9 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { createValidationTool } from "../src/core/tools/validation.ts";
+import { WorktreeManager } from "../src/core/worktree-manager.ts";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname;
 
@@ -12,6 +16,12 @@ type Params = Parameters<Tool["execute"]>[1];
 
 function call(tool: Tool, params: Params, signal?: AbortSignal) {
 	return tool.execute("test", params, signal, undefined, undefined as never);
+}
+
+function getDetails(result: Awaited<ReturnType<typeof call>>): Record<string, unknown> {
+	if (typeof result.details !== "object" || result.details === null)
+		throw new Error("Expected structured validation details");
+	return result.details as Record<string, unknown>;
 }
 
 function fakeProcess() {
@@ -62,12 +72,13 @@ describe("controlled validation tool", () => {
 		expect(calls).toHaveLength(1);
 		expect(calls[0]).toMatchObject({ executable: "git", args: ["diff", "--check"], options: { shell: false } });
 		expect(calls[0].options.cwd).toBe(repoRoot.replace(/\/$/, ""));
-		const details = JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}");
+		const details = getDetails(result);
 		expect(details).toMatchObject({
 			executionId: "test",
 			profile: "diff-check",
 			cwd: repoRoot.replace(/\/$/, ""),
 			argv: ["git", "diff", "--check"],
+			snapshotStable: true,
 			termination: "exited",
 			cleanupStatus: "not_needed",
 			exitCode: 0,
@@ -167,12 +178,12 @@ describe("controlled validation tool", () => {
 			await didSpawn;
 			await vi.advanceTimersByTimeAsync(300_000);
 			const result = await pending;
-			expect(JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}")).toMatchObject({
+			expect(getDetails(result)).toMatchObject({
 				termination: "timed_out",
 				exitCode: null,
 			});
 			expect(killTree).toHaveBeenCalledWith(123);
-			expect(JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}")).toMatchObject({
+			expect(getDetails(result)).toMatchObject({
 				cleanupStatus: "child_closed",
 			});
 		} finally {
@@ -214,7 +225,7 @@ describe("controlled validation tool", () => {
 				expect(settled).toBe(false);
 				await vi.advanceTimersByTimeAsync(1);
 				const result = await pending;
-				const details = JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}");
+				const details = getDetails(result);
 				expect(details).toMatchObject({
 					termination: reason === "timeout" ? "timed_out" : "aborted",
 					cleanupStatus: "unconfirmed",
@@ -254,7 +265,7 @@ describe("controlled validation tool", () => {
 		await didSpawn;
 		controller.abort();
 		const result = await pending;
-		const details = JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}");
+		const details = getDetails(result);
 		expect(details).toMatchObject({
 			termination: "aborted",
 			cleanupStatus: "child_closed",
@@ -284,7 +295,7 @@ describe("controlled validation tool", () => {
 		await failedChildSpawned;
 		failedController.abort();
 		const failed = await unconfirmed;
-		expect(JSON.parse(failed.content[0].type === "text" ? failed.content[0].text : "{}")).toMatchObject({
+		expect(getDetails(failed)).toMatchObject({
 			termination: "termination_failed",
 			cleanupStatus: "unconfirmed",
 			error: expect.stringContaining("Direct child kill was not accepted"),
@@ -313,7 +324,7 @@ describe("controlled validation tool", () => {
 		await didSpawn;
 		controller.abort();
 		const abortResult = await aborted;
-		expect(JSON.parse(abortResult.content[0].type === "text" ? abortResult.content[0].text : "{}")).toMatchObject({
+		expect(getDetails(abortResult)).toMatchObject({
 			termination: "aborted",
 			exitCode: null,
 		});
@@ -335,9 +346,76 @@ describe("controlled validation tool", () => {
 		outputChild.stdout.write("x".repeat(70 * 1024));
 		outputChild.emit("close", 0);
 		const result = await output;
-		const textContent = result.content.find((content) => content.type === "text");
-		if (!textContent || textContent.type !== "text") throw new Error("Expected text output");
-		expect(Buffer.byteLength(textContent.text)).toBeLessThan(65 * 1024);
-		expect(JSON.parse(textContent.text)).toMatchObject({ truncated: true });
+		const details = getDetails(result);
+		expect(Buffer.byteLength(String(details.output))).toBeLessThan(65 * 1024);
+		expect(details).toMatchObject({ truncated: true });
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("output truncated") });
+	});
+
+	it("runs in the selected worktree and reports a stable source snapshot", async () => {
+		const temporaryRoot = await mkdtemp(join(tmpdir(), "vanora-validation-worktree-"));
+		const repo = join(temporaryRoot, "repo");
+		try {
+			const init = spawnSync("git", ["init", "-b", "main", repo], {
+				cwd: temporaryRoot,
+				encoding: "utf8",
+				shell: false,
+			});
+			if (init.status !== 0) throw new Error(init.stderr);
+			for (const [key, value] of [
+				["user.name", "Validation Test"],
+				["user.email", "validation@example.invalid"],
+				["commit.gpgsign", "false"],
+			]) {
+				const config = spawnSync("git", ["config", key, value], { cwd: repo, encoding: "utf8", shell: false });
+				if (config.status !== 0) throw new Error(config.stderr);
+			}
+			await writeFile(join(repo, "source.txt"), "base\n");
+			for (const args of [
+				["add", "source.txt"],
+				["commit", "-m", "initial"],
+			]) {
+				const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", shell: false });
+				if (result.status !== 0) throw new Error(result.stderr);
+			}
+			const manager = await WorktreeManager.open({ repoPath: repo, worktreeRoot: join(temporaryRoot, "worktrees") });
+			const worktree = await manager.create({ name: "Feature" });
+			const calls: Array<{ cwd: string; args: string[] }> = [];
+			const tool = createValidationTool(repo, {
+				getIdentity: () => ({
+					ownerId: "root",
+					taskId: "task",
+					agentId: "agent",
+					attempt: 1,
+					worktreeId: worktree.id,
+				}),
+				resolveWorktree: (id) => manager.resolveWorktree(id),
+				spawnProcess: ((executable: string, args: readonly string[], options: { cwd: string }) => {
+					calls.push({ cwd: options.cwd, args: [executable, ...args] });
+					const child = fakeProcess();
+					queueMicrotask(() => child.emit("close", 0));
+					return child as never;
+				}) as never,
+			});
+			const result = await call(tool, { profile: "diff-check" });
+			const details = getDetails(result);
+			expect(calls).toHaveLength(1);
+			expect(calls[0].cwd).toBe(worktree.path);
+			expect(details).toMatchObject({
+				worktreeId: worktree.id,
+				cwd: worktree.path,
+				headBefore: worktree.head,
+				headAfter: worktree.head,
+				snapshotStable: true,
+				workingTreeFingerprintBefore: expect.any(String),
+				workingTreeFingerprintAfter: expect.any(String),
+			});
+			expect(result.content[0]).toMatchObject({ type: "text", text: "validation diff-check: exited, exit 0" });
+			await expect(call(tool, { profile: "diff-check", worktreeId: "root" })).rejects.toThrow(
+				"worktreeId must match the active task assignment",
+			);
+		} finally {
+			await rm(temporaryRoot, { recursive: true, force: true });
+		}
 	});
 });

@@ -21,6 +21,10 @@ const OUTPUT_PREVIEW_LINES = 5;
 const COLLAPSED_ARGS_CHARS = 80;
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
 
+interface CodemodeRendererState {
+	calls?: Map<string, CodemodeNestedCall>;
+}
+
 function expandHint(theme: Theme, hidden: number, noun: string): string {
 	return `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 }
@@ -97,7 +101,25 @@ export const codemodeRenderers: Pick<
 		const timerText = toolTimerText(context, options.isPartial);
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
-		const calls = result.details?.calls ?? [];
+		const state = context.state as CodemodeRendererState;
+		let calls: CodemodeNestedCall[];
+		if (options.isPartial) {
+			let accumulated = state.calls;
+			if (!accumulated) {
+				accumulated = new Map();
+				state.calls = accumulated;
+			}
+			if (result.details?.callsDelta) {
+				for (const call of result.details.calls) accumulated.set(call.id, call);
+			} else if (result.details?.calls) {
+				accumulated.clear();
+				for (const call of result.details.calls) accumulated.set(call.id, call);
+			}
+			calls = [...accumulated.values()];
+		} else {
+			calls = result.details?.calls ?? [];
+			state.calls = new Map(calls.map((call) => [call.id, call]));
+		}
 		if (calls.length > 0) {
 			const shown = options.expanded ? calls : calls.slice(-CALL_PREVIEW_COUNT);
 			const lines = shown.map((call) => formatCall(call, theme, options.expanded));

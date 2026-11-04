@@ -29,6 +29,7 @@ export type {
 	AgentStartEvent,
 	// Re-exports
 	AgentToolResult,
+	AgentToolUpdate,
 	AgentToolUpdateCallback,
 	AppendEntryHandler,
 	// App keybindings (for custom editors)

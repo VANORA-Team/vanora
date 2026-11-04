@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	abandonResult,
 	acceptResult,
 	approvePlan,
 	MAIN_TASK_ENTRY,
@@ -15,7 +16,7 @@ import {
 } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
-import type { ScheduledTask } from "../../src/core/task-scheduler.ts";
+import type { AssignmentPacket, TaskAssignmentRequest, TaskRole } from "../../src/core/task-scheduler.ts";
 import { createHarness, getToolResult, type Harness } from "./harness.ts";
 
 const pending = proposePlan(undefined, "Fix parser", "Update parser and verify", { id: "main-1", now: 100 });
@@ -27,9 +28,15 @@ const transitions: {
 }[] = [
 	{ name: "approvePlan", from: "pending_approval", to: "running", apply: (task) => approvePlan(task, 200) },
 	{ name: "rejectPlan", from: "pending_approval", to: "rejected", apply: (task) => rejectPlan(task, 200) },
-	{ name: "submitResult", from: "running", to: "awaiting_acceptance", apply: (task) => submitResult(task, {}, 200) },
+	{
+		name: "submitResult",
+		from: "running",
+		to: "awaiting_acceptance",
+		apply: (task) => submitResult(task, { summary: "implemented", evidence: ["tests passed"] }, 200),
+	},
 	{ name: "acceptResult", from: "awaiting_acceptance", to: "accepted", apply: (task) => acceptResult(task, 200) },
 	{ name: "rejectResult", from: "awaiting_acceptance", to: "running", apply: (task) => rejectResult(task, 200) },
+	{ name: "abandonResult", from: "awaiting_acceptance", to: "rejected", apply: (task) => abandonResult(task, 200) },
 ];
 
 function entry(task: unknown, id = "entry-1"): CustomEntry {
@@ -102,8 +109,8 @@ describe("pure main task transitions", () => {
 		const task: MainTask = {
 			...pending,
 			status: from,
-			planEvidence: ["planner: test plan"],
-			result: { evidence: ["test passed"] },
+			planEvidence: ["planner file: .vanora/plans/parser.md"],
+			result: { summary: "submitted", evidence: ["tests passed"] },
 		};
 		const before = structuredClone(task);
 		const next = apply(task);
@@ -118,7 +125,7 @@ describe("pure main task transitions", () => {
 		expect(task).toEqual(before);
 		expect(next.planEvidence).toEqual(task.planEvidence);
 		next.planEvidence?.push("changed source");
-		next.result?.evidence?.push("changed snapshot");
+		next.result?.evidence.push("changed snapshot");
 		expect(task).toEqual(before);
 	});
 
@@ -136,15 +143,26 @@ describe("pure main task transitions", () => {
 		}
 	});
 
-	it("copies result evidence and returns rework to running on the same main task", () => {
-		const result = { summary: "implemented", evidence: ["tests pass"], open: ["review needed"] };
-		const submitted = submitResult(approvePlan(pending, 200), result, 300);
-		result.evidence.push("caller mutation");
-		expect(submitted.result?.evidence).toEqual(["tests pass"]);
+	it("requires result evidence and clears the prior result when starting rework", () => {
+		const submitted = submitResult(
+			approvePlan(pending, 200),
+			{ summary: "implemented", evidence: ["tests pass"] },
+			300,
+		);
+		expect(() => submitResult(approvePlan(pending, 200), { summary: "", evidence: [] }, 300)).toThrow("summary");
 		const rework = rejectResult(submitted, 400);
 		expect(rework).toMatchObject({ id: pending.id, status: "running", createdAt: 100, updatedAt: 400 });
-		expect(rework.result).toEqual(submitted.result);
-		expect(submitted.status).toBe("awaiting_acceptance");
+		expect(rework.result).toBeUndefined();
+		expect(submitted.result?.evidence).toEqual(["tests pass"]);
+	});
+
+	it("abandons to a terminal state instead of reopening rework", () => {
+		const submitted = submitResult(
+			approvePlan(pending, 200),
+			{ summary: "implemented", evidence: ["tests pass"] },
+			300,
+		);
+		expect(abandonResult(submitted, 400)).toMatchObject({ id: pending.id, status: "rejected", updatedAt: 400 });
 	});
 
 	it("reads only the last main task entry and returns an isolated snapshot", () => {
@@ -172,13 +190,20 @@ afterEach(async () => {
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 });
 
-async function setup(manager?: SessionManager, options: { response?: FauxResponseStep } = {}) {
+async function setup(
+	manager?: SessionManager,
+	options: {
+		response?: FauxResponseStep;
+		resolveWorktree?: (id: string) => Promise<{ id: string; cwd: string } | undefined>;
+	} = {},
+) {
 	const root = await createHarness({ sessionManager: manager });
 	harnesses.push(root);
 	root.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("report received")));
 	const children: Harness[] = [];
 	const orchestrator = await createOrchestrator({
 		session: root.session,
+		resolveWorktree: options.resolveWorktree,
 		createChildSession: async ({ sessionManager }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
@@ -191,278 +216,216 @@ async function setup(manager?: SessionManager, options: { response?: FauxRespons
 	return { root, children, scheduler: orchestrator.scheduler };
 }
 
-async function completed(scheduler: Orchestrator["scheduler"], task: ScheduledTask) {
-	await vi.waitFor(() => expect(scheduler.inspect(task.id).status).toBe("reported"));
-	const reported = scheduler.inspect(task.id);
-	if (reported.request.role === "reviewer") return reported;
-	return scheduler.complete(task.id, [`Root reviewed report for task ${task.id}.`]);
+async function runAssignment(scheduler: Orchestrator["scheduler"], taskId: string, role: TaskRole = "worker") {
+	const assignment = await createTestAssignment(scheduler, taskId, { role });
+	await scheduler.sendAssignment(assignment.id);
+	await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+	return scheduler.inspect(assignment.id);
 }
 
-async function planned(scheduler: Orchestrator["scheduler"]) {
-	const task = await scheduler.delegate({ role: "planner", task: "plan the current request", independent: true });
-	await completed(scheduler, task);
-	await scheduler.root.waitForIdle();
-	return scheduler.inspect(task.id);
-}
-
-function startRequest(root: Harness, content: string) {
-	root.sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
-	root.session.refreshContext();
-}
-
-function plannerBarrier() {
-	let release!: () => void;
-	const gate = new Promise<void>((resolve) => {
-		release = resolve;
-	});
-	const response: FauxResponseStep = async (_context, options) => {
-		await new Promise<void>((resolve) => {
-			const done = () => {
-				options?.signal?.removeEventListener("abort", done);
-				resolve();
+function testAssignmentPacket(role: TaskRole, task: string): AssignmentPacket {
+	switch (role) {
+		case "scout":
+			return {
+				role,
+				question: task,
+				targets: ["packages/coding-agent/src"],
+				evidenceRequirements: ["report concrete paths and evidence"],
+				findingsTopic: task.slice(0, 180),
+				deliverable: "persistent_findings_with_concrete_evidence",
 			};
-			if (options?.signal?.aborted) return done();
-			options?.signal?.addEventListener("abort", done, { once: true });
-			void gate.then(done);
-		});
-		return fauxAssistantMessage("planner finished");
-	};
-	return { release, response };
+		case "planner":
+			return {
+				role,
+				goal: task,
+				scope: [task],
+				inputs: ["root request"],
+				requiredOutputs: ["decision-closed plan"],
+			};
+		case "worker":
+			return {
+				role,
+				goal: task,
+				files: ["packages/coding-agent/src/example.ts"],
+				symbols: [],
+				instructions: task,
+				scope: [task],
+				constraints: ["Do not expand the assigned scope"],
+				acceptance: [task],
+				verification: [{ command: "npm run check", expected: "passes" }],
+			};
+		case "reviewer":
+			return {
+				role,
+				target: task,
+				scope: [task],
+				acceptance: [task],
+				evidenceRequirements: ["cite concrete evidence"],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			};
+	}
 }
 
-describe("planner evidence for the current request", () => {
-	it("rejects proposals without a completed planner but leaves direct worker dispatch unchanged", async () => {
-		const { scheduler, root } = await setup();
-		startRequest(root, "apply the supplied change directly");
-		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
-		expect(scheduler.getMainTask()).toBeUndefined();
-		await completed(scheduler, await scheduler.delegate({ role: "worker", task: "apply the supplied change" }));
-		await completed(scheduler, await scheduler.delegate({ role: "scout", task: "inspect the result" }));
-		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
+function createTestAssignment(scheduler: Orchestrator["scheduler"], taskId: string, request: TaskAssignmentRequest) {
+	const task = scheduler.inspectTaskGroup(taskId);
+	return scheduler.createAssignment(taskId, {
+		...request,
+		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, task.request.task),
 	});
+}
 
-	it("persists the completed current-request planner's output as plan evidence", async () => {
-		const { scheduler, root } = await setup();
-		startRequest(root, "design the parser change");
-		const planner = await planned(scheduler);
-		const main = scheduler.proposePlan("parser change", "implement the approach", undefined, "grill summary");
-		expect(main.planEvidence).toEqual([`planner: ${planner.result}`, "grill: grill summary"]);
-		expect(readMainTask(root.sessionManager.getBranch())?.planEvidence).toEqual(main.planEvidence);
-		scheduler.approvePlan();
-		scheduler.submitResult();
-		expect(scheduler.acceptResult().planEvidence).toEqual(main.planEvidence);
-	});
-
-	it("counts a previous request's planner when explicitly continued for the new request", async () => {
-		const { scheduler, root, children } = await setup();
-		startRequest(root, "previous goal");
-		const planner = await planned(scheduler);
-		startRequest(root, "different goal");
-		expect(() => scheduler.proposePlan("new goal", "new plan", undefined, "grill summary")).toThrow("当前用户请求");
-		children
-			.find((child) => child.session.sessionId === planner.agentId)!
-			.appendResponses([fauxAssistantMessage("updated old plan")]);
-		await scheduler.continue(planner.id, "check more details");
-		await completed(scheduler, planner);
-		expect(scheduler.proposePlan("new goal", "new plan", undefined, "grill summary").planEvidence).toEqual([
-			"planner: updated old plan",
-			"grill: grill summary",
+describe("task assignment lifecycle", () => {
+	it("creates separate logical tasks and permits multiple agents on one task", async () => {
+		const { scheduler } = await setup();
+		const task = scheduler.createTaskGroup({ task: "Inspect parser behavior", title: "Parser investigation" });
+		const first = await createTestAssignment(scheduler, task.id, { role: "scout" });
+		const second = await createTestAssignment(scheduler, task.id, { role: "reviewer", scope: "Confirm edge cases" });
+		expect(first.id).not.toBe(second.id);
+		expect(first.agentId).not.toBe(second.agentId);
+		expect(scheduler.inspectTaskGroup(task.id).assignments.map((assignment) => assignment.id)).toEqual([
+			first.id,
+			second.id,
 		]);
 	});
 
-	it.each(["queued", "running"] as const)("does not count a %s planner before completion", async (status) => {
-		const gate = plannerBarrier();
-		const { scheduler, root, children } = await setup(undefined, { response: gate.response });
-		startRequest(root, "plan the current goal");
-		let blocker: ScheduledTask | undefined;
-		if (status === "queued") {
-			blocker = await scheduler.delegate({ role: "worker", task: "hold dependency" });
-			await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-		}
-		const planner = await scheduler.delegate({
-			role: "planner",
-			task: "design the approach",
-			...(blocker ? { dependsOn: [blocker.id] } : {}),
+	it("continues feedback on the same assignment and agent", async () => {
+		const { scheduler, children } = await setup();
+		const task = scheduler.createTaskGroup({ task: "Implement parser changes" });
+		const assignment = await runAssignment(scheduler, task.id);
+		const agentId = assignment.agentId;
+		children[0]!.appendResponses([fauxAssistantMessage("rework complete")]);
+		await scheduler.sendAssignment(assignment.id, "Also handle empty input");
+		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+		expect(scheduler.inspect(assignment.id)).toMatchObject({ id: assignment.id, agentId, attempt: 2 });
+		expect(children).toHaveLength(1);
+	});
+
+	it("closes a finished agent while allowing another agent on the same logical task", async () => {
+		const { scheduler, children } = await setup();
+		const task = scheduler.createTaskGroup({ task: "Implement parser changes" });
+		const assignment = await runAssignment(scheduler, task.id, "scout");
+		await scheduler.closeAssignment(assignment.id);
+		expect(scheduler.inspectTaskGroup(task.id).status).toBe("completed");
+		expect(scheduler.host.inspect(assignment.agentId!).closed).toBe(true);
+		const second = await createTestAssignment(scheduler, task.id, { role: "reviewer" });
+		expect(second.agentId).not.toBe(assignment.agentId);
+		await scheduler.sendAssignment(second.id);
+		await vi.waitFor(() => expect(scheduler.inspect(second.id).status).toBe("completed"));
+		expect(children).toHaveLength(2);
+	});
+
+	it("fails closed for a missing worktree and passes the resolved cwd to child creation", async () => {
+		const missing = await setup();
+		const missingTask = missing.scheduler.createTaskGroup({ task: "Work in assigned tree" });
+		await expect(
+			createTestAssignment(missing.scheduler, missingTask.id, { role: "worker", worktreeId: "missing" }),
+		).rejects.toThrow("Cannot resolve worktree missing");
+		expect(missing.children).toHaveLength(0);
+
+		const resolved = await setup(undefined, {
+			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: "/tmp/worktree-a" } : undefined),
 		});
-		expect(scheduler.inspect(planner.id).status).toBe(status);
-		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("待 planner 完成");
-		expect(scheduler.getMainTask()).toBeUndefined();
-		gate.release();
-		if (blocker) await completed(scheduler, blocker);
-		await completed(scheduler, planner);
-		expect(scheduler.proposePlan("goal", "plan", undefined, "grill summary").planEvidence).toEqual([
-			"planner: planner finished",
-			"grill: grill summary",
-		]);
+		const task = resolved.scheduler.createTaskGroup({ task: "Work in assigned tree" });
+		const assignment = await createTestAssignment(resolved.scheduler, task.id, {
+			role: "worker",
+			worktreeId: "tree-a",
+		});
+		expect(assignment.worktreeId).toBe("tree-a");
+		expect(resolved.children[0]?.sessionManager.getCwd()).toBe("/tmp/worktree-a");
 	});
 
-	it("excludes a planner created before the latest user message even if it finishes afterward", async () => {
-		const gate = plannerBarrier();
-		const { scheduler, root, children } = await setup(undefined, { response: gate.response });
-		startRequest(root, "old request");
-		const planner = await scheduler.delegate({ role: "planner", task: "old investigation" });
-		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-		startRequest(root, "new request");
-		gate.release();
-		await completed(scheduler, planner);
-		expect(() => scheduler.proposePlan("new request", "plan", undefined, "grill summary")).toThrow("当前用户请求");
-	});
-
-	it("ignores completed planner work on an abandoned branch", async () => {
-		const { scheduler, root } = await setup();
-		startRequest(root, "current goal");
-		const beforePlanner = root.sessionManager.getLeafId()!;
-		await planned(scheduler);
-		root.sessionManager.branch(beforePlanner);
-		root.session.refreshContext();
-		expect(() => scheduler.proposePlan("goal", "plan", undefined, "grill summary")).toThrow("先派 planner");
+	it("reports a worktree in use until its assignment settles", async () => {
+		const { scheduler } = await setup(undefined, {
+			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: "/tmp/worktree-a" } : undefined),
+		});
+		const task = scheduler.createTaskGroup({ task: "Use this tree" });
+		const assignment = await createTestAssignment(scheduler, task.id, { role: "worker", worktreeId: "tree-a" });
+		expect(scheduler.isWorktreeInUse("tree-a")).toBe(true);
+		await scheduler.sendAssignment(assignment.id);
+		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+		await vi.waitFor(() => expect(scheduler.isWorktreeInUse("tree-a")).toBe(false));
 	});
 });
 
-describe("main task persistence and write gate", () => {
-	it("gates writes until approval and acceptance, and continues the same agent after rework", async () => {
-		const { scheduler, children, root } = await setup();
-		await planned(scheduler);
-		const states: MainTaskStatus[] = [];
-		scheduler.subscribe((event) => {
-			if (event.type === "main_task_changed") states.push(event.task.status);
+describe("main task acceptance", () => {
+	it("requires every linked task to have a settled execution and requires summary evidence", async () => {
+		const { scheduler } = await setup();
+		const main = scheduler.proposePlan("Fix parser", "Implement and verify");
+		scheduler.approvePlan();
+		const task = scheduler.createTaskGroup({ task: "Implement parser" });
+		expect(task.mainTaskId).toBe(main.id);
+		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow("unsettled");
+		const assignment = await createTestAssignment(scheduler, task.id, { role: "worker" });
+		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow("created");
+		await scheduler.sendAssignment(assignment.id);
+		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+		const submitted = scheduler.submitResult({
+			summary: "Parser handles empty input",
+			evidence: [`assignment: ${assignment.id}`],
 		});
-		expect(scheduler.getMainTask()).toBeUndefined();
-		const main = scheduler.proposePlan("Fix parser", "Implement and test", undefined, "grill summary");
-		await expect(scheduler.delegate({ role: "worker", task: "implement parser", independent: true })).rejects.toThrow(
+		expect(submitted.status).toBe("awaiting_acceptance");
+		expect(scheduler.acceptResult()).toMatchObject({ id: main.id, status: "accepted" });
+	});
+
+	it("reworks the same agent after user rejection and abandons without reopening writes", async () => {
+		const { scheduler, children } = await setup();
+		const main = scheduler.proposePlan("Fix parser", "Implement and verify");
+		scheduler.approvePlan();
+		const task = scheduler.createTaskGroup({ task: "Implement parser" });
+		const assignment = await runAssignment(scheduler, task.id);
+		const agentId = assignment.agentId;
+		scheduler.submitResult({ summary: "Done", evidence: ["first test run"] });
+		const rework = scheduler.rejectResult("Handle empty input");
+		expect(rework.task).toMatchObject({ id: main.id, status: "running", result: undefined });
+		children[0]!.appendResponses([fauxAssistantMessage("empty input now handled")]);
+		await scheduler.sendAssignment(assignment.id, rework.feedback);
+		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+		expect(scheduler.inspect(assignment.id)).toMatchObject({ id: assignment.id, agentId, attempt: 2 });
+		scheduler.submitResult({ summary: "Rework complete", evidence: [`assignment: ${assignment.id}`] });
+		expect(scheduler.abandonResult()).toMatchObject({ id: main.id, status: "rejected" });
+		await expect(scheduler.delegate({ role: "worker", task: "write after abandon" })).rejects.toThrow("拒绝或放弃");
+	});
+
+	it("lets a blocked plan dispatch scouts but rejects workers until plan approval", async () => {
+		const { scheduler } = await setup();
+		scheduler.proposePlan("Fix parser", "Implement and verify");
+		const scoutTask = scheduler.createTaskGroup({ task: "Inspect current parser" });
+		await expect(runAssignment(scheduler, scoutTask.id, "scout")).resolves.toMatchObject({ status: "completed" });
+		const workerTask = scheduler.createTaskGroup({ task: "Change parser" });
+		await expect(createTestAssignment(scheduler, workerTask.id, { role: "worker" })).rejects.toThrow(
 			"方案待用户确认",
 		);
-		expect(children).toHaveLength(1);
-		for (const role of ["scout", "planner", "reviewer"] as const) {
-			await completed(scheduler, await scheduler.delegate({ role, task: `inspect ${role}`, independent: true }));
-		}
-		scheduler.approvePlan();
-		const work = await scheduler.delegate({ role: "worker", task: "implement parser" });
-		await completed(scheduler, work);
-		expect(scheduler.getMainTask()?.id).toBe(main.id);
-		const agentId = scheduler.inspect(work.id).agentId!;
-		scheduler.submitResult({ summary: "done", evidence: ["unit tests pass"], open: ["user review"] });
-		await expect(scheduler.delegate({ role: "worker", task: "new changes" })).rejects.toThrow("先验收或返修");
-		await expect(scheduler.continue(work.id, "more changes")).rejects.toThrow("先验收或返修");
-		await completed(scheduler, await scheduler.delegate({ role: "reviewer", task: "inspect submitted evidence" }));
-		await root.session.waitForIdle();
-		const calls = [root, ...children].map((child) => child.faux.state.callCount);
-		const rework = scheduler.rejectResult("fix empty input");
-		expect(rework).toMatchObject({ task: { id: main.id, status: "running" }, feedback: "fix empty input" });
-		expect([root, ...children].map((child) => child.faux.state.callCount)).toEqual(calls);
-		children.find((child) => child.session.sessionId === agentId)!.appendResponses([fauxAssistantMessage("fixed")]);
-		await scheduler.continue(work.id, rework.feedback);
-		await completed(scheduler, work);
-		expect(scheduler.inspect(work.id)).toMatchObject({ agentId, attempt: 2 });
-		scheduler.submitResult();
-		expect(scheduler.acceptResult()).toMatchObject({ id: main.id, status: "accepted" });
-		await completed(scheduler, await scheduler.delegate({ role: "worker", task: "work after acceptance" }));
-		expect(states).toEqual([
-			"pending_approval",
-			"running",
-			"awaiting_acceptance",
-			"running",
-			"awaiting_acceptance",
-			"accepted",
-		]);
-		expect(scheduler.proposePlan("Next goal", "Next plan", undefined, "grill summary").id).not.toBe(main.id);
-	});
-
-	it.each(["pending_approval", "running", "awaiting_acceptance"] as const)(
-		"rejects model proposals during an active %s main task",
-		async (status) => {
-			const { scheduler, root } = await setup();
-			await planned(scheduler);
-			const main = scheduler.proposePlan("Existing parser goal", "existing plan", undefined, "grill summary");
-			if (status !== "pending_approval") scheduler.approvePlan();
-			if (status === "awaiting_acceptance") scheduler.submitResult();
-			root.setResponses([
-				fauxAssistantMessage(
-					[
-						fauxToolCall("tasks", {
-							action: "propose",
-							goal: "Competing goal",
-							plan: "competing plan",
-							grill: "challenged the scope assumption",
-						}),
-					],
-					{ stopReason: "toolUse" },
-				),
-				fauxAssistantMessage("cannot start another main task"),
-			]);
-			await root.session.prompt("propose competing work");
-			const result = getToolResult(root, "tasks");
-			expect(result.isError).toBe(true);
-			const text = JSON.stringify(result.content);
-			for (const expected of [status, "Existing parser goal", "workspace", "尚未实现"])
-				expect(text).toContain(expected);
-			expect(scheduler.getMainTask()).toMatchObject({ id: main.id, status, goal: "Existing parser goal" });
-			await completed(scheduler, await scheduler.delegate({ role: "scout", task: "independent inspection" }));
-		},
-	);
-
-	it.each([undefined, "", "   "] as const)("rejects a proposal without a grill summary: %j", async (grill) => {
-		const { scheduler } = await setup();
-		await planned(scheduler);
-		expect(() => scheduler.proposePlan("goal", "plan", undefined, grill)).toThrow("propose requires grill");
-		expect(scheduler.getMainTask()).toBeUndefined();
-	});
-
-	it("rejects a model proposal without a grill summary", async () => {
-		const { root, scheduler } = await setup();
-		await planned(scheduler);
-		root.setResponses([
-			fauxAssistantMessage(
-				[fauxToolCall("tasks", { action: "propose", goal: "Fix parser", plan: "Test empty input" })],
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("cannot propose without grilling"),
-		]);
-		await root.session.prompt("propose a plan");
-		expect(getToolResult(root, "tasks").isError).toBe(true);
-		expect(JSON.stringify(getToolResult(root, "tasks").content)).toContain("propose requires grill");
-		expect(scheduler.getMainTask()).toBeUndefined();
-	});
-
-	it("records the grill summary in plan evidence for both proposal paths", async () => {
-		const { scheduler } = await setup();
-		await planned(scheduler);
-		expect(scheduler.proposePlan("goal", "plan", undefined, "  challenged scope  ").planEvidence).toEqual([
-			"planner: evidence ready",
-			"grill: challenged scope",
-		]);
 		scheduler.rejectPlan();
-		expect(scheduler.proposePlan("goal", "plan", "saved plan evidence", "challenged scope").planEvidence).toEqual([
-			"saved plan evidence",
-			"grill: challenged scope",
-		]);
+		const rejectedTask = scheduler.createTaskGroup({ task: "Another change" });
+		await expect(createTestAssignment(scheduler, rejectedTask.id, { role: "worker" })).rejects.toThrow("拒绝或放弃");
 	});
 
-	it("rejects a plan without creating a new main task and permits a later proposal", async () => {
+	it("cancels an unassigned logical task so it does not block main-task submission", async () => {
 		const { scheduler } = await setup();
-		await planned(scheduler);
-		const main = scheduler.proposePlan("goal", "plan", undefined, "grill summary");
-		expect(scheduler.rejectPlan()).toMatchObject({ id: main.id, status: "rejected" });
-		expect(scheduler.proposePlan("revised goal", "new plan", undefined, "grill summary").id).not.toBe(main.id);
-	});
-
-	it("uses the current branch rather than a newer approval on an abandoned branch", async () => {
-		const { scheduler, root } = await setup();
-		await planned(scheduler);
-		scheduler.proposePlan("goal", "plan", undefined, "grill summary");
-		const beforeApproval = root.sessionManager.getLeafId()!;
+		scheduler.proposePlan("Fix parser", "Implement and verify");
 		scheduler.approvePlan();
-		root.sessionManager.branch(beforeApproval);
-		expect(scheduler.getMainTask()?.status).toBe("pending_approval");
-		await expect(scheduler.delegate({ role: "worker", task: "must wait" })).rejects.toThrow("方案待用户确认");
+		const task = scheduler.createTaskGroup({ task: "Possible follow-up" });
+		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["verified"] })).toThrow("unsettled");
+		expect((await scheduler.cancelTaskGroup(task.id)).status).toBe("cancelled");
+		expect(scheduler.submitResult({ summary: "Done", evidence: ["verified"] }).status).toBe("awaiting_acceptance");
 	});
 
-	it("restores the latest main task without automatically approving or starting work", async () => {
+	it("persists the planner file path on the main task and separates acceptance from execution", async () => {
+		const { scheduler, root } = await setup();
+		const path = ".vanora/plans/parser.md";
+		const main = scheduler.proposePlan("Fix parser", "# Plan\nRun tests", `planner file: ${path}`);
+		expect(main.planEvidence).toEqual([`planner file: ${path}`]);
+		scheduler.approvePlan();
+		scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] });
+		expect(readMainTask(root.sessionManager.getBranch())?.result?.evidence).toEqual(["tests passed"]);
+		expect(scheduler.getMainTask()?.status).toBe("awaiting_acceptance");
+	});
+
+	it("persists the latest main task and restores without automatically approving or starting work", async () => {
 		const directory = await createHarness();
 		harnesses.push(directory);
 		const original = await setup(SessionManager.create(directory.tempDir, join(directory.tempDir, "sessions")));
-		await planned(original.scheduler);
-		const main = original.scheduler.proposePlan("goal", "plan", undefined, "grill summary");
+		const main = original.scheduler.proposePlan("goal", "plan");
 		const manager = SessionManager.inMemory(
 			original.root.tempDir,
 			undefined,
@@ -470,19 +433,61 @@ describe("main task persistence and write gate", () => {
 		);
 		const restored = await setup(manager);
 		expect(restored.scheduler.getMainTask()).toEqual(main);
-		expect(restored.children).toHaveLength(1);
-		expect(restored.children[0].faux.state.callCount).toBe(0);
-		await expect(restored.scheduler.delegate({ role: "worker", task: "must wait" })).rejects.toThrow(
-			"方案待用户确认",
-		);
-		restored.scheduler.approvePlan();
-		await completed(restored.scheduler, await restored.scheduler.delegate({ role: "worker", task: "approved work" }));
+		expect(restored.children).toHaveLength(0);
+		expect(restored.scheduler.getMainTask()?.status).toBe("pending_approval");
+	});
+
+	it("exposes task creation, assignment, and submission without exposing user acceptance", async () => {
+		const { root, scheduler } = await setup();
+		root.setResponses([
+			fauxAssistantMessage([fauxToolCall("tasks", { action: "create", task: "Implement parser" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("task created"),
+		]);
+		await root.session.prompt("create a task");
+		const createdTask = getToolResult(root, "tasks").details as { taskId: string };
+		const taskId = createdTask.taskId;
+		root.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("subagent", {
+						action: "create",
+						taskId,
+						role: "worker",
+						assignmentPacket: testAssignmentPacket("worker", "Implement parser"),
+					}),
+				],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("assignment created"),
+		]);
+		await root.session.prompt("assign a worker");
+		expect(getToolResult(root, "subagent").details).toMatchObject({ taskId, status: "created" });
+		const createdAssignment = getToolResult(root, "subagent").details as { assignmentId: string };
+		const assignmentId = createdAssignment.assignmentId;
+		root.setResponses([
+			fauxAssistantMessage([fauxToolCall("tasks", { action: "submit", summary: "Done", evidence: ["verified"] })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("cannot submit with an unstarted assignment"),
+		]);
+		await root.session.prompt("submit early");
+		expect(getToolResult(root, "tasks").isError).toBe(true);
+		root.setResponses([
+			fauxAssistantMessage([fauxToolCall("tasks", { action: "accept" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("acceptance is user-owned"),
+		]);
+		await root.session.prompt("try to accept");
+		expect(getToolResult(root, "tasks").isError).toBe(true);
+		expect(scheduler.inspect(assignmentId).status).toBe("created");
 	});
 
 	it("does not publish or apply a transition whose persistence fails", async () => {
 		const { scheduler, root } = await setup();
-		await planned(scheduler);
-		const main = scheduler.proposePlan("goal", "plan", undefined, "grill summary");
+		const main = scheduler.proposePlan("goal", "plan");
 		const events = vi.fn();
 		scheduler.subscribe(events);
 		const storage = vi.spyOn(root.sessionManager, "appendCustomEntry").mockImplementationOnce(() => {
@@ -495,74 +500,5 @@ describe("main task persistence and write gate", () => {
 		} finally {
 			storage.mockRestore();
 		}
-	});
-
-	it("isolates returned and event snapshots from persisted state", async () => {
-		const { scheduler } = await setup();
-		await planned(scheduler);
-		scheduler.subscribe((event) => {
-			if (event.type === "main_task_changed") event.task.goal = "listener mutation";
-		});
-		const main = scheduler.proposePlan("original goal", "plan", undefined, "grill summary");
-		main.goal = "caller mutation";
-		expect(scheduler.getMainTask()?.goal).toBe("original goal");
-	});
-
-	it("exposes propose and submit to the model without exposing approval or requiring IDs", async () => {
-		const { root, scheduler } = await setup();
-		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("delegate", { role: "planner", task: "plan parser changes" })], {
-				stopReason: "toolUse",
-			}),
-			async () => {
-				await completed(scheduler, scheduler.list().find((task) => task.request.role === "planner")!);
-				return fauxAssistantMessage(
-					[
-						fauxToolCall("tasks", {
-							action: "propose",
-							goal: "Fix parser",
-							plan: "Test empty input",
-							grill: "challenged the empty-input assumption",
-						}),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			fauxAssistantMessage("waiting for approval"),
-			fauxAssistantMessage("planner report received"),
-		]);
-		await root.session.prompt("propose a plan");
-		expect(getToolResult(root, "tasks")).toMatchObject({ details: { status: "pending_approval" } });
-		const id = scheduler.getMainTask()!.id;
-		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("tasks", { action: "approve" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("cannot self-approve"),
-		]);
-		await root.session.prompt("try a model-side approval");
-		expect(getToolResult(root, "tasks").isError).toBe(true);
-		expect(scheduler.getMainTask()?.status).toBe("pending_approval");
-		scheduler.approvePlan();
-		root.setResponses([
-			fauxAssistantMessage(
-				[
-					fauxToolCall("tasks", {
-						action: "submit",
-						summary: "implemented",
-						evidence: ["tests pass"],
-						open: ["review"],
-					}),
-				],
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("waiting for acceptance"),
-		]);
-		await root.session.prompt("submit the result");
-		expect(getToolResult(root, "tasks")).toMatchObject({
-			details: {
-				id,
-				status: "awaiting_acceptance",
-				result: { summary: "implemented", evidence: ["tests pass"], open: ["review"] },
-			},
-		});
 	});
 });

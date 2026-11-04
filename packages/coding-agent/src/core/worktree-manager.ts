@@ -1,0 +1,525 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+
+export interface WorktreeManagerOptions {
+	repoPath: string;
+	worktreeRoot?: string;
+}
+
+export interface WorktreeSnapshot {
+	id: string;
+	name: string;
+	path: string;
+	branch?: string;
+	head: string;
+	primary: boolean;
+	dirty: boolean;
+	changedFiles: number;
+}
+
+export interface ResolvedWorktree {
+	id: string;
+	cwd: string;
+}
+
+interface GitWorktree {
+	path: string;
+	head: string;
+	branch?: string;
+	prunable: boolean;
+}
+
+interface StoredWorktree {
+	id: string;
+	name: string;
+	path: string;
+	createdAt: string;
+	baseRef?: string;
+}
+
+interface WorktreeRegistry {
+	version: 1;
+	worktrees: StoredWorktree[];
+}
+
+interface GitResult {
+	stdout: string;
+	stderr: string;
+	code: number;
+}
+
+const MAX_GIT_OUTPUT_BYTES = 1024 * 1024;
+
+function runGit(cwd: string, args: string[]): Promise<GitResult> {
+	return new Promise((resolveResult, reject) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn("git", args, {
+				cwd,
+				shell: false,
+				windowsHide: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		let outputBytes = 0;
+		let outputLimitExceeded = false;
+		const collect = (chunks: Buffer[], chunk: Buffer | string) => {
+			const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			const available = MAX_GIT_OUTPUT_BYTES - outputBytes;
+			if (available > 0) {
+				const kept = data.subarray(0, available);
+				chunks.push(kept);
+				outputBytes += kept.length;
+			}
+			if (data.length > available) outputLimitExceeded = true;
+		};
+		child.stdout?.on("data", (chunk: Buffer | string) => collect(stdout, chunk));
+		child.stderr?.on("data", (chunk: Buffer | string) => collect(stderr, chunk));
+		child.once("error", reject);
+		child.once("close", (code) => {
+			if (outputLimitExceeded) {
+				reject(new Error(`git ${args[0]} exceeded the ${MAX_GIT_OUTPUT_BYTES}-byte output limit`));
+				return;
+			}
+			resolveResult({
+				stdout: Buffer.concat(stdout).toString("utf8"),
+				stderr: Buffer.concat(stderr).toString("utf8"),
+				code: code ?? 1,
+			});
+		});
+	});
+}
+
+function parseWorktreeList(output: string): GitWorktree[] {
+	const worktrees: GitWorktree[] = [];
+	let current: Partial<GitWorktree> = {};
+	const finish = () => {
+		if (current.path && current.head) {
+			worktrees.push({
+				path: current.path,
+				head: current.head,
+				...(current.branch ? { branch: current.branch } : {}),
+				prunable: current.prunable ?? false,
+			});
+		}
+		current = {};
+	};
+	for (const field of output.split("\0")) {
+		if (!field) {
+			finish();
+			continue;
+		}
+		if (field.startsWith("worktree ")) current.path = field.slice("worktree ".length);
+		else if (field.startsWith("HEAD ")) current.head = field.slice("HEAD ".length);
+		else if (field.startsWith("branch refs/heads/")) current.branch = field.slice("branch refs/heads/".length);
+		else if (field === "detached") current.branch = undefined;
+		else if (field.startsWith("prunable ")) current.prunable = true;
+	}
+	finish();
+	return worktrees;
+}
+
+function pathKey(path: string): string {
+	return process.platform === "win32" ? path.toLowerCase() : path;
+}
+
+function slug(value: string): string {
+	const normalized = value
+		.normalize("NFKD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 48)
+		.replace(/-+$/g, "");
+	return normalized || "worktree";
+}
+
+function isWithin(parent: string, child: string): boolean {
+	const rel = relative(parent, child);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function countStatusEntries(status: string): number {
+	const entries = status.split("\0").filter(Boolean);
+	let count = 0;
+	for (let index = 0; index < entries.length; index++) {
+		count++;
+		const code = entries[index].slice(0, 2);
+		if (code.includes("R") || code.includes("C")) index++;
+	}
+	return count;
+}
+
+async function canonicalPath(path: string): Promise<string> {
+	try {
+		return await realpath(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+export class WorktreeManager {
+	private readonly requestedRepoPath: string;
+	private readonly requestedWorktreeRoot?: string;
+	private repoRoot = "";
+	private gitCommonDir = "";
+	private registryPath = "";
+	private worktreeRoot = "";
+	private readyPromise?: Promise<void>;
+	private operationTail: Promise<void> = Promise.resolve();
+
+	private constructor(options: WorktreeManagerOptions) {
+		this.requestedRepoPath = options.repoPath;
+		this.requestedWorktreeRoot = options.worktreeRoot;
+	}
+
+	static async open(options: WorktreeManagerOptions): Promise<WorktreeManager> {
+		const manager = new WorktreeManager(options);
+		await manager.ensureReady();
+		return manager;
+	}
+
+	async list(): Promise<WorktreeSnapshot[]> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			const records = await this.refreshRegistry();
+			const snapshots: WorktreeSnapshot[] = [];
+			for (const record of records) {
+				const gitWorktree = await this.gitWorktreeForPath(record.path);
+				if (!gitWorktree || gitWorktree.prunable) continue;
+				const status = await this.git(gitWorktree.path, [
+					"status",
+					"--porcelain=v1",
+					"-z",
+					"--untracked-files=all",
+				]);
+				if (status.code !== 0) throw new Error(`Could not inspect worktree ${record.id}: ${status.stderr.trim()}`);
+				snapshots.push({
+					id: record.id,
+					name: record.name,
+					path: record.path,
+					...(gitWorktree.branch ? { branch: gitWorktree.branch } : {}),
+					head: gitWorktree.head,
+					primary: record.id === "root",
+					dirty: status.stdout.length > 0,
+					changedFiles: countStatusEntries(status.stdout),
+				});
+			}
+			return snapshots;
+		});
+	}
+
+	async inspect(id: string): Promise<WorktreeSnapshot> {
+		const snapshot = (await this.list()).find((worktree) => worktree.id === id);
+		if (!snapshot) throw new Error(`Unknown or missing worktree: ${id}`);
+		return snapshot;
+	}
+
+	async resolveWorktree(id: string): Promise<ResolvedWorktree | undefined> {
+		const snapshot = (await this.list()).find((worktree) => worktree.id === id);
+		if (!snapshot) return undefined;
+		const common = await this.git(snapshot.path, ["rev-parse", "--git-common-dir"]);
+		if (common.code !== 0 || !common.stdout.trim()) {
+			throw new Error(`Could not resolve the shared Git directory for worktree ${id}`);
+		}
+		const commonDir = await canonicalPath(resolve(snapshot.path, common.stdout.trim()));
+		if (pathKey(commonDir) !== pathKey(this.gitCommonDir)) {
+			throw new Error(`Worktree ${id} belongs to a different Git repository`);
+		}
+		return { id: snapshot.id, cwd: snapshot.path };
+	}
+
+	async create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			const name = input.name.trim();
+			if (!name) throw new Error("Worktree name is required");
+			const id = `wt-${randomUUID().slice(0, 8)}`;
+			let path = this.resolveCreatePath(input.path, `${slug(name)}-${id.slice(3)}`);
+			const baseRef = input.baseRef?.trim() || "HEAD";
+			const base = await this.git(this.repoRoot, [
+				"rev-parse",
+				"--verify",
+				"--end-of-options",
+				`${baseRef}^{commit}`,
+			]);
+			if (base.code !== 0 || !base.stdout.trim()) throw new Error(`Unknown worktree base revision: ${baseRef}`);
+			const branch = input.branch?.trim() || `vanora/${slug(name)}-${id.slice(3)}`;
+			if (!branch || branch.startsWith("-")) throw new Error("Invalid branch name");
+			const branchCheck = await this.git(this.repoRoot, ["check-ref-format", "--branch", branch]);
+			if (branchCheck.code !== 0) throw new Error(`Invalid branch name: ${branch}`);
+			try {
+				await lstat(path);
+				throw new Error(`Worktree path already exists: ${path}`);
+			} catch (error) {
+				if (error instanceof Error && error.message.startsWith("Worktree path already exists:")) throw error;
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+			await mkdir(dirname(path), { recursive: true });
+			const canonicalParent = await realpath(dirname(path));
+			if (!isWithin(this.worktreeRoot, canonicalParent)) {
+				throw new Error("Worktree path resolves outside the configured worktree root");
+			}
+			path = resolve(canonicalParent, basename(path));
+			const added = await this.git(this.repoRoot, ["worktree", "add", "-b", branch, "--", path, base.stdout.trim()]);
+			if (added.code !== 0)
+				throw new Error(`Could not create worktree: ${added.stderr.trim() || added.stdout.trim()}`);
+			const canonical = await canonicalPath(path);
+			const records = await this.readRegistry();
+			records.push({ id, name, path: canonical, createdAt: new Date().toISOString(), baseRef });
+			await this.writeRegistry(records);
+			const snapshot = await this.gitWorktreeForPath(canonical);
+			if (!snapshot) throw new Error(`Git created worktree but it could not be listed: ${canonical}`);
+			return {
+				id,
+				name,
+				path: canonical,
+				branch: snapshot.branch,
+				head: snapshot.head,
+				primary: false,
+				dirty: false,
+				changedFiles: 0,
+			};
+		});
+	}
+
+	async integrate(
+		sourceId: string,
+		targetId: string,
+	): Promise<{
+		state: "rebased" | "already_integrated" | "conflict";
+		sourceId: string;
+		targetId: string;
+		message: string;
+	}> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			if (sourceId === targetId) throw new Error("Source and target worktrees must differ");
+			const records = await this.refreshRegistry();
+			const sourceRecord = records.find((record) => record.id === sourceId);
+			const targetRecord = records.find((record) => record.id === targetId);
+			if (!sourceRecord || !targetRecord) throw new Error("Source or target worktree is unknown or missing");
+			const source = await this.gitWorktreeForPath(sourceRecord.path);
+			const target = await this.gitWorktreeForPath(targetRecord.path);
+			if (!source || !target) throw new Error("Source or target worktree is missing");
+			if (!source.branch || !target.branch)
+				throw new Error("Integration requires source and target worktrees on named branches");
+			for (const worktree of [source, target]) {
+				const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+				if (status.code !== 0) throw new Error(`Could not inspect worktree ${worktree.path}`);
+				if (status.stdout)
+					throw new Error(`Integration requires clean worktrees; ${worktree.path} has uncommitted changes`);
+			}
+			const alreadyIntegrated = await this.git(target.path, [
+				"merge-base",
+				"--is-ancestor",
+				source.branch,
+				target.branch,
+			]);
+			if (alreadyIntegrated.code === 0) {
+				return {
+					state: "already_integrated",
+					sourceId,
+					targetId,
+					message: "Source branch is already in the target history",
+				};
+			}
+			if (alreadyIntegrated.code !== 1)
+				throw new Error(`Could not compare branches: ${alreadyIntegrated.stderr.trim()}`);
+			const advanceTarget = await this.git(target.path, ["rebase", source.branch]);
+			if (advanceTarget.code !== 0) {
+				const conflictPaths = await this.git(target.path, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+				const conflicts = conflictPaths.stdout.split("\0").filter(Boolean);
+				if (conflicts.length) {
+					return {
+						state: "conflict",
+						sourceId,
+						targetId,
+						message: `Rebase conflict in target worktree ${target.path}: ${conflicts.join(", ")}. Resolve the conflicts and run git rebase --continue there.`,
+					};
+				}
+				throw new Error(
+					`Could not rebase ${target.branch} onto ${source.branch}: ${advanceTarget.stderr.trim() || advanceTarget.stdout.trim()}`,
+				);
+			}
+			return {
+				state: "rebased",
+				sourceId,
+				targetId,
+				message: `Rebased target branch ${target.branch} onto source ${source.branch} without a merge commit`,
+			};
+		});
+	}
+
+	async remove(id: string): Promise<void> {
+		await this.withLock(async () => {
+			await this.ensureReady();
+			if (id === "root") throw new Error("The primary worktree cannot be removed");
+			const records = await this.refreshRegistry();
+			const record = records.find((worktree) => worktree.id === id);
+			if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+			const worktree = await this.gitWorktreeForPath(record.path);
+			if (!worktree) throw new Error(`Worktree is missing: ${record.path}`);
+			const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+			if (status.code !== 0) throw new Error(`Could not inspect worktree: ${record.path}`);
+			if (status.stdout) throw new Error(`Refusing to remove a worktree with uncommitted changes: ${record.path}`);
+			const ignored = await this.git(worktree.path, [
+				"ls-files",
+				"--others",
+				"--ignored",
+				"--exclude-standard",
+				"-z",
+			]);
+			if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
+			if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
+			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", worktree.path]);
+			if (removed.code !== 0) throw new Error(`Could not remove worktree: ${removed.stderr.trim()}`);
+			await this.refreshRegistry();
+		});
+	}
+
+	private async ensureReady(): Promise<void> {
+		this.readyPromise ??= this.initialize();
+		await this.readyPromise;
+	}
+
+	private async initialize(): Promise<void> {
+		const requested = await realpath(this.requestedRepoPath);
+		const top = await this.git(requested, ["rev-parse", "--show-toplevel"]);
+		if (top.code !== 0 || !top.stdout.trim()) throw new Error(`Not a Git worktree: ${this.requestedRepoPath}`);
+		this.repoRoot = await realpath(top.stdout.trim());
+		const common = await this.git(this.repoRoot, ["rev-parse", "--git-common-dir"]);
+		if (common.code !== 0 || !common.stdout.trim()) throw new Error("Could not resolve the shared Git directory");
+		this.gitCommonDir = await canonicalPath(resolve(this.repoRoot, common.stdout.trim()));
+		this.registryPath = resolve(this.gitCommonDir, "vanora-worktrees.json");
+		this.worktreeRoot = await canonicalPath(
+			this.requestedWorktreeRoot ?? resolve(dirname(this.repoRoot), `${basename(this.repoRoot)}-worktrees`),
+		);
+		if (isWithin(this.repoRoot, this.worktreeRoot)) {
+			throw new Error("Worktree root must be outside the primary worktree");
+		}
+		await this.readRegistry();
+	}
+
+	private async git(cwd: string, args: string[]): Promise<GitResult> {
+		const result = await runGit(cwd, args);
+		return result;
+	}
+
+	private async gitWorktrees(): Promise<GitWorktree[]> {
+		const result = await this.git(this.repoRoot, ["worktree", "list", "--porcelain", "-z"]);
+		if (result.code !== 0) throw new Error(`Could not list Git worktrees: ${result.stderr.trim()}`);
+		return Promise.all(
+			parseWorktreeList(result.stdout).map(async (worktree) => ({
+				...worktree,
+				path: await canonicalPath(worktree.path),
+			})),
+		);
+	}
+
+	private async gitWorktreeForPath(path: string): Promise<GitWorktree | undefined> {
+		const key = pathKey(await canonicalPath(path));
+		return (await this.gitWorktrees()).find((worktree) => pathKey(worktree.path) === key);
+	}
+
+	private async refreshRegistry(): Promise<StoredWorktree[]> {
+		const disk = await this.readRegistry();
+		const recordsByPath = new Map(disk.map((record) => [pathKey(record.path), record]));
+		const worktrees = await this.gitWorktrees();
+		const records: StoredWorktree[] = [];
+		for (const worktree of worktrees) {
+			const primary = pathKey(worktree.path) === pathKey(this.repoRoot);
+			const existing = recordsByPath.get(pathKey(worktree.path));
+			const record: StoredWorktree = primary
+				? { id: "root", name: "Primary worktree", path: worktree.path, createdAt: "" }
+				: (existing ?? {
+						id: `wt-${randomUUID().slice(0, 8)}`,
+						name: basename(worktree.path),
+						path: worktree.path,
+						createdAt: new Date().toISOString(),
+					});
+			record.path = worktree.path;
+			records.push(record);
+		}
+		const oldContent = JSON.stringify({ version: 1, worktrees: disk });
+		const newContent = JSON.stringify({ version: 1, worktrees: records });
+		if (oldContent !== newContent) await this.writeRegistry(records);
+		return records;
+	}
+
+	private async readRegistry(): Promise<StoredWorktree[]> {
+		try {
+			const parsed = JSON.parse(await readFile(this.registryPath, "utf8")) as Partial<WorktreeRegistry>;
+			if (parsed.version !== 1 || !Array.isArray(parsed.worktrees)) throw new Error("invalid registry format");
+			return parsed.worktrees.map((record) => {
+				if (
+					typeof record !== "object" ||
+					record === null ||
+					typeof record.id !== "string" ||
+					typeof record.name !== "string" ||
+					typeof record.path !== "string" ||
+					typeof record.createdAt !== "string" ||
+					(record.baseRef !== undefined && typeof record.baseRef !== "string")
+				) {
+					throw new Error("invalid worktree record");
+				}
+				return record;
+			});
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw new Error(
+				`Could not read worktree registry ${this.registryPath}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	private async writeRegistry(records: StoredWorktree[]): Promise<void> {
+		const tempPath = `${this.registryPath}.${randomUUID()}.tmp`;
+		const registry: WorktreeRegistry = { version: 1, worktrees: records };
+		try {
+			await writeFile(tempPath, `${JSON.stringify(registry, null, 2)}\n`, { flag: "wx" });
+			await rename(tempPath, this.registryPath);
+		} catch (error) {
+			throw new Error(`Could not save worktree registry: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	private resolveCreatePath(inputPath: string | undefined, defaultName: string): string {
+		if (inputPath !== undefined) {
+			if (!inputPath.trim() || inputPath.includes("\\") || isAbsolute(inputPath)) {
+				throw new Error("Worktree path must be a relative path under the configured worktree root");
+			}
+			const parts = inputPath.split("/");
+			if (parts.some((part) => !part || part === "." || part === "..")) {
+				throw new Error("Worktree path must not contain empty, dot, or parent segments");
+			}
+		}
+		const path = resolve(this.worktreeRoot, inputPath ?? defaultName);
+		if (!isWithin(this.worktreeRoot, path) || path === this.worktreeRoot) {
+			throw new Error("Worktree path must stay under the configured worktree root");
+		}
+		return path;
+	}
+
+	private async withLock<T>(operation: () => Promise<T>): Promise<T> {
+		let release!: () => void;
+		const previous = this.operationTail;
+		this.operationTail = new Promise<void>((resolveLock) => {
+			release = resolveLock;
+		});
+		await previous;
+		try {
+			return await operation();
+		} finally {
+			release();
+		}
+	}
+}

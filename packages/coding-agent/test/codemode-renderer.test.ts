@@ -80,6 +80,31 @@ describe("codemode renderer", () => {
 		);
 	});
 
+	it("accumulates one-call progress deltas and accepts a final full snapshot", () => {
+		const tui = { requestRender: () => {} } as unknown as TUI;
+		const component = new ToolExecutionComponent(
+			"codemode",
+			"call-deltas",
+			{ code: "" },
+			{},
+			codemodeRenderers,
+			tui,
+			"/",
+		);
+		const first = { id: "call/1", name: "read", args: '{"path":"a"}', status: "running" as const };
+		const second = { id: "call/2", name: "find", args: '{"path":"b"}', status: "running" as const };
+		component.updateResult({ content: [], details: { calls: [first], callsDelta: true }, isError: false }, true);
+		component.updateResult({ content: [], details: { calls: [second], callsDelta: true }, isError: false }, true);
+		const progress = stripVTControlCharacters(component.render(120).join("\n"));
+		expect(progress).toContain("read");
+		expect(progress).toContain("find");
+
+		component.updateResult({ content: [], details: { calls: [first, second] }, isError: false }, false);
+		const finished = stripVTControlCharacters(component.render(120).join("\n"));
+		expect(finished).toContain("read");
+		expect(finished).toContain("find");
+	});
+
 	it("shows results without a header, such as rejected options", () => {
 		const text = render(
 			{

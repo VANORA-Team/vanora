@@ -165,6 +165,10 @@ export type SettingsScope = "global" | "project";
 
 export interface SettingsManagerCreateOptions {
 	projectTrusted?: boolean;
+	/** Read trusted project settings from this root while the session keeps its own cwd. */
+	projectResourceRoot?: string;
+	/** Refuse writes to the project settings file when the root is inherited from another session. */
+	projectSettingsReadOnly?: boolean;
 }
 
 export interface SettingsStorage {
@@ -191,11 +195,11 @@ export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
 
-	constructor(cwd: string, agentDir: string) {
-		const resolvedCwd = resolvePath(cwd);
+	constructor(cwd: string, agentDir: string, projectResourceRoot = cwd) {
 		const resolvedAgentDir = resolvePath(agentDir);
+		const resolvedProjectResourceRoot = resolvePath(projectResourceRoot);
 		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
-		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
+		this.projectSettingsPath = join(resolvedProjectResourceRoot, CONFIG_DIR_NAME, "settings.json");
 	}
 
 	private acquireLockSyncWithRetry(path: string): () => void {
@@ -288,6 +292,8 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
+	private projectResourceRoot: string | undefined;
+	private projectSettingsReadOnly: boolean;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -298,6 +304,8 @@ export class SettingsManager {
 		initialErrors: SettingsError[] = [],
 		projectTrusted = true,
 		settingsPaths: SettingsPaths = {},
+		projectResourceRoot?: string,
+		projectSettingsReadOnly = false,
 	) {
 		this.storage = storage;
 		this.globalSettings = initialGlobal;
@@ -307,6 +315,8 @@ export class SettingsManager {
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
 		this.settingsPaths = settingsPaths;
+		this.projectResourceRoot = projectResourceRoot ? resolvePath(projectResourceRoot) : undefined;
+		this.projectSettingsReadOnly = projectSettingsReadOnly;
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 	}
 
@@ -318,11 +328,17 @@ export class SettingsManager {
 	): SettingsManager {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
-		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
-		return SettingsManager.fromStorageWithPaths(storage, options, {
-			global: join(resolvedAgentDir, "settings.json"),
-			project: join(resolvedCwd, CONFIG_DIR_NAME, "settings.json"),
-		});
+		const projectResourceRoot = resolvePath(options.projectResourceRoot ?? resolvedCwd);
+		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir, projectResourceRoot);
+		return SettingsManager.fromStorageWithPaths(
+			storage,
+			options,
+			{
+				global: join(resolvedAgentDir, "settings.json"),
+				project: join(projectResourceRoot, CONFIG_DIR_NAME, "settings.json"),
+			},
+			projectResourceRoot,
+		);
 	}
 
 	/** Create a SettingsManager from an arbitrary storage backend */
@@ -335,6 +351,7 @@ export class SettingsManager {
 		storage: SettingsStorage,
 		options: SettingsManagerCreateOptions,
 		settingsPaths: SettingsPaths = {},
+		projectResourceRoot = options.projectResourceRoot,
 	): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
@@ -356,6 +373,8 @@ export class SettingsManager {
 			initialErrors,
 			projectTrusted,
 			settingsPaths,
+			projectResourceRoot,
+			options.projectSettingsReadOnly ?? false,
 		);
 	}
 
@@ -476,6 +495,14 @@ export class SettingsManager {
 		return this.projectTrusted;
 	}
 
+	getProjectResourceRoot(): string | undefined {
+		return this.projectResourceRoot;
+	}
+
+	isProjectSettingsReadOnly(): boolean {
+		return this.projectSettingsReadOnly;
+	}
+
 	setProjectTrusted(trusted: boolean): void {
 		if (this.projectTrusted === trusted) {
 			return;
@@ -559,6 +586,9 @@ export class SettingsManager {
 	private assertProjectTrustedForWrite(): void {
 		if (!this.projectTrusted) {
 			throw new Error("Project is not trusted; refusing to write project settings");
+		}
+		if (this.projectSettingsReadOnly) {
+			throw new Error("Project settings are inherited read-only; refusing to write project settings");
 		}
 	}
 

@@ -39,6 +39,7 @@ export {
 	type AgentSettledEvent,
 	type AgentStartEvent,
 	type AgentToolResult,
+	type AgentToolUpdate,
 	type AgentToolUpdateCallback,
 	type BeforeAgentStartEvent,
 	type BeforeAgentStartEventResult,
@@ -95,3 +96,7 @@ export {
 	type WorkingIndicatorOptions,
 } from "./extensions/index.ts";
 export { createSyntheticSourceInfo } from "./source-info.ts";
+export {
+	ToolExecutionUpdateAccumulator,
+	type ToolExecutionUpdateAccumulatorOptions,
+} from "./tool-update-accumulator.ts";

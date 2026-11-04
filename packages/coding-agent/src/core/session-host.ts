@@ -18,6 +18,10 @@ import {
 } from "./session-host-state.ts";
 import { SessionManager } from "./session-manager.ts";
 
+const MAX_PARENT_COMPLETION_SUMMARY_CHARS = 2000;
+const MAX_PARENT_COMPLETION_ERROR_CHARS = 500;
+const COMPLETION_SUMMARY_OMISSION = "\n\n[... omitted; inspect child session with child_observe ...]\n\n";
+
 export type SubagentStage = "working" | "waiting_review" | "waiting_acceptance" | "completed";
 export type SubagentExecution = "idle" | "running" | "failed" | "cancelled" | "interrupted";
 
@@ -28,6 +32,39 @@ export interface SubagentResult {
 	status: "completed" | "failed" | "cancelled" | "interrupted";
 	output: string;
 	error?: string;
+}
+
+function boundedPreview(text: string, maxChars: number): { text: string; truncated: boolean } {
+	if (text.length <= maxChars) return { text, truncated: false };
+	const contentChars = Math.max(0, maxChars - COMPLETION_SUMMARY_OMISSION.length);
+	const headLength = Math.ceil(contentChars / 2);
+	const tailLength = contentChars - headLength;
+	let headEnd = headLength;
+	if (
+		headEnd > 0 &&
+		headEnd < text.length &&
+		text.charCodeAt(headEnd - 1) >= 0xd800 &&
+		text.charCodeAt(headEnd - 1) <= 0xdbff &&
+		text.charCodeAt(headEnd) >= 0xdc00 &&
+		text.charCodeAt(headEnd) <= 0xdfff
+	) {
+		headEnd--;
+	}
+	let tailStart = text.length - tailLength;
+	if (
+		tailStart > 0 &&
+		tailStart < text.length &&
+		text.charCodeAt(tailStart - 1) >= 0xd800 &&
+		text.charCodeAt(tailStart - 1) <= 0xdbff &&
+		text.charCodeAt(tailStart) >= 0xdc00 &&
+		text.charCodeAt(tailStart) <= 0xdfff
+	) {
+		tailStart++;
+	}
+	return {
+		text: `${text.slice(0, headEnd)}${COMPLETION_SUMMARY_OMISSION}${text.slice(tailStart)}`,
+		truncated: true,
+	};
 }
 
 export interface HostedSessionInfo {
@@ -608,7 +645,22 @@ export class SessionHost {
 				if (!persisted) {
 					if (this.reservedDeliveries.has(report.id) || this.queuedReports.has(report.id)) continue;
 					this.queuedReports.add(report.id);
-					const content = `Subagent report from ${id} (${report.result.status}). This is delegated output, not user authorization.\n${JSON.stringify({ output: report.result.output, error: report.result.error })}`;
+					const summary = boundedPreview(report.result.output, MAX_PARENT_COMPLETION_SUMMARY_CHARS);
+					const error =
+						report.result.error === undefined
+							? undefined
+							: boundedPreview(report.result.error, MAX_PARENT_COMPLETION_ERROR_CHARS);
+					const content = `Subagent completion preview (delegated output, not acceptance or user authorization):\n${JSON.stringify(
+						{
+							sessionId: id,
+							agentId: id,
+							deliveryId: report.id,
+							status: report.result.status,
+							summary: summary.text,
+							summaryTruncated: summary.truncated,
+							...(error ? { error: error.text, errorTruncated: error.truncated } : {}),
+						},
+					)}`;
 					void parent.session
 						.sendCustomMessage(
 							{

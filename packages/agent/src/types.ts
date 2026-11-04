@@ -445,6 +445,16 @@ export interface AgentToolResult<T = JsonValue | undefined> {
 	terminate?: boolean;
 }
 
+/** Partial result reported while a tool call is executing. */
+export interface AgentToolUpdate<T = JsonValue | undefined> extends AgentToolResult<T> {
+	/**
+	 * When set to `delta`, `content` contains only new output. Consecutive text deltas extend the last
+	 * text block; other blocks are appended. `details` remains tool-defined update data. Omitted means
+	 * a complete partial snapshot.
+	 */
+	updateMode?: "delta";
+}
+
 /** Final outcome of a tool call after hooks ran. */
 export interface AgentToolCallOutcome {
 	toolCall: AgentToolCall;
@@ -460,7 +470,7 @@ export interface AgentToolCallOutcome {
  * The callback is scoped to the current `execute()` invocation. Calls made after
  * the tool promise settles are ignored.
  */
-export type AgentToolUpdateCallback<T = any> = (partialResult: AgentToolResult<T>) => void;
+export type AgentToolUpdateCallback<T = any> = (partialResult: AgentToolUpdate<T>) => void;
 
 /** Tool definition used by the agent runtime. */
 export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = any> extends Tool<TParameters> {
@@ -527,7 +537,13 @@ export type AgentEvent =
 	| { type: "message_end"; message: AgentMessage }
 	// Tool execution lifecycle
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
-	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
+	| {
+			type: "tool_execution_update";
+			toolCallId: string;
+			toolName: string;
+			args: any;
+			partialResult: AgentToolUpdate<any>;
+	  }
 	| {
 			type: "tool_execution_end";
 			toolCallId: string;

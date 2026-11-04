@@ -89,12 +89,14 @@ function truncateText(value: string, maxLength: number): string {
 /** One-cell marker per state, so the state stays readable even in a narrow sidebar. */
 export function statusMarker(status: ScheduledTask["status"]): string {
 	switch (status) {
+		case "created":
+			return "○";
 		case "queued":
 			return "⏸";
 		case "running":
 			return "▶";
 		case "reported":
-			return "•";
+			return "✓";
 		case "completed":
 			return "✓";
 		case "failed":
@@ -110,12 +112,13 @@ export function statusMarker(status: ScheduledTask["status"]): string {
 
 export function statusColor(status: ScheduledTask["status"]): ThemeColor {
 	switch (status) {
+		case "created":
 		case "queued":
 			return "dim";
 		case "running":
 			return "accent";
 		case "reported":
-			return "accent";
+			return "success";
 		case "completed":
 			return "success";
 		case "failed":
@@ -131,12 +134,14 @@ export function statusColor(status: ScheduledTask["status"]): ThemeColor {
 
 export function formatTaskStatus(status: ScheduledTask["status"]): string {
 	switch (status) {
+		case "created":
+			return t("orchestrator.created");
 		case "queued":
 			return t("orchestrator.queued");
 		case "running":
 			return t("orchestrator.running");
 		case "reported":
-			return t("orchestrator.reported");
+			return t("orchestrator.completed");
 		case "completed":
 			return t("orchestrator.completed");
 		case "failed":
@@ -227,7 +232,7 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 				taskId: agent.taskId,
 				agentIndex: index,
 				prefix: childPrefix,
-				text: `${childPrefix}${todoMarker(todo.status)} ${t("orchestrator.panel.todoSelfReported")} · ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
+				text: `${childPrefix}${todoMarker(todo.status)} ${truncateText(cleanText(todo.content), MAX_TODO_LENGTH)}`,
 			});
 		}
 		if (agent.todos.length > visibleTodos.length) {

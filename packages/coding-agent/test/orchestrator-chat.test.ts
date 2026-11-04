@@ -3,16 +3,22 @@ import type { CustomMessage } from "../src/core/messages.ts";
 import { AGENT_MESSAGE, TASK_REPORT } from "../src/core/task-scheduler.ts";
 import {
 	formatAgentMessageLine,
+	isCompactOrchestrationTool,
 	isHiddenOrchestrationMessage,
 	isHiddenOrchestrationTool,
 } from "../src/modes/interactive/orchestrator-chat.ts";
 
 describe("orchestration chat filtering", () => {
-	test("hides delegation, task, and todo tool rows", () => {
-		expect(isHiddenOrchestrationTool("delegate")).toBe(true);
-		expect(isHiddenOrchestrationTool("tasks")).toBe(true);
+	test("keeps orchestration calls visible as compact activity and hides todo rows", () => {
+		expect(isHiddenOrchestrationTool("subagent")).toBe(false);
+		expect(isHiddenOrchestrationTool("tasks")).toBe(false);
 		expect(isHiddenOrchestrationTool("todo")).toBe(true);
+		expect(isCompactOrchestrationTool("subagent")).toBe(true);
+		expect(isCompactOrchestrationTool("tasks")).toBe(true);
+		expect(isCompactOrchestrationTool("child_observe")).toBe(true);
+		expect(isCompactOrchestrationTool("planner_plan")).toBe(true);
 		expect(isHiddenOrchestrationTool("read")).toBe(false);
+		expect(isCompactOrchestrationTool("read")).toBe(false);
 	});
 
 	test("hides task reports without hiding peer messages", () => {

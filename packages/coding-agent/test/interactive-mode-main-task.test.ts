@@ -16,6 +16,7 @@ type SchedulerStub = {
 	rejectPlan(): unknown;
 	acceptResult(): unknown;
 	rejectResult(message?: string): { task: unknown; feedback: string };
+	abandonResult(): unknown;
 	getMainTask(): MainTask | undefined;
 };
 
@@ -79,6 +80,7 @@ function createContext(
 		rejectPlan: vi.fn(() => ({})),
 		acceptResult: vi.fn(() => ({})),
 		rejectResult: vi.fn((message?: string) => ({ task: {}, feedback: message?.trim() ?? "feedback" })),
+		abandonResult: vi.fn(() => ({})),
 		getMainTask: () => currentTask,
 	};
 	const asked: AskQuestion[][] = [];
@@ -163,7 +165,7 @@ describe("main-task questions", () => {
 
 	test("maps accept, rework, abandon, and a custom rework feedback", () => {
 		const question = buildAcceptanceQuestion(
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 		const [accept, rework, abandon] = question.options.map((option) => option.label);
 		expect(decideAcceptance(question, [[accept!]])).toEqual({ kind: "accept" });
@@ -200,7 +202,11 @@ describe("InteractiveMode main-task prompts", () => {
 		await flush();
 		modePrototype.handleMainTaskChanged.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", updatedAt: 3, result: { summary: "parser fixed" } }),
+			mainTask({
+				status: "awaiting_acceptance",
+				updatedAt: 3,
+				result: { summary: "parser fixed", evidence: ["tests pass"] },
+			}),
 		);
 		await flush();
 
@@ -260,7 +266,7 @@ describe("InteractiveMode main-task prompts", () => {
 
 		await modePrototype.promptMainTask.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 
 		expect(scheduler.acceptResult).toHaveBeenCalledTimes(1);
@@ -272,7 +278,7 @@ describe("InteractiveMode main-task prompts", () => {
 
 		await modePrototype.promptMainTask.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 
 		expect(scheduler.rejectResult).toHaveBeenCalledWith("add a regression test");
@@ -284,7 +290,7 @@ describe("InteractiveMode main-task prompts", () => {
 
 		await modePrototype.promptMainTask.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 
 		const defaultFeedback = t("orchestrator.mainTask.reworkDefaultFeedback");
@@ -297,10 +303,11 @@ describe("InteractiveMode main-task prompts", () => {
 
 		await modePrototype.promptMainTask.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 
-		expect(scheduler.rejectResult).toHaveBeenCalledWith();
+		expect(scheduler.abandonResult).toHaveBeenCalledTimes(1);
+		expect(scheduler.rejectResult).not.toHaveBeenCalled();
 		expect(context.session.sendUserMessage).not.toHaveBeenCalled();
 		expect(context.showStatus).toHaveBeenCalledWith(t("orchestrator.mainTask.abandoned"));
 	});
@@ -311,7 +318,7 @@ describe("InteractiveMode main-task prompts", () => {
 		await modePrototype.promptMainTask.call(context, mainTask());
 		await modePrototype.promptMainTask.call(
 			context,
-			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed" } }),
+			mainTask({ status: "awaiting_acceptance", result: { summary: "parser fixed", evidence: ["tests pass"] } }),
 		);
 
 		expect(scheduler.approvePlan).not.toHaveBeenCalled();

@@ -10,6 +10,7 @@ import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
 import {
 	childRoleTools,
 	isOrchestratorTool,
+	type ResolvedPlannerStep,
 	type TaskRole,
 	TaskScheduler,
 	type TaskSchedulerOptions,
@@ -19,13 +20,45 @@ import {
 	type ChildRolePolicy,
 	createChildObserveTool,
 } from "./tools/child-observe.ts";
-import { createAgentMessageTool, createDelegateTool, createTasksTool } from "./tools/delegate.ts";
+import { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
 import { createValidationTool } from "./tools/validation.ts";
+import { createWorktreeTool } from "./tools/worktree.ts";
+import { WorktreeManager } from "./worktree-manager.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
 const WorkerToolsSchema = Type.Object({ tools: Type.Array(Type.String()) });
+
+interface PlannerArtifactSnapshot {
+	title: string;
+	path: string;
+	updatedAt: string;
+	goal: string;
+	evidence: string[];
+	markdown: string;
+	steps: Array<
+		ResolvedPlannerStep["step"] & {
+			readiness: ResolvedPlannerStep["status"];
+			rootDecisionIds: string[];
+		}
+	>;
+	rootDecisions: ResolvedPlannerStep["rootDecisions"];
+}
+
+function asPlannerArtifact(value: unknown, path: string): PlannerArtifactSnapshot | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const artifact = value as PlannerArtifactSnapshot;
+	if (
+		artifact.path !== path ||
+		typeof artifact.goal !== "string" ||
+		typeof artifact.markdown !== "string" ||
+		!Array.isArray(artifact.steps) ||
+		!Array.isArray(artifact.rootDecisions)
+	)
+		return undefined;
+	return artifact;
+}
 
 function childHostTools(role: TaskRole): string[] {
 	return ["agent_message", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
@@ -43,21 +76,25 @@ function getChildRolePolicy(role: TaskRole, getWorkerTools: () => string[]): Chi
 }
 
 /**
- * Whether the root tool selection leaves the `delegate` tool enabled. Interactive mode uses this
- * before loading the orchestration bindings; a filtered-out delegate means a normal agent session.
+ * Whether the root tool selection leaves the `tasks` tool enabled. Interactive mode uses this
+ * before loading orchestration bindings; a filtered-out task tool means a normal agent session.
  */
 export function isOrchestrationEnabled(options: {
 	tools?: string[];
 	excludeTools?: string[];
 	noTools?: "all" | "builtin";
 }): boolean {
-	if (options.excludeTools && createToolNameMatcher(options.excludeTools)("delegate")) return false;
+	const requiredTools = ["tasks", "subagent"];
+	if (options.excludeTools && requiredTools.some(createToolNameMatcher(options.excludeTools))) return false;
 	const modifiers = options.tools?.some(isToolModifier) ? options.tools : undefined;
 	if (modifiers) {
-		return options.noTools !== "all" || applyToolModifiers([], modifiers).includes("delegate");
+		return (
+			options.noTools !== "all" || requiredTools.every((name) => applyToolModifiers([], modifiers).includes(name))
+		);
 	}
 	if (options.tools === undefined) return options.noTools !== "all";
-	return createToolNameMatcher(options.tools)("delegate");
+	const matches = createToolNameMatcher(options.tools);
+	return requiredTools.every(matches);
 }
 
 export interface OrchestratorOptions {
@@ -66,6 +103,8 @@ export interface OrchestratorOptions {
 	childResources?: CreateSessionHostOptions["childResources"];
 	createChildSession?: CreateSessionHostOptions["createChildSession"];
 	limits?: Pick<TaskSchedulerOptions, "maxDispatches" | "maxMessages">;
+	resolveWorktree?: TaskSchedulerOptions["resolveWorktree"];
+	resolvePlannerStep?: TaskSchedulerOptions["resolvePlannerStep"];
 }
 
 export interface Orchestrator {
@@ -78,11 +117,20 @@ export interface Orchestrator {
 /** Adopt an existing conversation without sharing its history or extension runtime with children. */
 export async function createOrchestrator(options: OrchestratorOptions): Promise<Orchestrator> {
 	const root = options.session;
-	if (!root.isToolAllowed("delegate")) {
+	if (!root.isToolAllowed("tasks") || !root.isToolAllowed("subagent")) {
 		throw new Error(
-			"createOrchestrator requires the delegate tool; --tools, --exclude-tools, or --no-tools filtered it out",
+			"createOrchestrator requires the tasks and subagent tools; --tools, --exclude-tools, or --no-tools filtered one out",
 		);
 	}
+	let worktreeManager: WorktreeManager | undefined;
+	try {
+		worktreeManager = await WorktreeManager.open({ repoPath: root.sessionManager.getCwd() });
+	} catch (error) {
+		if (!(error instanceof Error) || !error.message.startsWith("Not a Git worktree:")) throw error;
+	}
+	const managedWorktrees = worktreeManager;
+	const resolveWorktree =
+		options.resolveWorktree ?? (managedWorktrees ? (id: string) => managedWorktrees.resolveWorktree(id) : undefined);
 	const savedTools = root.sessionManager
 		.getBranch()
 		.findLast((entry) => entry.type === "custom" && entry.customType === WORKER_TOOLS_ENTRY);
@@ -114,6 +162,28 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		ownerId: root.sessionId,
 		getBranchId: currentBranchId,
 	});
+	const rootPlanIdentity = () => ({
+		role: "orchestrator" as const,
+		ownerId: root.sessionId,
+		branchId: currentBranchId(),
+		agentId: root.sessionId,
+		taskId: "root",
+	});
+	const inspectPlannerArtifact = (path: string) =>
+		asPlannerArtifact(planStore.inspect(rootPlanIdentity(), path), path);
+	const resolvePlannerStep =
+		options.resolvePlannerStep ??
+		(async (path: string, stepId: string): Promise<ResolvedPlannerStep | undefined> => {
+			const artifact = inspectPlannerArtifact(path);
+			const step = artifact?.steps.find((candidate) => candidate.id === stepId);
+			if (!artifact || !step) return undefined;
+			const decisionIds = new Set(step.rootDecisionIds);
+			return {
+				status: step.readiness,
+				step,
+				rootDecisions: artifact.rootDecisions.filter((decision) => decisionIds.has(decision.id)),
+			};
+		});
 	const getScheduler = () => {
 		if (!scheduler) throw new Error("Orchestrator is not initialized");
 		return scheduler;
@@ -129,6 +199,29 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			taskId: task.id,
 		};
 	};
+	const activeAssignment = (agentId: string) => {
+		const task = getScheduler().activeAttemptForAgent(agentId);
+		if (task && (task.request.role !== "reviewer" || !task.agentId))
+			throw new Error("Validation requires the active reviewer task attempt");
+		return task;
+	};
+	const childValidationTool = (agentId: string) =>
+		createValidationTool(root.sessionManager.getCwd(), {
+			getIdentity: () => {
+				const active = activeAssignment(agentId);
+				if (!active) return undefined;
+				return {
+					ownerId: active.ownerId,
+					taskId: active.id,
+					agentId: active.agentId!,
+					attempt: active.attempt,
+					...(active.worktreeId ? { worktreeId: active.worktreeId } : {}),
+					anchorId: active.anchorId,
+					navigationGeneration: root.sessionManager.getNavigationGeneration(),
+				};
+			},
+			resolveWorktree,
+		});
 	const childToolDefinitions = new Map<string, Map<string, ToolDefinition>>();
 	const childCustomTools = (id: string): ToolDefinition[] => {
 		const identity = () => childIdentity(id);
@@ -136,24 +229,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			["agent_message", createAgentMessageTool(getScheduler, id)],
 			["findings", createFindingsTool(findingsStore, identity)],
 			["planner_plan", createPlannerPlanTool(planStore, identity)],
-			[
-				"validation",
-				createValidationTool(root.sessionManager.getCwd(), {
-					getIdentity: () => {
-						const active = getScheduler().activeAttemptForAgent(id);
-						if (!active || active.request.role !== "reviewer" || !active.agentId)
-							throw new Error("Validation requires the active reviewer task attempt");
-						return {
-							ownerId: active.ownerId,
-							taskId: active.id,
-							agentId: active.agentId,
-							attempt: active.attempt,
-							anchorId: active.anchorId,
-							navigationGeneration: root.sessionManager.getNavigationGeneration(),
-						};
-					},
-				}),
-			],
+			["validation", childValidationTool(id)],
 		]);
 		childToolDefinitions.set(id, definitions);
 		return [...definitions.values()];
@@ -200,12 +276,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	try {
 		scheduler = new TaskScheduler({
 			...options.limits,
+			resolveWorktree,
+			resolvePlannerStep,
 			host,
 			root,
 			getWorkerTools,
 			archiveScoutReport: (task) => {
 				if (!task.agentId || !task.result) return;
-				if (!new Set(["reported", "failed", "cancelled", "interrupted"]).has(task.status)) return;
+				if (!new Set(["completed", "failed", "cancelled", "interrupted"]).has(task.status)) return;
 				if (!scheduler?.list().some((current) => current.id === task.id && current.agentId === task.agentId))
 					return;
 				const reportCharacters = Array.from(task.result);
@@ -215,7 +293,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				for (let index = 0; index < chunkCount; index++) {
 					const reportText = reportCharacters.slice(index * chunkSize, (index + 1) * chunkSize).join("");
 					const finding =
-						task.status === "reported"
+						task.status === "completed"
 							? reportText
 							: `[Partial execution material; status=${task.status}, not a completed scout conclusion.]\n${reportText}`;
 					findingsStore.append(
@@ -264,23 +342,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				ensureTool("agent_message", () => createAgentMessageTool(getScheduler, agent.sessionId));
 				ensureTool("findings", () => createFindingsTool(findingsStore, identity));
 				ensureTool("planner_plan", () => createPlannerPlanTool(planStore, identity));
-				ensureTool("validation", () =>
-					createValidationTool(root.sessionManager.getCwd(), {
-						getIdentity: () => {
-							const active = getScheduler().activeAttemptForAgent(agent.sessionId);
-							if (!active || active.request.role !== "reviewer" || !active.agentId)
-								throw new Error("Validation requires the active reviewer task attempt");
-							return {
-								ownerId: active.ownerId,
-								taskId: active.id,
-								agentId: active.agentId,
-								attempt: active.attempt,
-								anchorId: active.anchorId,
-								navigationGeneration: root.sessionManager.getNavigationGeneration(),
-							};
-						},
-					}),
-				);
+				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
 				const tools = new Set(policy.allowedToolNames);
 				const requiredTools = childHostTools(task.request.role);
@@ -300,23 +362,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
-		root.registerCustomTool(createDelegateTool(getScheduler));
-		root.registerCustomTool(
-			createTasksTool(getScheduler, (planId) => {
-				const plan = planStore.inspect(
-					{
-						role: "orchestrator",
-						ownerId: root.sessionId,
-						branchId: currentBranchId(),
-						agentId: root.sessionId,
-						taskId: "root",
-					},
-					planId,
-				);
-				if (!plan) throw new Error(`Unknown planner plan version or ID: ${planId}`);
-				return `planner_plan id=${plan.id} planId=${plan.planId} version=${plan.version}; sourceOwner=${plan.sourceOwnerId ?? "unknown"}; goal=${plan.goal}; evidence=${plan.evidence.join(" | ")}`;
-			}),
-		);
+		root.registerCustomTool(createTaskSubagentTool(getScheduler));
+		root.registerCustomTool(createTasksTool(getScheduler, (path) => inspectPlannerArtifact(path)));
 		root.registerCustomTool(createAgentMessageTool(getScheduler, root.sessionId));
 		const capabilityProvider: ChildObserveCapabilityProvider = {
 			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),
@@ -333,15 +380,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				taskId: "root",
 			})),
 		);
-		root.registerCustomTool(
-			createPlannerPlanTool(planStore, () => ({
-				role: "orchestrator",
-				ownerId: root.sessionId,
-				branchId: currentBranchId(),
-				agentId: root.sessionId,
-				taskId: "root",
-			})),
-		);
+		root.registerCustomTool(createPlannerPlanTool(planStore, rootPlanIdentity));
+		if (worktreeManager) {
+			root.registerCustomTool(
+				createWorktreeTool(worktreeManager, { isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id) }),
+			);
+		}
 		refreshTools();
 		await scheduler.restore();
 		return {

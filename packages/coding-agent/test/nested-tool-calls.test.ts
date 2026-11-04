@@ -9,6 +9,7 @@ import {
 	NestedToolCallRunner,
 	type NestedToolExecutionEvent,
 } from "../src/core/nested-tool-calls.ts";
+import { ToolExecutionUpdateAccumulator } from "../src/core/tool-update-accumulator.ts";
 
 function usage(input: number, cost: number): Usage {
 	return {
@@ -51,6 +52,41 @@ function createRunner(tools: AgentTool[], options: { sequential?: boolean } = {}
 }
 
 describe("NestedToolCallRunner", () => {
+	it("forwards content deltas by nested call ID and ends with a full result", async () => {
+		const stream: AgentTool = {
+			name: "stream",
+			label: "Stream",
+			description: "Stream",
+			parameters: Type.Object({}),
+			async execute(_id, _params, _signal, onUpdate) {
+				onUpdate?.({ updateMode: "delta", content: [{ type: "text", text: "first " }], details: {} });
+				onUpdate?.({ updateMode: "delta", content: [{ type: "text", text: "second" }], details: {} });
+				return { content: [{ type: "text", text: "complete" }], details: {} };
+			},
+		};
+		const { runner, events } = createRunner([stream]);
+		const outcome = await runner.execute("parent", "stream", {});
+		const accumulator = new ToolExecutionUpdateAccumulator();
+		const updates = events.filter((event) => event.type === "tool_execution_update");
+		let accumulated: ReturnType<typeof accumulator.update> | undefined;
+		for (const event of updates) accumulated = accumulator.update(event.toolCallId, event.partialResult);
+
+		expect(updates.map((event) => event.partialResult.content[0])).toEqual([
+			{ type: "text", text: "first " },
+			{ type: "text", text: "second" },
+		]);
+		expect(accumulated?.content.map((block) => (block.type === "text" ? block.text : "")).join("")).toBe(
+			"first second",
+		);
+		const final = accumulator.finish("parent/1", outcome.result);
+		expect(final.content).toEqual([{ type: "text", text: "complete" }]);
+		expect(events.at(-1)).toMatchObject({
+			type: "tool_execution_end",
+			toolCallId: "parent/1",
+			result: outcome.result,
+		});
+	});
+
 	it("assigns ids below the caller, emits events with the parent id, and records the calls", async () => {
 		const echo: AgentTool = {
 			name: "echo",

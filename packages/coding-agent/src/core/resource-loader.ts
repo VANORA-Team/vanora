@@ -256,12 +256,55 @@ function findShadowedContextFile(cwd: string): string | undefined {
 	return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.path)) : undefined;
 }
 
+/** A sibling worktree root file shadows the same context filename in the inherited project root. */
+function findInheritedShadowedContextFile(cwd: string, projectResourceRoot: string): string | undefined {
+	const childGit = findGitPaths(cwd);
+	const projectGit = findGitPaths(projectResourceRoot);
+	if (
+		!childGit ||
+		!projectGit ||
+		canonicalizePath(childGit.commonGitDir) !== canonicalizePath(projectGit.commonGitDir)
+	) {
+		return undefined;
+	}
+	const childContext = loadContextFileFromDir(canonicalizePath(childGit.repoDir));
+	const projectContext = loadContextFileFromDir(canonicalizePath(projectGit.repoDir));
+	if (!childContext || !projectContext || basename(childContext.path) !== basename(projectContext.path))
+		return undefined;
+	return canonicalizePath(projectContext.path);
+}
+
 export function loadProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;
+	/** Additional trusted project root, used when cwd is a sibling linked worktree. */
+	projectResourceRoot?: string;
 }): Array<{ path: string; content: string }> {
 	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
+	const resolvedProjectResourceRoot = options.projectResourceRoot
+		? resolvePath(options.projectResourceRoot)
+		: undefined;
+	if (resolvedProjectResourceRoot && canonicalizePath(resolvedProjectResourceRoot) !== canonicalizePath(resolvedCwd)) {
+		const inherited = loadProjectContextFiles({ cwd: resolvedProjectResourceRoot, agentDir: resolvedAgentDir });
+		const child = loadProjectContextFiles({ cwd: resolvedCwd, agentDir: resolvedAgentDir });
+		const shadowedParentContexts = new Set(
+			[
+				findShadowedContextFile(resolvedCwd),
+				findInheritedShadowedContextFile(resolvedCwd, resolvedProjectResourceRoot),
+			].filter((path): path is string => path !== undefined),
+		);
+		const merged: Array<{ path: string; content: string }> = [];
+		const seen = new Set<string>();
+		for (const file of [...inherited, ...child]) {
+			const canonicalPath = canonicalizePath(file.path);
+			if (shadowedParentContexts.has(canonicalPath)) continue;
+			if (seen.has(canonicalPath)) continue;
+			seen.add(canonicalPath);
+			merged.push(file);
+		}
+		return merged;
+	}
 
 	const contextFiles: Array<{ path: string; content: string }> = [];
 	const seenPaths = new Set<string>();
@@ -303,6 +346,8 @@ export function loadProjectContextFiles(options: {
 export interface DefaultResourceLoaderOptions {
 	cwd: string;
 	agentDir: string;
+	/** Trusted project resources may come from the parent project while cwd remains a child worktree. */
+	projectResourceRoot?: string;
 	settingsManager?: SettingsManager;
 	eventBus?: EventBus;
 	additionalExtensionPaths?: string[];
@@ -341,6 +386,7 @@ export interface DefaultResourceLoaderOptions {
 
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
+	private projectResourceRoot: string;
 	private agentDir: string;
 	private settingsManager: SettingsManager;
 	private eventBus: EventBus;
@@ -403,12 +449,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager ?? SettingsManager.create(this.cwd, this.agentDir);
+		this.projectResourceRoot = resolvePath(
+			options.projectResourceRoot ?? this.settingsManager.getProjectResourceRoot() ?? this.cwd,
+		);
 		this.eventBus = options.eventBus ?? createEventBus();
 		const factories = options.extensionFactories ?? [];
 		this.extensionFactories = factories.filter((input) => !isBuiltinExtension(input));
 		this.builtinExtensions = new Map(factories.filter(isBuiltinExtension).map((input) => [input.name, input]));
 		this.packageManager = new DefaultPackageManager({
 			cwd: this.cwd,
+			projectResourceRoot: this.projectResourceRoot,
 			agentDir: this.agentDir,
 			settingsManager: this.settingsManager,
 			builtinExtensions: [...this.builtinExtensions.keys()],
@@ -680,6 +730,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				: loadProjectContextFiles({
 						cwd: this.cwd,
 						agentDir: this.agentDir,
+						projectResourceRoot: this.settingsManager.isProjectTrusted() ? this.projectResourceRoot : this.cwd,
 					}),
 		};
 		const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
@@ -1029,10 +1080,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 			join(this.agentDir, "extensions"),
 		];
 		const projectRoots = [
-			join(this.cwd, CONFIG_DIR_NAME, "skills"),
-			join(this.cwd, CONFIG_DIR_NAME, "prompts"),
-			join(this.cwd, CONFIG_DIR_NAME, "themes"),
-			join(this.cwd, CONFIG_DIR_NAME, "extensions"),
+			join(this.projectResourceRoot, CONFIG_DIR_NAME, "skills"),
+			join(this.projectResourceRoot, CONFIG_DIR_NAME, "prompts"),
+			join(this.projectResourceRoot, CONFIG_DIR_NAME, "themes"),
+			join(this.projectResourceRoot, CONFIG_DIR_NAME, "extensions"),
 		];
 
 		for (const root of agentRoots) {
@@ -1086,7 +1137,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const themes: Theme[] = [];
 		const diagnostics: ResourceDiagnostic[] = [];
 		if (includeDefaults) {
-			const defaultDirs = [join(this.agentDir, "themes"), join(this.cwd, CONFIG_DIR_NAME, "themes")];
+			const defaultDirs = [join(this.agentDir, "themes"), join(this.projectResourceRoot, CONFIG_DIR_NAME, "themes")];
 
 			for (const dir of defaultDirs) {
 				this.loadThemesFromDir(dir, themes, diagnostics, colorMode);
@@ -1246,7 +1297,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private discoverSystemPromptFile(): string | undefined {
-		const projectPath = join(this.cwd, CONFIG_DIR_NAME, "SYSTEM.md");
+		const projectPath = join(this.projectResourceRoot, CONFIG_DIR_NAME, "SYSTEM.md");
 		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
 			return projectPath;
 		}
@@ -1260,7 +1311,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private discoverAppendSystemPromptFile(): string | undefined {
-		const projectPath = join(this.cwd, CONFIG_DIR_NAME, "APPEND_SYSTEM.md");
+		const projectPath = join(this.projectResourceRoot, CONFIG_DIR_NAME, "APPEND_SYSTEM.md");
 		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
 			return projectPath;
 		}

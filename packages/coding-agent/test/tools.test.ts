@@ -758,7 +758,11 @@ describe("Coding Agent Tools", () => {
 					return { exitCode: 0 };
 				},
 			};
-			const updates: Array<{ content: Array<{ type: string; text?: string }>; details?: unknown }> = [];
+			const updates: Array<{
+				content: Array<{ type: string; text?: string }>;
+				details?: unknown;
+				updateMode?: "delta";
+			}> = [];
 			const bash = createBashTool(testDir, { operations });
 
 			const result = await bash.execute("test-call-chatty-updates", { command: "chatty" }, undefined, (update) =>
@@ -766,7 +770,38 @@ describe("Coding Agent Tools", () => {
 			);
 
 			expect(updates.length).toBeLessThan(25);
+			const deltas = updates.filter((update) => update.updateMode === "delta");
+			expect(deltas.length).toBeGreaterThan(0);
+			const streamedOutput = deltas
+				.map((update) => update.content.map((block) => block.text ?? "").join(""))
+				.join("");
+			const completeOutput = Array.from({ length: 5000 }, (_, index) => `line ${index}\n`).join("");
+			expect(streamedOutput).toBe(completeOutput);
+			expect(result.structuredContent).toMatchObject({ output: completeOutput, truncated: false });
 			expect(getTextOutput(result)).toContain("line 4999");
+		});
+
+		it("should stream decoded UTF-8 deltas once and keep the complete final result", async () => {
+			const euro = Buffer.from("€", "utf-8");
+			const operations: BashOperations = {
+				exec: async (_command, _cwd, { onData }) => {
+					onData(euro.subarray(0, 1));
+					onData(euro.subarray(1));
+					onData(Buffer.from(" done\n", "utf-8"));
+					return { exitCode: 0 };
+				},
+			};
+			const updates: Array<{ updateMode?: "delta"; content: Array<{ type: string; text?: string }> }> = [];
+			const bash = createBashTool(testDir, { operations });
+			const result = await bash.execute("test-call-utf8-deltas", { command: "utf8" }, undefined, (update) =>
+				updates.push(update),
+			);
+
+			const deltas = updates.filter((update) => update.updateMode === "delta");
+			expect(deltas.map((update) => update.content.map((block) => block.text ?? "").join("")).join("")).toBe(
+				getTextOutput(result),
+			);
+			expect(getTextOutput(result)).toBe("€ done\n");
 		});
 
 		it("should not count a trailing newline as an extra truncated bash output line", async () => {

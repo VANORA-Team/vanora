@@ -76,12 +76,12 @@ function childTasks(scheduler: TaskScheduler) {
 			entry.data.ownerId !== scheduler.root.sessionId
 		)
 			continue;
-		latestTasks.set(entry.data.id, structuredClone(entry.data));
+		const task = structuredClone(entry.data);
+		// Normalize history from the former self-report/review-pending lifecycle for read-only inspection.
+		if (task.status === "reported") task.status = "completed";
+		latestTasks.set(task.id, task);
 	}
 	for (const task of scheduler.list()) latestTasks.set(task.id, task);
-	for (const task of latestTasks.values()) {
-		if (task.status === "completed" && !task.completionEvidence?.length) task.status = "reported";
-	}
 	const tasksByAgent = new Map<string, { task: ScheduledTask; currentBranchVisible: boolean }>();
 	for (const task of latestTasks.values()) {
 		if (task.agentId) tasksByAgent.set(task.agentId, { task, currentBranchVisible: currentTaskIds.has(task.id) });

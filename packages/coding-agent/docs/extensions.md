@@ -248,6 +248,8 @@ A custom tool defines a name, model-facing description, TypeBox parameter schema
 Its result requires model-facing `content` and a `details` field for rendering or state reconstruction.
 Use `details: undefined` when there are no structured details. If the tool makes nested model calls, include their `usage` in the result so session totals remain accurate.
 
+Use the optional `onUpdate` callback for progress. An update without `updateMode` is a complete partial snapshot; set `updateMode: "delta"` when `content` contains only new blocks to append. Event consumers correlate and append deltas by `toolCallId`. `details` remains tool-defined, and `tool_execution_end.result` always contains the complete authoritative result.
+
 Throw from `execute()` to produce a failed tool result.
 Returning an object does not mark it as an error.
 Return `terminate: true` only when the agent should skip its automatic follow-up after every completed tool in that batch agrees to terminate.

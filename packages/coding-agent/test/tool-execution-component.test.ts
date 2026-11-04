@@ -515,6 +515,49 @@ describe("ToolExecutionComponent parity", () => {
 		expect(expanded).not.toContain("more lines");
 	});
 
+	test("limits a single-line JSON fallback result by wrapped lines", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-single-line-json",
+			{ action: "list" },
+			{},
+			createBaseToolDefinition(),
+			createFakeTui(),
+			process.cwd(),
+		);
+		const output = `{"items":["${"x".repeat(2_000)}"]}`;
+		component.updateResult({ content: [{ type: "text", text: output }], details: {}, isError: false }, false);
+
+		const collapsed = stripAnsi(component.render(50).join("\n"));
+		expect(collapsed).toContain("more lines");
+		expect(collapsed).not.toContain("x".repeat(1_000));
+
+		component.setExpanded(true);
+		expect(stripAnsi(component.render(3_000).join("\n"))).toContain(output);
+	});
+
+	test("shows orchestration tool action and status by default, with details available expanded", () => {
+		const component = new ToolExecutionComponent(
+			"child_observe",
+			"tool-compact-activity",
+			{ action: "list", taskId: "task-1" },
+			{ compactActivity: true },
+			createBaseToolDefinition("child_observe"),
+			createFakeTui(),
+			process.cwd(),
+		);
+		const output = JSON.stringify({ children: [{ task: "x".repeat(2_000) }] });
+		component.updateResult({ content: [{ type: "text", text: output }], details: {}, isError: false }, false);
+
+		const collapsed = stripAnsi(component.render(120).join("\n"));
+		expect(collapsed).toContain('child_observe action="list"');
+		expect(collapsed).toContain("complete");
+		expect(collapsed).not.toContain("children");
+
+		component.setExpanded(true);
+		expect(stripAnsi(component.render(3_000).join("\n"))).toContain(output);
+	});
+
 	test("trims trailing blank display lines from write previews", () => {
 		const component = new ToolExecutionComponent(
 			"write",

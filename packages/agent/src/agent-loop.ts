@@ -28,6 +28,7 @@ import type {
 	AgentToolCall,
 	AgentToolCallOutcome,
 	AgentToolResult,
+	AgentToolUpdate,
 	PrepareNextTurnContext,
 	StreamFn,
 } from "./types.ts";
@@ -693,7 +694,7 @@ type FinalizedToolCallOutcome = AgentToolCallOutcome;
 /** The `beforeToolCall` and `afterToolCall` hooks of {@link AgentLoopConfig}. */
 export type ToolCallHooks = Pick<AgentLoopConfig, "beforeToolCall" | "afterToolCall">;
 
-type ToolUpdateSink = (partialResult: AgentToolResult<any>) => Promise<void> | void;
+type ToolUpdateSink = (partialResult: AgentToolUpdate<any>) => Promise<void> | void;
 
 type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome>);
 

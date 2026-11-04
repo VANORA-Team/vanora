@@ -16,10 +16,15 @@ import { t } from "../../../core/i18n/index.ts";
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
 
-import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import {
+	formatToolCallWithArgs,
+	formatToolDuration,
+	getTextOutput as getRenderedTextOutput,
+} from "../../../core/tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
+import { VisualLinePreview } from "./visual-truncate.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
 
@@ -27,6 +32,8 @@ export interface ToolExecutionOptions {
 	showImages?: boolean;
 	imageWidthCells?: number;
 	outputPad?: number;
+	/** Show only call arguments and a short status for orchestration activity by default. */
+	compactActivity?: boolean;
 }
 
 export class ToolExecutionComponent extends Container {
@@ -49,6 +56,7 @@ export class ToolExecutionComponent extends Container {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private outputPad: number;
+	private compactActivity: boolean;
 	private isPartial = true;
 	private toolDefinition?: ToolRenderers;
 	private ui: TUI;
@@ -82,6 +90,7 @@ export class ToolExecutionComponent extends Container {
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.outputPad = options.outputPad ?? 1;
+		this.compactActivity = options.compactActivity ?? false;
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -151,15 +160,34 @@ export class ToolExecutionComponent extends Container {
 		if (!output) {
 			return undefined;
 		}
+		const text = output
+			.split("\n")
+			.map((line) => theme.fg("toolOutput", line))
+			.join("\n");
+		if (this.expanded) return new Text(text, 0, 0);
+		return new VisualLinePreview({
+			text,
+			maxVisualLines: FALLBACK_PREVIEW_LINES,
+			keep: "start",
+			formatHint: (hidden) =>
+				`${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", t("common.toExpand"))}${theme.fg("muted", ")")}`,
+		});
+	}
 
-		const lines = output.split("\n");
-		const displayLines = this.expanded ? lines : lines.slice(0, FALLBACK_PREVIEW_LINES);
-		const remaining = lines.length - displayLines.length;
-		let text = displayLines.map((line) => theme.fg("toolOutput", line)).join("\n");
-		if (remaining > 0) {
-			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", t("common.toExpand"))}${theme.fg("muted", ")")}`;
+	private formatCompactActivity(): string {
+		let text = formatToolCallWithArgs(this.toolName, this.args, theme, false);
+		if (!this.result) {
+			if (this.executionStarted) text += `\n${theme.fg("warning", "running")}`;
+			return text;
 		}
-		return new Text(text, 0, 0);
+
+		const status = this.isPartial ? "running" : this.result.isError ? "failed" : "complete";
+		const color = this.isPartial ? "warning" : this.result.isError ? "error" : "success";
+		const duration =
+			!this.isPartial && this.result.durationMs !== undefined
+				? ` · ${formatToolDuration(this.result.durationMs)}`
+				: "";
+		return `${text}\n${theme.fg(color, `${status}${duration}`)}`;
 	}
 
 	private createResultRegion(component: Component): MouseRegion {
@@ -287,7 +315,26 @@ export class ToolExecutionComponent extends Container {
 
 		let hasContent = false;
 		this.hideComponent = false;
-		if (this.hasRendererDefinition()) {
+		if (this.compactActivity && !this.expanded) {
+			const renderContainer = this.hasRendererDefinition()
+				? this.getRenderShell() === "self"
+					? this.selfRenderContainer
+					: this.contentBox
+				: undefined;
+			if (renderContainer instanceof Box) {
+				renderContainer.setBgFn(bgFn);
+				renderContainer.setPaddingX(this.outputPad);
+			}
+			if (renderContainer) {
+				renderContainer.clear();
+				renderContainer.addChild(new Text(this.formatCompactActivity(), 0, 0));
+			} else {
+				this.contentText.setCustomBgFn(bgFn);
+				this.contentText.setPaddingX(this.outputPad);
+				this.contentText.setText(this.formatCompactActivity());
+			}
+			hasContent = true;
+		} else if (this.hasRendererDefinition()) {
 			const renderContainer = this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox;
 			if (renderContainer instanceof Box) {
 				renderContainer.setBgFn(bgFn);
@@ -360,7 +407,7 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.imageSpacers = [];
 
-		if (this.result) {
+		if (this.result && (!this.compactActivity || this.expanded)) {
 			const imageBlocks = this.result.content.filter((c) => c.type === "image");
 			const caps = getCapabilities();
 			for (const img of imageBlocks) {

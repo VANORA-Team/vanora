@@ -50,7 +50,7 @@ describe("MCP config", () => {
 		mkdirSync(join(cwd, ".vanora"), { recursive: true });
 		writeFileSync(join(agentDir, "mcp.json"), JSON.stringify(global));
 		writeFileSync(join(cwd, ".vanora", "mcp.json"), JSON.stringify(project));
-		return { agentDir, cwd };
+		return { root, agentDir, cwd };
 	}
 
 	it("merges global and trusted project servers and validates entries", () => {
@@ -85,6 +85,50 @@ describe("MCP config", () => {
 		// Untrusted projects cannot add or override servers, since stdio servers run commands.
 		const untrusted = loadMcpConfig({ ...paths, projectTrusted: false });
 		expect(untrusted.servers.find((server) => server.name === "shared")?.config).toEqual({ command: "global-cmd" });
+	});
+
+	it("loads inherited MCP config from the trusted project root and marks it read-only", () => {
+		const paths = setup({ mcpServers: { global: { command: "global-cmd" } } }, {});
+		const projectResourceRoot = paths.cwd;
+		const projectConfig = join(projectResourceRoot, ".vanora", "mcp.json");
+		writeFileSync(projectConfig, JSON.stringify({ mcpServers: { trusted: { command: "trusted-cmd" } } }));
+		mkdirSync(join(paths.root, ".git", "worktrees", "feature"), { recursive: true });
+		writeFileSync(join(paths.root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		const worktree = join(paths.root, "worktree");
+		mkdirSync(join(worktree, ".vanora"), { recursive: true });
+		writeFileSync(join(worktree, ".git"), `gitdir: ${join(paths.root, ".git", "worktrees", "feature")}\n`);
+		writeFileSync(join(paths.root, ".git", "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+		writeFileSync(join(paths.root, ".git", "worktrees", "feature", "commondir"), "../..\n");
+		writeFileSync(
+			join(worktree, ".vanora", "mcp.json"),
+			JSON.stringify({ mcpServers: { childOnly: { command: "child-cmd" } } }),
+		);
+
+		const loaded = loadMcpConfig({
+			agentDir: paths.agentDir,
+			cwd: worktree,
+			projectTrusted: true,
+			projectResourceRoot,
+			projectReadOnly: true,
+		});
+		expect(loaded.servers.map((server) => server.name)).toEqual(["global", "trusted"]);
+		expect(loaded.projectConfig).toBe(projectConfig);
+		expect(loaded.projectConfigReadOnly).toBe(true);
+		const before = readFileSync(projectConfig, "utf8");
+		expect(() => updateMcpServerConfig(projectConfig, "trusted", { enabled: false }, { readOnly: true })).toThrow(
+			/inherited read-only/,
+		);
+		expect(readFileSync(projectConfig, "utf8")).toBe(before);
+
+		const untrusted = loadMcpConfig({
+			agentDir: paths.agentDir,
+			cwd: worktree,
+			projectTrusted: false,
+			projectResourceRoot,
+			projectReadOnly: true,
+		});
+		expect(untrusted.servers.map((server) => server.name)).toEqual(["global"]);
+		expect(untrusted.projectConfig).toBeUndefined();
 	});
 
 	// #10277

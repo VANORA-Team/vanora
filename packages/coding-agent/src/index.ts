@@ -60,6 +60,7 @@ export type {
 	AgentSettledEvent,
 	AgentStartEvent,
 	AgentToolResult,
+	AgentToolUpdate,
 	AgentToolUpdateCallback,
 	AppKeybinding,
 	AutocompleteProviderFactory,
@@ -350,13 +351,21 @@ export {
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export {
 	type ScheduledTask,
+	type TaskAssignmentRequest,
+	type TaskGroup,
+	type TaskGroupRequest,
+	type TaskGroupSnapshot,
 	type TaskRequest,
 	type TaskRole,
 	TaskScheduler,
 	type TaskSchedulerEvent,
 	type TaskSchedulerOptions,
 } from "./core/task-scheduler.ts";
-export { createAgentMessageTool, createDelegateTool, createTasksTool } from "./core/tools/delegate.ts";
+export {
+	ToolExecutionUpdateAccumulator,
+	type ToolExecutionUpdateAccumulatorOptions,
+} from "./core/tool-update-accumulator.ts";
+export { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from "./core/tools/delegate.ts";
 export { type EditDiffResult, generateDiffString, generateUnifiedPatch } from "./core/tools/edit-diff.ts";
 // Tools
 export {
