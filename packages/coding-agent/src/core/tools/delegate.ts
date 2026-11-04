@@ -29,6 +29,7 @@ function preview(value: string | undefined, limit = 1800): { preview?: string; t
 	return value.length > limit ? { preview: value.slice(0, limit), truncated: true } : { preview: value };
 }
 
+/** Summarizes one assignment; returns assignmentId = assignment id and taskId = TaskGroup id. */
 function assignmentSummary(task: Assignment, includeResult = false) {
 	const errorPreview = task.error?.slice(0, includeResult ? 1000 : 240);
 	return {
@@ -61,6 +62,7 @@ function groupListSummary(group: TaskGroupSnapshot) {
 	};
 }
 
+/** Summarizes one TaskGroup; returns taskId = TaskGroup id. */
 function groupSummary(group: TaskGroupSnapshot, includeRequest = false) {
 	const assignmentLimit = 20;
 	return {
@@ -132,15 +134,30 @@ const taskListParameters = Type.Object(
 	{ additionalProperties: false },
 );
 const taskInspectParameters = Type.Object(
-	{ action: Type.Literal("inspect"), taskId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("inspect"),
+		taskId: Type.String({
+			minLength: 1,
+			description: "TaskGroup id to inspect (the logical task), not an assignment id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const taskCancelParameters = Type.Object(
-	{ action: Type.Literal("cancel"), taskId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("cancel"),
+		taskId: Type.String({
+			minLength: 1,
+			description: "TaskGroup id to cancel (the logical task), not an assignment id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const taskReviewCommonFields = {
-	assignmentId: Type.String({ minLength: 1 }),
+	assignmentId: Type.String({
+		minLength: 1,
+		description: "Assignment id for the assignment being reviewed (one agent execution), not a TaskGroup id.",
+	}),
 	reviewScope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
@@ -228,7 +245,7 @@ export function createTasksTool(
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Create logical tasks with `create` using required task and optional title/context/acceptance/dependsOn/plannerPath; page concise summaries with `list`, inspect details by taskId, and cancel by taskId. Use `review` with assignmentId and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Use subagent.list to page individual assignments. Keep tasks unassigned while a design or scope decision is open. Link planner-backed tasks with plannerPath; do not create a worker assignment for a blocked planner step. A logical task can have multiple agent assignments. Use subagent.create to create an assignment and subagent.send to start or continue that assignment. Main-task proposal and submission remain separate from agent completion.",
+			"Create logical tasks with `create` using required task and optional title/context/acceptance/dependsOn/plannerPath; page concise summaries with `list`, inspect details by taskId (the TaskGroup id), and cancel by taskId (the TaskGroup id). Use `review` with assignmentId (one assignment) and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Use subagent.list to page individual assignments. Keep tasks unassigned while a design or scope decision is open. Link planner-backed tasks with plannerPath; do not create a worker assignment for a blocked planner step. A logical task can have multiple agent assignments. Use subagent.create to create an assignment and subagent.send to start or continue that assignment. Main-task proposal and submission remain separate from agent completion.",
 		exposure: "model-only",
 		parameters: taskParameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
@@ -398,7 +415,10 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 }
 
 const optionalWorktreeTaskFields = {
-	taskId: Type.String({ minLength: 1 }),
+	taskId: Type.String({
+		minLength: 1,
+		description: "TaskGroup id that this assignment belongs to (the logical task), not an assignment id.",
+	}),
 	scope: Type.Optional(Type.String({ maxLength: 4000 })),
 	worktreeId: Type.Optional(
 		Type.String({
@@ -409,7 +429,10 @@ const optionalWorktreeTaskFields = {
 	),
 };
 const requiredWorktreeTaskFields = {
-	taskId: Type.String({ minLength: 1 }),
+	taskId: Type.String({
+		minLength: 1,
+		description: "TaskGroup id that this assignment belongs to (the logical task), not an assignment id.",
+	}),
 	scope: Type.Optional(Type.String({ maxLength: 4000 })),
 	worktreeId: Type.String({
 		minLength: 1,
@@ -420,7 +443,10 @@ const requiredWorktreeTaskFields = {
 const subagentSendParameters = Type.Object(
 	{
 		action: Type.Literal("send"),
-		assignmentId: Type.String({ minLength: 1 }),
+		assignmentId: Type.String({
+			minLength: 1,
+			description: "Assignment id (one agent execution), not a TaskGroup id.",
+		}),
 		message: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
 	},
 	{ additionalProperties: false },
@@ -428,26 +454,55 @@ const subagentSendParameters = Type.Object(
 const subagentListParameters = Type.Object(
 	{
 		action: Type.Literal("list"),
-		taskId: Type.Optional(Type.String({ minLength: 1 })),
+		taskId: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description: "Optional TaskGroup id filter (the logical task), not an assignment id.",
+			}),
+		),
 		offset: Type.Optional(Type.Integer({ minimum: 0 })),
 		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
 	},
 	{ additionalProperties: false },
 );
 const subagentInspectAssignmentParameters = Type.Object(
-	{ action: Type.Literal("inspect"), assignmentId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("inspect"),
+		assignmentId: Type.String({
+			minLength: 1,
+			description: "Assignment id to inspect (one agent execution), not a TaskGroup id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const subagentInspectTaskParameters = Type.Object(
-	{ action: Type.Literal("inspect"), taskId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("inspect"),
+		taskId: Type.String({
+			minLength: 1,
+			description: "TaskGroup id to inspect (the logical task), not an assignment id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const subagentStopParameters = Type.Object(
-	{ action: Type.Literal("stop"), assignmentId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("stop"),
+		assignmentId: Type.String({
+			minLength: 1,
+			description: "Assignment id to stop (one agent execution), not a TaskGroup id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const subagentCloseParameters = Type.Object(
-	{ action: Type.Literal("close"), assignmentId: Type.String({ minLength: 1 }) },
+	{
+		action: Type.Literal("close"),
+		assignmentId: Type.String({
+			minLength: 1,
+			description: "Assignment id to close (one agent execution), not a TaskGroup id.",
+		}),
+	},
 	{ additionalProperties: false },
 );
 const subagentParameters = createSubagentParameters(optionalWorktreeTaskFields);
@@ -473,8 +528,8 @@ export function createTaskSubagentTool(
 		name: "subagent",
 		label: "Subagent",
 		description: requireWorktreeId
-			? "Create and manage agent assignments. Every `create` requires taskId, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId; omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId and paginates. `inspect` requires exactly one of assignmentId or taskId. `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments."
-			: "Create and manage agent assignments. Use `create` with taskId and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. Optional scope narrows the assignment. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId; omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId and paginates. `inspect` requires exactly one of assignmentId or taskId. `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments.",
+			? "Create and manage agent assignments. Every `create` requires taskId (the TaskGroup id), role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId (one assignment); omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId (the TaskGroup id) and paginates. `inspect` requires exactly one of assignmentId (one assignment) or taskId (the TaskGroup id). `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments."
+			: "Create and manage agent assignments. Use `create` with taskId (the TaskGroup id) and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. Optional scope narrows the assignment. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId (one assignment); omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId (the TaskGroup id) and paginates. `inspect` requires exactly one of assignmentId (one assignment) or taskId (the TaskGroup id). `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments.",
 		exposure: "model-only",
 		parameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {

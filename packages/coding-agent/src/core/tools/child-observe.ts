@@ -311,7 +311,7 @@ const inspectSessionFragmentParameters = Type.Object(
 const inspectTaskTranscriptParameters = Type.Object(
 	{
 		action: Type.Literal("inspect"),
-		taskId: Type.String({ minLength: 1 }),
+		assignmentId: Type.String({ minLength: 1, description: "Assignment id identifying one assignment" }),
 		offset: Type.Optional(Type.Integer({ minimum: 0 })),
 		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
 		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -322,7 +322,7 @@ const inspectTaskTranscriptParameters = Type.Object(
 const inspectTaskFragmentParameters = Type.Object(
 	{
 		action: Type.Literal("inspect"),
-		taskId: Type.String({ minLength: 1 }),
+		assignmentId: Type.String({ minLength: 1, description: "Assignment id identifying one assignment" }),
 		offset: Type.Optional(Type.Integer({ minimum: 0 })),
 		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
 		resultOffset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -344,7 +344,7 @@ const inspectSessionToolParameters = Type.Object(
 const inspectTaskToolParameters = Type.Object(
 	{
 		action: Type.Literal("inspect"),
-		taskId: Type.String({ minLength: 1 }),
+		assignmentId: Type.String({ minLength: 1, description: "Assignment id identifying one assignment" }),
 		toolName: Type.String({ minLength: 1 }),
 	},
 	{ additionalProperties: false },
@@ -371,7 +371,7 @@ const parameters = Type.Union([
 interface ChildObserveInspectParameters {
 	action: "inspect";
 	sessionId?: string;
-	taskId?: string;
+	assignmentId?: string;
 	prospectiveWorker?: true;
 	toolName?: string;
 	offset?: number;
@@ -393,7 +393,7 @@ export function createChildObserveTool(
 		name: "child_observe",
 		label: "Child observe",
 		description:
-			"`list` returns short child IDs, roles, statuses, and task previews. Use `inspect` with exactly one of sessionId, taskId, or prospectiveWorker=true to read a child transcript or optional capability metadata. Capability inspection is informational only and is not a dispatch prerequisite. Add toolName to inspect one tool's metadata; transcript pagination fields cannot be combined with toolName. Transcript pages are bounded; large records and task reports return fragment instructions. For a fragment, provide fragmentEntryId, fragmentOffset, and fragmentLimit together. Child inspection uses live runtime metadata when loaded; otherwise it reads only recorded tool declarations from a read-only session without reopening runtimes or running extensions/models. Historical and root-candidate metadata are not availability guarantees. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
+			"`list` returns short child IDs, roles, statuses, and task previews, each keyed by assignmentId. Use `inspect` with exactly one of sessionId, assignmentId, or prospectiveWorker=true to read a child transcript or optional capability metadata; assignmentId identifies one assignment (one agent execution). Capability inspection is informational only and is not a dispatch prerequisite. Add toolName to inspect one tool's metadata; transcript pagination fields cannot be combined with toolName. Transcript pages are bounded; large records and task reports return fragment instructions. For a fragment, provide fragmentEntryId, fragmentOffset, and fragmentLimit together. Child inspection uses live runtime metadata when loaded; otherwise it reads only recorded tool declarations from a read-only session without reopening runtimes or running extensions/models. Historical and root-candidate metadata are not availability guarantees. Records include user/assistant/tool calls and results and visible custom messages, not hidden state or model-internal thinking.",
 		exposure: "model-only",
 		parameters,
 		async execute(_toolCallId, params, signal) {
@@ -409,7 +409,7 @@ export function createChildObserveTool(
 					const task = snapshot?.task;
 					const info = hosted.get(id);
 					return {
-						taskId: task?.id ?? null,
+						assignmentId: task?.id ?? null,
 						agentId: id,
 						role: task?.request.role ?? null,
 						task: task?.request.task.slice(0, CHILD_LIST_TASK_PREVIEW_LENGTH) ?? null,
@@ -439,16 +439,16 @@ export function createChildObserveTool(
 			const inspectParams = params as ChildObserveInspectParameters;
 			const selectors =
 				Number(Boolean(inspectParams.sessionId)) +
-				Number(Boolean(inspectParams.taskId)) +
+				Number(Boolean(inspectParams.assignmentId)) +
 				Number(Boolean(inspectParams.prospectiveWorker));
 			if (selectors !== 1)
-				throw new Error("inspect requires exactly one of sessionId, taskId, or prospectiveWorker=true");
+				throw new Error("inspect requires exactly one of sessionId, assignmentId, or prospectiveWorker=true");
 			if (inspectParams.prospectiveWorker) {
 				rejectUnexpectedFields(params.action, params, ["prospectiveWorker", "toolName"]);
 				const capabilities = prospectiveWorkerCapabilities(capabilityProvider, inspectParams.toolName);
 				return { content: [{ type: "text", text: JSON.stringify({ capabilities }) }], details: { capabilities } };
 			}
-			const selectorField = inspectParams.sessionId ? "sessionId" : "taskId";
+			const selectorField = inspectParams.sessionId ? "sessionId" : "assignmentId";
 			if (inspectParams.toolName) {
 				rejectUnexpectedFields(params.action, params, [selectorField, "toolName"]);
 			} else {
@@ -485,13 +485,14 @@ export function createChildObserveTool(
 					inspectParams.fragmentLimit === undefined)
 			)
 				throw new Error("entry fragments require fragmentEntryId, fragmentOffset, and fragmentLimit together");
-			let task = inspectParams.taskId
-				? (scheduler.list().find((candidate) => candidate.id === inspectParams.taskId) ??
-					[...tasksByAgent.values()].find((snapshot) => snapshot.task.id === inspectParams.taskId)?.task)
+			let task = inspectParams.assignmentId
+				? (scheduler.list().find((candidate) => candidate.id === inspectParams.assignmentId) ??
+					[...tasksByAgent.values()].find((snapshot) => snapshot.task.id === inspectParams.assignmentId)?.task)
 				: undefined;
-			if (inspectParams.taskId && !task) throw new Error("Task does not belong to the current root session");
+			if (inspectParams.assignmentId && !task)
+				throw new Error("Assignment does not belong to the current root session");
 			const id = task?.agentId ?? inspectParams.sessionId;
-			if (!id) throw new Error("Task has no associated child session");
+			if (!id) throw new Error("Assignment has no associated child session");
 			const hosted = host.list(scheduler.root.sessionId).find((child) => child.id === id);
 			const runtime = hosted && !hosted.closed ? host.session(id) : undefined;
 			const sessionManager = readonlyChildSession(host, scheduler, id, references);
@@ -509,7 +510,7 @@ export function createChildObserveTool(
 				const details = {
 					task: task
 						? {
-								taskId: task.id,
+								assignmentId: task.id,
 								agentId: id,
 								role: task.request.role,
 								status: task.status,
@@ -582,7 +583,7 @@ export function createChildObserveTool(
 			const result = {
 				task: task
 					? {
-							taskId: task.id,
+							assignmentId: task.id,
 							agentId: id,
 							role: task.request.role,
 							status: task.status,

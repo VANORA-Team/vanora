@@ -147,7 +147,7 @@ describe("child observe tool", () => {
 		expect(listed.details).toEqual({
 			children: [
 				{
-					taskId: "task-1",
+					assignmentId: "task-1",
 					agentId: child.id,
 					role: "worker",
 					task: "Implement a parser",
@@ -161,10 +161,10 @@ describe("child observe tool", () => {
 			pagination: { offset: 0, limit: 10, total: 1, nextOffset: null },
 		});
 
-		const first = await callTool(tool, "inspect-first", { action: "inspect", taskId: "task-1", limit: 1 });
+		const first = await callTool(tool, "inspect-first", { action: "inspect", assignmentId: "task-1", limit: 1 });
 		expect(first.details).toMatchObject({
 			task: {
-				taskId: "task-1",
+				assignmentId: "task-1",
 				agentId: child.id,
 				status: "failed",
 				attempt: 2,
@@ -192,14 +192,18 @@ describe("child observe tool", () => {
 		expect(liveCapabilities.nestedCallableNames).toContain("read");
 		const modelOnly = liveCapabilities.tools.find((tool) => tool.exposure === "model-only");
 		if (modelOnly) expect(liveCapabilities.nestedCallableNames).not.toContain(modelOnly.name);
-		const readDetail = await callTool(tool, "read-schema", { action: "inspect", taskId: "task-1", toolName: "read" });
+		const readDetail = await callTool(tool, "read-schema", {
+			action: "inspect",
+			assignmentId: "task-1",
+			toolName: "read",
+		});
 		expect(readDetail.details).toMatchObject({
 			capabilities: { requestedToolName: "read", tools: [{ name: "read", parameters: { type: "object" } }] },
 		});
 		expect(readDetail.details).not.toHaveProperty("transcript");
 		const missingTool = await callTool(tool, "unknown-schema", {
 			action: "inspect",
-			taskId: "task-1",
+			assignmentId: "task-1",
 			toolName: "not_registered",
 		});
 		expect(missingTool.details).toMatchObject({
@@ -234,7 +238,7 @@ describe("child observe tool", () => {
 		expect(JSON.stringify(result)).not.toContain("Hidden extension message");
 		const nextResult = await callTool(tool, "result-page", {
 			action: "inspect",
-			taskId: "task-1",
+			assignmentId: "task-1",
 			resultOffset: 4000,
 			resultLimit: 6000,
 		});
@@ -258,6 +262,28 @@ describe("child observe tool", () => {
 		expect(scheduler.list()).toHaveLength(1);
 	});
 
+	it("loads persisted task entries by the literal customType and normalizes legacy reported status", async () => {
+		// TASK_ENTRY is frozen on-disk data. childTasks skips entries whose customType differs, so a
+		// rename hides every historical assignment from list/inspect without an error.
+		expect(TASK_ENTRY).toBe("vanora.orchestrator.task");
+		const { root, host, tool } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		const task: Assignment = {
+			id: "legacy-assignment",
+			ownerId: root.session.sessionId,
+			request: { role: "worker", task: "Legacy reported work" },
+			status: "reported",
+			agentId: child.id,
+			attempt: 1,
+			message: "Legacy reported work",
+		};
+		root.sessionManager.appendCustomEntry("vanora.orchestrator.task", task);
+		const listed = await callTool(tool, "legacy-list", { action: "list" });
+		expect(listed.details).toMatchObject({
+			children: [{ assignmentId: "legacy-assignment", agentId: child.id, status: "completed" }],
+		});
+	});
+
 	it("reports prospective worker candidates without inventing child availability or metadata", async () => {
 		const { tool } = await setup();
 		const result = await callTool(tool, "prospective", { action: "inspect", prospectiveWorker: true });
@@ -278,6 +304,24 @@ describe("child observe tool", () => {
 		).rejects.toThrow("exactly one");
 		await expect(callTool(tool, "invalid-list", { action: "list", offset: 0, toolName: "read" })).rejects.toThrow(
 			"list does not accept field(s): toolName",
+		);
+	});
+
+	it("accepts assignmentId for assignment identity and does not alias taskId", async () => {
+		const { root, host, tool } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		addTask(root, child.id);
+		const listed = await callTool(tool, "alias-list", { action: "list" });
+		const items = (listed.details as { children: Array<Record<string, unknown>> }).children;
+		// The list result keys one assignment per child by assignmentId, not taskId.
+		expect(items).toEqual([expect.objectContaining({ assignmentId: "task-1" })]);
+		expect(items[0]).not.toHaveProperty("taskId");
+		const inspected = await callTool(tool, "alias-inspect", { action: "inspect", assignmentId: "task-1" });
+		expect((inspected.details as { task: Record<string, unknown> }).task).toMatchObject({ assignmentId: "task-1" });
+		expect((inspected.details as { task: Record<string, unknown> }).task).not.toHaveProperty("taskId");
+		// No backward-compatible alias: taskId is no longer an inspect selector.
+		await expect(callTool(tool, "alias-task-id", { action: "inspect", taskId: "task-1" } as never)).rejects.toThrow(
+			"exactly one of sessionId, assignmentId, or prospectiveWorker=true",
 		);
 	});
 

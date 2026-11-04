@@ -376,7 +376,7 @@ export class TaskScheduler {
 		string,
 		{
 			ownerId: string;
-			taskId: string;
+			assignmentId: string;
 			attempt: number;
 			agentId?: string;
 			anchorId?: string;
@@ -677,7 +677,7 @@ export class TaskScheduler {
 	activeAttemptForAgent(agentId: string): Assignment | undefined {
 		for (const binding of this.attemptBindings.values()) {
 			if (binding.agentId !== agentId) continue;
-			const task = this.list().find((candidate) => candidate.id === binding.taskId);
+			const task = this.list().find((candidate) => candidate.id === binding.assignmentId);
 			if (task && this.getChildAttemptState(task) === "active_attempt") return task;
 		}
 		return undefined;
@@ -1063,7 +1063,7 @@ export class TaskScheduler {
 		if (
 			facts?.executionId !== callId ||
 			facts.ownerId !== task.ownerId ||
-			facts.taskId !== task.id ||
+			facts.assignmentId !== task.id ||
 			facts.agentId !== task.agentId ||
 			facts.attempt !== task.attempt ||
 			facts.worktreeId !== task.worktreeId ||
@@ -1127,15 +1127,17 @@ export class TaskScheduler {
 	}
 
 	private inspectDependency(id: string): {
-		taskId: string;
+		assignmentId?: string;
+		taskId?: string;
 		status: string;
-		assignments?: Array<{ taskId: string; agentId?: string; output?: string }>;
+		assignments?: Array<{ assignmentId: string; agentId?: string; output?: string }>;
 		output?: string;
 	} {
 		const assignment = this.list().find((task) => task.id === id);
 		if (assignment) {
 			return {
-				taskId: assignment.id,
+				assignmentId: assignment.id,
+				...(assignment.taskGroupId ? { taskId: assignment.taskGroupId } : {}),
 				status: assignment.status,
 				...(assignment.agentId ? { agentId: assignment.agentId } : {}),
 				...(assignment.result ? { output: assignment.result.slice(0, 16000) } : {}),
@@ -1146,7 +1148,7 @@ export class TaskScheduler {
 			taskId: group.id,
 			status: group.status,
 			assignments: group.assignments.map((task) => ({
-				taskId: task.id,
+				assignmentId: task.id,
 				...(task.agentId ? { agentId: task.agentId } : {}),
 				...(task.result ? { output: task.result.slice(0, 16000) } : {}),
 			})),
@@ -1213,8 +1215,9 @@ export class TaskScheduler {
 			throw new Error("Dispatch safety limit reached; ask the user how to proceed");
 	}
 
-	private recordDispatch(taskId: string): void {
-		this.root.sessionManager.appendCustomEntry(TASK_DISPATCH, { taskId, ownerId: this.root.sessionId });
+	private recordDispatch(assignmentId: string): void {
+		// The persisted key stays `taskId` so existing dispatch entries keep counting toward the fuse.
+		this.root.sessionManager.appendCustomEntry(TASK_DISPATCH, { taskId: assignmentId, ownerId: this.root.sessionId });
 		this.dispatchCount++;
 	}
 
@@ -1287,7 +1290,7 @@ export class TaskScheduler {
 		let task = this.tasks.get(id)!;
 		const binding = {
 			ownerId: this.root.sessionId,
-			taskId: task.id,
+			assignmentId: task.id,
 			attempt: task.attempt,
 			agentId: task.agentId,
 			anchorId: task.anchorId,
@@ -1340,7 +1343,8 @@ export class TaskScheduler {
 			);
 			this.host.session(task.agentId!).sessionManager.appendCustomEntry(TASK_ATTEMPT_ENTRY, {
 				ownerId: binding.ownerId,
-				taskId: binding.taskId,
+				// The persisted key stays `taskId`; findValidationResult reads it with ad-hoc in-checks.
+				taskId: binding.assignmentId,
 				agentId: binding.agentId,
 				attempt: binding.attempt,
 				anchorId: binding.anchorId,
@@ -1390,7 +1394,7 @@ export class TaskScheduler {
 
 	private isActiveAttemptBindingCurrent(binding: {
 		ownerId: string;
-		taskId: string;
+		assignmentId: string;
 		attempt: number;
 		agentId?: string;
 		anchorId?: string;
@@ -1398,14 +1402,14 @@ export class TaskScheduler {
 	}): boolean {
 		return (
 			this.isAttemptBindingCurrent(binding) &&
-			this.list().some((task) => task.id === binding.taskId && task.status === "running")
+			this.list().some((task) => task.id === binding.assignmentId && task.status === "running")
 		);
 	}
 
 	/** Identity remains current after cancellation so a just-finished partial result can be archived. */
 	private isAttemptBindingCurrent(binding: {
 		ownerId: string;
-		taskId: string;
+		assignmentId: string;
 		attempt: number;
 		agentId?: string;
 		anchorId?: string;
@@ -1417,7 +1421,7 @@ export class TaskScheduler {
 			this.root.sessionManager.getNavigationGeneration() !== binding.navigationGeneration
 		)
 			return false;
-		const task = this.list().find((candidate) => candidate.id === binding.taskId);
+		const task = this.list().find((candidate) => candidate.id === binding.assignmentId);
 		return Boolean(
 			task &&
 				task.attempt === binding.attempt &&

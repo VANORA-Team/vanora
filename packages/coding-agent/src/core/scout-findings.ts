@@ -63,7 +63,7 @@ export interface ScoutFindingsIdentity {
 	/** Active leaf token, not a stable branch ID. */
 	branchId: string;
 	agentId: string;
-	taskId: string;
+	assignmentId: string;
 }
 
 export interface ScoutFindingsStoreOptions {
@@ -115,11 +115,11 @@ export class ScoutFindingsStore {
 			id: randomUUID(),
 			sourceOwnerId: identity.ownerId,
 			sourceBranchId: identity.branchId,
-			sourceTaskId: identity.taskId,
+			sourceTaskId: identity.assignmentId,
 			sourceAgentId: identity.agentId,
 			createdAt,
 		};
-		const existing = existingFindings.find((item) => item.sourceTaskId === identity.taskId);
+		const existing = existingFindings.find((item) => item.sourceTaskId === identity.assignmentId);
 		if (existing) {
 			const updated: ScoutFinding = {
 				...existing,
@@ -138,7 +138,7 @@ export class ScoutFindingsStore {
 			const finding: ScoutFinding = {
 				id: randomUUID(),
 				filePath,
-				sourceTaskId: identity.taskId,
+				sourceTaskId: identity.assignmentId,
 				sourceAgentId: identity.agentId,
 				topic,
 				createdAt,
@@ -200,7 +200,7 @@ export class ScoutFindingsStore {
 		if (!identity.branchId || identity.branchId !== this.getBranchId()) {
 			throw new Error("Findings branch does not match the current root branch");
 		}
-		if (!identity.agentId || !identity.taskId) throw new Error("Agent and task identities are required");
+		if (!identity.agentId || !identity.assignmentId) throw new Error("Agent and assignment identities are required");
 	}
 
 	private createFindingFile(findingsDir: string, filename: string, finding: ScoutFinding): void {

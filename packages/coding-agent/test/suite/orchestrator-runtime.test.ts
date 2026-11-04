@@ -324,7 +324,7 @@ describe("interactive orchestration bindings", () => {
 			if (!observe) throw new Error("child_observe tool is missing");
 			const inspected = await observe.execute(
 				`inspect-${role}`,
-				{ action: "inspect", taskId: task.id },
+				{ action: "inspect", assignmentId: task.id },
 				undefined,
 				undefined,
 				undefined as never,
@@ -452,7 +452,7 @@ describe("interactive orchestration bindings", () => {
 		if (!observe) throw new Error("child_observe tool is missing");
 		const result = await observe.execute(
 			"live-tool-capabilities",
-			{ action: "inspect", taskId: task.id },
+			{ action: "inspect", assignmentId: task.id },
 			undefined,
 			undefined,
 			undefined as never,

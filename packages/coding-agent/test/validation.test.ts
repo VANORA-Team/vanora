@@ -121,7 +121,13 @@ describe("controlled validation tool", () => {
 			return child as never;
 		}) as never;
 		const tool = createValidationTool(repoRoot, {
-			getIdentity: () => ({ ownerId: "root", taskId: "task", agentId: "agent", attempt: 1, worktreeId: "tree-a" }),
+			getIdentity: () => ({
+				ownerId: "root",
+				assignmentId: "task",
+				agentId: "agent",
+				attempt: 1,
+				worktreeId: "tree-a",
+			}),
 			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: repoRoot } : undefined),
 			spawnProcess,
 		});
@@ -135,7 +141,13 @@ describe("controlled validation tool", () => {
 
 	it("fails closed when an assigned worktree cannot be resolved and keeps root validation in root cwd", async () => {
 		const unresolved = createValidationTool(repoRoot, {
-			getIdentity: () => ({ ownerId: "root", taskId: "task", agentId: "agent", attempt: 1, worktreeId: "missing" }),
+			getIdentity: () => ({
+				ownerId: "root",
+				assignmentId: "task",
+				agentId: "agent",
+				attempt: 1,
+				worktreeId: "missing",
+			}),
 			resolveWorktree: async () => undefined,
 		});
 		await expect(call(unresolved, { profile: "diff-check" })).rejects.toThrow("Unknown or missing worktree: missing");
@@ -429,7 +441,7 @@ describe("controlled validation tool", () => {
 			const tool = createValidationTool(repo, {
 				getIdentity: () => ({
 					ownerId: "root",
-					taskId: "task",
+					assignmentId: "task",
 					agentId: "agent",
 					attempt: 1,
 					worktreeId: worktree.id,

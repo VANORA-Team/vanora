@@ -131,7 +131,7 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 			if (action === "list") return "List child agents";
 			const subject = params.prospectiveWorker
 				? "prospective worker"
-				: (field(params, "taskId", "task") ?? field(params, "sessionId", "session") ?? "child");
+				: (field(params, "assignmentId", "assignment") ?? field(params, "sessionId", "session") ?? "child");
 			return join([
 				`Inspect ${subject}`,
 				field(params, "toolName", "tool"),

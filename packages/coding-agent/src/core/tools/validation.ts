@@ -54,7 +54,7 @@ interface ProcessResult {
 
 export interface ValidationIdentity {
 	ownerId: string;
-	taskId: string;
+	assignmentId: string;
 	agentId: string;
 	attempt: number;
 	worktreeId?: string;

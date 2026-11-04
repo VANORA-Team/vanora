@@ -22,7 +22,13 @@ function setup(projectCwd = mkdtempSync(join(tmpdir(), "scout-findings-"))) {
 		ownerId,
 		getBranchId: () => branchId,
 	});
-	const scout: ScoutFindingsIdentity = { role: "scout", ownerId, branchId, agentId: "agent-scout", taskId: "task-1" };
+	const scout: ScoutFindingsIdentity = {
+		role: "scout",
+		ownerId,
+		branchId,
+		agentId: "agent-scout",
+		assignmentId: "task-1",
+	};
 	const reader: ScoutFindingsIdentity = { ...scout, role: "worker", agentId: "agent-worker" };
 	return {
 		sessionManager,
@@ -59,6 +65,25 @@ describe("ScoutFindingsStore", () => {
 		expect(store.inspect(reader, ".vanora/findings/missing.md")).toBeUndefined();
 	});
 
+	it("persists provenance under the literal sourceTaskId key, not assignmentId", () => {
+		// Finding metadata is on-disk data read back by key. A key rename makes provenance
+		// silently disappear from existing findings instead of failing loudly.
+		const { projectCwd, store, scout } = setup();
+		const created = store.append(scout, draft);
+		const markdown = readFileSync(join(projectCwd, created.filePath), "utf8");
+		const start = markdown.indexOf("<!-- vanora-finding:metadata\n") + "<!-- vanora-finding:metadata\n".length;
+		const end = markdown.indexOf("\n-->", start);
+		const metadata = JSON.parse(markdown.slice(start, end)) as Record<string, unknown>;
+		// The value under the frozen key is the assignment id from the identity.
+		expect(metadata.sourceTaskId).toBe(scout.assignmentId);
+		expect(metadata).not.toHaveProperty("assignmentId");
+		expect(metadata).not.toHaveProperty("taskId");
+		const entries = metadata.entries as Array<Record<string, unknown>>;
+		expect(entries[0]?.sourceTaskId).toBe(scout.assignmentId);
+		expect(entries[0]).not.toHaveProperty("assignmentId");
+		expect(markdown).toContain(`- Source task: ${scout.assignmentId}`);
+	});
+
 	it("reads project findings independently of session history and branch changes", () => {
 		const { projectCwd, store, scout, setBranch } = setup();
 		const created = store.append(scout, draft);
@@ -78,7 +103,7 @@ describe("ScoutFindingsStore", () => {
 				ownerId: newSession.getSessionId(),
 				branchId: "new-root-branch",
 				agentId: "agent-new",
-				taskId: "task-new",
+				assignmentId: "task-new",
 			}),
 		).toEqual([created]);
 	});
@@ -107,7 +132,7 @@ describe("ScoutFindingsStore", () => {
 				ownerId: "another-owner",
 				branchId: "branch-b",
 				agentId: "agent-restored",
-				taskId: "task-1",
+				assignmentId: "task-1",
 			},
 			archive,
 		);
@@ -118,7 +143,7 @@ describe("ScoutFindingsStore", () => {
 				ownerId: "another-owner",
 				branchId: "branch-b",
 				agentId: "agent-restored",
-				taskId: "task-1",
+				assignmentId: "task-1",
 			}),
 		).toHaveLength(1);
 		expect(first).toMatchObject({
@@ -140,11 +165,11 @@ describe("ScoutFindingsStore", () => {
 		const first = store.append(scout, draft);
 		const second = store.append(scout, { ...draft, finding: "A second observation." });
 		const sameTitleOtherTask = store.append(
-			{ ...scout, taskId: "task-2", agentId: "agent-scout-2" },
+			{ ...scout, assignmentId: "task-2", agentId: "agent-scout-2" },
 			{ ...draft, finding: "A separate scout assignment." },
 		);
 		const chinese = store.append(
-			{ ...scout, taskId: "task-3", agentId: "agent-scout-3" },
+			{ ...scout, assignmentId: "task-3", agentId: "agent-scout-3" },
 			{ ...draft, topic: "会话存储", finding: "发现记录" },
 		);
 		expect(first.filePath).toBe(".vanora/findings/session-storage.md");
@@ -165,7 +190,7 @@ describe("ScoutFindingsStore", () => {
 		const legacyMetadata = {
 			id: "legacy-entry",
 			filePath,
-			sourceTaskId: scout.taskId,
+			sourceTaskId: scout.assignmentId,
 			sourceAgentId: scout.agentId,
 			topic: draft.topic,
 			paths: draft.paths,
@@ -257,7 +282,7 @@ describe("ScoutFindingsStore", () => {
 			ownerId,
 			branchId: "branch-a",
 			agentId: "agent-scout",
-			taskId: "task-1",
+			assignmentId: "task-1",
 		};
 		expect(() => store.append(scout, draft)).toThrow("real directory");
 	});

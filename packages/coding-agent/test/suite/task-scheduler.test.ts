@@ -24,6 +24,7 @@ import {
 	AssignmentSchema,
 	childRoleTools,
 	type ResolvedPlannerStep,
+	TASK_ATTEMPT_ENTRY,
 	TASK_ENTRY,
 	TASK_GROUP_ENTRY,
 	TASK_REPORT,
@@ -248,6 +249,23 @@ describe("orchestrator task scheduling", () => {
 			expect(tools).not.toContain("worktree");
 			expect(tools).not.toContain("child_observe");
 		}
+	});
+
+	it("keeps the literal task entry customType and loads legacy reported snapshots", async () => {
+		// The TASK_ENTRY customType is on-disk data. Renaming it makes every persisted task
+		// invisible to list(), which skips entries with a mismatched customType silently.
+		expect(TASK_ENTRY).toBe("vanora.orchestrator.task");
+		const { scheduler, root } = await setup();
+		const legacy = {
+			id: "legacy-reported-task",
+			ownerId: root.session.sessionId,
+			request: { role: "scout", task: "legacy reported work" },
+			status: "reported",
+			attempt: 1,
+			message: "legacy reported work",
+		};
+		root.sessionManager.appendCustomEntry("vanora.orchestrator.task", legacy);
+		expect(scheduler.inspect(legacy.id).status).toBe("completed");
 	});
 
 	it("accepts legacy reported snapshots and completed snapshots", () => {
@@ -589,6 +607,80 @@ describe("orchestrator task scheduling", () => {
 		expect(scheduler.getMainTask()).toBeUndefined();
 	});
 
+	it("persists attempt validation provenance under the literal taskId key and resolves it", async () => {
+		// TASK_ATTEMPT_ENTRY has no schema. findValidationResult reads data.taskId with ad-hoc
+		// in-checks, so renaming this persisted key makes every attempt silently unresolvable.
+		expect(TASK_ATTEMPT_ENTRY).toBe("vanora.orchestrator.attempt");
+		const { scheduler, root } = await setup({
+			configureChild: initializeValidationRepo,
+			response: () => [
+				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("Review complete; diff-check passed."),
+			],
+		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "review with persisted attempt" });
+		await finished(scheduler, task.id);
+		const completed = scheduler.inspect(task.id);
+		const child = scheduler.host.session(completed.agentId!);
+		const branch = child.sessionManager.getBranch();
+		const attemptEntry = branch.find(
+			(entry) => entry.type === "custom" && entry.customType === "vanora.orchestrator.attempt",
+		);
+		if (attemptEntry?.type !== "custom") throw new Error("Attempt entry was not persisted");
+		const data = attemptEntry.data as Record<string, unknown>;
+		expect(Object.keys(data).sort()).toEqual([
+			"agentId",
+			"anchorId",
+			"attempt",
+			"navigationGeneration",
+			"ownerId",
+			"taskId",
+		]);
+		// The value stored under the frozen key is the assignment id, not a TaskGroup id.
+		expect(data.taskId).toBe(task.id);
+		expect(data.ownerId).toBe(root.session.sessionId);
+		expect(data.agentId).toBe(completed.agentId);
+		expect(data).not.toHaveProperty("assignmentId");
+		const call = branch
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
+					: [],
+			)
+			.at(-1);
+		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
+		// A successful resolution proves findValidationResult matched the persisted taskId key.
+		scheduler.recordReviewOutcome(
+			task.id,
+			"passed",
+			["diff-check"],
+			["diff-check completed successfully"],
+			[],
+			call.id,
+		);
+		expect(scheduler.inspect(task.id).validationCallId).toBe(call.id);
+	});
+
+	it("persists dispatch entries under the literal taskId key", async () => {
+		// TASK_DISPATCH is counted by customType and its data is read without a schema. The key
+		// rename would silently stop matching persisted dispatches while new writes look fine.
+		const { scheduler, root } = await setup();
+		const task = await scheduler.delegate({ role: "scout", task: "inspect dispatch persistence" });
+		await finished(scheduler, task.id);
+		const dispatches = root.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === "vanora.orchestrator.dispatch");
+		expect(dispatches).toHaveLength(1);
+		const dispatch = dispatches[0];
+		if (dispatch?.type !== "custom") throw new Error("Dispatch entry was not persisted");
+		const data = dispatch.data as Record<string, unknown>;
+		expect(Object.keys(data).sort()).toEqual(["ownerId", "taskId"]);
+		// The dispatch payload stores the assignment id under the frozen taskId key.
+		expect(data.taskId).toBe(task.id);
+		expect(data.ownerId).toBe(root.session.sessionId);
+		expect(data).not.toHaveProperty("assignmentId");
+	});
+
 	it("does not reuse validation output from a previous task attempt", async () => {
 		const { scheduler } = await setup({
 			configureChild: initializeValidationRepo,
@@ -702,7 +794,7 @@ describe("orchestrator task scheduling", () => {
 			termination: "exited",
 			exitCode: 2,
 			profile: "diff-check",
-			taskId: task.id,
+			assignmentId: task.id,
 			attempt: 1,
 		});
 		scheduler.recordReviewOutcome(
@@ -1586,9 +1678,19 @@ describe("orchestrator task scheduling", () => {
 		await finished(scheduler, next.id);
 		const done = scheduler.inspect(next.id);
 		// Look the child up by task identity: concurrent creation order is not request order.
-		const evidence = scheduler.host.session(done.agentId!).messages.map(getMessageText).join("\n");
+		const messages = scheduler.host.session(done.agentId!).messages;
+		const evidence = messages.map(getMessageText).join("\n");
 		expect(evidence).toContain("child result");
 		expect(evidence).toContain(upstream.id);
+		// The dependency payload names the assignment as assignmentId and keeps taskId for its TaskGroup.
+		const prompt = messages.find((message) => message.role === "user");
+		const payload = JSON.parse(getMessageText(prompt)) as {
+			instruction: string;
+			dependencies: Array<{ assignmentId?: string; taskId?: string }>;
+		};
+		expect(payload.dependencies).toHaveLength(1);
+		expect(payload.dependencies[0]?.assignmentId).toBe(upstream.id);
+		expect(payload.dependencies[0]?.taskId).toBe(upstream.taskGroupId);
 	});
 
 	it("gives worker harnesses write tools without giving the orchestrator write tools", async () => {
@@ -1735,11 +1837,64 @@ describe("orchestrator task scheduling", () => {
 			undefined,
 			undefined as never,
 		);
-		const createdSummary = created.details as { assignmentId: string; agentId: string; status: string };
+		const createdSummary = created.details as {
+			assignmentId: string;
+			taskId: string;
+			agentId: string;
+			status: string;
+		};
 		expect(createdSummary.status).toBe("created");
+		// assignmentSummary returns assignmentId plus taskId = the TaskGroup id, never the reverse.
+		expect(createdSummary.assignmentId).not.toBe(group.id);
+		expect(createdSummary.taskId).toBe(group.id);
 		expect(children).toHaveLength(1);
 		expect(children[0]?.faux.state.callCount).toBe(0);
 		expect(scheduler.inspect(createdSummary.assignmentId).status).toBe("created");
+
+		// tasks and subagent inspect/list still take taskId as the TaskGroup id.
+		const tasksTool = root.session.getToolDefinition("tasks");
+		if (!tasksTool) throw new Error("tasks tool is missing");
+		const inspected = await tasksTool.execute(
+			"inspect-group",
+			{ action: "inspect", taskId: group.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const inspectedGroup = inspected.details as {
+			taskId: string;
+			assignments: Array<{ assignmentId: string; taskId?: string }>;
+		};
+		expect(inspectedGroup.taskId).toBe(group.id);
+		expect(inspectedGroup.assignments).toHaveLength(1);
+		expect(inspectedGroup.assignments[0]?.assignmentId).toBe(createdSummary.assignmentId);
+		expect(inspectedGroup.assignments[0]?.taskId).toBe(group.id);
+		const listedAssignments = await subagent.execute(
+			"list-group",
+			{ action: "list", taskId: group.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const listedDetails = listedAssignments.details as {
+			items: Array<{ assignmentId: string; taskId?: string }>;
+		};
+		expect(listedDetails.items).toHaveLength(1);
+		expect(listedDetails.items[0]?.assignmentId).toBe(createdSummary.assignmentId);
+		expect(listedDetails.items[0]?.taskId).toBe(group.id);
+		const inspectedAssignmentGroup = await subagent.execute(
+			"inspect-group",
+			{ action: "inspect", taskId: group.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const inspectedAssignmentGroupDetails = inspectedAssignmentGroup.details as {
+			taskId: string;
+			assignments: Array<{ assignmentId: string }>;
+		};
+		expect(inspectedAssignmentGroupDetails.taskId).toBe(group.id);
+		expect(inspectedAssignmentGroupDetails.assignments[0]?.assignmentId).toBe(createdSummary.assignmentId);
 
 		await subagent.execute(
 			"send",

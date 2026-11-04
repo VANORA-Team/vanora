@@ -169,7 +169,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		ownerId: root.sessionId,
 		branchId: currentBranchId(),
 		agentId: root.sessionId,
-		taskId: "root",
+		assignmentId: "root",
 	});
 	const inspectPlannerArtifact = (path: string) =>
 		asPlannerArtifact(planStore.inspect(rootPlanIdentity(), path), path);
@@ -198,7 +198,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			ownerId: root.sessionId,
 			branchId: currentBranchId(),
 			agentId,
-			taskId: task.id,
+			assignmentId: task.id,
 		};
 	};
 	const activeAssignment = (agentId: string) => {
@@ -214,7 +214,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (!active) return undefined;
 				return {
 					ownerId: active.ownerId,
-					taskId: active.id,
+					assignmentId: active.id,
 					agentId: active.agentId!,
 					attempt: active.attempt,
 					...(active.worktreeId ? { worktreeId: active.worktreeId } : {}),
@@ -293,7 +293,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							ownerId: root.sessionId,
 							branchId: currentBranchId(),
 							agentId: task.agentId,
-							taskId: task.id,
+							assignmentId: task.id,
 						},
 						{
 							topic: `Scout report: ${task.request.task.slice(0, 400)}`,
@@ -301,7 +301,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							finding,
 							evidence: [
 								`Automatically archived from scout output; status=${task.status}`,
-								`taskId=${task.id}`,
+								`assignmentId=${task.id}`,
 								`attempt=${task.attempt}`,
 								`reportId=${reportId}`,
 								`chunk=${index}/${chunkCount}`,
@@ -375,7 +375,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					ownerId: root.sessionId,
 					branchId: currentBranchId(),
 					agentId: root.sessionId,
-					taskId: "root",
+					assignmentId: "root",
 				}),
 				["list", "search", "inspect"],
 			),

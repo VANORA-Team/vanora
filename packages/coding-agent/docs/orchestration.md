@@ -16,9 +16,10 @@ A logical task is created first, then one or more agents are assigned to it. Eac
 tasks({"action":"create","task":"Fix empty-input handling in src/parser.ts","context":["Preserve the existing public API"]})
 subagent({"action":"create","taskId":"<taskId returned above>","role":"worker","assignmentPacket":{"role":"worker","goal":"Handle empty input without changing the public API","files":["src/parser.ts","test/parser.test.ts"],"symbols":["parseInput"],"instructions":"Return the existing empty-input result and add a focused regression test.","scope":["empty-input behavior only"],"constraints":["Preserve the public API"],"acceptance":["The regression test passes"],"verification":[{"command":"node --test test/parser.test.ts","expected":"passes"}]}})
 subagent({"action":"send","assignmentId":"<assignmentId returned above>"})
+child_observe({"action":"inspect","assignmentId":"<assignmentId returned above>"})
 ```
 
-`tasks.create` returns a logical task ID. `subagent.create` creates a child agent and persists its history in a child session, then returns an assignment ID and agent ID without starting a model run. `subagent.send` starts that assignment; sending a later message continues the same agent. Independent ready assignments can run concurrently. Optional `dependsOn` task IDs delay execution until dependencies complete. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence. Create another assignment when the same logical task needs parallel work or an independent review. Root-selected `worktreeId` values bind assignments, child cwd, and validation to the same registered worktree.
+`tasks.create` returns a logical task ID (the TaskGroup ID). `subagent.create` creates a child agent and persists its history in a child session, then returns an assignment ID, its TaskGroup `taskId`, and an agent ID without starting a model run. `subagent.send` starts that assignment; sending a later message continues the same agent. Independent ready assignments can run concurrently. Optional `dependsOn` task IDs delay execution until dependencies complete. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence. Create another assignment when the same logical task needs parallel work or an independent review. Root-selected `worktreeId` values bind assignments, child cwd, and validation to the same registered worktree.
 
 Roles specify tool access and required assignment outputs, not a mandatory workflow:
 
@@ -107,6 +108,34 @@ try {
 ```
 
 The scheduler exposes `createTaskGroup`, `createAssignment`, `sendAssignment`, `inspect`, `list`, `cancel`, `message`, `stopAll`, and `subscribe` for host-owned integrations. Its `delegate` convenience method remains internal to integrations; model-facing orchestration uses the explicit `tasks` then `subagent.create/send` lifecycle. `createOrchestrator()` requires the session's tool selection to keep both `tasks` and `subagent`. `OrchestratorOptions.resolveWorktree` can resolve assignment worktree IDs to child working directories; missing worktrees fail closed. `AgentSessionRuntime` accepts an optional `orchestrator` in its factory result and disposes it when replacing the root or shutting down. CLI UI bindings are separate from the SDK scheduler.
+
+## ID naming contract
+
+The scheduler has two ID kinds. A **TaskGroup** ID identifies the logical task request. An **assignment** ID identifies one agent execution within that task group. `taskId` always means a TaskGroup ID and `assignmentId` always means an assignment ID. `child_observe` inspect/list, the dependency payload sent to children (`inspectDependency`), and the validation, findings, and planner identity objects all key assignment identity by `assignmentId`; only `tasks` and `subagent` create/list/inspect keep `taskId` for a TaskGroup. The table below lists the authoritative mapping.
+
+| Surface | Parameter or field | ID kind | Model-facing | Persisted |
+| --- | --- | --- | --- | --- |
+| `tasks` create | `taskId` (returned) | TaskGroup | yes | yes |
+| `tasks` inspect | `taskId` | TaskGroup | yes | yes |
+| `tasks` cancel | `taskId` | TaskGroup | yes | yes |
+| `subagent` create | `taskId` | TaskGroup | yes | yes |
+| `subagent` list | `taskId` (filter) | TaskGroup | yes | yes |
+| `subagent` inspect | `taskId` | TaskGroup | yes | yes |
+| `subagent` send | `assignmentId` | assignment | yes | yes |
+| `subagent` stop | `assignmentId` | assignment | yes | yes |
+| `subagent` close | `assignmentId` | assignment | yes | yes |
+| `child_observe` inspect | `assignmentId` | assignment | yes | no |
+| `child_observe` list | `assignmentId` (returned) | assignment | yes | no |
+| `validation` identity | `assignmentId` | assignment | no (orchestrator-injected) | yes |
+| `findings` identity | `assignmentId` | assignment | no (orchestrator-injected) | yes, as `sourceTaskId` |
+| `planner_plan` identity | `assignmentId` | assignment | no (orchestrator-injected) | yes, as `sourceTaskId` |
+| `inspectDependency` assignment entry | `assignmentId` (plus its `taskId` TaskGroup) | assignment | no | yes |
+| `inspectDependency` group entry | `taskId` | TaskGroup | no | yes |
+| `TASK_DISPATCH` entry | `taskId` | assignment | no | yes |
+| `TASK_ATTEMPT_ENTRY` entry | `taskId` | assignment | no | yes |
+| `TASK_REPORT` message | `taskId` (TaskGroup) and `assignmentId` (assignment) | both | yes | yes |
+
+Persisted keys and `customType` strings are stable and are not renamed by this change: attempt and dispatch entries still persist assignment identity under a literal `taskId` key, and findings and plan provenance persist it as `sourceTaskId`.
 
 ## Security boundary
 

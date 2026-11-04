@@ -29,7 +29,7 @@ export interface PlannerPlanIdentity {
 	/** Active leaf token, not a stable branch ID. */
 	branchId: string;
 	agentId: string;
-	taskId: string;
+	assignmentId: string;
 }
 
 export type PlannerPlanStatus = "ready" | "needs_root_decision";
@@ -139,7 +139,7 @@ export class PlannerPlanStore {
 			goal: normalized.goal,
 			updatedAt,
 			status,
-			sourceTaskId: identity.taskId,
+			sourceTaskId: identity.assignmentId,
 			sourceAgentId: identity.agentId,
 			sourceOwnerId: identity.ownerId,
 			sourceBranchId: identity.branchId,
@@ -246,7 +246,7 @@ export class PlannerPlanStore {
 		if (!identity.branchId || identity.branchId !== this.getBranchId()) {
 			throw new Error("Plan branch does not match the current root branch");
 		}
-		if (!identity.agentId || !identity.taskId) throw new Error("Agent and task identities are required");
+		if (!identity.agentId || !identity.assignmentId) throw new Error("Agent and assignment identities are required");
 	}
 
 	private readPlanFile(plansDir: string, filename: string, path: string): PlannerPlanArtifact | undefined {

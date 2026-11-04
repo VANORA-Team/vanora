@@ -30,7 +30,7 @@ function setup() {
 		ownerId: session.getSessionId(),
 		branchId,
 		agentId: "agent-planner-1",
-		taskId: "task-planner-1",
+		assignmentId: "task-planner-1",
 	};
 	return {
 		session,
@@ -123,11 +123,27 @@ describe("planner Markdown snapshots", () => {
 					ownerId: newSession.getSessionId(),
 					branchId: "new-root-branch",
 					agentId: "agent-new",
-					taskId: "task-new",
+					assignmentId: "task-new",
 				},
 				plan.path,
 			),
 		).toMatchObject({ title: plan.title, markdown });
+	});
+
+	it("persists provenance under the literal sourceTaskId key, not assignmentId", () => {
+		// The plan metadata block is on-disk data. Persisted plans are read back by key, so a key
+		// rename silently drops provenance instead of failing a read.
+		const { projectCwd, store, identity } = setup();
+		const plan = store.write(identity, planInput);
+		const markdown = readFileSync(join(projectCwd, plan.path), "utf8");
+		const start = markdown.indexOf("<!-- vanora-planner:metadata\n") + "<!-- vanora-planner:metadata\n".length;
+		const end = markdown.indexOf("\n-->", start);
+		const metadata = JSON.parse(markdown.slice(start, end)) as Record<string, unknown>;
+		// The value under the frozen key is the assignment id from the identity.
+		expect(metadata.sourceTaskId).toBe(identity.assignmentId);
+		expect(metadata).not.toHaveProperty("assignmentId");
+		expect(metadata).not.toHaveProperty("taskId");
+		expect(markdown).toContain(`- Source task: ${identity.assignmentId}`);
 	});
 
 	it("overwrites a same-title snapshot and allocates a suffix for a different colliding title", () => {
