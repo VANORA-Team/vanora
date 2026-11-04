@@ -155,10 +155,10 @@ describe("child observe tool", () => {
 					attempt: 2,
 					onCurrentBranch: true,
 					runtimeState: "loaded",
+					taskTruncated: false,
 				},
 			],
 			pagination: { offset: 0, limit: 10, total: 1, nextOffset: null },
-			newWorkerCapabilitiesQuery: { action: "inspect", prospectiveWorker: true },
 		});
 
 		const first = await callTool(tool, "inspect-first", { action: "inspect", taskId: "task-1", limit: 1 });
@@ -277,7 +277,7 @@ describe("child observe tool", () => {
 			callTool(tool, "invalid-selectors", { action: "inspect", prospectiveWorker: true, sessionId: "child" }),
 		).rejects.toThrow("exactly one");
 		await expect(callTool(tool, "invalid-list", { action: "list", offset: 0, toolName: "read" })).rejects.toThrow(
-			"list does not accept inspect parameters",
+			"list does not accept field(s): toolName",
 		);
 	});
 

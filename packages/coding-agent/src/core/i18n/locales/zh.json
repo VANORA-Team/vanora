@@ -22,7 +22,7 @@
 	"orchestrator.review.passed": "审查通过",
 	"orchestrator.review.issues_found": "审查发现问题",
 	"orchestrator.review.incomplete": "审查未完成",
-	"orchestrator.panel.agentMessage": "消息 {from} → {to}：{content}",
+	"orchestrator.panel.agentMessage": "Agent {from} → {to}：{content}",
 	"orchestrator.panel.hint.select": "选择",
 	"orchestrator.panel.hint.open": "打开",
 	"orchestrator.panel.hint.cancel": "结束",

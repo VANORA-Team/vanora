@@ -322,10 +322,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				const ensureTool = (name: string, create: () => ToolDefinition) => {
 					const expected = definitions.get(name) ?? create();
 					definitions.set(name, expected);
-					const registered = agent.getToolDefinition(name);
-					if (registered && registered !== expected)
-						throw new Error(`Child tool name collision for host-owned tool ${name}`);
-					if (!registered) agent.registerCustomTool(expected);
+					if (agent.getToolDefinition(name) !== expected) agent.registerHostTool(expected);
 					if (agent.getToolDefinition(name) !== expected)
 						throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
 				};

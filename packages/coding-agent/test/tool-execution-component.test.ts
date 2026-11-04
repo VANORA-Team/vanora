@@ -550,7 +550,7 @@ describe("ToolExecutionComponent parity", () => {
 		component.updateResult({ content: [{ type: "text", text: output }], details: {}, isError: false }, false);
 
 		const collapsed = stripAnsi(component.render(120).join("\n"));
-		expect(collapsed).toContain('child_observe action="list"');
+		expect(collapsed).toContain("List child agents");
 		expect(collapsed).toContain("complete");
 		expect(collapsed).not.toContain("children");
 

@@ -22,7 +22,7 @@
 	"orchestrator.review.passed": "review passed",
 	"orchestrator.review.issues_found": "review found issues",
 	"orchestrator.review.incomplete": "review incomplete",
-	"orchestrator.panel.agentMessage": "Message {from} → {to}: {content}",
+	"orchestrator.panel.agentMessage": "Agent {from} → {to}: {content}",
 	"orchestrator.panel.hint.select": "Select",
 	"orchestrator.panel.hint.open": "Open",
 	"orchestrator.panel.hint.cancel": "Cancel",

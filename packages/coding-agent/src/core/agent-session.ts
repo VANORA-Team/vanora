@@ -513,6 +513,8 @@ export class AgentSession {
 	/** Declared tools whose declarations requests leave out, from `prepareLoadout` hooks. */
 	private _hiddenDeclarations: ReadonlySet<string> = new Set();
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
+	/** Trusted tools installed by the native host may bypass child-session tool allowlists. */
+	private _hostToolNames = new Set<string>();
 	private _toolPromptSnippets: Map<string, string> = new Map();
 	private _toolPromptGuidelines: Map<string, string[]> = new Map();
 
@@ -1815,6 +1817,21 @@ export class AgentSession {
 		this._refreshToolRegistry();
 	}
 
+	/** Register a trusted host tool, replacing an extension collision but never a built-in or SDK tool. */
+	registerHostTool(definition: ToolDefinition): void {
+		const existing = this._toolDefinitions.get(definition.name);
+		if (existing?.definition === definition) return;
+		if (existing && (existing.sourceInfo.source === "builtin" || existing.sourceInfo.source === "sdk")) {
+			throw new Error(`Cannot replace ${existing.sourceInfo.source} tool: ${definition.name}`);
+		}
+		const customIndex = this._customTools.findIndex((tool) => tool.name === definition.name);
+		if (customIndex >= 0 && this._customTools[customIndex] !== definition)
+			throw new Error(`Cannot replace SDK tool: ${definition.name}`);
+		this._hostToolNames.add(definition.name);
+		if (customIndex < 0) this._customTools.push(definition);
+		this._refreshToolRegistry();
+	}
+
 	/**
 	 * Set active tools by name.
 	 * Only tools in the registry can be enabled. Unknown and hidden tool names are ignored.
@@ -1841,6 +1858,7 @@ export class AgentSession {
 	 * unless the allowlist filters them (see `_allowlistFiltersMcp`).
 	 */
 	private _isAllowedTool(name: string): boolean {
+		if (this._hostToolNames.has(name)) return true;
 		if (this._excludedTools?.(name)) return false;
 		if (!this._allowedTools || this._allowedTools(name)) return true;
 		return !this._allowlistFiltersMcp && isMcpToolName(name);
@@ -1853,6 +1871,7 @@ export class AgentSession {
 	 * to tools restored from the transcript or set by extensions.
 	 */
 	private _isActivatable(name: string): boolean {
+		if (this._hostToolNames.has(name)) return true;
 		if (!this._allowedTools || this._allowedTools(name) || !isMcpToolName(name)) return true;
 		return this._getToolExposure(name) !== "direct" && this._toolRegistry.has("tool_search");
 	}

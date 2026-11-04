@@ -295,6 +295,18 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Cancel the selected orchestration agent"
     },
+    "app.orchestrator.worktree.create": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Create a worktree from the orchestration panel"
+    },
+    "app.orchestrator.worktree.integrate": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Rebase another worktree onto the selected worktree"
+    },
+    "app.orchestrator.worktree.remove": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Remove the selected worktree"
+    },
     "app.orchestrator.agentView.back": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Leave the read-only agent transcript"

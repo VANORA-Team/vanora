@@ -61,7 +61,7 @@ export function formatAgentMessageLine(message: CustomMessage): string {
 	const participant = (id: unknown) => {
 		if (typeof id !== "string") return "?";
 		if (ownerId && id === ownerId) return "root";
-		return `agent ${shortId(id)}`;
+		return shortId(id);
 	};
 	const from = participant(details.from);
 	const to = participant(details.to);
