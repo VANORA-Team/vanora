@@ -117,7 +117,7 @@ async function createRuntimeHost(options: {
 
 	const sessionManager = SessionManager.inMemory();
 	const settingsManager = SettingsManager.create(tempDir, tempDir);
-	settingsManager.getTaskCompletionNotificationMode = () => "off";
+	settingsManager.setTaskCompletionNotificationMode("off");
 	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
 	if (options.withAuth) {
@@ -136,7 +136,10 @@ async function createRuntimeHost(options: {
 
 	const runtimeHost = {
 		session,
-		services: { agentDir: tempDir, settingsManager },
+		services: {
+			agentDir: tempDir,
+			settingsManager,
+		},
 		newSession: vi.fn(async () => ({ cancelled: true })),
 		switchSession: vi.fn(async () => ({ cancelled: true })),
 		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
