@@ -124,7 +124,14 @@ import {
 	type UsageEntry,
 } from "../../core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
-import { getBuiltinSlashCommands } from "../../core/slash-commands.ts";
+import type { AgentRole } from "../../core/settings-schema.ts";
+import {
+	AGENT_ROLES,
+	formatRoleRow,
+	formatRolesTable,
+	getBuiltinSlashCommands,
+	parseRolesCommand,
+} from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import { latestTodos } from "../../core/todo.ts";
@@ -4266,6 +4273,12 @@ export class InteractiveMode {
 				this.handleThinkingCommand(searchTerm);
 				return;
 			}
+			if (text === "/roles" || text.startsWith("/roles ")) {
+				const rest = text === "/roles" ? "" : text.slice("/roles ".length).trim();
+				this.editor.setText("");
+				await this.handleRolesCommand(rest);
+				return;
+			}
 			if (text === "/export" || text.startsWith("/export ")) {
 				await this.handleExportCommand(text);
 				this.editor.setText("");
@@ -6365,6 +6378,142 @@ export class InteractiveMode {
 				},
 				(level) => selectLevel(level, true),
 				this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
+			);
+			return { component: selector, focus: selector };
+		});
+	}
+
+	private printRolesText(message: string): void {
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", message), 1, 0));
+		this.ui.requestRender();
+	}
+
+	private async handleRolesCommand(args: string): Promise<boolean> {
+		const parsed = parseRolesCommand(args);
+		if (parsed.kind === "error") {
+			this.showError(parsed.message);
+			return true;
+		}
+
+		if (parsed.kind === "list") {
+			this.printRolesText(
+				formatRolesTable(
+					AGENT_ROLES.map((role) => {
+						const config = this.settingsManager.getRoleConfig(role);
+						return { role, model: config?.model, thinkingLevel: config?.thinkingLevel };
+					}),
+				),
+			);
+			return true;
+		}
+
+		const { role, action } = parsed;
+		if (action.kind === "reset") {
+			this.settingsManager.clearRoleConfig(role);
+			this.printRolesText(`${role}: reset to inherit model and thinking level`);
+			return true;
+		}
+
+		if (action.kind === "show") {
+			this.editRoleModel(role);
+			return true;
+		}
+
+		if (action.kind === "thinking") {
+			if (action.value === "inherit") {
+				this.settingsManager.clearRoleField(role, "thinkingLevel");
+			} else {
+				this.settingsManager.setRoleConfig(role, { thinkingLevel: action.value as ThinkingLevel });
+			}
+			const config = this.settingsManager.getRoleConfig(role);
+			this.printRolesText(formatRoleRow(role, config?.model, config?.thinkingLevel));
+			return true;
+		}
+
+		if (action.value === "inherit") {
+			this.settingsManager.clearRoleField(role, "model");
+			const config = this.settingsManager.getRoleConfig(role);
+			this.printRolesText(formatRoleRow(role, config?.model, config?.thinkingLevel));
+			return true;
+		}
+
+		const model = findExactModelReferenceMatch(action.value, this.session.modelRuntime.getAvailableSnapshot());
+		if (!model) {
+			this.showError(`Unknown model: ${action.value}. Use /roles to pick from the list.`);
+			return true;
+		}
+		this.settingsManager.setRoleConfig(role, { model: `${model.provider}/${model.id}` });
+		if (!this.session.modelRuntime.hasConfiguredAuth(model.provider)) {
+			this.showWarning(`No credentials configured for provider "${model.provider}".`);
+		}
+		const config = this.settingsManager.getRoleConfig(role);
+		this.printRolesText(formatRoleRow(role, config?.model, config?.thinkingLevel));
+		return true;
+	}
+
+	private editRoleModel(role: AgentRole): void {
+		this.showSelector((done) => {
+			const snapshot = this.session.modelRuntime.getAvailableSnapshot();
+			const config = this.settingsManager.getRoleConfig(role);
+			const currentModel = config?.model ? findExactModelReferenceMatch(config.model, snapshot) : undefined;
+			const selector = new ModelSelectorComponent(
+				this.ui,
+				currentModel ?? this.session.model,
+				this.session.modelRuntime,
+				this.session.scopedModels,
+				(model) => {
+					this.settingsManager.setRoleConfig(role, { model: `${model.provider}/${model.id}` });
+					done();
+					this.editRoleThinking(role);
+				},
+				() => {
+					done();
+					this.printRolesText("Cancelled; nothing changed.");
+				},
+				undefined,
+				undefined,
+				undefined,
+				{
+					inheritLabel: "Inherit from session",
+					onSelectInherit: () => {
+						this.settingsManager.clearRoleField(role, "model");
+						done();
+						this.editRoleThinking(role);
+					},
+				},
+			);
+			return { component: selector, focus: selector, dispose: () => selector.dispose() };
+		});
+	}
+
+	private editRoleThinking(role: AgentRole): void {
+		this.showSelector((done) => {
+			const config = this.settingsManager.getRoleConfig(role);
+			const currentLevel = config?.thinkingLevel ?? this.session.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+			const selector = new ThinkingSelectorComponent(
+				currentLevel,
+				this.session.getAvailableThinkingLevels(),
+				(level) => {
+					this.settingsManager.setRoleConfig(role, { thinkingLevel: level });
+					done();
+					const updated = this.settingsManager.getRoleConfig(role);
+					this.printRolesText(formatRoleRow(role, updated?.model, updated?.thinkingLevel));
+				},
+				() => {
+					done();
+				},
+				undefined,
+				undefined,
+				{
+					inheritLabel: "Inherit from session",
+					onSelectInherit: () => {
+						this.settingsManager.clearRoleField(role, "thinkingLevel");
+						done();
+						const updated = this.settingsManager.getRoleConfig(role);
+						this.printRolesText(formatRoleRow(role, updated?.model, updated?.thinkingLevel));
+					},
+				},
 			);
 			return { component: selector, focus: selector };
 		});

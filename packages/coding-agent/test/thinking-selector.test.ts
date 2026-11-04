@@ -52,4 +52,30 @@ describe("thinking selector", () => {
 		selector.handleInput("\x12");
 		expect(saveDefault).toHaveBeenCalledWith("medium");
 	});
+
+	it("offers an inherit row only when requested", () => {
+		const withoutInherit = new ThinkingSelectorComponent(
+			"medium",
+			["medium", "high"],
+			() => {},
+			() => {},
+		);
+		expect(stripAnsi(withoutInherit.render(80).join("\n"))).not.toContain("Inherit from session");
+
+		const onSelectInherit = vi.fn();
+		const withInherit = new ThinkingSelectorComponent(
+			"medium",
+			["medium", "high"],
+			() => {},
+			() => {},
+			undefined,
+			undefined,
+			{ inheritLabel: "Inherit from session", onSelectInherit },
+		);
+		expect(stripAnsi(withInherit.render(80).join("\n"))).toContain("Inherit from session");
+		withInherit.handleInput("\x1b[A");
+		expect(withInherit.getSelectList().getSelectedItem()?.value).toBe("__inherit__");
+		withInherit.handleInput("\r");
+		expect(onSelectInherit).toHaveBeenCalledTimes(1);
+	});
 });

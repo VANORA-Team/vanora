@@ -1,5 +1,7 @@
+import { isValidThinkingLevel } from "../cli/args.ts";
 import { APP_NAME } from "../config.ts";
 import { t } from "./i18n/index.ts";
+import type { AgentRole } from "./settings-schema.ts";
 import type { SourceInfo } from "./source-info.ts";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
@@ -17,12 +19,80 @@ export interface BuiltinSlashCommand {
 	argumentHint?: string;
 }
 
+export const AGENT_ROLES = ["scout", "planner", "worker", "reviewer"] as const satisfies readonly AgentRole[];
+
+export type RolesCommandAction =
+	| { kind: "show" }
+	| { kind: "model"; value: string }
+	| { kind: "thinking"; value: string }
+	| { kind: "reset" };
+
+export type ParsedRolesCommand =
+	| { kind: "list" }
+	| { kind: "role"; role: AgentRole; action: RolesCommandAction }
+	| { kind: "error"; message: string };
+
+const ROLES_USAGE = "Usage: /roles [role] [model|thinking] [value|inherit|reset]";
+
+export function parseRolesCommand(args: string): ParsedRolesCommand {
+	const tokens = args
+		.trim()
+		.split(/\s+/)
+		.filter((token) => token.length > 0);
+	if (tokens.length === 0) return { kind: "list" };
+
+	const role = tokens[0];
+	if (!(AGENT_ROLES as readonly string[]).includes(role)) {
+		return { kind: "error", message: `Unknown role: ${role}` };
+	}
+
+	if (tokens.length === 1) {
+		return { kind: "role", role: role as AgentRole, action: { kind: "show" } };
+	}
+
+	const action = tokens[1];
+	if (action === "reset" && tokens.length === 2) {
+		return { kind: "role", role: role as AgentRole, action: { kind: "reset" } };
+	}
+
+	if (action === "model" || action === "thinking") {
+		if (tokens.length !== 3) {
+			const field = action === "model" ? "<provider/model|inherit>" : "<level|inherit>";
+			return { kind: "error", message: `Usage: /roles ${role} ${action} ${field}` };
+		}
+		const value = tokens[2];
+		if (action === "thinking" && value !== "inherit" && !isValidThinkingLevel(value)) {
+			return { kind: "error", message: `Invalid thinking level: ${value}` };
+		}
+		return { kind: "role", role: role as AgentRole, action: { kind: action, value } };
+	}
+
+	return { kind: "error", message: `Unknown action: ${action}. ${ROLES_USAGE}` };
+}
+
+export function formatRoleRow(role: AgentRole, model?: string, thinkingLevel?: string): string {
+	return `${role}: model=${model ?? "inherit"}, thinkingLevel=${thinkingLevel ?? "inherit"}`;
+}
+
+export function formatRolesTable(entries: Array<{ role: AgentRole; model?: string; thinkingLevel?: string }>): string {
+	const rows = AGENT_ROLES.map((role) => {
+		const entry = entries.find((candidate) => candidate.role === role);
+		return formatRoleRow(role, entry?.model, entry?.thinkingLevel);
+	});
+	return [...rows, ROLES_USAGE].join("\n");
+}
+
 export function getBuiltinSlashCommands(): BuiltinSlashCommand[] {
 	return [
 		{ name: "settings", description: t("slash.settings") },
 		{ name: "model", description: t("slash.model"), argumentHint: "<provider/model>" },
 		{ name: "tree", description: t("slash.tree") },
 		{ name: "thinking", description: t("slash.thinking"), argumentHint: "<level>" },
+		{
+			name: "roles",
+			description: t("slash.roles"),
+			argumentHint: "[role] [model|thinking] [value|inherit|reset]",
+		},
 		{ name: "scoped-models", description: t("slash.scopedModels") },
 		{ name: "export", description: t("slash.export") },
 		{ name: "import", description: t("slash.import") },

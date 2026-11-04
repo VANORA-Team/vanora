@@ -813,6 +813,49 @@ export class SettingsManager {
 		return this.settings.roles?.[role];
 	}
 
+	setRoleConfig(role: AgentRole, patch: { model?: string; thinkingLevel?: ThinkingLevel }): void {
+		const merged: RoleConfig = { ...(this.globalSettings.roles?.[role] ?? {}) };
+		if (patch.model !== undefined) merged.model = patch.model;
+		if (patch.thinkingLevel !== undefined) merged.thinkingLevel = patch.thinkingLevel;
+		const roles = { ...this.globalSettings.roles, [role]: merged } as NonNullable<Settings["roles"]>;
+		this.globalSettings.roles = roles;
+		this.markModified("roles");
+		this.save();
+	}
+
+	clearRoleField(role: AgentRole, field: "model" | "thinkingLevel"): void {
+		const current = this.globalSettings.roles?.[role];
+		if (!current) return;
+		const next: RoleConfig = { ...current };
+		delete next[field];
+		const roles = { ...this.globalSettings.roles };
+		if (next.model === undefined && next.thinkingLevel === undefined) {
+			delete roles[role];
+		} else {
+			roles[role] = next;
+		}
+		if (Object.keys(roles).length === 0) {
+			delete this.globalSettings.roles;
+		} else {
+			this.globalSettings.roles = roles as NonNullable<Settings["roles"]>;
+		}
+		this.markModified("roles");
+		this.save();
+	}
+
+	clearRoleConfig(role: AgentRole): void {
+		if (!this.globalSettings.roles?.[role]) return;
+		const roles = { ...this.globalSettings.roles };
+		delete roles[role];
+		if (Object.keys(roles).length === 0) {
+			delete this.globalSettings.roles;
+		} else {
+			this.globalSettings.roles = roles as NonNullable<Settings["roles"]>;
+		}
+		this.markModified("roles");
+		this.save();
+	}
+
 	getAllModelThinkingLevels(): Record<string, ThinkingLevel> {
 		return { ...(this.settings.modelThinkingLevels ?? {}) };
 	}

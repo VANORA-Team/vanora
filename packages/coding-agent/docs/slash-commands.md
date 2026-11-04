@@ -11,10 +11,26 @@ Extensions, prompt templates, and skills can add commands. The command menu in V
 | `/settings` | Open settings |
 | `/model [provider/model]` | Select a model |
 | `/thinking [level]` | Set the thinking level |
+| `/roles [role] [model\|thinking] [value\|inherit\|reset]` | Set per-role model and thinking level |
 | `/scoped-models` | Configure the models used by interactive cycling |
 | `/login [provider]` | Add provider authentication |
 | `/logout` | Remove provider authentication |
 | `/llama` | Manage models on the configured llama.cpp router |
+
+### Per-role models
+
+`/roles` edits the model and thinking level assigned to newly dispatched child agents. The four roles are `scout`, `planner`, `worker`, and `reviewer`. Values are written to the global settings file and apply only to newly dispatched children. A value in a project `.vanora/settings.json` takes precedence over the global one.
+
+| Command | Effect |
+|---|---|
+| `/roles` | Show a table of the four roles, their model, and their thinking level |
+| `/roles scout` | Choose the model, then choose the thinking level, for the role |
+| `/roles scout model openai/gpt-5` | Set the role's model |
+| `/roles scout thinking high` | Set the role's thinking level |
+| `/roles scout model inherit` | Remove the role's model so it inherits the root session model |
+| `/roles scout reset` | Remove the role's model and thinking level |
+
+Use `/roles scout thinking inherit` to remove only the role's thinking level so it inherits the root session thinking level. See [Per-role models](settings.md#per-role-models) for resolution and dispatch behavior.
 
 ## Sessions and context
 

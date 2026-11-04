@@ -26,7 +26,7 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 
 ### Per-role models
 
-Orchestrator roles are `scout`, `planner`, `worker`, and `reviewer`. The `roles` setting assigns a model and thinking level to newly dispatched children of each role:
+Orchestrator roles are `scout`, `planner`, `worker`, and `reviewer`. The `roles` setting assigns a model and thinking level to newly dispatched children of each role. `/roles` is the interactive way to edit these values; it writes to the global settings file. A project `.vanora/settings.json` value takes precedence over the global one.
 
 ```json
 {
@@ -44,7 +44,7 @@ Orchestrator roles are `scout`, `planner`, `worker`, and `reviewer`. The `roles`
 | `model` | string | Exact `provider/modelId` or bare model ID. |
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Thinking level for the role. |
 
-`model` and `thinkingLevel` resolve independently. An omitted field inherits the parent session's value, so a role that sets only `model` keeps the parent's thinking level. A role with no config inherits both.
+`model` and `thinkingLevel` resolve independently. An omitted field inherits the parent session's value, so a role that sets only `model` keeps the parent's thinking level. A role with no config inherits both. `inherit` on `/roles` removes the field rather than storing the literal string, so the field falls back to the root session model or thinking level.
 
 An unknown model reference fails dispatch with an error naming the model and role. A valid thinking level that the target model does not support is clamped to the model's supported levels. Provider authentication is not checked at dispatch; authentication failures surface when the session makes a request.
 

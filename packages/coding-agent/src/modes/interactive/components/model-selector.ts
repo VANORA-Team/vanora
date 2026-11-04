@@ -52,6 +52,9 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private onSelectCallback: (model: Model<any>) => void;
 	private onSelectAsDefaultCallback?: (model: Model<any>) => void;
 	private onCancelCallback: () => void;
+	private inheritLabel?: string;
+	private onSelectInheritCallback?: () => void;
+	private inheritSelected = false;
 	private errorMessage?: string;
 	private refreshStatusMessage = "Refreshing model catalogs…";
 	private refreshStatusSuccess = false;
@@ -75,6 +78,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		initialSearchInput?: string,
 		onSelectAsDefault?: (model: Model<any>) => void,
 		defaultModel?: DefaultModelReference,
+		options?: { inheritLabel?: string; onSelectInherit?: () => void },
 	) {
 		super();
 
@@ -87,6 +91,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.onSelectCallback = onSelect;
 		this.onSelectAsDefaultCallback = onSelectAsDefault;
 		this.onCancelCallback = onCancel;
+		this.inheritLabel = options?.inheritLabel;
+		this.onSelectInheritCallback = options?.onSelectInherit;
 
 		// Add top border
 		this.addChild(new DynamicBorder());
@@ -285,8 +291,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 	}
 
+	private hasInheritRow(): boolean {
+		return this.onSelectInheritCallback !== undefined;
+	}
+
 	private filterModels(query: string): void {
 		if (query) {
+			this.inheritSelected = false;
 			const filtered = fuzzyFilter(this.activeModels, query, (item) => {
 				const defaultText = this.isDefaultModel(item.model) ? " default" : "";
 				return `${getModelSelectorSearchText({ id: item.id, provider: item.provider, name: item.model.name })}${defaultText}`;
@@ -314,6 +325,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private updateList(): void {
 		this.listContainer.clear();
 
+		if (this.hasInheritRow()) {
+			const label = this.inheritLabel ?? "Inherit from session";
+			const cursor = this.inheritSelected ? theme.fg("accent", "→ ") : "  ";
+			const text = this.inheritSelected ? theme.fg("accent", label) : label;
+			this.listContainer.addChild(new Text(`${cursor}${text}`, 0, 0));
+		}
+
 		const maxVisible = 10;
 		const startIndex = Math.max(
 			0,
@@ -326,7 +344,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const item = this.filteredModels[i];
 			if (!item) continue;
 
-			const isSelected = i === this.selectedIndex;
+			const isSelected = i === this.selectedIndex && !this.inheritSelected;
 			const isCurrent = modelsAreEqual(this.currentModel, item.model);
 			const isDefault = this.isDefaultModel(item.model);
 			const defaultBadge = isDefault ? theme.fg("muted", t("modelSelector.defaultBadge")) : "";
@@ -357,6 +375,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			}
 		} else if (this.filteredModels.length === 0) {
 			this.listContainer.addChild(new Text(theme.fg("muted", t("modelSelector.noMatching")), 0, 0));
+		} else if (this.inheritSelected) {
+			this.listContainer.addChild(new Spacer(1));
 		} else {
 			const selected = this.filteredModels[this.selectedIndex];
 			this.listContainer.addChild(new Spacer(1));
@@ -386,18 +406,41 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 		// Up arrow - wrap to bottom when at top
 		if (kb.matches(keyData, "tui.select.up")) {
+			if (this.hasInheritRow()) {
+				const total = this.filteredModels.length + 1;
+				const position = this.inheritSelected ? 0 : this.selectedIndex + 1;
+				const next = (position - 1 + total) % total;
+				this.inheritSelected = next === 0;
+				this.selectedIndex = next - 1;
+				this.updateList();
+				return;
+			}
 			if (this.filteredModels.length === 0) return;
 			this.selectedIndex = this.selectedIndex === 0 ? this.filteredModels.length - 1 : this.selectedIndex - 1;
 			this.updateList();
 		}
 		// Down arrow - wrap to top when at bottom
 		else if (kb.matches(keyData, "tui.select.down")) {
+			if (this.hasInheritRow()) {
+				const total = this.filteredModels.length + 1;
+				const position = this.inheritSelected ? 0 : this.selectedIndex + 1;
+				const next = (position + 1) % total;
+				this.inheritSelected = next === 0;
+				this.selectedIndex = next - 1;
+				this.updateList();
+				return;
+			}
 			if (this.filteredModels.length === 0) return;
 			this.selectedIndex = this.selectedIndex === this.filteredModels.length - 1 ? 0 : this.selectedIndex + 1;
 			this.updateList();
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
+			if (this.inheritSelected && this.onSelectInheritCallback) {
+				this.dispose();
+				this.onSelectInheritCallback();
+				return;
+			}
 			const selectedModel = this.filteredModels[this.selectedIndex];
 			if (selectedModel) {
 				this.handleSelect(selectedModel.model);
@@ -409,7 +452,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			this.onCancelCallback();
 		}
 		// Select and save as default
-		else if (kb.matches(keyData, "app.models.save") && this.onSelectAsDefaultCallback) {
+		else if (kb.matches(keyData, "app.models.save") && this.onSelectAsDefaultCallback && !this.inheritSelected) {
 			const selectedModel = this.filteredModels[this.selectedIndex];
 			if (selectedModel) {
 				this.dispose();

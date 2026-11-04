@@ -766,6 +766,7 @@
 	"slash.model": "Select model (opens selector UI)",
 	"slash.tree": "Navigate session tree (switch branches)",
 	"slash.thinking": "Set thinking level",
+	"slash.roles": "Set per-role model and thinking level",
 	"slash.scopedModels": "Enable/disable models for Ctrl+P cycling",
 	"slash.export": "Export session (HTML default, or specify path: .html/.jsonl)",
 	"slash.import": "Import and resume a session from a JSONL file",

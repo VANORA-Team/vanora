@@ -21,6 +21,8 @@ const THINKING_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const INHERIT_VALUE = "__inherit__";
+
 const LEVEL_DESCRIPTIONS = (): Record<ThinkingLevel, string> => ({
 	off: t("thinking.level.off"),
 	minimal: t("thinking.level.minimal"),
@@ -42,6 +44,7 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 	private onSelect: (level: ThinkingLevel) => void;
 	private onCancel: () => void;
 	private onSelectAsDefault?: (level: ThinkingLevel) => void;
+	private onSelectInherit?: () => void;
 	private _focused = false;
 
 	get focused(): boolean {
@@ -60,11 +63,13 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 		onCancel: () => void,
 		onSelectAsDefault?: (level: ThinkingLevel) => void,
 		defaultThinkingLevel?: ThinkingLevel,
+		options?: { inheritLabel?: string; onSelectInherit?: () => void },
 	) {
 		super();
 		this.onSelect = onSelect;
 		this.onCancel = onCancel;
 		this.onSelectAsDefault = onSelectAsDefault;
+		this.onSelectInherit = options?.onSelectInherit;
 		const levelDescriptions = LEVEL_DESCRIPTIONS();
 
 		this.allItems = availableLevels.map((level) => ({
@@ -75,6 +80,9 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 					? t("thinking.level.defaultSuffix", { description: levelDescriptions[level] })
 					: levelDescriptions[level],
 		}));
+		if (this.onSelectInherit) {
+			this.allItems.unshift({ value: INHERIT_VALUE, label: options?.inheritLabel ?? "Inherit from session" });
+		}
 
 		// Add top border
 		this.addChild(new DynamicBorder());
@@ -119,7 +127,13 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 		if (currentIndex !== -1) {
 			list.setSelectedIndex(currentIndex);
 		}
-		list.onSelect = (item) => this.onSelect(item.value as ThinkingLevel);
+		list.onSelect = (item) => {
+			if (item.value === INHERIT_VALUE) {
+				this.onSelectInherit?.();
+				return;
+			}
+			this.onSelect(item.value as ThinkingLevel);
+		};
 		list.onCancel = () => this.onCancel();
 		return list;
 	}
@@ -138,7 +152,7 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "app.thinking.save") && this.onSelectAsDefault) {
 			const item = this.selectList.getSelectedItem();
-			if (item) this.onSelectAsDefault(item.value as ThinkingLevel);
+			if (item && item.value !== INHERIT_VALUE) this.onSelectAsDefault(item.value as ThinkingLevel);
 			return;
 		}
 

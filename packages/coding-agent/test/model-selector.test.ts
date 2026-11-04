@@ -129,4 +129,48 @@ describe("model selector", () => {
 			expect(rendered).toContain("Could not refresh 2 model catalogs (openai, anthropic); showing cached models.");
 		});
 	});
+
+	it("offers an inherit row only when requested", async () => {
+		harness = await createHarness({
+			models: [
+				{ id: "current-model", name: "Current Model", reasoning: true },
+				{ id: "other-model", name: "Other Model", reasoning: true },
+			],
+		});
+		const currentModel = harness.getModel("current-model")!;
+		const withoutInherit = new ModelSelectorComponent(
+			createFakeTui(),
+			currentModel,
+			harness.session.modelRuntime,
+			[],
+			() => {},
+			() => {},
+		);
+		expect(stripAnsi(withoutInherit.render(120).join("\n"))).not.toContain("Inherit from session");
+		withoutInherit.dispose();
+
+		const onSelectInherit = vi.fn();
+		const withInherit = new ModelSelectorComponent(
+			createFakeTui(),
+			currentModel,
+			harness.session.modelRuntime,
+			[],
+			() => {},
+			() => {},
+			undefined,
+			undefined,
+			undefined,
+			{ inheritLabel: "Inherit from session", onSelectInherit },
+		);
+		const rendered = stripAnsi(withInherit.render(120).join("\n"));
+		expect(rendered).toContain("Inherit from session");
+
+		// The model list starts selected; move up to the inherit row and activate it.
+		const firstModelRow = rendered.split("\n").find((line) => line.startsWith("→"));
+		expect(firstModelRow).toContain(currentModel.id);
+		withInherit.handleInput("\x1b[A");
+		expect(stripAnsi(withInherit.render(120).join("\n"))).toContain("→ Inherit from session");
+		withInherit.handleInput("\r");
+		expect(onSelectInherit).toHaveBeenCalledTimes(1);
+	});
 });

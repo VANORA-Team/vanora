@@ -766,6 +766,7 @@
 	"slash.model": "选择 model（打开选择界面）",
 	"slash.tree": "浏览 session tree（切换 branch）",
 	"slash.thinking": "设置 thinking level",
+	"slash.roles": "设置各角色的 model 和 thinking level",
 	"slash.scopedModels": "启用/禁用 Ctrl+P 循环的 model",
 	"slash.export": "导出 session（默认 HTML，可指定 .html/.jsonl 路径）",
 	"slash.import": "从 JSONL 文件导入并恢复 session",
