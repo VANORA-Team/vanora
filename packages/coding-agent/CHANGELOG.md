@@ -36,6 +36,7 @@
 
 ### Changed
 
+- Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.
 - The orchestration sidebar owns text selection and copy, including selection between the visible tree and fixed metrics, word and line clicks, and edge scrolling; single clicks and its scrollbar keep their existing actions. Generic scrollable sidebars use component-owned selection.
 - Input-pane selection covers status, footer, frame, and custom-editor rows without using fullscreen global selection; built-in editor drags auto-scroll at the edges.
 - The built-in input editor owns its text selection and clipboard copy. The copy shortcut uses the focused pane's selection or falls back to the last assistant message instead of copying another pane's old selection.

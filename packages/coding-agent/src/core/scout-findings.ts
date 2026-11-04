@@ -6,6 +6,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -15,9 +16,8 @@ import type { SessionManager } from "./session-manager.ts";
 const FINDING_METADATA_START = "<!-- vanora-finding:metadata\n";
 const FINDING_METADATA_END = "\n-->";
 
-export interface ScoutFinding {
+export interface ScoutFindingEntry {
 	id: string;
-	filePath: string;
 	sourceTaskId: string;
 	sourceAgentId: string;
 	topic: string;
@@ -35,6 +35,20 @@ export interface ScoutFinding {
 	archiveKey?: string;
 	supersedes?: string[];
 	conflicts?: string[];
+}
+
+/** One Markdown artifact per scout assignment; all its writes and archived chunks live in entries. */
+export interface ScoutFinding {
+	id: string;
+	filePath: string;
+	sourceTaskId: string;
+	sourceAgentId: string;
+	topic: string;
+	createdAt: string;
+	updatedAt: string;
+	entries: ScoutFindingEntry[];
+	sourceOwnerId?: string;
+	sourceBranchId?: string;
 }
 
 export type ScoutRole = "scout" | "planner" | "worker" | "reviewer" | "orchestrator";
@@ -62,8 +76,8 @@ export interface ScoutFindingsStoreOptions {
 }
 
 type NewScoutFinding = Omit<
-	ScoutFinding,
-	"id" | "filePath" | "sourceTaskId" | "sourceAgentId" | "createdAt" | "sourceOwnerId" | "sourceBranchId"
+	ScoutFindingEntry,
+	"id" | "sourceTaskId" | "sourceAgentId" | "sourceOwnerId" | "sourceBranchId" | "createdAt"
 >;
 
 /** Project-backed findings that remain available independently of session history. */
@@ -84,12 +98,17 @@ export class ScoutFindingsStore {
 		const topic = input.topic.replace(/\s+/g, " ").trim();
 		const findingText = input.finding.trim();
 		if (!topic || !findingText) throw new Error("A finding topic and body are required");
+
+		const existingFindings = this.list(identity);
 		if (input.archiveKey) {
-			const previous = this.list(identity).find((item) => item.archiveKey === input.archiveKey);
+			const previous = existingFindings.find((item) =>
+				item.entries.some((entry) => entry.archiveKey === input.archiveKey),
+			);
 			if (previous) return previous;
 		}
 
-		const recordBase = {
+		const createdAt = new Date().toISOString();
+		const entry: ScoutFindingEntry = {
 			...structuredClone(input),
 			topic,
 			finding: findingText,
@@ -98,43 +117,42 @@ export class ScoutFindingsStore {
 			sourceBranchId: identity.branchId,
 			sourceTaskId: identity.taskId,
 			sourceAgentId: identity.agentId,
-			createdAt: new Date().toISOString(),
+			createdAt,
 		};
+		const existing = existingFindings.find((item) => item.sourceTaskId === identity.taskId);
+		if (existing) {
+			const updated: ScoutFinding = {
+				...existing,
+				updatedAt: createdAt,
+				entries: [...existing.entries, entry],
+			};
+			this.replaceFindingFile(updated);
+			return structuredClone(updated);
+		}
+
 		const findingsDir = this.ensureFindingsDirectory();
 		const slug = findingTitleSlug(topic);
 		for (let suffix = 1; suffix <= 10_000; suffix++) {
 			const filename = `${slug}${suffix === 1 ? "" : `-${suffix}`}.md`;
 			const filePath = `.vanora/findings/${filename}`;
-			const absolutePath = resolve(findingsDir, filename);
-			const finding: ScoutFinding = { ...recordBase, filePath };
-			let fd: number | undefined;
+			const finding: ScoutFinding = {
+				id: randomUUID(),
+				filePath,
+				sourceTaskId: identity.taskId,
+				sourceAgentId: identity.agentId,
+				topic,
+				createdAt,
+				updatedAt: createdAt,
+				entries: [entry],
+				sourceOwnerId: identity.ownerId,
+				sourceBranchId: identity.branchId,
+			};
 			try {
-				fd = openSync(absolutePath, "wx", 0o600);
-				writeFileSync(fd, renderFindingMarkdown(finding), "utf8");
+				this.createFindingFile(findingsDir, filename, finding);
 				return structuredClone(finding);
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-				if (fd !== undefined) {
-					try {
-						closeSync(fd);
-					} catch {
-						// Preserve the original write error.
-					}
-					try {
-						unlinkSync(absolutePath);
-					} catch {
-						// Preserve the original write error.
-					}
-				}
 				throw new Error(`Could not persist finding ${filePath}`, { cause: error });
-			} finally {
-				if (fd !== undefined) {
-					try {
-						closeSync(fd);
-					} catch {
-						// The descriptor may already be closed after a failed write.
-					}
-				}
 			}
 		}
 		throw new Error(`Could not allocate a unique filename for finding: ${topic}`);
@@ -151,7 +169,7 @@ export class ScoutFindingsStore {
 			const finding = this.readFindingFile(findingsDir, filename, filePath);
 			if (finding) findings.push(finding);
 		}
-		return findings.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.filePath.localeCompare(b.filePath));
+		return findings.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.filePath.localeCompare(b.filePath));
 	}
 
 	search(identity: ScoutFindingsIdentity, query: string): ScoutFinding[] {
@@ -159,9 +177,10 @@ export class ScoutFindingsStore {
 		const needle = query.trim().toLowerCase();
 		if (!needle) throw new Error("Search query must not be empty");
 		return this.list(identity).filter((item) =>
-			[item.topic, item.finding, ...item.paths, ...item.evidence].some((text) =>
-				text.toLowerCase().includes(needle),
-			),
+			[
+				item.topic,
+				...item.entries.flatMap((entry) => [entry.topic, entry.finding, ...entry.paths, ...entry.evidence]),
+			].some((text) => text.toLowerCase().includes(needle)),
 		);
 	}
 
@@ -182,6 +201,73 @@ export class ScoutFindingsStore {
 			throw new Error("Findings branch does not match the current root branch");
 		}
 		if (!identity.agentId || !identity.taskId) throw new Error("Agent and task identities are required");
+	}
+
+	private createFindingFile(findingsDir: string, filename: string, finding: ScoutFinding): void {
+		const absolutePath = resolve(findingsDir, filename);
+		let fd: number | undefined;
+		try {
+			fd = openSync(absolutePath, "wx", 0o600);
+			writeFileSync(fd, renderFindingMarkdown(finding), "utf8");
+		} catch (error) {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {
+					// Preserve the original write error.
+				}
+				try {
+					unlinkSync(absolutePath);
+				} catch {
+					// Preserve the original write error.
+				}
+			}
+			throw error;
+		} finally {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {
+					// The descriptor may already be closed after a failed write.
+				}
+			}
+		}
+	}
+
+	private replaceFindingFile(finding: ScoutFinding): void {
+		const match = /^\.vanora\/findings\/([^/]+\.md)$/.exec(finding.filePath);
+		if (!match) throw new Error("Finding path must be a file under .vanora/findings");
+		const findingsDir = this.findingsDirectory(false);
+		if (!findingsDir) throw new Error("Findings directory disappeared before update");
+		const filename = match[1]!;
+		const absolutePath = resolve(findingsDir, filename);
+		if (!absolutePath.startsWith(`${findingsDir}${sep}`)) throw new Error("Finding path escapes findings directory");
+		const stat = lstatSync(absolutePath);
+		if (!stat.isFile() || stat.isSymbolicLink())
+			throw new Error(`Finding path must be a regular file: ${absolutePath}`);
+		const temporaryPath = resolve(findingsDir, `.${filename}.${randomUUID()}.tmp`);
+		let fd: number | undefined;
+		try {
+			fd = openSync(temporaryPath, "wx", 0o600);
+			writeFileSync(fd, renderFindingMarkdown(finding), "utf8");
+			closeSync(fd);
+			fd = undefined;
+			renameSync(temporaryPath, absolutePath);
+		} catch (error) {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {
+					// Preserve the original update error.
+				}
+			}
+			try {
+				unlinkSync(temporaryPath);
+			} catch {
+				// Preserve the original update error.
+			}
+			throw new Error(`Could not update finding ${finding.filePath}`, { cause: error });
+		}
 	}
 
 	private readFindingFile(findingsDir: string, filename: string, filePath: string): ScoutFinding | undefined {
@@ -239,8 +325,7 @@ function findingTitleSlug(title: string): string {
 }
 
 function renderFindingMarkdown(finding: ScoutFinding): string {
-	const metadata = { ...finding, finding: undefined };
-	const safeMetadata = JSON.stringify(metadata, null, 2).replace(/-->/g, "--\\u003e");
+	const safeMetadata = JSON.stringify(finding, null, 2).replace(/-->/g, "--\\u003e");
 	return [
 		FINDING_METADATA_START.trimEnd(),
 		safeMetadata,
@@ -249,26 +334,100 @@ function renderFindingMarkdown(finding: ScoutFinding): string {
 		"",
 		`- File: ${finding.filePath}`,
 		`- Created: ${finding.createdAt}`,
+		`- Updated: ${finding.updatedAt}`,
 		`- Source task: ${finding.sourceTaskId}`,
 		`- Source agent: ${finding.sourceAgentId}`,
-		...(finding.sourceAttempt === undefined ? [] : [`- Attempt: ${finding.sourceAttempt}`]),
-		...(finding.sourceStatus ? [`- Source status: ${finding.sourceStatus}`] : []),
-		...(finding.paths.length ? ["", "## Paths", ...finding.paths.map((path) => `- ${path}`)] : []),
-		"",
-		"## Finding",
-		"",
-		finding.finding,
-		"",
-		"## Evidence",
-		...(finding.evidence.length ? finding.evidence.map((item) => `- ${item}`) : ["- None recorded"]),
+		...finding.entries.flatMap((entry, index) => [
+			"",
+			`## Finding ${index + 1}: ${entry.topic}`,
+			`- Recorded: ${entry.createdAt}`,
+			...(entry.sourceAttempt === undefined ? [] : [`- Attempt: ${entry.sourceAttempt}`]),
+			...(entry.sourceStatus ? [`- Source status: ${entry.sourceStatus}`] : []),
+			...(entry.chunkIndex === undefined ? [] : [`- Chunk: ${entry.chunkIndex + 1}/${entry.chunkCount ?? "?"}`]),
+			...(entry.paths.length ? ["", "### Paths", ...entry.paths.map((path) => `- ${path}`)] : []),
+			"",
+			"### Observation",
+			"",
+			entry.finding,
+			"",
+			"### Evidence",
+			...(entry.evidence.length ? entry.evidence.map((item) => `- ${item}`) : ["- None recorded"]),
+		]),
 		"",
 	].join("\n");
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function parseFindingEntry(
+	value: unknown,
+	fallback: { sourceTaskId: string; sourceAgentId: string; sourceOwnerId?: string; sourceBranchId?: string },
+): ScoutFindingEntry | undefined {
+	if (!isRecord(value)) return undefined;
+	const item = value as Partial<ScoutFindingEntry>;
+	const sourceTaskId = typeof item.sourceTaskId === "string" ? item.sourceTaskId : fallback.sourceTaskId;
+	const sourceAgentId = typeof item.sourceAgentId === "string" ? item.sourceAgentId : fallback.sourceAgentId;
+	if (
+		typeof item.id !== "string" ||
+		!sourceTaskId ||
+		!sourceAgentId ||
+		typeof item.topic !== "string" ||
+		typeof item.finding !== "string" ||
+		!isStringArray(item.paths) ||
+		!isStringArray(item.evidence) ||
+		typeof item.createdAt !== "string" ||
+		(item.sourceOwnerId !== undefined && typeof item.sourceOwnerId !== "string") ||
+		(item.sourceBranchId !== undefined && typeof item.sourceBranchId !== "string") ||
+		(item.sourceAttempt !== undefined && (!Number.isInteger(item.sourceAttempt) || item.sourceAttempt < 1)) ||
+		(item.sourceStatus !== undefined && typeof item.sourceStatus !== "string") ||
+		(item.reportId !== undefined && typeof item.reportId !== "string") ||
+		(item.chunkIndex !== undefined && (!Number.isInteger(item.chunkIndex) || item.chunkIndex < 0)) ||
+		(item.chunkCount !== undefined && (!Number.isInteger(item.chunkCount) || item.chunkCount < 1)) ||
+		(item.archiveKey !== undefined && typeof item.archiveKey !== "string") ||
+		(item.supersedes !== undefined && !isStringArray(item.supersedes)) ||
+		(item.conflicts !== undefined && !isStringArray(item.conflicts))
+	) {
+		return undefined;
+	}
+	return {
+		id: item.id,
+		sourceTaskId,
+		sourceAgentId,
+		topic: item.topic,
+		paths: item.paths,
+		finding: item.finding,
+		evidence: item.evidence,
+		createdAt: item.createdAt,
+		...(typeof item.sourceOwnerId === "string"
+			? { sourceOwnerId: item.sourceOwnerId }
+			: fallback.sourceOwnerId
+				? { sourceOwnerId: fallback.sourceOwnerId }
+				: {}),
+		...(typeof item.sourceBranchId === "string"
+			? { sourceBranchId: item.sourceBranchId }
+			: fallback.sourceBranchId
+				? { sourceBranchId: fallback.sourceBranchId }
+				: {}),
+		...(item.sourceAttempt === undefined ? {} : { sourceAttempt: item.sourceAttempt }),
+		...(item.sourceStatus === undefined ? {} : { sourceStatus: item.sourceStatus }),
+		...(item.reportId === undefined ? {} : { reportId: item.reportId }),
+		...(item.chunkIndex === undefined ? {} : { chunkIndex: item.chunkIndex }),
+		...(item.chunkCount === undefined ? {} : { chunkCount: item.chunkCount }),
+		...(item.archiveKey === undefined ? {} : { archiveKey: item.archiveKey }),
+		...(item.supersedes === undefined ? {} : { supersedes: item.supersedes }),
+		...(item.conflicts === undefined ? {} : { conflicts: item.conflicts }),
+	};
+}
+
 function parseFindingMarkdown(markdown: string, filePath: string): ScoutFinding | undefined {
-	const start = markdown.indexOf(FINDING_METADATA_START);
-	if (start !== 0) return undefined;
-	const metadataStart = start + FINDING_METADATA_START.length;
+	if (!markdown.startsWith(FINDING_METADATA_START)) return undefined;
+	const metadataStart = FINDING_METADATA_START.length;
 	const metadataEnd = markdown.indexOf(FINDING_METADATA_END, metadataStart);
 	if (metadataEnd < 0) return undefined;
 	let value: unknown;
@@ -277,38 +436,89 @@ function parseFindingMarkdown(markdown: string, filePath: string): ScoutFinding 
 	} catch {
 		return undefined;
 	}
-	if (!value || typeof value !== "object") return undefined;
-	const item = value as Partial<ScoutFinding>;
+	if (!isRecord(value)) return undefined;
+	if (Array.isArray(value.entries)) return parseFindingDocument(value, filePath);
+	return parseLegacyFinding(value, markdown, filePath);
+}
+
+function parseFindingDocument(value: Record<string, unknown>, filePath: string): ScoutFinding | undefined {
 	if (
-		typeof item.id !== "string" ||
-		typeof item.sourceTaskId !== "string" ||
-		typeof item.sourceAgentId !== "string" ||
-		typeof item.topic !== "string" ||
-		!Array.isArray(item.paths) ||
-		!item.paths.every((path) => typeof path === "string") ||
-		!Array.isArray(item.evidence) ||
-		!item.evidence.every((evidence) => typeof evidence === "string") ||
-		typeof item.createdAt !== "string" ||
-		(item.sourceAttempt !== undefined && (!Number.isInteger(item.sourceAttempt) || item.sourceAttempt < 1)) ||
-		(item.chunkIndex !== undefined && (!Number.isInteger(item.chunkIndex) || item.chunkIndex < 0)) ||
-		(item.chunkCount !== undefined && (!Number.isInteger(item.chunkCount) || item.chunkCount < 1)) ||
-		(item.supersedes !== undefined &&
-			(!Array.isArray(item.supersedes) || !item.supersedes.every((id) => typeof id === "string"))) ||
-		(item.conflicts !== undefined &&
-			(!Array.isArray(item.conflicts) || !item.conflicts.every((id) => typeof id === "string")))
+		typeof value.id !== "string" ||
+		typeof value.sourceTaskId !== "string" ||
+		typeof value.sourceAgentId !== "string" ||
+		typeof value.topic !== "string" ||
+		typeof value.createdAt !== "string" ||
+		(value.updatedAt !== undefined && typeof value.updatedAt !== "string") ||
+		(value.sourceOwnerId !== undefined && typeof value.sourceOwnerId !== "string") ||
+		(value.sourceBranchId !== undefined && typeof value.sourceBranchId !== "string")
 	) {
 		return undefined;
 	}
-	const markdownBody = markdown.slice(metadataEnd + FINDING_METADATA_END.length);
-	const findingHeading = markdownBody.indexOf("\n## Finding\n");
-	if (findingHeading < 0) return undefined;
-	const evidenceHeading = markdownBody.indexOf("\n## Evidence\n", findingHeading);
-	if (evidenceHeading < 0) return undefined;
-	const finding = markdownBody.slice(findingHeading + "\n## Finding\n".length, evidenceHeading).trim();
-	if (!finding) return undefined;
+	const fallback = {
+		sourceTaskId: value.sourceTaskId,
+		sourceAgentId: value.sourceAgentId,
+		...(typeof value.sourceOwnerId === "string" ? { sourceOwnerId: value.sourceOwnerId } : {}),
+		...(typeof value.sourceBranchId === "string" ? { sourceBranchId: value.sourceBranchId } : {}),
+	};
+	const entries = (value.entries as unknown[]).map((entry) => parseFindingEntry(entry, fallback));
+	if (entries.some((entry) => !entry)) return undefined;
 	return {
-		...(item as Omit<ScoutFinding, "finding" | "filePath">),
+		id: value.id,
 		filePath,
-		finding,
+		sourceTaskId: value.sourceTaskId,
+		sourceAgentId: value.sourceAgentId,
+		topic: value.topic,
+		createdAt: value.createdAt,
+		updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : value.createdAt,
+		entries: entries as ScoutFindingEntry[],
+		...(typeof value.sourceOwnerId === "string" ? { sourceOwnerId: value.sourceOwnerId } : {}),
+		...(typeof value.sourceBranchId === "string" ? { sourceBranchId: value.sourceBranchId } : {}),
+	};
+}
+
+function parseLegacyFinding(
+	value: Record<string, unknown>,
+	markdown: string,
+	filePath: string,
+): ScoutFinding | undefined {
+	if (
+		typeof value.id !== "string" ||
+		typeof value.sourceTaskId !== "string" ||
+		typeof value.sourceAgentId !== "string" ||
+		typeof value.topic !== "string" ||
+		!isStringArray(value.paths) ||
+		!isStringArray(value.evidence) ||
+		typeof value.createdAt !== "string"
+	) {
+		return undefined;
+	}
+	const body = markdown.slice(markdown.indexOf(FINDING_METADATA_END) + FINDING_METADATA_END.length);
+	const findingHeading = body.indexOf("\n## Finding\n");
+	if (findingHeading < 0) return undefined;
+	const evidenceHeading = body.indexOf("\n## Evidence\n", findingHeading);
+	if (evidenceHeading < 0) return undefined;
+	const findingText = body.slice(findingHeading + "\n## Finding\n".length, evidenceHeading).trim();
+	if (!findingText) return undefined;
+	const entry = parseFindingEntry(
+		{ ...value, finding: findingText },
+		{
+			sourceTaskId: value.sourceTaskId,
+			sourceAgentId: value.sourceAgentId,
+			...(typeof value.sourceOwnerId === "string" ? { sourceOwnerId: value.sourceOwnerId } : {}),
+			...(typeof value.sourceBranchId === "string" ? { sourceBranchId: value.sourceBranchId } : {}),
+		},
+	);
+	if (!entry) return undefined;
+	return {
+		id: value.id,
+		filePath,
+		sourceTaskId: value.sourceTaskId,
+		sourceAgentId: value.sourceAgentId,
+		topic: value.topic,
+		createdAt: value.createdAt,
+		updatedAt: value.createdAt,
+		entries: [entry],
+		...(typeof value.sourceOwnerId === "string" ? { sourceOwnerId: value.sourceOwnerId } : {}),
+		...(typeof value.sourceBranchId === "string" ? { sourceBranchId: value.sourceBranchId } : {}),
 	};
 }

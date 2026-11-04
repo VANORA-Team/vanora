@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -52,6 +52,7 @@ describe("ScoutFindingsStore", () => {
 		expect(markdown).toContain("## Finding");
 		expect(markdown).toContain(draft.finding);
 		expect(sessionManager.getBranch()).toHaveLength(0);
+		expect(created.entries).toHaveLength(1);
 		expect(store.list(reader)).toEqual([created]);
 		expect(store.search(reader, "active leaf")).toEqual([created]);
 		expect(store.inspect(reader, created.filePath)).toEqual(created);
@@ -123,22 +124,78 @@ describe("ScoutFindingsStore", () => {
 		expect(first).toMatchObject({
 			sourceOwnerId: scout.ownerId,
 			sourceBranchId: scout.branchId,
-			sourceAttempt: 2,
-			reportId: "task-1:2",
-			chunkIndex: 0,
-			chunkCount: 3,
+			entries: [
+				{
+					sourceAttempt: 2,
+					reportId: "task-1:2",
+					chunkIndex: 0,
+					chunkCount: 3,
+				},
+			],
 		});
 	});
 
-	it("adds numeric suffixes for title collisions and keeps Unicode titles readable", () => {
-		const { store, scout } = setup();
+	it("groups findings from one assignment and separates assignments with readable filenames", () => {
+		const { projectCwd, store, scout } = setup();
 		const first = store.append(scout, draft);
 		const second = store.append(scout, { ...draft, finding: "A second observation." });
-		const chinese = store.append(scout, { ...draft, topic: "会话存储", finding: "发现记录" });
+		const sameTitleOtherTask = store.append(
+			{ ...scout, taskId: "task-2", agentId: "agent-scout-2" },
+			{ ...draft, finding: "A separate scout assignment." },
+		);
+		const chinese = store.append(
+			{ ...scout, taskId: "task-3", agentId: "agent-scout-3" },
+			{ ...draft, topic: "会话存储", finding: "发现记录" },
+		);
 		expect(first.filePath).toBe(".vanora/findings/session-storage.md");
-		expect(second.filePath).toBe(".vanora/findings/session-storage-2.md");
+		expect(second.filePath).toBe(first.filePath);
+		expect(second.entries).toHaveLength(2);
+		expect(readFileSync(join(projectCwd, first.filePath), "utf8")).toContain("A second observation.");
+		expect(sameTitleOtherTask.filePath).toBe(".vanora/findings/session-storage-2.md");
 		expect(chinese.filePath).toBe(".vanora/findings/会话存储.md");
 		expect(store.list(scout)).toHaveLength(3);
+	});
+
+	it("reads existing single-finding files and appends new entries in place", () => {
+		const { projectCwd, store, scout } = setup();
+		const findingsDir = join(projectCwd, ".vanora", "findings");
+		mkdirSync(findingsDir, { recursive: true });
+		const filePath = ".vanora/findings/session-storage.md";
+		const createdAt = "2026-01-02T03:04:05.000Z";
+		const legacyMetadata = {
+			id: "legacy-entry",
+			filePath,
+			sourceTaskId: scout.taskId,
+			sourceAgentId: scout.agentId,
+			topic: draft.topic,
+			paths: draft.paths,
+			evidence: draft.evidence,
+			createdAt,
+			sourceOwnerId: scout.ownerId,
+			sourceBranchId: scout.branchId,
+		};
+		writeFileSync(
+			join(projectCwd, filePath),
+			[
+				"<!-- vanora-finding:metadata",
+				JSON.stringify(legacyMetadata, null, 2),
+				"\n-->",
+				"# session storage",
+				"",
+				"## Finding",
+				"",
+				draft.finding,
+				"",
+				"## Evidence",
+				...draft.evidence.map((item) => `- ${item}`),
+				"",
+			].join("\n"),
+		);
+
+		const updated = store.append(scout, { ...draft, finding: "A later observation." });
+		expect(updated.filePath).toBe(filePath);
+		expect(updated.entries.map((entry) => entry.finding)).toEqual([draft.finding, "A later observation."]);
+		expect(store.list(scout)).toHaveLength(1);
 	});
 
 	it("returns concise list/write results and reads the full record only on inspect", async () => {

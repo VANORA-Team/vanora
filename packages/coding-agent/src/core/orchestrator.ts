@@ -305,7 +305,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							taskId: task.id,
 						},
 						{
-							topic: `Scout report: ${task.request.task.slice(0, 400)} (chunk ${index + 1}/${chunkCount})`,
+							topic: `Scout report: ${task.request.task.slice(0, 400)}`,
 							paths: [],
 							finding,
 							evidence: [

@@ -7,17 +7,20 @@ interface FindingSummary {
 	path: string;
 	title: string;
 	createdAt: string;
+	updatedAt: string;
 	sourceStatus?: string;
 	sourceAttempt?: number;
 }
 
 function summarizeFinding(finding: ScoutFinding): FindingSummary {
+	const latestEntry = finding.entries[finding.entries.length - 1];
 	return {
 		path: finding.filePath,
 		title: finding.topic,
 		createdAt: finding.createdAt,
-		...(finding.sourceStatus === undefined ? {} : { sourceStatus: finding.sourceStatus }),
-		...(finding.sourceAttempt === undefined ? {} : { sourceAttempt: finding.sourceAttempt }),
+		updatedAt: finding.updatedAt,
+		...(latestEntry?.sourceStatus === undefined ? {} : { sourceStatus: latestEntry.sourceStatus }),
+		...(latestEntry?.sourceAttempt === undefined ? {} : { sourceAttempt: latestEntry.sourceAttempt }),
 	};
 }
 
@@ -29,7 +32,7 @@ export function createFindingsTool(
 		name: "findings",
 		label: "Scout findings",
 		description:
-			"Persist investigation findings as Markdown files under .vanora/findings. Scouts may write; every role may list, search, and inspect. List and search return concise file references; inspect reads one full finding. Titles produce safe filenames; a same-title collision adds a numeric suffix. Repeated automatic archives with the same archive key reuse the existing file.",
+			"Persist one Markdown file per scout assignment under .vanora/findings. Repeated writes and automatically archived report chunks for the same assignment are grouped in that file; different assignments get separate files. Scouts may write; every role may list, search, and inspect. List and search return concise file references; inspect reads the full artifact. Titles produce safe filenames; a same-title collision adds a numeric suffix. Repeated automatic archives with the same archive key are deduplicated.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{

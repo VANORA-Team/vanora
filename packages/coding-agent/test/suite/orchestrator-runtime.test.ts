@@ -739,12 +739,11 @@ describe("interactive orchestration bindings", () => {
 		const archived = await runFindingsTool(root, { action: "list" });
 		const listing = archived.details as { items: Array<{ path: string; title: string }> };
 		const refs = listing.items.filter((finding) => finding.title.includes("inspect long report archive"));
-		const chunks = await Promise.all(
-			refs.map(async ({ path }) => {
-				const item = await runFindingsTool(root, { action: "inspect", path });
-				return item.details as { finding: string; evidence: string[]; chunkIndex: number };
-			}),
-		);
+		expect(refs).toHaveLength(1);
+		const inspected = await runFindingsTool(root, { action: "inspect", path: refs[0]!.path });
+		const chunks = (
+			inspected.details as { entries: Array<{ finding: string; evidence: string[]; chunkIndex: number }> }
+		).entries;
 		expect(chunks.length).toBeGreaterThan(1);
 		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 		expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
@@ -767,6 +766,7 @@ describe("interactive orchestration bindings", () => {
 		const refsBefore = (listBefore.details as { items: Array<{ path: string; title: string }> }).items.filter(
 			(item) => item.title.includes("archive report recovery"),
 		);
+		expect(refsBefore).toHaveLength(1);
 		await orchestrator.scheduler.restore();
 		await orchestrator.scheduler.restore();
 		const listAfter = await runFindingsTool(root, { action: "list" });
@@ -774,18 +774,14 @@ describe("interactive orchestration bindings", () => {
 			item.title.includes("archive report recovery"),
 		);
 		expect(refsAfter.map((item) => item.path)).toEqual(refsBefore.map((item) => item.path));
-		const chunks = await Promise.all(
-			refsAfter.map(async ({ path }) => {
-				const item = await runFindingsTool(root, { action: "inspect", path });
-				return item.details as { finding: string; chunkIndex: number };
-			}),
-		);
+		const inspected = await runFindingsTool(root, { action: "inspect", path: refsAfter[0]!.path });
+		const chunks = (inspected.details as { entries: Array<{ finding: string; chunkIndex: number }> }).entries;
 		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 		expect(chunks).toHaveLength(Math.ceil(Array.from(report).length / 12000));
 		expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
 	});
 
-	it("keeps each scout attempt as a separate persistent finding", async () => {
+	it("keeps scout attempts in one persistent artifact per assignment", async () => {
 		const root = await createHarness({ sessionManager: projectSessionManager() });
 		harnesses.push(root);
 		const orchestrator = await attach(root, "first scout report");
@@ -835,13 +831,10 @@ describe("interactive orchestration bindings", () => {
 		const finalItems = (finalList.details as { items: Array<{ path: string; title: string }> }).items.filter((item) =>
 			item.title.includes("continue scout attempt"),
 		);
-		expect(finalItems).toHaveLength(2);
-		const attempts = await Promise.all(
-			finalItems.map(async ({ path }) => {
-				const result = await runFindingsTool(root, { action: "inspect", path });
-				return result.details as { sourceAttempt: number; finding: string };
-			}),
-		);
+		expect(finalItems).toHaveLength(1);
+		expect(finalItems[0]!.path).toBe(initialItems[0]!.path);
+		const result = await runFindingsTool(root, { action: "inspect", path: finalItems[0]!.path });
+		const attempts = (result.details as { entries: Array<{ sourceAttempt: number; finding: string }> }).entries;
 		expect(attempts.map((item) => item.sourceAttempt).sort()).toEqual([1, 2]);
 		expect(attempts.map((item) => item.finding).sort()).toEqual(["continued scout report", "first scout report"]);
 	});
