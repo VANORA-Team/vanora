@@ -135,7 +135,7 @@ async function createRuntimeHost(options: {
 
 	const runtimeHost = {
 		session,
-		services: { agentDir: tempDir, settingsManager },
+		services: { agentDir: tempDir, settingsManager: { getTaskCompletionNotificationMode: () => "off" }, settingsManager },
 		newSession: vi.fn(async () => ({ cancelled: true })),
 		switchSession: vi.fn(async () => ({ cancelled: true })),
 		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
