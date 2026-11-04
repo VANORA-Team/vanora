@@ -12,6 +12,7 @@ import {
 	fauxToolCall,
 } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentRole } from "../../src/core/agent-roles.ts";
 import { MAIN_TASK_ENTRY, proposePlan } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
 import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
@@ -29,7 +30,6 @@ import {
 	TASK_GROUP_ENTRY,
 	TASK_REPORT,
 	type TaskRequest,
-	type TaskRole,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
@@ -38,7 +38,7 @@ const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
 const temporaryDirs: string[] = [];
 
-function testAssignmentPacket(role: TaskRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {

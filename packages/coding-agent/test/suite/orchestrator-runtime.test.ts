@@ -6,16 +6,12 @@ import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AgentRole } from "../../src/core/agent-roles.ts";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
 import { defineTool, type ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createOrchestrator, isOrchestrationEnabled, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import {
-	AGENT_MESSAGE,
-	type AssignmentPacket,
-	type TaskRequest,
-	type TaskRole,
-} from "../../src/core/task-scheduler.ts";
+import { AGENT_MESSAGE, type AssignmentPacket, type TaskRequest } from "../../src/core/task-scheduler.ts";
 import { createOrchestratorExtension } from "../../src/extensions/orchestrator/index.ts";
 import { shouldEnableOrchestration } from "../../src/main.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
@@ -67,7 +63,7 @@ function runFindingsTool(root: Harness, params: Record<string, unknown>) {
 	return getFindingsTool(root).execute("test", params as never, undefined, undefined);
 }
 
-function testAssignmentPacket(role: TaskRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {

@@ -1,5 +1,6 @@
 import { setKeybindings, type TUI } from "vanora/tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -146,7 +147,7 @@ describe("model selector", () => {
 			() => {},
 			() => {},
 		);
-		expect(stripAnsi(withoutInherit.render(120).join("\n"))).not.toContain("Inherit from session");
+		expect(stripAnsi(withoutInherit.render(120).join("\n"))).not.toContain(t("roles.inherit"));
 		withoutInherit.dispose();
 
 		const onSelectInherit = vi.fn();
@@ -160,16 +161,16 @@ describe("model selector", () => {
 			undefined,
 			undefined,
 			undefined,
-			{ inheritLabel: "Inherit from session", onSelectInherit },
+			{ inheritLabel: t("roles.inherit"), onSelectInherit },
 		);
 		const rendered = stripAnsi(withInherit.render(120).join("\n"));
-		expect(rendered).toContain("Inherit from session");
+		expect(rendered).toContain(t("roles.inherit"));
 
 		// The model list starts selected; move up to the inherit row and activate it.
 		const firstModelRow = rendered.split("\n").find((line) => line.startsWith("→"));
 		expect(firstModelRow).toContain(currentModel.id);
 		withInherit.handleInput("\x1b[A");
-		expect(stripAnsi(withInherit.render(120).join("\n"))).toContain("→ Inherit from session");
+		expect(stripAnsi(withInherit.render(120).join("\n"))).toContain(`→ ${t("roles.inherit")}`);
 		withInherit.handleInput("\r");
 		expect(onSelectInherit).toHaveBeenCalledTimes(1);
 	});

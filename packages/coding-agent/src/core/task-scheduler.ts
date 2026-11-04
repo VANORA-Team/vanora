@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { StringEnum } from "@vanora/ai";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import {
 	abandonResult,
@@ -28,14 +29,6 @@ export const TASK_REPORT = "vanora.orchestrator.report";
 const TASK_DISPATCH = "vanora.orchestrator.dispatch";
 export const AGENT_MESSAGE = "vanora.orchestrator.message";
 
-export const TaskRoleSchema = Type.Union([
-	Type.Literal("scout"),
-	Type.Literal("worker"),
-	Type.Literal("reviewer"),
-	Type.Literal("planner"),
-]);
-export type TaskRole = Static<typeof TaskRoleSchema>;
-
 const VerificationStepSchema = Type.Object(
 	{
 		command: Type.String({ minLength: 1, maxLength: 1000 }),
@@ -58,7 +51,7 @@ const WorkerExecutionFieldsSchema = Type.Object(workerExecutionFields, { additio
 
 export const ScoutAssignmentPacketSchema = Type.Object(
 	{
-		role: Type.Literal("scout"),
+		role: AGENT_ROLE_SCHEMAS.scout,
 		question: Type.String({ minLength: 1, maxLength: 4000 }),
 		targets: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
 		evidenceRequirements: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), {
@@ -73,7 +66,7 @@ export const ScoutAssignmentPacketSchema = Type.Object(
 
 export const PlannerAssignmentPacketSchema = Type.Object(
 	{
-		role: Type.Literal("planner"),
+		role: AGENT_ROLE_SCHEMAS.planner,
 		goal: Type.String({ minLength: 1, maxLength: 4000 }),
 		scope: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
 		inputs: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
@@ -84,7 +77,7 @@ export const PlannerAssignmentPacketSchema = Type.Object(
 
 export const WorkerExecutionPacketSchema = Type.Object(
 	{
-		role: Type.Literal("worker"),
+		role: AGENT_ROLE_SCHEMAS.worker,
 		...workerExecutionFields,
 		dependencies: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 })),
 	},
@@ -93,7 +86,7 @@ export const WorkerExecutionPacketSchema = Type.Object(
 
 export const ReviewerAssignmentPacketSchema = Type.Object(
 	{
-		role: Type.Literal("reviewer"),
+		role: AGENT_ROLE_SCHEMAS.reviewer,
 		target: Type.String({ minLength: 1, maxLength: 2000 }),
 		scope: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
 		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
@@ -156,7 +149,7 @@ export type TaskGroupSnapshot = TaskGroup & {
 };
 
 export const TaskRequestSchema = Type.Object({
-	role: TaskRoleSchema,
+	role: AgentRoleSchema,
 	task: Type.String({ minLength: 1, maxLength: 16000 }),
 	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
@@ -208,7 +201,7 @@ export const AssignmentSchema = Type.Object({
 export type Assignment = Static<typeof AssignmentSchema>;
 export type TaskDelegationResult = Assignment & { reused?: true; duplicateOf?: string; note?: string };
 export interface TaskAssignmentRequest {
-	role: TaskRole;
+	role: AgentRole;
 	scope?: string;
 	worktreeId?: string;
 	planStepId?: string;
@@ -249,7 +242,7 @@ const ROOT_TOOLS = new Set([
 	"planner_plan",
 	"worktree",
 ]);
-const ROLE_TOOLS: Record<TaskRole, readonly string[]> = {
+const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
 	scout: ["read", "grep", "find", "ls", "todo"],
 	planner: ["todo"],
 	reviewer: ["read", "grep", "find", "ls", "todo"],
@@ -266,7 +259,7 @@ export const CHILD_EXCLUDED_TOOLS = [
 	"worktree",
 ];
 
-function roleClass(role: TaskRole): "read" | "write" {
+function roleClass(role: AgentRole): "read" | "write" {
 	return role === "worker" ? "write" : "read";
 }
 
@@ -275,7 +268,7 @@ function roleClass(role: TaskRole): "read" | "write" {
  * file-reading tools; workers implement and verify. Peer messaging is installed separately by the
  * host, and every role loses delegation and user-interaction tools.
  */
-export function childRoleTools(role: TaskRole, getWorkerTools: () => string[]): string[] {
+export function childRoleTools(role: AgentRole, getWorkerTools: () => string[]): string[] {
 	const base = role === "worker" ? getWorkerTools() : ROLE_TOOLS[role];
 	return [...new Set(base)].filter((name) => !CHILD_EXCLUDED_TOOLS.includes(name));
 }
@@ -303,7 +296,7 @@ function requireWorkerPacket(packet: unknown): WorkerExecutionPacket {
 	return structuredClone(checked);
 }
 
-function requireAssignmentPacket(role: TaskRole, packet: unknown): AssignmentPacket {
+function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPacket {
 	if (!Value.Check(AssignmentPacketSchema, packet))
 		throw new Error(`${role} assignments require a complete structured assignment packet`);
 	const checked = packet as AssignmentPacket;
@@ -543,7 +536,7 @@ export class TaskScheduler {
 		const group = this.inspectTaskGroup(taskGroupId);
 		const creationNavigationGeneration = this.root.sessionManager.getNavigationGeneration();
 		if (group.cancelledAt !== undefined) throw new Error(`Task ${taskGroupId} is cancelled`);
-		if (!Value.Check(TaskRoleSchema, request.role)) throw new Error("Invalid agent role");
+		if (!Value.Check(AgentRoleSchema, request.role)) throw new Error("Invalid agent role");
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
 		this.assertWriteAllowed(request.role, group.mainTaskId);
@@ -1155,8 +1148,8 @@ export class TaskScheduler {
 		};
 	}
 
-	private childSystemPrompt(role: TaskRole): string {
-		const roleInstructions: Record<TaskRole, string> = {
+	private childSystemPrompt(role: AgentRole): string {
+		const roleInstructions: Record<AgentRole, string> = {
 			scout: "Investigate the packet's question and named targets read-only. Do not edit files. Record concrete paths, symbols, and evidence, then persist findings with findings under the requested topic. Report missing evidence or unresolved questions to the orchestrator.",
 			planner:
 				"You have no file-reading tools. Work from the root request, the assignment packet, and findings. Do not edit code. Produce a decision-closed plan with concrete targets, outputs, allowed files or symbols, behavior, scope boundaries, dependencies, acceptance, and verification. Record every unresolved choice as a root decision with the evidence and required root action; do not present blocked steps as executable.",
@@ -1195,7 +1188,7 @@ export class TaskScheduler {
 		this.emit({ type: "task_group", task: this.taskGroupSnapshot(snapshot) });
 	}
 
-	private assertWriteAllowed(role: TaskRole, mainTaskId?: string): void {
+	private assertWriteAllowed(role: AgentRole, mainTaskId?: string): void {
 		if (roleClass(role) !== "write") return;
 		const mainTask = this.getMainTask();
 		if (mainTaskId && mainTask?.id !== mainTaskId)

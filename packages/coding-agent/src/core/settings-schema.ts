@@ -1,5 +1,6 @@
 import { ModelThinkingLevelSchema } from "@vanora/ai/providers/model-schema";
 import { type Static, type TSchemaOptions, Type } from "typebox";
+import { AgentRoleSchema } from "./agent-roles.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 
 function nonNegativeSafeInteger(options: { default?: number } = {}) {
@@ -211,14 +212,6 @@ const SkillsInputSchema = Type.Union(
 	],
 	{ description: "Local skill file paths or directories." },
 );
-
-export const AgentRoleSchema = Type.Union([
-	Type.Literal("scout"),
-	Type.Literal("planner"),
-	Type.Literal("worker"),
-	Type.Literal("reviewer"),
-]);
-export type AgentRole = Static<typeof AgentRoleSchema>;
 
 export const RoleConfigSchema = Type.Object(
 	{

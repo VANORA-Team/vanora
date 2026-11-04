@@ -11,12 +11,13 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import type { AgentRoleOrOrchestrator } from "./agent-roles.ts";
 import type { SessionManager } from "./session-manager.ts";
 
 const PLAN_METADATA_START = "<!-- vanora-planner:metadata\n";
 const PLAN_METADATA_END = "\n-->";
 
-export type PlannerRole = "planner" | "scout" | "worker" | "reviewer" | "orchestrator";
+export type PlannerRole = AgentRoleOrOrchestrator;
 export type PlannerPlanAction = "write" | "list" | "inspect";
 
 export function plannerPlanActions(role: PlannerRole): readonly PlannerPlanAction[] {

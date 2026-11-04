@@ -356,7 +356,6 @@ export {
 	type TaskGroupRequest,
 	type TaskGroupSnapshot,
 	type TaskRequest,
-	type TaskRole,
 	TaskScheduler,
 	type TaskSchedulerEvent,
 	type TaskSchedulerOptions,

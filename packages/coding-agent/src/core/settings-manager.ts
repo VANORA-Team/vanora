@@ -8,11 +8,11 @@ import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import type { AgentRole } from "./agent-roles.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { isLanguageSetting, type LanguageSetting } from "./i18n/locale.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
-	AgentRole,
 	CacheWarmingMode,
 	CompactionModelOverride,
 	DefaultProjectTrust,
@@ -31,7 +31,6 @@ import type {
 } from "./settings-schema.ts";
 
 export type {
-	AgentRole,
 	BranchSummarySettings,
 	CacheWarmingMode,
 	CodemodeMode,

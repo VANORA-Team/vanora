@@ -11,6 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { resolve, sep } from "node:path";
+import type { AgentRoleOrOrchestrator } from "./agent-roles.ts";
 import type { SessionManager } from "./session-manager.ts";
 
 const FINDING_METADATA_START = "<!-- vanora-finding:metadata\n";
@@ -51,7 +52,7 @@ export interface ScoutFinding {
 	sourceBranchId?: string;
 }
 
-export type ScoutRole = "scout" | "planner" | "worker" | "reviewer" | "orchestrator";
+export type ScoutRole = AgentRoleOrOrchestrator;
 
 export function scoutFindingActions(role: ScoutRole): readonly string[] {
 	return role === "scout" ? ["list", "search", "inspect", "write"] : ["list", "search", "inspect"];

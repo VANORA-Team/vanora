@@ -4,12 +4,13 @@ import { join } from "node:path";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { fauxAssistantMessage } from "vanora/ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
+import type { AgentRole } from "../src/core/agent-roles.ts";
 import { plannerPlanActions } from "../src/core/planner-plan.ts";
 import { scoutFindingActions } from "../src/core/scout-findings.ts";
 import { SessionHost } from "../src/core/session-host.ts";
 import { HOST_CHILD, HOST_REPORT, HOST_RESULT } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { type Assignment, TASK_ENTRY, type TaskRole, TaskScheduler } from "../src/core/task-scheduler.ts";
+import { type Assignment, TASK_ENTRY, TaskScheduler } from "../src/core/task-scheduler.ts";
 import {
 	type ChildObserveCapabilityProvider,
 	type ChildRolePolicy,
@@ -49,7 +50,7 @@ async function setup() {
 	});
 	cleanups.push(() => scheduler.dispose());
 	const capabilityProvider: ChildObserveCapabilityProvider = {
-		getRolePolicy(role: TaskRole): ChildRolePolicy {
+		getRolePolicy(role: AgentRole): ChildRolePolicy {
 			const base =
 				role === "scout" || role === "reviewer"
 					? ["read", "grep", "find", "ls", "todo"]

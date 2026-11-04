@@ -23,6 +23,14 @@ describe("roles slash command", () => {
 			expect(parseRolesCommand("   ")).toEqual({ kind: "list" });
 		});
 
+		it("treats only an empty argument string as the interactive flow trigger", () => {
+			// Bare `/roles` parses to the list trigger, and the handler opens the flow only when the raw args are blank.
+			expect(parseRolesCommand("")).toEqual({ kind: "list" });
+			expect(parseRolesCommand(" \t ")).toEqual({ kind: "list" });
+			// A non-empty `list` argument is not a role name, so it keeps its previous error behavior.
+			expect(parseRolesCommand("list")).toEqual({ kind: "error", message: "Unknown role: list" });
+		});
+
 		it("shows a role when only the role is given", () => {
 			expect(parseRolesCommand("worker")).toEqual({
 				kind: "role",

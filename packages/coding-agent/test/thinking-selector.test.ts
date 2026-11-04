@@ -1,5 +1,6 @@
 import { setKeybindings } from "vanora/tui";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ThinkingSelectorComponent } from "../src/modes/interactive/components/thinking-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -60,7 +61,7 @@ describe("thinking selector", () => {
 			() => {},
 			() => {},
 		);
-		expect(stripAnsi(withoutInherit.render(80).join("\n"))).not.toContain("Inherit from session");
+		expect(stripAnsi(withoutInherit.render(80).join("\n"))).not.toContain(t("roles.inherit"));
 
 		const onSelectInherit = vi.fn();
 		const withInherit = new ThinkingSelectorComponent(
@@ -70,9 +71,9 @@ describe("thinking selector", () => {
 			() => {},
 			undefined,
 			undefined,
-			{ inheritLabel: "Inherit from session", onSelectInherit },
+			{ inheritLabel: t("roles.inherit"), onSelectInherit },
 		);
-		expect(stripAnsi(withInherit.render(80).join("\n"))).toContain("Inherit from session");
+		expect(stripAnsi(withInherit.render(80).join("\n"))).toContain(t("roles.inherit"));
 		withInherit.handleInput("\x1b[A");
 		expect(withInherit.getSelectList().getSelectedItem()?.value).toBe("__inherit__");
 		withInherit.handleInput("\r");

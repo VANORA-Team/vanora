@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentRole } from "../../src/core/agent-roles.ts";
 import {
 	abandonResult,
 	acceptResult,
@@ -16,7 +17,7 @@ import {
 } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
-import type { AssignmentPacket, TaskAssignmentRequest, TaskRole } from "../../src/core/task-scheduler.ts";
+import type { AssignmentPacket, TaskAssignmentRequest } from "../../src/core/task-scheduler.ts";
 import { createHarness, getToolResult, type Harness } from "./harness.ts";
 
 const pending = proposePlan(undefined, "Fix parser", "Update parser and verify", { id: "main-1", now: 100 });
@@ -216,14 +217,14 @@ async function setup(
 	return { root, children, scheduler: orchestrator.scheduler };
 }
 
-async function runAssignment(scheduler: Orchestrator["scheduler"], taskId: string, role: TaskRole = "worker") {
+async function runAssignment(scheduler: Orchestrator["scheduler"], taskId: string, role: AgentRole = "worker") {
 	const assignment = await createTestAssignment(scheduler, taskId, { role });
 	await scheduler.sendAssignment(assignment.id);
 	await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
 	return scheduler.inspect(assignment.id);
 }
 
-function testAssignmentPacket(role: TaskRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {

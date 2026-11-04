@@ -1,12 +1,13 @@
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import type { AgentRole } from "../agent-roles.ts";
 import type { ToolInfo } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import type { SessionHost } from "../session-host.ts";
 import { ChildSchema, HOST_CHILD, HOST_RESULT, ReportSchema, readHostState } from "../session-host-state.ts";
 import { type SessionEntry, SessionManager } from "../session-manager.ts";
-import { type Assignment, AssignmentSchema, TASK_ENTRY, type TaskRole, type TaskScheduler } from "../task-scheduler.ts";
+import { type Assignment, AssignmentSchema, TASK_ENTRY, type TaskScheduler } from "../task-scheduler.ts";
 import { latestTodos as latestTodoList } from "../todo.ts";
 
 const DEFAULT_PAGE_SIZE = 10;
@@ -17,13 +18,13 @@ const CHILD_LIST_TASK_PREVIEW_LENGTH = 160;
 export type ChildAttemptState = "active_attempt" | "inactive_attempt" | "unknown";
 
 export interface ChildRolePolicy {
-	role: TaskRole;
+	role: AgentRole;
 	allowedToolNames: string[];
 	actionRules: Array<{ toolName: string; allowedActions: string[] }>;
 }
 
 export interface ChildObserveCapabilityProvider {
-	getRolePolicy(role: TaskRole): ChildRolePolicy;
+	getRolePolicy(role: AgentRole): ChildRolePolicy;
 	getAttemptState(task: Assignment): ChildAttemptState;
 	getRootTools(): ToolInfo[];
 }

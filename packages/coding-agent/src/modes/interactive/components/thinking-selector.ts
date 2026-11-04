@@ -81,7 +81,7 @@ export class ThinkingSelectorComponent extends Container implements Focusable {
 					: levelDescriptions[level],
 		}));
 		if (this.onSelectInherit) {
-			this.allItems.unshift({ value: INHERIT_VALUE, label: options?.inheritLabel ?? "Inherit from session" });
+			this.allItems.unshift({ value: INHERIT_VALUE, label: options?.inheritLabel ?? t("roles.inherit") });
 		}
 
 		// Add top border

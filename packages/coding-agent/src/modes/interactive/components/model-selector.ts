@@ -326,7 +326,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.listContainer.clear();
 
 		if (this.hasInheritRow()) {
-			const label = this.inheritLabel ?? "Inherit from session";
+			const label = this.inheritLabel ?? t("roles.inherit");
 			const cursor = this.inheritSelected ? theme.fg("accent", "→ ") : "  ";
 			const text = this.inheritSelected ? theme.fg("accent", label) : label;
 			this.listContainer.addChild(new Text(`${cursor}${text}`, 0, 0));

@@ -26,6 +26,7 @@ import type {
 	MarkdownTheme,
 	OverlayHandle,
 	OverlayOptions,
+	SelectItem,
 	SlashCommand,
 	TuiMainScreenRenderState,
 } from "@vanora/tui";
@@ -68,6 +69,7 @@ import {
 	getDocsPath,
 	VERSION,
 } from "../../config.ts";
+import type { AgentRole } from "../../core/agent-roles.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
@@ -124,7 +126,6 @@ import {
 	type UsageEntry,
 } from "../../core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
-import type { AgentRole } from "../../core/settings-schema.ts";
 import {
 	AGENT_ROLES,
 	formatRoleRow,
@@ -193,6 +194,7 @@ import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import { SessionSelectorComponent } from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
+import { SelectSubmenu } from "./components/settings-submenu.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -228,7 +230,7 @@ import {
 	MAIN_TASK_DECISION,
 } from "./main-task-prompt.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
-import { getModelSearchText } from "./model-search.ts";
+import { getDistinctModelName, getModelSearchText } from "./model-search.ts";
 import {
 	formatAgentMessageLine,
 	isAgentMessage,
@@ -362,6 +364,15 @@ function* chatComponents(container: Container): Generator<Component> {
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
 // ENOTTY: the tty was revoked (macOS) and stdin is no longer a terminal.
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]);
+
+/** Sentinel value for a role field that inherits the session default. */
+const INHERIT_VALUE = "__inherit__";
+
+function describeRoleConfig(config: { model?: string; thinkingLevel?: ThinkingLevel } | undefined): string {
+	const model = config?.model ?? t("roles.inherit");
+	const thinkingLevel = config?.thinkingLevel ?? t("roles.inherit");
+	return `model=${model}, thinkingLevel=${thinkingLevel}`;
+}
 
 function isDeadTerminalError(error: unknown): boolean {
 	if (!error || typeof error !== "object" || !("code" in error)) {
@@ -6397,6 +6408,10 @@ export class InteractiveMode {
 		}
 
 		if (parsed.kind === "list") {
+			if (args.trim().length === 0) {
+				this.showRolesFlow();
+				return true;
+			}
 			this.printRolesText(
 				formatRolesTable(
 					AGENT_ROLES.map((role) => {
@@ -6475,7 +6490,7 @@ export class InteractiveMode {
 				undefined,
 				undefined,
 				{
-					inheritLabel: "Inherit from session",
+					inheritLabel: t("roles.inherit"),
 					onSelectInherit: () => {
 						this.settingsManager.clearRoleField(role, "model");
 						done();
@@ -6506,7 +6521,7 @@ export class InteractiveMode {
 				undefined,
 				undefined,
 				{
-					inheritLabel: "Inherit from session",
+					inheritLabel: t("roles.inherit"),
 					onSelectInherit: () => {
 						this.settingsManager.clearRoleField(role, "thinkingLevel");
 						done();
@@ -6516,6 +6531,101 @@ export class InteractiveMode {
 				},
 			);
 			return { component: selector, focus: selector };
+		});
+	}
+
+	private showRolesFlow(): void {
+		this.showSelector((done) => {
+			const options: SelectItem[] = AGENT_ROLES.map((role) => ({
+				value: role,
+				label: role,
+				description: describeRoleConfig(this.settingsManager.getRoleConfig(role)),
+			}));
+			const submenu = new SelectSubmenu(
+				t("roles.flow.title"),
+				"",
+				options,
+				"",
+				(value) => {
+					this.showRolesFlowModel(value as AgentRole);
+				},
+				() => {
+					done();
+				},
+			);
+			return { component: submenu, focus: submenu };
+		});
+	}
+
+	private showRolesFlowModel(role: AgentRole): void {
+		this.showSelector((done) => {
+			const config = this.settingsManager.getRoleConfig(role);
+			const models = this.session.modelRuntime.getAvailableSnapshot();
+			const options: SelectItem[] = [
+				{ value: INHERIT_VALUE, label: t("roles.inherit") },
+				...models.map((model) => ({
+					value: `${model.provider}/${model.id}`,
+					label: `${model.provider}/${model.id}`,
+					description: getDistinctModelName({ id: model.id, name: model.name }),
+				})),
+			];
+			const submenu = new SelectSubmenu(
+				t("roles.flow.model"),
+				"",
+				options,
+				config?.model ?? INHERIT_VALUE,
+				(value) => {
+					done();
+					if (value === INHERIT_VALUE) {
+						this.settingsManager.clearRoleField(role, "model");
+					} else {
+						this.settingsManager.setRoleConfig(role, {
+							...this.settingsManager.getRoleConfig(role),
+							model: value,
+						});
+					}
+					this.showRolesFlowThinking(role);
+				},
+				() => {
+					done();
+					this.showRolesFlow();
+				},
+				undefined,
+				{ searchable: true },
+			);
+			return { component: submenu, focus: submenu };
+		});
+	}
+
+	private showRolesFlowThinking(role: AgentRole): void {
+		this.showSelector((done) => {
+			const config = this.settingsManager.getRoleConfig(role);
+			const levels = this.session.getAvailableThinkingLevels();
+			const options: SelectItem[] = [
+				{ value: INHERIT_VALUE, label: t("roles.inherit") },
+				...levels.map((level) => ({ value: level, label: level })),
+			];
+			const submenu = new SelectSubmenu(
+				t("roles.flow.thinking"),
+				"",
+				options,
+				config?.thinkingLevel ?? INHERIT_VALUE,
+				(value) => {
+					done();
+					if (value === INHERIT_VALUE) {
+						this.settingsManager.clearRoleField(role, "thinkingLevel");
+					} else {
+						this.settingsManager.setRoleConfig(role, {
+							...this.settingsManager.getRoleConfig(role),
+							thinkingLevel: value as ThinkingLevel,
+						});
+					}
+				},
+				() => {
+					done();
+				},
+			);
+			return { component: submenu, focus: submenu };
 		});
 	}
 

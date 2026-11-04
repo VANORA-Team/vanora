@@ -1,4 +1,5 @@
 import { type TProperties, Type } from "typebox";
+import { AGENT_ROLE_SCHEMAS } from "../agent-roles.ts";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
 import type { MainTask } from "../main-task.ts";
 import {
@@ -358,7 +359,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		{
 			action: Type.Literal("create"),
 			...taskFields,
-			role: Type.Literal("scout"),
+			role: AGENT_ROLE_SCHEMAS.scout,
 			assignmentPacket: ScoutAssignmentPacketSchema,
 		},
 		{ additionalProperties: false },
@@ -367,7 +368,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		{
 			action: Type.Literal("create"),
 			...taskFields,
-			role: Type.Literal("planner"),
+			role: AGENT_ROLE_SCHEMAS.planner,
 			assignmentPacket: PlannerAssignmentPacketSchema,
 		},
 		{ additionalProperties: false },
@@ -376,7 +377,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		{
 			action: Type.Literal("create"),
 			...taskFields,
-			role: Type.Literal("reviewer"),
+			role: AGENT_ROLE_SCHEMAS.reviewer,
 			assignmentPacket: ReviewerAssignmentPacketSchema,
 		},
 		{ additionalProperties: false },
@@ -385,7 +386,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		{
 			action: Type.Literal("create"),
 			...taskFields,
-			role: Type.Literal("worker"),
+			role: AGENT_ROLE_SCHEMAS.worker,
 			assignmentPacket: WorkerExecutionPacketSchema,
 		},
 		{ additionalProperties: false },
@@ -394,7 +395,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		{
 			action: Type.Literal("create"),
 			...taskFields,
-			role: Type.Literal("worker"),
+			role: AGENT_ROLE_SCHEMAS.worker,
 			planStepId: Type.String({ minLength: 1, maxLength: 100 }),
 		},
 		{ additionalProperties: false },

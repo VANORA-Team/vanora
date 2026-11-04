@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
@@ -11,7 +12,6 @@ import {
 	childRoleTools,
 	isOrchestratorTool,
 	type ResolvedPlannerStep,
-	type TaskRole,
 	TaskScheduler,
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
@@ -60,11 +60,11 @@ function asPlannerArtifact(value: unknown, path: string): PlannerArtifactSnapsho
 	return artifact;
 }
 
-function childHostTools(role: TaskRole): string[] {
+function childHostTools(role: AgentRole): string[] {
 	return ["agent_message", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
 }
 
-function getChildRolePolicy(role: TaskRole, getWorkerTools: () => string[]): ChildRolePolicy {
+function getChildRolePolicy(role: AgentRole, getWorkerTools: () => string[]): ChildRolePolicy {
 	return {
 		role,
 		allowedToolNames: [...new Set([...childRoleTools(role, getWorkerTools), ...childHostTools(role)])],

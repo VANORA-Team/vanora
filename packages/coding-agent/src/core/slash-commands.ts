@@ -1,8 +1,10 @@
 import { isValidThinkingLevel } from "../cli/args.ts";
 import { APP_NAME } from "../config.ts";
+import { AGENT_ROLES, type AgentRole } from "./agent-roles.ts";
 import { t } from "./i18n/index.ts";
-import type { AgentRole } from "./settings-schema.ts";
 import type { SourceInfo } from "./source-info.ts";
+
+export { AGENT_ROLES };
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
 
@@ -18,8 +20,6 @@ export interface BuiltinSlashCommand {
 	description: string;
 	argumentHint?: string;
 }
-
-export const AGENT_ROLES = ["scout", "planner", "worker", "reviewer"] as const satisfies readonly AgentRole[];
 
 export type RolesCommandAction =
 	| { kind: "show" }
