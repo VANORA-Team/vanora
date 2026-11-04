@@ -17,8 +17,9 @@ const PLAN_METADATA_START = "<!-- vanora-planner:metadata\n";
 const PLAN_METADATA_END = "\n-->";
 
 export type PlannerRole = "planner" | "scout" | "worker" | "reviewer" | "orchestrator";
+export type PlannerPlanAction = "write" | "list" | "inspect";
 
-export function plannerPlanActions(role: PlannerRole): readonly string[] {
+export function plannerPlanActions(role: PlannerRole): readonly PlannerPlanAction[] {
 	return role === "planner" ? ["write", "list", "inspect"] : ["list", "inspect"];
 }
 

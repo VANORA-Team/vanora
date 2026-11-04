@@ -257,7 +257,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	const removeRootToolGuard = root.addToolCallGuard((name) =>
 		isOrchestratorTool(name)
 			? undefined
-			: "The root conversation is an orchestrator. Delegate implementation and verification to a worker.",
+			: "The root conversation is an orchestrator with orchestration-only tools. Delegate repository investigation to a scout, plan writing to a planner, and implementation or verification to a worker or reviewer.",
 	);
 	const refreshTools = () => {
 		for (const name of root.getActiveToolNames()) if (!isOrchestratorTool(name)) workerTools.add(name);
@@ -380,7 +380,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				taskId: "root",
 			})),
 		);
-		root.registerCustomTool(createPlannerPlanTool(planStore, rootPlanIdentity));
+		root.registerCustomTool(createPlannerPlanTool(planStore, rootPlanIdentity, plannerPlanActions("orchestrator")));
 		if (worktreeManager) {
 			root.registerCustomTool(
 				createWorktreeTool(worktreeManager, { isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id) }),

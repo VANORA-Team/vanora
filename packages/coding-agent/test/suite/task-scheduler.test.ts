@@ -300,10 +300,14 @@ describe("orchestrator task scheduling", () => {
 			undefined,
 			undefined,
 		);
-		expect(inspected.details).toMatchObject({ sourceTaskId: scout.id, sourceStatus: "cancelled" });
-		const finding = inspected.details as { finding: string };
-		expect(finding.finding).toContain("[Partial execution material; status=cancelled");
-		expect(finding.finding).toContain("partial scout context");
+		expect(inspected.details).toMatchObject({ sourceTaskId: scout.id });
+		const findings = inspected.details as {
+			entries: Array<{ sourceStatus: string; finding: string }>;
+		};
+		expect(findings.entries).toHaveLength(1);
+		expect(findings.entries[0]).toMatchObject({ sourceStatus: "cancelled" });
+		expect(findings.entries[0]?.finding).toContain("[Partial execution material; status=cancelled");
+		expect(findings.entries[0]?.finding).toContain("partial scout context");
 
 		const worker = await scheduler.delegate({ role: "worker", task: "cancel worker without scout archive" });
 		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("running"));

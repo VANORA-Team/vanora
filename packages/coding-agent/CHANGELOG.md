@@ -37,6 +37,7 @@
 ### Changed
 
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.
+- Root orchestrators no longer expose direct repository inspection or `todo` tools; they can inspect planner snapshots but only planner agents can write them.
 - The orchestration sidebar owns text selection and copy, including selection between the visible tree and fixed metrics, word and line clicks, and edge scrolling; single clicks and its scrollbar keep their existing actions. Generic scrollable sidebars use component-owned selection.
 - Input-pane selection covers status, footer, frame, and custom-editor rows without using fullscreen global selection; built-in editor drags auto-scroll at the edges.
 - The built-in input editor owns its text selection and clipboard copy. The copy shortcut uses the focused pane's selection or falls back to the last assistant message instead of copying another pane's old selection.

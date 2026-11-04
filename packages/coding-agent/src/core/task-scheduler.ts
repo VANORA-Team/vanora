@@ -237,11 +237,6 @@ export type TaskSchedulerEvent =
 	| { type: "error"; error: string };
 
 const ROOT_TOOLS = new Set([
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"todo",
 	"ask",
 	"create_goal",
 	"tasks",

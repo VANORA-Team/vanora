@@ -1,7 +1,24 @@
 import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
-import type { PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
+import type { PlannerPlanAction, PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
+
+const ALL_ACTIONS = ["write", "list", "inspect"] as const;
+
+function rejectUnexpectedFields(
+	action: string,
+	params: Record<string, unknown>,
+	allowedFields: readonly string[],
+): void {
+	const unexpected = Object.keys(params).filter(
+		(field) => field !== "action" && !allowedFields.includes(field) && params[field] !== undefined,
+	);
+	if (unexpected.length > 0) {
+		throw new Error(
+			`${action} does not accept field(s): ${unexpected.join(", ")}. Accepted fields: ${allowedFields.join(", ")}.`,
+		);
+	}
+}
 
 const VerificationSchema = Type.Object(
 	{
@@ -45,20 +62,26 @@ const RootDecisionSchema = Type.Object(
 export function createPlannerPlanTool(
 	store: PlannerPlanStore,
 	identity: PlannerPlanIdentity | (() => PlannerPlanIdentity),
+	actions: readonly PlannerPlanAction[] = ALL_ACTIONS,
 ) {
 	return defineTool({
 		name: "planner_plan",
 		label: "Planner plan",
-		description:
-			"Write a worker-ready Markdown snapshot under .vanora/plans. Each step must name exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification. Mark unresolved steps needs_root_decision and link rootDecisionIds; those steps and their dependent steps cannot be dispatched, while unrelated ready steps remain executable. Record evidence gaps or ambiguous intent as root decisions instead of delegating choices to workers. Same title overwrites; normalized filename collisions get a numeric suffix. List is concise; inspect reads the full plan. Saving does not approve the main task.",
-		promptGuidelines: [
-			"A ready step must provide all files/symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. If one of these decisions is unsupported by findings or user intent is ambiguous, mark only that step needs_root_decision, associate its rootDecisionIds, and state the required input; do not guess or assign the decision to a worker.",
-			"Keep independent supported steps ready so the root can dispatch them. Steps that depend on blocked steps inherit those blockers. Do not add agent or worktree selection fields; the root owns execution placement.",
-		],
+		description: actions.includes("write")
+			? "Write a worker-ready Markdown snapshot under .vanora/plans. Each step must name exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification. Mark unresolved steps needs_root_decision and link rootDecisionIds; those steps and their dependent steps cannot be dispatched, while unrelated ready steps remain executable. Record evidence gaps or ambiguous intent as root decisions instead of delegating choices to workers. Same title overwrites; normalized filename collisions get a numeric suffix. List is concise; inspect reads the full plan. Saving does not approve the main task."
+			: "List or inspect planner Markdown snapshots under .vanora/plans. Only planner assignments can write plans.",
+		...(actions.includes("write")
+			? {
+					promptGuidelines: [
+						"A ready step must provide all files/symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. If one of these decisions is unsupported by findings or user intent is ambiguous, mark only that step needs_root_decision, associate its rootDecisionIds, and state the required input; do not guess or assign the decision to a worker.",
+						"Keep independent supported steps ready so the root can dispatch them. Steps that depend on blocked steps inherit those blockers. Do not add agent or worktree selection fields; the root owns execution placement.",
+					],
+				}
+			: {}),
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
-				action: StringEnum(["write", "list", "inspect"] as const),
+				action: StringEnum(actions),
 				path: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
 				goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 				steps: Type.Optional(Type.Array(StepInputSchema, { minItems: 1, maxItems: 200 })),
@@ -73,11 +96,14 @@ export function createPlannerPlanTool(
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
 			signal?.throwIfAborted();
 			const caller = typeof identity === "function" ? identity() : identity;
+			if (!actions.includes(params.action)) {
+				throw new Error(
+					`Action ${params.action} is not available to ${caller.role}; allowed actions: ${actions.join(", ")}.`,
+				);
+			}
 			switch (params.action) {
 				case "write": {
-					if (params.path || params.offset !== undefined || params.limit !== undefined) {
-						throw new Error("write accepts only plan fields");
-					}
+					rejectUnexpectedFields(params.action, params, ["goal", "steps", "rootDecisions", "risks", "evidence"]);
 					if (!params.goal || !params.steps || !params.rootDecisions || !params.risks || !params.evidence) {
 						throw new Error("write requires goal, steps, rootDecisions, risks, and evidence");
 					}
@@ -99,16 +125,7 @@ export function createPlannerPlanTool(
 					return { content: [{ type: "text", text: JSON.stringify(summary) }], details: summary };
 				}
 				case "list": {
-					if (
-						params.path ||
-						params.goal ||
-						params.steps ||
-						params.rootDecisions ||
-						params.risks ||
-						params.evidence
-					) {
-						throw new Error("list accepts only pagination fields");
-					}
+					rejectUnexpectedFields(params.action, params, ["offset", "limit"]);
 					const plans = store.list(caller);
 					const offset = params.offset ?? 0;
 					const limit = params.limit ?? 20;
@@ -124,17 +141,7 @@ export function createPlannerPlanTool(
 				}
 				case "inspect": {
 					if (!params.path) throw new Error("inspect requires path");
-					if (
-						params.goal ||
-						params.steps ||
-						params.rootDecisions ||
-						params.risks ||
-						params.evidence ||
-						params.offset !== undefined ||
-						params.limit !== undefined
-					) {
-						throw new Error("inspect accepts only path");
-					}
+					rejectUnexpectedFields(params.action, params, ["path"]);
 					const plan = store.inspect(caller, params.path);
 					return plan
 						? { content: [{ type: "text", text: plan.markdown }], details: plan }
