@@ -271,12 +271,13 @@ function buildAgentGroups(
 	const hasActiveAgent = (agents: readonly OrchestratorPanelAgent[]): boolean =>
 		agents.some((agent) => agentStatusTier(agent.status) === 0);
 	const rank = (group: AgentGroup): number => (group.worktreeId === "root" ? 0 : hasActiveAgent(group.agents) ? 1 : 2);
+	// Unreferenced worktrees join the same ranking pass, so an empty root still sorts first.
+	for (const worktree of worktrees) {
+		if (!groups.has(worktree.id)) groups.set(worktree.id, []);
+	}
 	const grouped = [...groups].map(([worktreeId, agents]) => ({ worktreeId, agents }));
 	// The sort is stable, so groups of the same rank keep their first-appearance order.
 	grouped.sort((left, right) => rank(left) - rank(right));
-	for (const worktree of worktrees) {
-		if (!groups.has(worktree.id)) grouped.push({ worktreeId: worktree.id, agents: [] });
-	}
 	return grouped;
 }
 

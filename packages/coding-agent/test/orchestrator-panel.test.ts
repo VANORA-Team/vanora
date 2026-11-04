@@ -944,6 +944,44 @@ describe("orchestrator panel", () => {
 		expect(headers.map((row) => row.worktreeId)).toEqual(["root", "wt-busy", "wt-idle", "wt-empty"]);
 	});
 
+	test("keeps an empty root group first", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", worktreeId: "wt-1" })],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [
+					{ id: "root", name: "root" },
+					{ id: "wt-1", name: "first" },
+				],
+			},
+			undefined,
+		);
+		const headers = rows.filter((row) => row.kind === "agentGroup");
+		expect(headers.map((row) => row.worktreeId)).toEqual(["root", "wt-1"]);
+		// No agent hangs off the empty root group: its next row is the following header.
+		const rootIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === "root");
+		expect(rows[rootIndex + 1]?.kind).toBe("agentGroup");
+		expect(rows[rootIndex + 1]?.worktreeId).toBe("wt-1");
+	});
+
+	test("keeps an empty non-root group after groups with agents", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "busy", worktreeId: "wt-busy", status: "running" })],
+				selectedIndex: 0,
+				groupByWorktree: true,
+				worktrees: [
+					{ id: "wt-empty", name: "empty" },
+					{ id: "wt-busy", name: "busy" },
+				],
+			},
+			undefined,
+		);
+		const headers = rows.filter((row) => row.kind === "agentGroup");
+		expect(headers.map((row) => row.worktreeId)).toEqual(["wt-busy", "wt-empty"]);
+	});
+
 	test("renders an empty group for an unreferenced worktree", () => {
 		const rows = buildAgentRows(
 			{
