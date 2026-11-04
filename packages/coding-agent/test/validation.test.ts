@@ -127,9 +127,7 @@ describe("controlled validation tool", () => {
 		});
 		const result = await call(tool, { profile: "diff-check" });
 		expect(calls[0]?.cwd).toBe(repoRoot.replace(/\/$/, ""));
-		expect(JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}")).toMatchObject({
-			worktreeId: "tree-a",
-		});
+		expect(getDetails(result)).toMatchObject({ worktreeId: "tree-a" });
 		await expect(call(tool, { profile: "diff-check", worktreeId: "tree-b" })).rejects.toThrow(
 			"worktreeId must match the active task assignment",
 		);
@@ -140,7 +138,7 @@ describe("controlled validation tool", () => {
 			getIdentity: () => ({ ownerId: "root", taskId: "task", agentId: "agent", attempt: 1, worktreeId: "missing" }),
 			resolveWorktree: async () => undefined,
 		});
-		await expect(call(unresolved, { profile: "diff-check" })).rejects.toThrow("Cannot resolve worktree missing");
+		await expect(call(unresolved, { profile: "diff-check" })).rejects.toThrow("Unknown or missing worktree: missing");
 
 		const calls: Array<{ cwd: string }> = [];
 		const rootTool = createValidationTool(repoRoot, {
