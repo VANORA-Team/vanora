@@ -81,8 +81,6 @@ export interface OrchestratorPanelRow {
 	worktreeIndex?: number;
 	selected?: boolean;
 	status?: Assignment["status"];
-	/** Continuation line of the selected agent's full task description. */
-	isTaskDescription?: boolean;
 	tabTargets?: Array<{ start: number; end: number; view: OrchestratorPanelView }>;
 }
 
@@ -242,6 +240,9 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		const cursor = selected ? "›" : CURSOR_COLUMN;
 		// The state stays a single colored character: the word would eat the width the task needs.
 		const agentPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK} `;
+		// The selected agent's row carries its full task; the renderer wraps it to the panel width.
+		const task = cleanText(agent.task);
+		const taskText = agent.taskId === selectedTaskId ? task : truncateText(task, MAX_TASK_LENGTH);
 		rows.push({
 			kind: "agent",
 			taskId: agent.taskId,
@@ -249,22 +250,11 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			selected,
 			status: agent.status,
 			prefix: agentPrefix,
-			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role}${agent.reviewOutcome ? ` · ${t(`orchestrator.review.${agent.reviewOutcome}`)}` : ""} · ${truncateText(cleanText(agent.task), MAX_TASK_LENGTH)}`,
+			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role}${agent.reviewOutcome ? ` · ${t(`orchestrator.review.${agent.reviewOutcome}`)}` : ""} · ${taskText}`,
 		});
 		// Todos hang off their agent's branch, so they stay aligned under the agent row. The trunk is
 		// only drawn while the agent has a following sibling; a closing branch aligns with spaces.
 		const childPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK}${TODO_INDENT}`;
-		if (agent.taskId === selectedTaskId) {
-			// The full task text stays untruncated; the renderer wraps it to the panel width.
-			rows.push({
-				kind: "todo",
-				isTaskDescription: true,
-				taskId: agent.taskId,
-				agentIndex: index,
-				prefix: childPrefix,
-				text: `${childPrefix}${cleanText(agent.task)}`,
-			});
-		}
 		const visibleTodos = agent.todos.slice(0, maxTodos);
 		for (const todo of visibleTodos) {
 			rows.push({
@@ -460,8 +450,8 @@ export function wrapRowText(row: OrchestratorPanelRow, width: number): string[] 
 }
 
 /**
- * Next agent row in `direction`, skipping description and other non-agent rows. Returns -1 when no
- * agent row lies in that direction, so callers can apply their own boundary behavior.
+ * Next agent row in `direction`, skipping other non-agent rows. Returns -1 when no agent row lies in
+ * that direction, so callers can apply their own boundary behavior.
  */
 export function nextSelectableRowIndex(
 	rows: readonly OrchestratorPanelRow[],
@@ -470,7 +460,7 @@ export function nextSelectableRowIndex(
 ): number {
 	for (let index = fromIndex + direction; index >= 0 && index < rows.length; index += direction) {
 		const row = rows[index];
-		if (row?.kind === "agent" && row.isTaskDescription !== true) return index;
+		if (row?.kind === "agent") return index;
 	}
 	return -1;
 }
@@ -1146,10 +1136,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.renderedWidth = lineWidth;
 		const lines: string[] = [];
 		for (const row of this.panelRows()) {
-			if (row.isTaskDescription) {
-				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("dim", line));
-				continue;
-			}
 			if (row.kind === "agent" && row.status) {
 				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
 				continue;

@@ -477,14 +477,8 @@ describe("orchestrator panel", () => {
 		panel.onOpenAgent = open;
 		renderPanel(panel);
 
-		// Row 0 is the root entry. The first agent is expanded, so row 2 is its description row and
-		// the second agent sits on row 3.
-		const description = panel.handleMouse(mouseEvent(2));
-		expect(description?.handled).toBe(true);
-		expect(panel.getSelectedTaskId()).toBe("task-1");
-		expect(open).not.toHaveBeenCalled();
-
-		const result = panel.handleMouse(mouseEvent(3));
+		// Row 0 is the root entry, row 1 the first agent, and row 2 the second agent.
+		const result = panel.handleMouse(mouseEvent(2));
 		expect(result?.handled).toBe(true);
 		expect(panel.getSelectedTaskId()).toBe("task-2");
 		expect(open).toHaveBeenCalledWith("task-2");
@@ -599,8 +593,8 @@ describe("orchestrator panel", () => {
 
 		panel.handleMouse(mouseEvent(0));
 
-		// Row 0 is the root entry and the selected first agent adds a description row, so row 5 is task-3.
-		expect(open).toHaveBeenCalledWith("task-3");
+		// Row 0 is the root entry and each agent owns exactly one row, so row 5 is task-4.
+		expect(open).toHaveBeenCalledWith("task-4");
 	});
 
 	test("keeps an unselected agent row collapsed at the task budget", () => {
@@ -612,59 +606,54 @@ describe("orchestrator panel", () => {
 		expect(collapsed?.text).toContain(collapsedTask(LONG_TASK_A));
 		expect(collapsed?.text).toContain("…");
 		expect(collapsed?.text).not.toContain("sidebar description expansion path");
-		expect(collapsed?.isTaskDescription).not.toBe(true);
-		// Only the selected agent owns continuation rows.
-		expect(rows.filter((row) => row.isTaskDescription).map((row) => row.taskId)).toEqual(["task-b"]);
+		// Each agent owns exactly one row; nothing is inserted below it for the selected task.
+		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(2);
 	});
 
-	test("expands the selected agent's full task description below its row", () => {
+	test("expands the selected agent's full task on its own row", () => {
 		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
 		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-a");
-		const descriptions = rows.filter((row) => row.isTaskDescription);
+		const selected = rows.find((row) => row.kind === "agent" && row.taskId === "task-a");
+		const other = rows.find((row) => row.kind === "agent" && row.taskId === "task-b");
 
-		expect(descriptions).toHaveLength(1);
-		expect(descriptions.every((row) => row.taskId === "task-a")).toBe(true);
-		const described = descriptions.map((row) => row.text.slice(row.prefix.length)).join("");
-		expect(cleanTask(described)).toBe(cleanTask(LONG_TASK_A));
-		expect(described).not.toContain("…");
-		// The description sits directly below its agent and before that agent's todos.
-		const agentIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-a");
-		expect(rows[agentIndex + 1]?.isTaskDescription).toBe(true);
+		expect(selected?.text.endsWith(cleanTask(LONG_TASK_A))).toBe(true);
+		expect(selected?.text).not.toContain("…");
+		expect(other?.text).toContain(collapsedTask(LONG_TASK_B));
+		expect(other?.text).toContain("…");
+		// Exactly one agent expands, and no separate description row exists.
+		expect(rows.filter((row) => row.kind === "agent" && !row.text.includes("…"))).toHaveLength(1);
+		expect(rows.some((row) => row.kind === "todo" && row.text.includes(cleanTask(LONG_TASK_B)))).toBe(false);
 	});
 
 	test("collapses the previous agent when the selection moves", () => {
 		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
 		const rows = buildAgentRows({ agents, selectedIndex: 1 }, "task-b");
-		const descriptions = rows.filter((row) => row.isTaskDescription);
+		const selected = rows.find((row) => row.kind === "agent" && row.taskId === "task-b");
+		const other = rows.find((row) => row.kind === "agent" && row.taskId === "task-a");
 
-		expect(descriptions).toHaveLength(1);
-		expect(descriptions[0]?.taskId).toBe("task-b");
-		expect(descriptions.some((row) => row.taskId === "task-a")).toBe(false);
-		const described = descriptions.map((row) => row.text.slice(row.prefix.length)).join("");
-		expect(cleanTask(described)).toBe(cleanTask(LONG_TASK_B));
-		expect(described).not.toContain("…");
+		expect(selected?.text.endsWith(cleanTask(LONG_TASK_B))).toBe(true);
+		expect(selected?.text).not.toContain("…");
+		expect(other?.text).toContain(collapsedTask(LONG_TASK_A));
+		expect(other?.text).toContain("…");
+		expect(rows.filter((row) => row.kind === "agent" && !row.text.includes("…"))).toHaveLength(1);
 	});
 
-	test("skips description rows when navigating and never selects one as a task", () => {
+	test("navigates between agent rows and never lands on a non-agent row", () => {
 		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
 		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-a");
 		const aIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-a");
 		const bIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-b");
-		const descriptionIndex = rows.findIndex((row) => row.isTaskDescription);
 
-		expect(descriptionIndex).toBeGreaterThan(aIndex);
-		expect(descriptionIndex).toBeLessThan(bIndex);
 		expect(nextSelectableRowIndex(rows, aIndex, 1)).toBe(bIndex);
 		expect(nextSelectableRowIndex(rows, bIndex, -1)).toBe(aIndex);
 		// Walking down from A may only land on rows that resolve to a task id.
 		for (let index = aIndex; index !== -1; index = nextSelectableRowIndex(rows, index, 1)) {
 			expect(rows[index]?.kind).toBe("agent");
-			expect(rows[index]?.isTaskDescription).not.toBe(true);
 			expect(rows[index]?.taskId).toBeTruthy();
 		}
 		expect(nextSelectableRowIndex(rows, aIndex, -1)).toBe(-1);
 
-		// The live panel agrees: Down lands on B, Up returns to A, and neither selects a description row.
+		// The live panel agrees: Down lands on B and Up returns to A.
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(agents);
 		expect(panel.getSelectedTaskId()).toBe("task-a");
@@ -674,16 +663,16 @@ describe("orchestrator panel", () => {
 		expect(panel.getSelectedTaskId()).toBe("task-a");
 	});
 
-	test("renders every wrapped description line without truncating it", () => {
+	test("renders every wrapped line of the expanded task without truncating it", () => {
 		const task = `${LONG_TASK_A} and then keep going with more detail that must survive the sidebar width`;
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-a", task })]);
 		const lines = renderPanel(panel, 40, 30).map(stripTerminalSequences);
 
 		const rows = buildAgentRows({ agents: [agent({ taskId: "task-a", task })], selectedIndex: 0 }, "task-a");
-		const description = rows.find((row) => row.isTaskDescription);
-		expect(description).toBeDefined();
-		const wrapped = wrapRowText(description!, 40);
+		const selected = rows.find((row) => row.kind === "agent" && row.taskId === "task-a");
+		expect(selected).toBeDefined();
+		const wrapped = wrapRowText(selected!, 40);
 		expect(wrapped.length).toBeGreaterThan(1);
 		for (const line of wrapped) {
 			expect(line).not.toContain("…");
@@ -692,7 +681,7 @@ describe("orchestrator panel", () => {
 		expect(lines.filter((line) => wrapped.includes(line))).toHaveLength(wrapped.length);
 	});
 
-	test("collapses the old description and expands the new one in the same render", () => {
+	test("collapses the old task and expands the new one in the same render", () => {
 		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(agents);
