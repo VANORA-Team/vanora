@@ -1,8 +1,9 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionHost } from "../../src/core/session-host.ts";
+import { createSessionHost } from "../../src/core/session-host-sdk.ts";
 import { HOST_DELIVERED, HOST_REPORT, HOST_RESULT, HOST_STATE } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
@@ -523,5 +524,73 @@ describe("native child sessions", () => {
 		expect(host.inspect(root.session.sessionId).execution).toBe("interrupted");
 		expect((await host.wait(root.session.sessionId)).status).toBe("interrupted");
 		expect(root.faux.state.callCount).toBe(0);
+	});
+
+	it("restores persisted child model and thinking instead of re-applying role config", async () => {
+		const storage = await createHarness({
+			models: [
+				{ id: "faux-a", reasoning: true },
+				{ id: "faux-b", reasoning: true },
+			],
+		});
+		harnesses.push(storage);
+		const manager = SessionManager.create(storage.tempDir, join(storage.tempDir, "sessions"));
+		const parent = await createHarness({
+			sessionManager: manager,
+			models: [
+				{ id: "faux-a", reasoning: true },
+				{ id: "faux-b", reasoning: true },
+			],
+		});
+		harnesses.push(parent);
+		parent.session.setThinkingLevel("low");
+		const agentDir = join(storage.tempDir, "agent");
+		const childResources = {
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		};
+		const first = await createSessionHost({
+			session: parent.session,
+			agentDir,
+			childResources,
+		});
+		hosts.push(first.host);
+		const created = await first.host.create({
+			parentId: parent.session.sessionId,
+			model: "faux/faux-a",
+			thinkingLevel: "low",
+		});
+		const child = first.host.session(created.id);
+		expect(child.model?.id).toBe("faux-a");
+		expect(child.thinkingLevel).toBe("low");
+		await first.host.dispose();
+		hosts.splice(hosts.indexOf(first.host), 1);
+
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ roles: { scout: { model: "faux/faux-b", thinkingLevel: "high" } } }),
+		);
+		const reopenedParent = await createHarness({
+			sessionManager: SessionManager.open(manager.getSessionFile()!),
+			models: [
+				{ id: "faux-a", reasoning: true },
+				{ id: "faux-b", reasoning: true },
+			],
+		});
+		harnesses.push(reopenedParent);
+		const second = await createSessionHost({
+			session: reopenedParent.session,
+			agentDir,
+			childResources,
+		});
+		hosts.push(second.host);
+		await second.host.restore(reopenedParent.session.sessionId);
+		const restored = second.host.session(created.id);
+		expect(restored.model?.id).toBe("faux-a");
+		expect(restored.thinkingLevel).toBe("low");
 	});
 });

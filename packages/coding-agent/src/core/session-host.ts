@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import type { ThinkingLevel } from "@vanora/agent";
 import { Value } from "typebox/value";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
@@ -85,6 +86,10 @@ export interface CreateChildSessionOptions {
 	systemPrompt?: string;
 	tools?: string[];
 	excludeTools?: string[];
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
+	/** Diagnostic only; not persisted. */
+	role?: string;
 	/** Inherit the parent's history through this entry, instead of starting fresh. */
 	entryId?: string;
 	/** Rejects a child created for an attempt that lost its owning root navigation. */
@@ -97,6 +102,9 @@ export interface HostedSessionFactoryInput {
 	systemPrompt?: string;
 	tools?: string[];
 	excludeTools?: string[];
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
+	role?: string;
 }
 
 export interface SessionHostOptions {
@@ -115,7 +123,7 @@ interface HostedSession {
 	parentId?: string;
 	stage: SubagentStage;
 	execution: SubagentExecution;
-	configuration: Pick<HostState, "systemPrompt" | "tools" | "excludeTools">;
+	configuration: Pick<HostState, "systemPrompt" | "tools" | "excludeTools" | "model" | "thinkingLevel">;
 	reports: Map<string, HostReport>;
 	delivered: Set<string>;
 	delivering: boolean;
@@ -174,7 +182,13 @@ export class SessionHost {
 			parentId: options.parentId ?? saved?.parentId,
 			stage: saved?.stage ?? "working",
 			execution: saved?.execution === "running" ? "interrupted" : (saved?.execution ?? "idle"),
-			configuration: { systemPrompt: saved?.systemPrompt, tools: saved?.tools, excludeTools: saved?.excludeTools },
+			configuration: {
+				systemPrompt: saved?.systemPrompt,
+				tools: saved?.tools,
+				excludeTools: saved?.excludeTools,
+				model: saved?.model,
+				thinkingLevel: saved?.thinkingLevel,
+			},
 			reports,
 			delivered,
 			delivering: false,
@@ -291,6 +305,9 @@ export class SessionHost {
 			systemPrompt: options.systemPrompt,
 			tools: options.tools,
 			excludeTools: options.excludeTools,
+			model: options.model,
+			thinkingLevel: options.thinkingLevel,
+			role: options.role,
 		});
 		if (
 			this.disposing ||
@@ -310,6 +327,8 @@ export class SessionHost {
 			systemPrompt: options.systemPrompt,
 			tools: options.tools,
 			excludeTools: options.excludeTools,
+			model: options.model,
+			thinkingLevel: options.thinkingLevel,
 		};
 		this.changed(hosted);
 		manager.flush();

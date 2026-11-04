@@ -1,3 +1,4 @@
+import { ModelThinkingLevelSchema } from "@vanora/ai/providers/model-schema";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { SessionEntry } from "./session-manager.ts";
@@ -39,6 +40,8 @@ export const StateSchema = Type.Object({
 	systemPrompt: Type.Optional(Type.String()),
 	tools: Type.Optional(Type.Array(Type.String())),
 	excludeTools: Type.Optional(Type.Array(Type.String())),
+	model: Type.Optional(Type.String()),
+	thinkingLevel: Type.Optional(ModelThinkingLevelSchema),
 	delivery: Type.Optional(
 		Type.Object({
 			id: Type.String(),

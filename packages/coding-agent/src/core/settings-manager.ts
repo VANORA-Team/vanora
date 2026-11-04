@@ -12,6 +12,7 @@ import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dis
 import { isLanguageSetting, type LanguageSetting } from "./i18n/locale.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
+	AgentRole,
 	CacheWarmingMode,
 	CompactionModelOverride,
 	DefaultProjectTrust,
@@ -19,6 +20,7 @@ import type {
 	MermaidRenderingMode,
 	PackageSource,
 	QuietStartup,
+	RoleConfig,
 	SessionShareDestination,
 	Settings,
 	TaskCompletionNotificationMode,
@@ -29,6 +31,7 @@ import type {
 } from "./settings-schema.ts";
 
 export type {
+	AgentRole,
 	BranchSummarySettings,
 	CacheWarmingMode,
 	CodemodeMode,
@@ -45,6 +48,7 @@ export type {
 	ProviderRetrySettings,
 	QuietStartup,
 	RetrySettings,
+	RoleConfig,
 	SessionShareDestination,
 	Settings,
 	TaskCompletionNotificationMode,
@@ -803,6 +807,10 @@ export class SettingsManager {
 
 	getModelThinkingLevel(provider: string, modelId: string): ThinkingLevel | undefined {
 		return this.settings.modelThinkingLevels?.[`${provider}/${modelId}`];
+	}
+
+	getRoleConfig(role: AgentRole): RoleConfig | undefined {
+		return this.settings.roles?.[role];
 	}
 
 	getAllModelThinkingLevels(): Record<string, ThinkingLevel> {

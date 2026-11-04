@@ -4,10 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Value } from "typebox/value";
-import { type FauxResponseStep, fauxAssistantMessage, fauxText, fauxToolCall } from "vanora/ai/compat";
+import {
+	type FauxModelDefinition,
+	type FauxResponseStep,
+	fauxAssistantMessage,
+	fauxText,
+	fauxToolCall,
+} from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAIN_TASK_ENTRY, proposePlan } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
+import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
 import { HOST_CHILD } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import {
@@ -140,6 +147,7 @@ function plannerStep(
 }
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const orchestrator of orchestrators.splice(0)) await orchestrator.dispose();
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 	for (const directory of temporaryDirs.splice(0)) rmSync(directory, { recursive: true, force: true });
@@ -173,6 +181,8 @@ async function setup(
 		configureChild?: (child: Harness) => void;
 		initialActiveToolNames?: string[];
 		resolvePlannerStep?: OrchestratorOptions["resolvePlannerStep"];
+		models?: FauxModelDefinition[];
+		useDefaultChildSessions?: boolean;
 	} = {},
 ) {
 	const projectCwd = options.manager ? undefined : mkdtempSync(join(tmpdir(), "pi-task-scheduler-project-"));
@@ -180,6 +190,7 @@ async function setup(
 	const root = await createHarness({
 		sessionManager: options.manager ?? SessionManager.inMemory(projectCwd),
 		initialActiveToolNames: options.initialActiveToolNames,
+		models: options.models,
 	});
 	harnesses.push(root);
 	root.setResponses(Array.from({ length: 80 }, () => fauxAssistantMessage("report received")));
@@ -189,23 +200,40 @@ async function setup(
 		session: root.session,
 		limits: options.limits,
 		resolvePlannerStep: options.resolvePlannerStep,
-		createChildSession: async ({ sessionManager, systemPrompt }) => {
-			if (systemPrompt) childPrompts.push(systemPrompt);
-			const child = await createHarness({
-				sessionManager,
-				initialActiveToolNames: options.initialActiveToolNames,
-			});
-			harnesses.push(child);
-			options.configureChild?.(child);
-			child.setResponses(options.response?.(children.length) ?? [fauxAssistantMessage("child result")]);
-			children.push(child);
-			return child.session;
-		},
+		...(options.useDefaultChildSessions
+			? {}
+			: {
+					createChildSession: async ({ sessionManager, systemPrompt }) => {
+						if (systemPrompt) childPrompts.push(systemPrompt);
+						const child = await createHarness({
+							sessionManager,
+							initialActiveToolNames: options.initialActiveToolNames,
+						});
+						harnesses.push(child);
+						options.configureChild?.(child);
+						child.setResponses(options.response?.(children.length) ?? [fauxAssistantMessage("child result")]);
+						children.push(child);
+						return child.session;
+					},
+				}),
 	});
 	const delegate = orchestrator.scheduler.delegate.bind(orchestrator.scheduler);
 	orchestrator.scheduler.delegate = (request, signal) => delegate(withTestPacket(request), signal);
 	orchestrators.push(orchestrator);
 	return { root, children, childPrompts, orchestrator, scheduler: orchestrator.scheduler };
+}
+
+function recordHostCreate(): CreateChildSessionOptions[] {
+	const calls: CreateChildSessionOptions[] = [];
+	const original = SessionHost.prototype.create;
+	vi.spyOn(SessionHost.prototype, "create").mockImplementation(function (
+		this: SessionHost,
+		options: CreateChildSessionOptions,
+	) {
+		calls.push({ ...options });
+		return original.call(this, options);
+	});
+	return calls;
 }
 
 async function finished(
@@ -1739,5 +1767,150 @@ describe("orchestrator task scheduling", () => {
 		expect(scheduler.inspect(createdSummary.assignmentId).agentId).toBe(createdSummary.agentId);
 		expect(children).toHaveLength(1);
 		expect(children[0]?.faux.state.callCount).toBe(2);
+	});
+
+	it("passes role model and thinking level to host.create", async () => {
+		const calls = recordHostCreate();
+		const { root, scheduler } = await setup({
+			useDefaultChildSessions: true,
+			models: [
+				{ id: "faux-small", reasoning: true },
+				{ id: "faux-large", reasoning: true },
+			],
+		});
+		root.settingsManager.applyOverrides({
+			roles: {
+				planner: {},
+				worker: {},
+				reviewer: {},
+				scout: { model: "faux/faux-large", thinkingLevel: "high" },
+			},
+		});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect configured role model" });
+		await finished(scheduler, task.id);
+		expect(calls.at(-1)).toMatchObject({
+			model: "faux/faux-large",
+			thinkingLevel: "high",
+			role: "scout",
+		});
+		const child = scheduler.host.session(scheduler.inspect(task.id).agentId!);
+		expect(child.model?.id).toBe("faux-large");
+		expect(child.thinkingLevel).toBe("high");
+	});
+
+	it("passes role model and thinking level to host.create when run creates a deferred child", async () => {
+		const original = await setup();
+		const task: ScheduledTask = {
+			id: "deferred-role-config-task",
+			ownerId: original.root.session.sessionId,
+			request: { role: "scout", task: "inspect deferred role model" },
+			assignmentPacket: testAssignmentPacket("scout", "inspect deferred role model"),
+			status: "interrupted",
+			attempt: 1,
+			message: "inspect deferred role model",
+		};
+		original.root.sessionManager.appendCustomEntry(TASK_ENTRY, task);
+		const snapshot = SessionManager.inMemory(
+			original.root.tempDir,
+			undefined,
+			structuredClone([original.root.sessionManager.getHeader()!, ...original.root.sessionManager.getEntries()]),
+		);
+		await original.orchestrator.dispose();
+		const calls = recordHostCreate();
+		const recovered = await setup({
+			manager: snapshot,
+			useDefaultChildSessions: true,
+			models: [
+				{ id: "faux-small", reasoning: true },
+				{ id: "faux-large", reasoning: true },
+			],
+		});
+		recovered.root.settingsManager.applyOverrides({
+			roles: {
+				planner: {},
+				worker: {},
+				reviewer: {},
+				scout: { model: "faux/faux-large", thinkingLevel: "high" },
+			},
+		});
+		// The persisted snapshot has no child yet, so dispatch reaches the deferred run branch.
+		expect(recovered.scheduler.inspect(task.id).agentId).toBeUndefined();
+		await recovered.scheduler.continue(task.id, "inspect deferred role model");
+		await finished(recovered.scheduler, task.id);
+		expect(calls.at(-1)).toMatchObject({
+			model: "faux/faux-large",
+			thinkingLevel: "high",
+			role: "scout",
+		});
+		const child = recovered.scheduler.host.session(recovered.scheduler.inspect(task.id).agentId!);
+		expect(child.model?.id).toBe("faux-large");
+		expect(child.thinkingLevel).toBe("high");
+	});
+
+	it("fails dispatch for an unknown role model", async () => {
+		const calls = recordHostCreate();
+		const { root, scheduler } = await setup({
+			useDefaultChildSessions: true,
+			models: [{ id: "faux-small", reasoning: true }],
+		});
+		root.settingsManager.applyOverrides({
+			roles: { planner: {}, worker: {}, reviewer: {}, scout: { model: "missing/model" } },
+		});
+		await expect(scheduler.delegate({ role: "scout", task: "inspect unknown role model" })).rejects.toThrow(
+			/Invalid model "missing\/model" configured for agent role "scout"/,
+		);
+		expect(scheduler.host.list(root.session.sessionId)).toEqual([]);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("clamps role thinking level to model capabilities", async () => {
+		const { root, scheduler } = await setup({
+			useDefaultChildSessions: true,
+			models: [{ id: "faux-flat", reasoning: false }],
+		});
+		root.settingsManager.applyOverrides({
+			roles: { planner: {}, worker: {}, reviewer: {}, scout: { thinkingLevel: "high" } },
+		});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect clamped thinking" });
+		await finished(scheduler, task.id);
+		const child = scheduler.host.session(scheduler.inspect(task.id).agentId!);
+		expect(child.model?.id).toBe("faux-flat");
+		expect(child.thinkingLevel).toBe("off");
+	});
+
+	it("inherits parent thinking when role config sets only model", async () => {
+		const { root, scheduler } = await setup({
+			useDefaultChildSessions: true,
+			models: [
+				{ id: "faux-a", reasoning: true },
+				{ id: "faux-b", reasoning: true },
+			],
+		});
+		root.session.setThinkingLevel("low");
+		root.settingsManager.applyOverrides({
+			roles: { planner: {}, worker: {}, reviewer: {}, scout: { model: "faux/faux-b" } },
+		});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect model-only role config" });
+		await finished(scheduler, task.id);
+		const child = scheduler.host.session(scheduler.inspect(task.id).agentId!);
+		expect(child.model?.id).toBe("faux-b");
+		expect(child.thinkingLevel).toBe(root.session.thinkingLevel);
+		expect(child.thinkingLevel).toBe("low");
+	});
+
+	it("inherits parent model and thinking when role config is absent", async () => {
+		const { root, scheduler } = await setup({
+			useDefaultChildSessions: true,
+			models: [
+				{ id: "faux-a", reasoning: true },
+				{ id: "faux-b", reasoning: true },
+			],
+		});
+		root.session.setThinkingLevel("low");
+		const task = await scheduler.delegate({ role: "scout", task: "inspect inherited role config" });
+		await finished(scheduler, task.id);
+		const child = scheduler.host.session(scheduler.inspect(task.id).agentId!);
+		expect(child.model?.id).toBe(root.session.model?.id);
+		expect(child.thinkingLevel).toBe(root.session.thinkingLevel);
 	});
 });

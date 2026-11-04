@@ -24,6 +24,32 @@ Cache warming runs only when the model declares a cache lifetime and Vanora esti
 
 See [Choose a Model](models.md) for model selection and thinking controls.
 
+### Per-role models
+
+Orchestrator roles are `scout`, `planner`, `worker`, and `reviewer`. The `roles` setting assigns a model and thinking level to newly dispatched children of each role:
+
+```json
+{
+  "roles": {
+    "scout": { "model": "anthropic/claude-haiku-4-5", "thinkingLevel": "low" },
+    "planner": { "model": "anthropic/claude-opus-4-1", "thinkingLevel": "high" },
+    "worker": { "model": "anthropic/claude-sonnet-4-5" },
+    "reviewer": { "model": "openai/gpt-5", "thinkingLevel": "medium" }
+  }
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `model` | string | Exact `provider/modelId` or bare model ID. |
+| `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Thinking level for the role. |
+
+`model` and `thinkingLevel` resolve independently. An omitted field inherits the parent session's value, so a role that sets only `model` keeps the parent's thinking level. A role with no config inherits both.
+
+An unknown model reference fails dispatch with an error naming the model and role. A valid thinking level that the target model does not support is clamped to the model's supported levels. Provider authentication is not checked at dispatch; authentication failures surface when the session makes a request.
+
+Changes apply to newly dispatched children. Restored children keep the model and thinking level persisted in their host state and are not reconfigured from the current `roles` settings.
+
 ## Interaction
 
 | Setting | Type | Default | Description |

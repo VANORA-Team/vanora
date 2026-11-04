@@ -41,7 +41,12 @@ async function setup() {
 		() => root.cleanup(),
 		() => host.dispose(),
 	);
-	const scheduler = new TaskScheduler({ host, root: root.session, getWorkerTools: () => [] });
+	const scheduler = new TaskScheduler({
+		host,
+		root: root.session,
+		settingsManager: root.settingsManager,
+		getWorkerTools: () => [],
+	});
 	cleanups.push(() => scheduler.dispose());
 	const capabilityProvider: ChildObserveCapabilityProvider = {
 		getRolePolicy(role: TaskRole): ChildRolePolicy {
@@ -444,7 +449,12 @@ describe("child observe tool", () => {
 		});
 		restoredHost.attach(restoredRoot.session);
 		cleanups.push(() => restoredHost.dispose());
-		const scheduler = new TaskScheduler({ host: restoredHost, root: restoredRoot.session, getWorkerTools: () => [] });
+		const scheduler = new TaskScheduler({
+			host: restoredHost,
+			root: restoredRoot.session,
+			settingsManager: restoredRoot.settingsManager,
+			getWorkerTools: () => [],
+		});
 		cleanups.push(() => scheduler.dispose());
 		const tool = createChildObserveTool(restoredHost, scheduler, first.capabilityProvider);
 		const listed = await callTool(tool, "list", { action: "list" });

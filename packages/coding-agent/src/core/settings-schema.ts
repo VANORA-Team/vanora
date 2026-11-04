@@ -212,6 +212,23 @@ const SkillsInputSchema = Type.Union(
 	{ description: "Local skill file paths or directories." },
 );
 
+export const AgentRoleSchema = Type.Union([
+	Type.Literal("scout"),
+	Type.Literal("planner"),
+	Type.Literal("worker"),
+	Type.Literal("reviewer"),
+]);
+export type AgentRole = Static<typeof AgentRoleSchema>;
+
+export const RoleConfigSchema = Type.Object(
+	{
+		model: Type.Optional(Type.String()),
+		thinkingLevel: Type.Optional(ModelThinkingLevelSchema),
+	},
+	{ additionalProperties: false },
+);
+export type RoleConfig = Static<typeof RoleConfigSchema>;
+
 export const SettingsSchema = Type.Object(
 	{
 		$schema: Type.Optional(Type.String({ description: "JSON Schema reference." })),
@@ -222,6 +239,11 @@ export const SettingsSchema = Type.Object(
 		modelThinkingLevels: Type.Optional(
 			Type.Record(Type.String(), ModelThinkingLevelSchema, {
 				description: 'Per-model default thinking level overrides keyed by "provider/modelId".',
+			}),
+		),
+		roles: Type.Optional(
+			Type.Record(AgentRoleSchema, RoleConfigSchema, {
+				description: "Per-role model and thinking level overrides.",
 			}),
 		),
 		transport: Type.Optional(

@@ -29,6 +29,66 @@
       },
       "description": "Per-model default thinking level overrides keyed by \"provider/modelId\"."
     },
+    "roles": {
+      "type": "object",
+      "required": [
+        "scout",
+        "planner",
+        "worker",
+        "reviewer"
+      ],
+      "properties": {
+        "scout": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "$ref": "#/$defs/ModelThinkingLevel"
+            }
+          },
+          "additionalProperties": false
+        },
+        "planner": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "$ref": "#/$defs/ModelThinkingLevel"
+            }
+          },
+          "additionalProperties": false
+        },
+        "worker": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "$ref": "#/$defs/ModelThinkingLevel"
+            }
+          },
+          "additionalProperties": false
+        },
+        "reviewer": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "$ref": "#/$defs/ModelThinkingLevel"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "description": "Per-role model and thinking level overrides."
+    },
     "transport": {
       "anyOf": [
         {

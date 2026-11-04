@@ -19,6 +19,7 @@ import {
 } from "./main-task.ts";
 import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
+import type { SettingsManager } from "./settings-manager.ts";
 
 export const TASK_ENTRY = "vanora.orchestrator.task";
 export const TASK_GROUP_ENTRY = "vanora.orchestrator.task-group";
@@ -217,6 +218,7 @@ export interface TaskAssignmentRequest {
 export interface TaskSchedulerOptions {
 	host: SessionHost;
 	root: AgentSession;
+	settingsManager: SettingsManager;
 	maxDispatches?: number;
 	maxMessages?: number;
 	/** Called for newly created and restored children, before any work is scheduled. */
@@ -366,6 +368,7 @@ export function isOrchestratorTool(name: string): boolean {
 export class TaskScheduler {
 	readonly host: SessionHost;
 	readonly root: AgentSession;
+	readonly settingsManager: SettingsManager;
 	private readonly options: TaskSchedulerOptions;
 	private readonly tasks = new Map<string, ScheduledTask>();
 	private readonly active = new Map<string, Promise<void>>();
@@ -396,6 +399,7 @@ export class TaskScheduler {
 		this.options = options;
 		this.host = options.host;
 		this.root = options.root;
+		this.settingsManager = options.settingsManager;
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
 		for (const limit of [this.maxDispatches, this.maxMessages]) {
@@ -615,9 +619,13 @@ export class TaskScheduler {
 			attempt: 1,
 			message: this.taskMessage(group.request, request.scope, assignmentPacket, request.planStepId),
 		};
+		const roleConfig = this.settingsManager.getRoleConfig(request.role);
 		const child = await this.host.create({
 			parentId: this.root.sessionId,
 			cwd,
+			model: roleConfig?.model,
+			thinkingLevel: roleConfig?.thinkingLevel,
+			role: request.role,
 			isCurrent: () =>
 				this.root.sessionId === group.ownerId &&
 				this.root.sessionManager.getNavigationGeneration() === creationNavigationGeneration &&
@@ -1302,9 +1310,13 @@ export class TaskScheduler {
 					cwd = resolved.cwd;
 				}
 				const tools = childRoleTools(task.request.role, () => this.options.getWorkerTools());
+				const roleConfig = this.settingsManager.getRoleConfig(task.request.role);
 				const child = await this.host.create({
 					parentId: this.root.sessionId,
 					cwd,
+					model: roleConfig?.model,
+					thinkingLevel: roleConfig?.thinkingLevel,
+					role: task.request.role,
 					name: `${task.request.role}: ${task.request.task.slice(0, 80)}`,
 					isCurrent: () => this.isActiveAttemptBindingCurrent(binding),
 					tools,

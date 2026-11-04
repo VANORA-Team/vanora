@@ -280,6 +280,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			resolvePlannerStep,
 			host,
 			root,
+			settingsManager: root.settingsManager,
 			getWorkerTools,
 			archiveScoutReport: (task) => {
 				if (!task.agentId || !task.result) return;

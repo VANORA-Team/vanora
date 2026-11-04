@@ -1,13 +1,32 @@
+import type { ThinkingLevel } from "@vanora/agent";
+import type { Model } from "@vanora/ai";
+import { ModelThinkingLevelSchema } from "@vanora/ai/providers/model-schema";
+import { Value } from "typebox/value";
 import { getAgentDir } from "../config.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { findGitPaths } from "./footer-data-provider.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
+import { findExactModelReferenceMatch } from "./model-resolver.ts";
+import type { ModelRuntime } from "./model-runtime.ts";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions } from "./resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "./sdk.ts";
 import { SessionHost, type SessionHostOptions } from "./session-host.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { createSubagentTool } from "./tools/subagent.ts";
+
+/** Resolve an exact configured role model reference or fail with a role-scoped error. */
+export function resolveRoleModel(modelReference: string, modelRuntime: ModelRuntime, role?: string): Model<any> {
+	const model = findExactModelReferenceMatch(modelReference, modelRuntime.getModels());
+	if (!model) throw new Error(`Invalid model "${modelReference}" configured for agent role "${role}"`);
+	return model;
+}
+
+/** Reject thinking levels outside the persisted model thinking-level schema. */
+export function assertValidThinkingLevel(level: ThinkingLevel, role?: string): void {
+	if (!Value.Check(ModelThinkingLevelSchema, level))
+		throw new Error(`Invalid thinking level "${level}" configured for agent role "${role}"`);
+}
 
 export interface CreateSessionHostOptions extends CreateAgentSessionOptions {
 	/** Adopt an existing root conversation instead of creating one. */
@@ -35,7 +54,7 @@ export async function createSessionHost(
 	const host = new SessionHost({
 		createSession:
 			options.createChildSession ??
-			(async ({ sessionManager, parent, tools, excludeTools, systemPrompt }) => {
+			(async ({ sessionManager, parent, tools, excludeTools, systemPrompt, model, thinkingLevel, role }) => {
 				const cwd = sessionManager.getCwd();
 				const childGit = findGitPaths(cwd);
 				const parentResourceRoot = parent
@@ -69,6 +88,12 @@ export async function createSessionHost(
 				});
 				await resourceLoader.reload();
 				const modelRuntime = await (parent?.modelRuntime ?? options.modelRuntime)?.fork();
+				let configuredModel: Model<any> | undefined;
+				if (model) {
+					if (!modelRuntime) throw new Error(`Invalid model "${model}" configured for agent role "${role}"`);
+					configuredModel = resolveRoleModel(model, modelRuntime, role);
+				}
+				if (thinkingLevel !== undefined) assertValidThinkingLevel(thinkingLevel, role);
 				const activeTools = new Set(parent?.getActiveToolNames());
 				const availableTools =
 					options.childToolNames?.() ??
@@ -91,8 +116,10 @@ export async function createSessionHost(
 						settingsManager,
 						resourceLoader,
 						modelRuntime,
-						model: sessionManager.buildSessionContext().messages.length === 0 ? parent?.model : undefined,
-						thinkingLevel: parent?.thinkingLevel,
+						model:
+							configuredModel ??
+							(sessionManager.buildSessionContext().messages.length === 0 ? parent?.model : undefined),
+						thinkingLevel: thinkingLevel ?? parent?.thinkingLevel,
 						tools: [
 							...availableTools.filter((name) => !requested || requested(name)),
 							...customTools.map((tool) => tool.name),
