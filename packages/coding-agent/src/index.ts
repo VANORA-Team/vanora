@@ -350,7 +350,7 @@ export {
 } from "./core/skills.ts";
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export {
-	type ScheduledTask,
+	type Assignment,
 	type TaskAssignmentRequest,
 	type TaskGroup,
 	type TaskGroupRequest,

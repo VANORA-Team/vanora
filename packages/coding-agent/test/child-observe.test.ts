@@ -9,7 +9,7 @@ import { scoutFindingActions } from "../src/core/scout-findings.ts";
 import { SessionHost } from "../src/core/session-host.ts";
 import { HOST_CHILD, HOST_REPORT, HOST_RESULT } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { type ScheduledTask, TASK_ENTRY, type TaskRole, TaskScheduler } from "../src/core/task-scheduler.ts";
+import { type Assignment, TASK_ENTRY, type TaskRole, TaskScheduler } from "../src/core/task-scheduler.ts";
 import {
 	type ChildObserveCapabilityProvider,
 	type ChildRolePolicy,
@@ -95,7 +95,7 @@ function callTool(tool: ChildObserveTool, id: string, params: ChildObserveParams
 }
 
 function addTask(root: Harness, agentId: string, id = "task-1") {
-	const task: ScheduledTask = {
+	const task: Assignment = {
 		id,
 		ownerId: root.session.sessionId,
 		request: { role: "worker", task: "Implement a parser" },

@@ -1,17 +1,17 @@
 import type { AgentMessage } from "@vanora/agent";
 import { getKeybindings, Spacer, VirtualStack } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
-import type { ScheduledTask } from "../../../core/task-scheduler.ts";
+import type { Assignment } from "../../../core/task-scheduler.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
-import { formatTaskStatus } from "./orchestrator-panel.ts";
+import { formatAssignmentStatus } from "./orchestrator-panel.ts";
 import { ThemedText } from "./themed-text.ts";
 
 export interface AgentTranscriptAgent {
 	taskId: string;
 	role: string;
 	task: string;
-	status: ScheduledTask["status"];
+	status: Assignment["status"];
 }
 
 export interface AgentTranscriptInput {
@@ -65,7 +65,7 @@ export function planAgentTranscript(input: AgentTranscriptInput): AgentTranscrip
 	const title = [
 		agent.role,
 		truncateText(cleanText(agent.task), MAX_TITLE_LENGTH),
-		formatTaskStatus(agent.status),
+		formatAssignmentStatus(agent.status),
 	].join(" · ");
 	if (!input.sessionAvailable || !input.messages) {
 		// A queued task has no child session yet; that is normal progress, not a broken view.

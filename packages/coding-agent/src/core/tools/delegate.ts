@@ -2,9 +2,9 @@ import { type TProperties, Type } from "typebox";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
 import type { MainTask } from "../main-task.ts";
 import {
+	type Assignment,
 	PlannerAssignmentPacketSchema,
 	ReviewerAssignmentPacketSchema,
-	type ScheduledTask,
 	ScoutAssignmentPacketSchema,
 	type TaskGroupSnapshot,
 	type TaskScheduler,
@@ -29,7 +29,7 @@ function preview(value: string | undefined, limit = 1800): { preview?: string; t
 	return value.length > limit ? { preview: value.slice(0, limit), truncated: true } : { preview: value };
 }
 
-function assignmentSummary(task: ScheduledTask, includeResult = false) {
+function assignmentSummary(task: Assignment, includeResult = false) {
 	const errorPreview = task.error?.slice(0, includeResult ? 1000 : 240);
 	return {
 		assignmentId: task.id,

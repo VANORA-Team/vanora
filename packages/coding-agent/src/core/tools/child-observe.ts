@@ -6,7 +6,7 @@ import { defineTool } from "../extensions/types.ts";
 import type { SessionHost } from "../session-host.ts";
 import { ChildSchema, HOST_CHILD, HOST_RESULT, ReportSchema, readHostState } from "../session-host-state.ts";
 import { type SessionEntry, SessionManager } from "../session-manager.ts";
-import { type ScheduledTask, TASK_ENTRY, type TaskRole, type TaskScheduler, TaskSchema } from "../task-scheduler.ts";
+import { type Assignment, AssignmentSchema, TASK_ENTRY, type TaskRole, type TaskScheduler } from "../task-scheduler.ts";
 import { latestTodos as latestTodoList } from "../todo.ts";
 
 const DEFAULT_PAGE_SIZE = 10;
@@ -24,7 +24,7 @@ export interface ChildRolePolicy {
 
 export interface ChildObserveCapabilityProvider {
 	getRolePolicy(role: TaskRole): ChildRolePolicy;
-	getAttemptState(task: ScheduledTask): ChildAttemptState;
+	getAttemptState(task: Assignment): ChildAttemptState;
 	getRootTools(): ToolInfo[];
 }
 
@@ -67,12 +67,12 @@ function childReferences(scheduler: TaskScheduler): Map<string, string> {
 
 function childTasks(scheduler: TaskScheduler) {
 	const currentTaskIds = new Set(scheduler.list().map((task) => task.id));
-	const latestTasks = new Map<string, ScheduledTask>();
+	const latestTasks = new Map<string, Assignment>();
 	for (const entry of scheduler.root.sessionManager.getEntries()) {
 		if (
 			entry.type !== "custom" ||
 			entry.customType !== TASK_ENTRY ||
-			!Value.Check(TaskSchema, entry.data) ||
+			!Value.Check(AssignmentSchema, entry.data) ||
 			entry.data.ownerId !== scheduler.root.sessionId
 		)
 			continue;
@@ -82,7 +82,7 @@ function childTasks(scheduler: TaskScheduler) {
 		latestTasks.set(task.id, task);
 	}
 	for (const task of scheduler.list()) latestTasks.set(task.id, task);
-	const tasksByAgent = new Map<string, { task: ScheduledTask; currentBranchVisible: boolean }>();
+	const tasksByAgent = new Map<string, { task: Assignment; currentBranchVisible: boolean }>();
 	for (const task of latestTasks.values()) {
 		if (task.agentId) tasksByAgent.set(task.agentId, { task, currentBranchVisible: currentTaskIds.has(task.id) });
 	}
@@ -161,7 +161,7 @@ function projectToolMetadata(
 function childCapabilities(
 	manager: SessionManager,
 	runtime: ReturnType<SessionHost["session"]> | undefined,
-	task: ScheduledTask | undefined,
+	task: Assignment | undefined,
 	provider: ChildObserveCapabilityProvider,
 	toolName?: string,
 ): ChildCapabilities {

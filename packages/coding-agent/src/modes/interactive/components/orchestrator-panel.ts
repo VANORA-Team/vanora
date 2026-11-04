@@ -16,7 +16,7 @@ import {
 } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
 import type { MainTaskStatus } from "../../../core/main-task.ts";
-import type { ScheduledTask } from "../../../core/task-scheduler.ts";
+import type { Assignment } from "../../../core/task-scheduler.ts";
 import { type TodoItem, todoMarker } from "../../../core/todo.ts";
 import type { WorktreeSnapshot } from "../../../core/worktree-manager.ts";
 import { type ThemeColor, theme } from "../theme/theme.ts";
@@ -34,8 +34,8 @@ export interface OrchestratorPanelAgent {
 	worktreeId?: string;
 	role: string;
 	task: string;
-	status: ScheduledTask["status"];
-	reviewOutcome?: ScheduledTask["reviewOutcome"];
+	status: Assignment["status"];
+	reviewOutcome?: Assignment["reviewOutcome"];
 	todos: readonly TodoItem[];
 }
 
@@ -80,7 +80,7 @@ export interface OrchestratorPanelRow {
 	agentIndex?: number;
 	worktreeIndex?: number;
 	selected?: boolean;
-	status?: ScheduledTask["status"];
+	status?: Assignment["status"];
 	/** Continuation line of the selected agent's full task description. */
 	isTaskDescription?: boolean;
 	tabTargets?: Array<{ start: number; end: number; view: OrchestratorPanelView }>;
@@ -116,7 +116,7 @@ function truncateText(value: string, maxLength: number): string {
 }
 
 /** One-cell marker per state, so the state stays readable even in a narrow sidebar. */
-export function statusMarker(status: ScheduledTask["status"]): string {
+export function statusMarker(status: Assignment["status"]): string {
 	switch (status) {
 		case "created":
 			return "○";
@@ -139,7 +139,7 @@ export function statusMarker(status: ScheduledTask["status"]): string {
 	}
 }
 
-export function statusColor(status: ScheduledTask["status"]): ThemeColor {
+export function statusColor(status: Assignment["status"]): ThemeColor {
 	switch (status) {
 		case "created":
 		case "queued":
@@ -161,7 +161,7 @@ export function statusColor(status: ScheduledTask["status"]): ThemeColor {
 	}
 }
 
-export function formatTaskStatus(status: ScheduledTask["status"]): string {
+export function formatAssignmentStatus(status: Assignment["status"]): string {
 	switch (status) {
 		case "created":
 			return t("orchestrator.created");
@@ -403,7 +403,7 @@ export function buildWorktreeRows(input: OrchestratorPanelWorktreeInput): Orches
 				worktreeId: selected.id,
 				status: assignment.status,
 				prefix: "   ",
-				text: `   ${assignment.role} ${statusMarker(assignment.status)} ${formatTaskStatus(assignment.status)} · ${task}`,
+				text: `   ${assignment.role} ${statusMarker(assignment.status)} ${formatAssignmentStatus(assignment.status)} · ${task}`,
 			});
 			if (assignment.agentId) {
 				rows.push({
@@ -1189,7 +1189,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		});
 	}
 
-	private renderAgentRow(row: OrchestratorPanelRow, status: ScheduledTask["status"], width: number): string[] {
+	private renderAgentRow(row: OrchestratorPanelRow, status: Assignment["status"], width: number): string[] {
 		const baseColor: ThemeColor = row.selected ? "accent" : "text";
 		const marker = statusMarker(status);
 		return wrapRowText(row, width).map((line, index) => {

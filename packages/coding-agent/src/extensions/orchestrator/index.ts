@@ -1,7 +1,7 @@
 import type { ExtensionFactory } from "../../core/extensions/types.ts";
 import { t } from "../../core/i18n/index.ts";
 import type { Orchestrator } from "../../core/orchestrator.ts";
-import { formatTaskStatus } from "../../modes/interactive/components/orchestrator-panel.ts";
+import { formatAssignmentStatus } from "../../modes/interactive/components/orchestrator-panel.ts";
 /** UI bindings only. Scheduling and persistence live outside the reloadable extension runtime. */
 export function createOrchestratorExtension(getOrchestrator: () => Orchestrator | undefined): ExtensionFactory {
 	return (pi) => {
@@ -17,7 +17,7 @@ export function createOrchestratorExtension(getOrchestrator: () => Orchestrator 
 						.list()
 						.map(
 							(task) =>
-								`${task.id} · ${formatTaskStatus(task.status)} · ${task.request.role}\n${task.request.task}${task.error ? `\n${task.error}` : ""}`,
+								`${task.id} · ${formatAssignmentStatus(task.status)} · ${task.request.role}\n${task.request.task}${task.error ? `\n${task.error}` : ""}`,
 						)
 						.join("\n\n") || t("orchestrator.empty"),
 					"info",

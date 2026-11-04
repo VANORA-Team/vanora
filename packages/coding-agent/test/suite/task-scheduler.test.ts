@@ -19,16 +19,16 @@ import { HOST_CHILD } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import {
 	AGENT_MESSAGE,
+	type Assignment,
 	type AssignmentPacket,
+	AssignmentSchema,
 	childRoleTools,
 	type ResolvedPlannerStep,
-	type ScheduledTask,
 	TASK_ENTRY,
 	TASK_GROUP_ENTRY,
 	TASK_REPORT,
 	type TaskRequest,
 	type TaskRole,
-	TaskSchema,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
@@ -236,11 +236,7 @@ function recordHostCreate(): CreateChildSessionOptions[] {
 	return calls;
 }
 
-async function finished(
-	scheduler: Orchestrator["scheduler"],
-	id: string,
-	status: ScheduledTask["status"] = "completed",
-) {
+async function finished(scheduler: Orchestrator["scheduler"], id: string, status: Assignment["status"] = "completed") {
 	await vi.waitFor(() => expect(scheduler.inspect(id).status, JSON.stringify(scheduler.inspect(id))).toBe(status));
 	return scheduler.inspect(id);
 }
@@ -263,9 +259,9 @@ describe("orchestrator task scheduling", () => {
 			attempt: 1,
 			message: "inspect parser",
 		};
-		expect(Value.Check(TaskSchema, snapshot)).toBe(true);
-		expect(Value.Check(TaskSchema, { ...snapshot, status: "completed" })).toBe(true);
-		expect(Value.Check(TaskSchema, { ...snapshot, status: "awaiting_confirmation" })).toBe(false);
+		expect(Value.Check(AssignmentSchema, snapshot)).toBe(true);
+		expect(Value.Check(AssignmentSchema, { ...snapshot, status: "completed" })).toBe(true);
+		expect(Value.Check(AssignmentSchema, { ...snapshot, status: "awaiting_confirmation" })).toBe(false);
 	});
 
 	it("does not overwrite or archive a scout report after stopAll branch navigation", async () => {
@@ -419,7 +415,7 @@ describe("orchestrator task scheduling", () => {
 				(entry) =>
 					entry.type === "custom" &&
 					entry.customType === TASK_ENTRY &&
-					Value.Check(TaskSchema, entry.data) &&
+					Value.Check(AssignmentSchema, entry.data) &&
 					entry.data.id === task.id &&
 					entry.data.status === "running",
 			);
@@ -949,7 +945,7 @@ describe("orchestrator task scheduling", () => {
 			],
 		});
 		let reentered = false;
-		let nested: Promise<ScheduledTask> | undefined;
+		let nested: Promise<Assignment> | undefined;
 		scheduler.subscribe((event) => {
 			if (event.type === "task" && event.task.status === "running" && !reentered) {
 				reentered = true;
@@ -991,7 +987,7 @@ describe("orchestrator task scheduling", () => {
 
 	it("does not send work cancelled by the child-identity notification", async () => {
 		const { scheduler, children } = await setup();
-		let cancellation: Promise<ScheduledTask> | undefined;
+		let cancellation: Promise<Assignment> | undefined;
 		scheduler.subscribe((event) => {
 			if (event.type === "task" && event.task.status === "running" && event.task.agentId && !cancellation) {
 				cancellation = scheduler.cancel(event.task.id);
@@ -1013,7 +1009,7 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({ role: "scout", task: "running inspection" });
 		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
 		let recursive: Promise<void> | undefined;
-		let dispatch: Promise<ScheduledTask> | undefined;
+		let dispatch: Promise<Assignment> | undefined;
 		scheduler.subscribe((event) => {
 			if (event.type !== "task" || event.task.status !== "cancelled") return;
 			recursive = scheduler.stopAll();
@@ -1070,7 +1066,7 @@ describe("orchestrator task scheduling", () => {
 			const { scheduler, children, root } = await setup({
 				response: () => (trigger === "dependency release" ? [gate.response] : [fauxAssistantMessage("done")]),
 			});
-			let blocker: ScheduledTask | undefined;
+			let blocker: Assignment | undefined;
 			if (trigger === "dependency release") {
 				blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
 				await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
@@ -1150,7 +1146,7 @@ describe("orchestrator task scheduling", () => {
 			const earlier = await scheduler.delegate({ role: "scout", task: "earlier inspection" });
 			await finished(scheduler, earlier.id);
 			await root.session.waitForIdle();
-			let blocker: ScheduledTask | undefined;
+			let blocker: Assignment | undefined;
 			if (trigger === "dependency release") {
 				blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
 				await vi.waitFor(() => expect(providerCalls).toHaveLength(2));
@@ -1347,7 +1343,7 @@ describe("orchestrator task scheduling", () => {
 	it("queues immediate feedback behind the same task's active attempt", async () => {
 		const { scheduler, children } = await setup();
 		let continued = false;
-		let continuation: Promise<ScheduledTask> | undefined;
+		let continuation: Promise<Assignment> | undefined;
 		scheduler.subscribe((event) => {
 			if (event.type !== "task" || event.task.status !== "completed" || continued) return;
 			continued = true;
@@ -1800,7 +1796,7 @@ describe("orchestrator task scheduling", () => {
 
 	it("passes role model and thinking level to host.create when run creates a deferred child", async () => {
 		const original = await setup();
-		const task: ScheduledTask = {
+		const task: Assignment = {
 			id: "deferred-role-config-task",
 			ownerId: original.root.session.sessionId,
 			request: { role: "scout", task: "inspect deferred role model" },
