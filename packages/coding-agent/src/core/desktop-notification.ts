@@ -14,6 +14,7 @@ interface NotificationMessage {
 
 interface NotificationSession {
 	state: { messages: readonly NotificationMessage[] };
+	sessionName?: string;
 	getLastAssistantText(): string | undefined;
 }
 
@@ -38,37 +39,33 @@ function lastMessage(
 	return undefined;
 }
 
-function getNotificationContent(session: NotificationSession, aborted: boolean): { title: string; message: string } {
-	const lastUserIndex = session.state.messages.findLastIndex((message) => message.role === "user");
-	const userMessage = lastUserIndex >= 0 ? session.state.messages[lastUserIndex] : undefined;
-	const assistantMessage = lastMessage(session, "assistant", lastUserIndex + 1);
-	const userText =
-		userMessage?.content === undefined
-			? undefined
-			: typeof userMessage.content === "string"
-				? userMessage.content
-				: userMessage.content
-						.filter((part) => part.type === "text")
-						.map((part) => part.text ?? "")
-						.join("");
-	const task = summarize(userText) || "Agent run";
+function messageText(message: NotificationMessage | undefined): string | undefined {
+	if (!message?.content) return undefined;
+	if (typeof message.content === "string") return message.content;
+	return message.content
+		.filter((part) => part.type === "text")
+		.map((part) => part.text ?? "")
+		.join("");
+}
 
-	let title = "Task completed";
+function getNotificationContent(session: NotificationSession, aborted: boolean): { title: string; message: string } {
+	const firstUserMessage = session.state.messages.find((message) => message.role === "user");
+	const lastUserIndex = session.state.messages.findLastIndex((message) => message.role === "user");
+	const assistantMessage = lastMessage(session, "assistant", lastUserIndex + 1);
+	const title = session.sessionName?.trim() || summarize(messageText(firstUserMessage)) || "Vanora";
+
 	let result = summarize(session.getLastAssistantText()) || "The task finished without a text response.";
 	if (aborted || assistantMessage?.stopReason === "aborted") {
-		title = "Task aborted";
 		result = summarize(assistantMessage?.errorMessage) || "The run was stopped before completion.";
 	} else if (assistantMessage?.stopReason === "error") {
-		title = "Task failed";
 		result = summarize(assistantMessage.errorMessage) || "The model returned an error.";
 	} else if (assistantMessage?.stopReason === "length") {
-		title = "Task incomplete";
 		result = "The response was truncated at the model output limit.";
 	}
 
 	return {
-		title: `Vanora · ${title}`,
-		message: `Task: ${task}\nResult: ${result}`,
+		title,
+		message: result,
 	};
 }
 
@@ -88,7 +85,7 @@ export function notifyTaskCompletion(
 	if (mode === "off" || (mode === "background" && !isBackground)) return;
 	try {
 		const notification = getNotificationContent(session, aborted);
-		const icon = getBundledInteractiveAssetPath("vanora-icon.png");
+		const icon = getBundledInteractiveAssetPath("vanora-notification-icon.png");
 		const notificationOptions: { title: string; message: string; icon?: string; appID?: string } = {
 			...notification,
 			...(existsSync(icon) ? { icon } : {}),
