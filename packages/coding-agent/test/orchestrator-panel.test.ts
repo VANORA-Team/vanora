@@ -12,6 +12,7 @@ import {
 	formatContextPercent,
 	formatTokensPerSecond,
 	formatTtft,
+	nextSelectableRowIndex,
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
 	rowIndexAt,
@@ -29,6 +30,22 @@ function agent(partial: Partial<OrchestratorPanelAgent> & { taskId: string }): O
 		todos: [],
 		...partial,
 	};
+}
+
+const TASK_BUDGET = 48;
+const LONG_TASK_A = "Audit the parser\n  and write   a regression test for the sidebar\tdescription expansion path";
+const LONG_TASK_B = "Refactor the scheduler so every queued   agent keeps its own state machine\nand reports back";
+
+/** Mirror the panel's whitespace normalization so the expected text stays exact. */
+function cleanTask(value: string): string {
+	return value
+		.replace(/[\x00-\x1f\x7f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function collapsedTask(value: string): string {
+	return `${cleanTask(value).slice(0, TASK_BUDGET - 1)}…`;
 }
 
 function mouseEvent(
@@ -63,7 +80,7 @@ describe("orchestrator panel", () => {
 	});
 
 	test("shows an empty state that keeps the root entry", () => {
-		const rows = buildAgentRows({ agents: [], selectedIndex: 0, mainSelected: true });
+		const rows = buildAgentRows({ agents: [], selectedIndex: 0, mainSelected: true }, undefined);
 		expect(rows.filter((row) => row.kind !== "main").every((row) => row.kind === "empty")).toBe(true);
 		expect(rows[0]?.kind).toBe("main");
 		expect(rows[0]?.text).toContain(t("orchestrator.panel.root"));
@@ -75,16 +92,19 @@ describe("orchestrator panel", () => {
 	});
 
 	test("keeps the root row above the agents", () => {
-		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 });
+		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
 		expect(rows[0]).toMatchObject({ kind: "main", selected: false });
 		expect(rows[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
 		expect(rows[1]).toMatchObject({ kind: "agent", taskId: "task-1" });
 
-		const selected = buildAgentRows({
-			agents: [agent({ taskId: "task-1" })],
-			selectedIndex: 0,
-			mainSelected: true,
-		});
+		const selected = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1" })],
+				selectedIndex: 0,
+				mainSelected: true,
+			},
+			undefined,
+		);
 		expect(selected[0]).toMatchObject({ kind: "main", selected: true });
 		expect(selected[0]?.text.startsWith("›")).toBe(true);
 		// Only one row carries the cursor.
@@ -93,33 +113,38 @@ describe("orchestrator panel", () => {
 	});
 
 	test("shows task todos and review outcome without a child self-report label", () => {
-		const rows = buildAgentRows({
-			agents: [
-				agent({
-					taskId: "review-1",
-					role: "reviewer",
-					status: "completed",
-					reviewOutcome: "issues_found",
-					todos: [{ content: "run checks", status: "completed" }],
-				}),
-			],
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({
+						taskId: "review-1",
+						role: "reviewer",
+						status: "completed",
+						reviewOutcome: "issues_found",
+						todos: [{ content: "run checks", status: "completed" }],
+					}),
+				],
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		expect(rows.find((row) => row.kind === "agent")?.text).toContain(t("orchestrator.review.issues_found"));
 		expect(rows.find((row) => row.kind === "todo")?.text).toBe("    [x] run checks");
 	});
 
 	test("shows the main-task status on the root row", () => {
 		const base = { agents: [agent({ taskId: "task-1" })], selectedIndex: 0 };
-		expect(buildAgentRows({ ...base, mainTaskStatus: "pending_approval" })[0]?.text).toBe(
+		expect(buildAgentRows({ ...base, mainTaskStatus: "pending_approval" }, undefined)[0]?.text).toBe(
 			`  ${t("orchestrator.panel.root")} · ${t("orchestrator.mainTask.status.pendingApproval")}`,
 		);
-		expect(buildAgentRows({ ...base, mainTaskStatus: "accepted" })[0]?.text).toContain(
+		expect(buildAgentRows({ ...base, mainTaskStatus: "accepted" }, undefined)[0]?.text).toContain(
 			t("orchestrator.mainTask.status.accepted"),
 		);
 		// `off` and a missing main task keep the bare root label.
-		expect(buildAgentRows({ ...base, mainTaskStatus: "off" })[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
-		expect(buildAgentRows(base)[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
+		expect(buildAgentRows({ ...base, mainTaskStatus: "off" }, undefined)[0]?.text).toBe(
+			`  ${t("orchestrator.panel.root")}`,
+		);
+		expect(buildAgentRows(base, undefined)[0]?.text).toBe(`  ${t("orchestrator.panel.root")}`);
 	});
 
 	test("refreshes the root-row status from the main-task provider", () => {
@@ -141,13 +166,16 @@ describe("orchestrator panel", () => {
 	});
 
 	test("names the root row Orchestrator in en and 编排者 in zh", () => {
-		expect(buildAgentRows({ agents: [], selectedIndex: 0 })[0]?.text).toContain("Orchestrator");
+		expect(buildAgentRows({ agents: [], selectedIndex: 0 }, undefined)[0]?.text).toContain("Orchestrator");
 		setLocale("zh");
 		try {
-			const row = buildAgentRows({
-				agents: [agent({ taskId: "task-1", role: "执行者", task: "修复解析器" })],
-				selectedIndex: 0,
-			})[0];
+			const row = buildAgentRows(
+				{
+					agents: [agent({ taskId: "task-1", role: "执行者", task: "修复解析器" })],
+					selectedIndex: 0,
+				},
+				undefined,
+			)[0];
 			expect(row?.text).toContain("编排者");
 			expect(row?.text).not.toMatch(/[A-Za-z]/);
 		} finally {
@@ -156,18 +184,21 @@ describe("orchestrator panel", () => {
 	});
 
 	test("draws the agents and their todos one level below the root row", () => {
-		const rows = buildAgentRows({
-			agents: [
-				agent({ taskId: "task-1", todos: [{ content: "read the failure", status: "completed" }] }),
-				agent({
-					taskId: "task-2",
-					role: "reviewer",
-					status: "queued",
-					todos: [{ content: "apply the fix", status: "pending" }],
-				}),
-			],
-			selectedIndex: 1,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "task-1", todos: [{ content: "read the failure", status: "completed" }] }),
+					agent({
+						taskId: "task-2",
+						role: "reviewer",
+						status: "queued",
+						todos: [{ content: "apply the fix", status: "pending" }],
+					}),
+				],
+				selectedIndex: 1,
+			},
+			undefined,
+		);
 
 		// The root label sits left of the agent markers, which sit left of the todo markers.
 		expect(rows[0]?.text.indexOf(t("orchestrator.panel.root"))).toBe(2);
@@ -185,13 +216,16 @@ describe("orchestrator panel", () => {
 	});
 
 	test("draws a continuous trunk for todos and closes it on the last agent", () => {
-		const rows = buildAgentRows({
-			agents: [
-				agent({ taskId: "task-1", todos: [{ content: "first", status: "pending" }] }),
-				agent({ taskId: "task-2", todos: [{ content: "second", status: "pending" }] }),
-			],
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "task-1", todos: [{ content: "first", status: "pending" }] }),
+					agent({ taskId: "task-2", todos: [{ content: "second", status: "pending" }] }),
+				],
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
 		// Every todo of a non-last agent keeps the vertical line; the last agent closes the tree.
 		expect(todos[0]?.startsWith(" │ ")).toBe(true);
@@ -206,10 +240,13 @@ describe("orchestrator panel", () => {
 	test("keeps zh panel text free of English words", () => {
 		setLocale("zh");
 		try {
-			const rows = buildAgentRows({
-				agents: [agent({ taskId: "task-1", role: "执行者", task: "修复解析器" })],
-				selectedIndex: 0,
-			});
+			const rows = buildAgentRows(
+				{
+					agents: [agent({ taskId: "task-1", role: "执行者", task: "修复解析器" })],
+					selectedIndex: 0,
+				},
+				undefined,
+			);
 			const text = rows
 				.filter((row) => row.kind !== "empty")
 				.map((row) => row.text)
@@ -224,14 +261,14 @@ describe("orchestrator panel", () => {
 	});
 
 	test("keeps en panel text free of Chinese characters", () => {
-		const text = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 })
+		const text = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined)
 			.map((row) => row.text)
 			.join("\n");
 		expect(text).not.toMatch(/[\u4e00-\u9fff]/);
 	});
 
 	test("renders an agent without todos and without an empty todo row", () => {
-		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 });
+		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
 		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(1);
 		expect(rows.filter((row) => row.kind === "todo")).toHaveLength(0);
 		const line = rows.find((row) => row.kind === "agent")!.text;
@@ -241,10 +278,13 @@ describe("orchestrator panel", () => {
 
 	test("shows the state as a single character and never as a word", () => {
 		const statuses = ["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"] as const;
-		const rows = buildAgentRows({
-			agents: statuses.map((status, index) => agent({ taskId: `task-${index}`, status })),
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: statuses.map((status, index) => agent({ taskId: `task-${index}`, status })),
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		const agentRows = rows.filter((row) => row.kind === "agent");
 		expect(agentRows).toHaveLength(statuses.length);
 		for (const [index, status] of statuses.entries()) {
@@ -259,10 +299,13 @@ describe("orchestrator panel", () => {
 	});
 
 	test("keeps the state character before the role and the task text", () => {
-		const rows = buildAgentRows({
-			agents: [agent({ taskId: "task-1", task: "a task that is much longer than the task budget" })],
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", task: "a task that is much longer than the task budget" })],
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		const line = rows.find((row) => row.kind === "agent")!.text;
 		expect(line.indexOf(statusMarker("running"))).toBeLessThan(line.indexOf("worker"));
 		expect(line.indexOf("worker")).toBeLessThan(line.indexOf("a task"));
@@ -300,7 +343,7 @@ describe("orchestrator panel", () => {
 
 	test("wraps long rows onto several lines instead of cutting them off", () => {
 		const task = "fix the parser in the tree code";
-		const row = buildAgentRows({ agents: [agent({ taskId: "task-1", task })], selectedIndex: 0 })[1]!;
+		const row = buildAgentRows({ agents: [agent({ taskId: "task-1", task })], selectedIndex: 0 }, undefined)[1]!;
 		const wrapped = wrapRowText(row, 20);
 
 		expect(wrapped.length).toBeGreaterThan(1);
@@ -336,27 +379,33 @@ describe("orchestrator panel", () => {
 	});
 
 	test("nests each agent's todo list below its row", () => {
-		const rows = buildAgentRows({
-			agents: [
-				agent({
-					taskId: "task-1",
-					todos: [
-						{ content: "read the failure", status: "completed" },
-						{ content: "apply the fix", status: "in_progress" },
-					],
-				}),
-			],
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({
+						taskId: "task-1",
+						todos: [
+							{ content: "read the failure", status: "completed" },
+							{ content: "apply the fix", status: "in_progress" },
+						],
+					}),
+				],
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		const todos = rows.filter((row) => row.kind === "todo").map((row) => row.text);
 		expect(todos).toEqual(["    [x] read the failure", "    [>] apply the fix"]);
 	});
 
 	test("marks only the selected agent row", () => {
-		const rows = buildAgentRows({
-			agents: [agent({ taskId: "task-1" }), agent({ taskId: "task-2", role: "reviewer" })],
-			selectedIndex: 1,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1" }), agent({ taskId: "task-2", role: "reviewer" })],
+				selectedIndex: 1,
+			},
+			undefined,
+		);
 		const agents = rows.filter((row) => row.kind === "agent");
 		expect(agents[0]?.selected).toBe(false);
 		expect(agents[0]?.text.startsWith("›")).toBe(false);
@@ -367,7 +416,7 @@ describe("orchestrator panel", () => {
 	test("renders panel hints from the keybinding table", () => {
 		setKeybindings(new KeybindingsManager({ "app.orchestrator.cancelAgent": "k" }));
 		const hint = stripTerminalSequences(
-			buildAgentRows({ agents: [], selectedIndex: 0 })
+			buildAgentRows({ agents: [], selectedIndex: 0 }, undefined)
 				.map((row) => row.text)
 				.join("\n"),
 		);
@@ -428,12 +477,18 @@ describe("orchestrator panel", () => {
 		panel.onOpenAgent = open;
 		renderPanel(panel);
 
-		// Row 0 is the root entry, so the second agent sits on row 2.
-		const result = panel.handleMouse(mouseEvent(2));
+		// Row 0 is the root entry. The first agent is expanded, so row 2 is its description row and
+		// the second agent sits on row 3.
+		const description = panel.handleMouse(mouseEvent(2));
+		expect(description?.handled).toBe(true);
+		expect(panel.getSelectedTaskId()).toBe("task-1");
+		expect(open).not.toHaveBeenCalled();
 
+		const result = panel.handleMouse(mouseEvent(3));
 		expect(result?.handled).toBe(true);
 		expect(panel.getSelectedTaskId()).toBe("task-2");
 		expect(open).toHaveBeenCalledWith("task-2");
+		expect(open).toHaveBeenCalledOnce();
 	});
 
 	test("returns to the root view when its row is clicked", () => {
@@ -503,11 +558,13 @@ describe("orchestrator panel", () => {
 		panel.setAgents(agents);
 		const open = vi.fn();
 		panel.onOpenAgent = open;
-		renderPanel(panel);
-
-		const rows = buildAgentRows({ agents, selectedIndex: 0 });
-		const todoIndex = rows.findIndex((row) => row.kind === "todo");
-		const result = panel.handleMouse(mouseEvent(todoIndex));
+		// The initial selection expands task-1, so click the rendered todo line rather than assuming
+		// every earlier row is exactly one line tall.
+		const todoLine = renderPanel(panel, 40, 20)
+			.map(stripTerminalSequences)
+			.findIndex((line) => line.includes("apply the fix"));
+		expect(todoLine).toBeGreaterThan(0);
+		const result = panel.handleMouse(mouseEvent(todoLine, "click"));
 
 		expect(result?.handled).toBe(true);
 		expect(panel.getSelectedTaskId()).toBe("task-2");
@@ -542,8 +599,113 @@ describe("orchestrator panel", () => {
 
 		panel.handleMouse(mouseEvent(0));
 
-		// Row 0 is the root entry, so row 5 of the list is agent task-4.
-		expect(open).toHaveBeenCalledWith("task-4");
+		// Row 0 is the root entry and the selected first agent adds a description row, so row 5 is task-3.
+		expect(open).toHaveBeenCalledWith("task-3");
+	});
+
+	test("keeps an unselected agent row collapsed at the task budget", () => {
+		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
+		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-b");
+		const collapsed = rows.find((row) => row.kind === "agent" && row.taskId === "task-a");
+
+		expect(TASK_BUDGET).toBe(48);
+		expect(collapsed?.text).toContain(collapsedTask(LONG_TASK_A));
+		expect(collapsed?.text).toContain("…");
+		expect(collapsed?.text).not.toContain("sidebar description expansion path");
+		expect(collapsed?.isTaskDescription).not.toBe(true);
+		// Only the selected agent owns continuation rows.
+		expect(rows.filter((row) => row.isTaskDescription).map((row) => row.taskId)).toEqual(["task-b"]);
+	});
+
+	test("expands the selected agent's full task description below its row", () => {
+		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
+		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-a");
+		const descriptions = rows.filter((row) => row.isTaskDescription);
+
+		expect(descriptions).toHaveLength(1);
+		expect(descriptions.every((row) => row.taskId === "task-a")).toBe(true);
+		const described = descriptions.map((row) => row.text.slice(row.prefix.length)).join("");
+		expect(cleanTask(described)).toBe(cleanTask(LONG_TASK_A));
+		expect(described).not.toContain("…");
+		// The description sits directly below its agent and before that agent's todos.
+		const agentIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-a");
+		expect(rows[agentIndex + 1]?.isTaskDescription).toBe(true);
+	});
+
+	test("collapses the previous agent when the selection moves", () => {
+		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
+		const rows = buildAgentRows({ agents, selectedIndex: 1 }, "task-b");
+		const descriptions = rows.filter((row) => row.isTaskDescription);
+
+		expect(descriptions).toHaveLength(1);
+		expect(descriptions[0]?.taskId).toBe("task-b");
+		expect(descriptions.some((row) => row.taskId === "task-a")).toBe(false);
+		const described = descriptions.map((row) => row.text.slice(row.prefix.length)).join("");
+		expect(cleanTask(described)).toBe(cleanTask(LONG_TASK_B));
+		expect(described).not.toContain("…");
+	});
+
+	test("skips description rows when navigating and never selects one as a task", () => {
+		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
+		const rows = buildAgentRows({ agents, selectedIndex: 0 }, "task-a");
+		const aIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-a");
+		const bIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === "task-b");
+		const descriptionIndex = rows.findIndex((row) => row.isTaskDescription);
+
+		expect(descriptionIndex).toBeGreaterThan(aIndex);
+		expect(descriptionIndex).toBeLessThan(bIndex);
+		expect(nextSelectableRowIndex(rows, aIndex, 1)).toBe(bIndex);
+		expect(nextSelectableRowIndex(rows, bIndex, -1)).toBe(aIndex);
+		// Walking down from A may only land on rows that resolve to a task id.
+		for (let index = aIndex; index !== -1; index = nextSelectableRowIndex(rows, index, 1)) {
+			expect(rows[index]?.kind).toBe("agent");
+			expect(rows[index]?.isTaskDescription).not.toBe(true);
+			expect(rows[index]?.taskId).toBeTruthy();
+		}
+		expect(nextSelectableRowIndex(rows, aIndex, -1)).toBe(-1);
+
+		// The live panel agrees: Down lands on B, Up returns to A, and neither selects a description row.
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents(agents);
+		expect(panel.getSelectedTaskId()).toBe("task-a");
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedTaskId()).toBe("task-b");
+		panel.handleInput("\x1b[A");
+		expect(panel.getSelectedTaskId()).toBe("task-a");
+	});
+
+	test("renders every wrapped description line without truncating it", () => {
+		const task = `${LONG_TASK_A} and then keep going with more detail that must survive the sidebar width`;
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "task-a", task })]);
+		const lines = renderPanel(panel, 40, 30).map(stripTerminalSequences);
+
+		const rows = buildAgentRows({ agents: [agent({ taskId: "task-a", task })], selectedIndex: 0 }, "task-a");
+		const description = rows.find((row) => row.isTaskDescription);
+		expect(description).toBeDefined();
+		const wrapped = wrapRowText(description!, 40);
+		expect(wrapped.length).toBeGreaterThan(1);
+		for (const line of wrapped) {
+			expect(line).not.toContain("…");
+			expect(lines).toContain(line);
+		}
+		expect(lines.filter((line) => wrapped.includes(line))).toHaveLength(wrapped.length);
+	});
+
+	test("collapses the old description and expands the new one in the same render", () => {
+		const agents = [agent({ taskId: "task-a", task: LONG_TASK_A }), agent({ taskId: "task-b", task: LONG_TASK_B })];
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents(agents);
+		const lines = () => renderPanel(panel, 40, 30).map(stripTerminalSequences);
+
+		// These words only appear past the 48-character budget, so a collapsed row cannot show them.
+		expect(lines().some((line) => line.includes("expansion"))).toBe(true);
+		expect(lines().some((line) => line.includes("machine"))).toBe(false);
+
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedTaskId()).toBe("task-b");
+		expect(lines().some((line) => line.includes("expansion"))).toBe(false);
+		expect(lines().some((line) => line.includes("machine"))).toBe(true);
 	});
 
 	test("focuses without opening when a click does not hit an agent or todo row", () => {
@@ -561,10 +723,13 @@ describe("orchestrator panel", () => {
 		expect(panel.handleMouse(mouseEvent(0, "wheel"))).toBeUndefined();
 		expect(open).not.toHaveBeenCalled();
 		expect(openMain).not.toHaveBeenCalled();
-		const rows = buildAgentRows({
-			agents: Array.from({ length: 12 }, (_, index) => agent({ taskId: `task-${index}` })),
-			selectedIndex: 0,
-		});
+		const rows = buildAgentRows(
+			{
+				agents: Array.from({ length: 12 }, (_, index) => agent({ taskId: `task-${index}` })),
+				selectedIndex: 0,
+			},
+			undefined,
+		);
 		expect(rowIndexAt(rows, 0, 4)).toBe(4);
 		expect(rows[rowIndexAt(rows, 0, 4) ?? 0]?.kind).toBe("agent");
 		expect(rowIndexAt(rows, 0, 99)).toBeUndefined();

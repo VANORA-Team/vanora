@@ -58,6 +58,8 @@ export interface OrchestratorPanelRow {
 	agentIndex?: number;
 	selected?: boolean;
 	status?: ScheduledTask["status"];
+	/** Continuation line of the selected agent's full task description. */
+	isTaskDescription?: boolean;
 }
 
 const MAX_TASK_LENGTH = 48;
@@ -185,7 +187,10 @@ function panelHint(): string {
 }
 
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
-export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanelRow[] {
+export function buildAgentRows(
+	input: OrchestratorPanelInput,
+	selectedTaskId: string | undefined,
+): OrchestratorPanelRow[] {
 	// The first row always returns to the main conversation, so the panel is never a dead end while
 	// a child transcript is open. Its trailing status describes the main task, when there is one.
 	const mainStatus = input.mainTaskStatus ? formatMainTaskStatus(input.mainTaskStatus) : undefined;
@@ -225,6 +230,17 @@ export function buildAgentRows(input: OrchestratorPanelInput): OrchestratorPanel
 		// Todos hang off their agent's branch, so they stay aligned under the agent row. The trunk is
 		// only drawn while the agent has a following sibling; a closing branch aligns with spaces.
 		const childPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK}${TODO_INDENT}`;
+		if (agent.taskId === selectedTaskId) {
+			// The full task text stays untruncated; the renderer wraps it to the panel width.
+			rows.push({
+				kind: "todo",
+				isTaskDescription: true,
+				taskId: agent.taskId,
+				agentIndex: index,
+				prefix: childPrefix,
+				text: `${childPrefix}${cleanText(agent.task)}`,
+			});
+		}
 		const visibleTodos = agent.todos.slice(0, maxTodos);
 		for (const todo of visibleTodos) {
 			rows.push({
@@ -268,6 +284,18 @@ export function wrapRowText(row: OrchestratorPanelRow, width: number): string[] 
 	// line only repeats the connector column.
 	const firstPrefix = row.text.slice(0, prefix.length);
 	return wrapped.map((line, index) => `${index === 0 ? firstPrefix : prefix}${line}`);
+}
+
+/**
+ * Next agent row in `direction`, skipping description and other non-agent rows. Returns -1 when no
+ * agent row lies in that direction, so callers can apply their own boundary behavior.
+ */
+export function nextSelectableRowIndex(rows: OrchestratorPanelRow[], fromIndex: number, direction: 1 | -1): number {
+	for (let index = fromIndex + direction; index >= 0 && index < rows.length; index += direction) {
+		const row = rows[index];
+		if (row?.kind === "agent" && row.isTaskDescription !== true) return index;
+	}
+	return -1;
 }
 
 /** Map a viewport click row to the content row, using the same list the keyboard and renderer use. */
@@ -363,7 +391,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	focusable = true;
 	focusOrder = 1;
 	private agents: OrchestratorPanelAgent[] = [];
-	private selectedIndex = 0;
+	/** In-memory only: the task id that owns the cursor and the one expanded description. */
+	private selectedTaskId: string | undefined;
 	/** True while the main session row, not an agent row, is the highlighted entry. */
 	private mainSelected = false;
 	private _focused = false;
@@ -524,39 +553,73 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		if (JSON.stringify(this.agents) !== JSON.stringify(agents)) this.textSelection.clear();
-		const previousTaskId = this.agents[this.selectedIndex]?.taskId;
+		const previousTaskId = this.selectedTaskId;
+		const previousIndex = this.selectedAgentIndex();
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
 		const preservedIndex = previousTaskId ? this.agents.findIndex((agent) => agent.taskId === previousTaskId) : -1;
-		this.selectedIndex =
-			preservedIndex >= 0 ? preservedIndex : Math.min(this.selectedIndex, Math.max(0, this.agents.length - 1));
+		// A vanished selection falls back to the same slot, matching the old index clamp.
+		const fallbackIndex = Math.min(Math.max(0, previousIndex), Math.max(0, this.agents.length - 1));
+		this.selectedTaskId = this.agents[preservedIndex >= 0 ? preservedIndex : fallbackIndex]?.taskId;
 		// With no agents the main row is the only entry, so it carries the cursor.
 		if (this.agents.length === 0) this.mainSelected = true;
 	}
 
+	/** Index of the selected agent in the current list, or -1 when it is gone. */
+	private selectedAgentIndex(): number {
+		return this.selectedTaskId ? this.agents.findIndex((agent) => agent.taskId === this.selectedTaskId) : -1;
+	}
+
+	/** Row index of the selected agent in an already-built row list, or -1 when there is none. */
+	private selectedRowIndex(rows: readonly OrchestratorPanelRow[]): number {
+		if (this.selectedTaskId === undefined) return -1;
+		return rows.findIndex((row) => row.kind === "agent" && row.taskId === this.selectedTaskId);
+	}
+
+	/** Rows for the current selection, shared by navigation, hit testing, and rendering. */
+	private selectionRows(): OrchestratorPanelRow[] {
+		return buildAgentRows(
+			{
+				agents: this.agents,
+				selectedIndex: Math.max(0, this.selectedAgentIndex()),
+				mainSelected: this.mainSelected,
+				mainTaskStatus: this.mainTaskStatus,
+			},
+			this.getSelectedTaskId(),
+		);
+	}
+
 	getSelectedTaskId(): string | undefined {
-		return this.mainSelected ? undefined : this.agents[this.selectedIndex]?.taskId;
+		if (this.mainSelected) return undefined;
+		return this.agents.some((agent) => agent.taskId === this.selectedTaskId) ? this.selectedTaskId : undefined;
 	}
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(data, "tui.select.up")) {
 			if (this.mainSelected) return;
-			if (this.selectedIndex === 0) {
+			const rows = this.selectionRows();
+			const rowIndex = this.selectedRowIndex(rows);
+			const nextIndex = rowIndex < 0 ? -1 : nextSelectableRowIndex(rows, rowIndex, -1);
+			// The root row is the boundary above the first agent, not part of agent navigation.
+			if (nextIndex < 0) {
 				this.setMainSelected();
 				return;
 			}
-			this.selectedIndex -= 1;
+			this.selectedTaskId = rows[nextIndex]?.taskId;
 			this.selectionChanged();
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (this.mainSelected) {
 				if (this.agents.length === 0) return;
 				this.mainSelected = false;
-				this.selectedIndex = Math.min(this.selectedIndex, this.agents.length - 1);
+				if (this.selectedAgentIndex() < 0) this.selectedTaskId = this.agents[0]?.taskId;
 				this.selectionChanged();
 				return;
 			}
-			if (this.selectedIndex >= this.agents.length - 1) return;
-			this.selectedIndex += 1;
+			const rows = this.selectionRows();
+			const rowIndex = this.selectedRowIndex(rows);
+			const nextIndex = rowIndex < 0 ? -1 : nextSelectableRowIndex(rows, rowIndex, 1);
+			if (nextIndex < 0) return;
+			this.selectedTaskId = rows[nextIndex]?.taskId;
 			this.selectionChanged();
 		} else if (kb.matches(data, "tui.select.confirm")) {
 			if (this.mainSelected) {
@@ -646,12 +709,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Rows start at the panel's top edge, so the panel-local y is the rows viewport y. */
 	private rowAt(y: number): OrchestratorPanelRow | undefined {
 		if (y < 0 || y >= this.rowsView.viewportHeight) return undefined;
-		const rows = buildAgentRows({
-			agents: this.agents,
-			selectedIndex: this.selectedIndex,
-			mainSelected: this.mainSelected,
-			mainTaskStatus: this.mainTaskStatus,
-		});
+		const rows = this.selectionRows();
 		const index = this.rowIndexAtLine(rows, Math.floor(y) + Math.max(0, Math.trunc(this.rowsView.scrollTop)));
 		const row = index === undefined ? undefined : rows[index];
 		return row?.kind === "empty" ? undefined : row;
@@ -663,9 +721,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.setMainSelected();
 			return true;
 		}
-		if (row.agentIndex === undefined) return false;
-		if (row.agentIndex === this.selectedIndex && !this.mainSelected) return false;
-		this.selectedIndex = row.agentIndex;
+		// Description rows carry their parent agent's taskId, so a click there selects the parent.
+		if (row.taskId === undefined) return false;
+		if (row.taskId === this.selectedTaskId && !this.mainSelected) return false;
+		this.selectedTaskId = row.taskId;
 		this.mainSelected = false;
 		this.selectionChanged();
 		return true;
@@ -696,12 +755,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		this.renderedWidth = lineWidth;
 		const lines: string[] = [];
-		for (const row of buildAgentRows({
-			agents: this.agents,
-			selectedIndex: this.selectedIndex,
-			mainSelected: this.mainSelected,
-			mainTaskStatus: this.mainTaskStatus,
-		})) {
+		for (const row of this.selectionRows()) {
+			if (row.isTaskDescription) {
+				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("dim", line));
+				continue;
+			}
 			if (row.kind === "agent" && row.status) {
 				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
 				continue;
