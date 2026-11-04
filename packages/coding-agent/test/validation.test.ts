@@ -112,6 +112,53 @@ describe("controlled validation tool", () => {
 		expect(calls[0].options.cwd).toBe(repoRoot.replace(/\/$/, ""));
 	});
 
+	it("runs in the active assignment worktree and rejects an explicit conflicting ID", async () => {
+		const calls: Array<{ cwd: string }> = [];
+		const spawnProcess = ((_executable: string, _args: readonly string[], options: { cwd: string }) => {
+			calls.push({ cwd: options.cwd });
+			const child = fakeProcess();
+			queueMicrotask(() => child.emit("close", 0));
+			return child as never;
+		}) as never;
+		const tool = createValidationTool(repoRoot, {
+			getIdentity: () => ({ ownerId: "root", taskId: "task", agentId: "agent", attempt: 1, worktreeId: "tree-a" }),
+			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: repoRoot } : undefined),
+			spawnProcess,
+		});
+		const result = await call(tool, { profile: "diff-check" });
+		expect(calls[0]?.cwd).toBe(repoRoot.replace(/\/$/, ""));
+		expect(JSON.parse(result.content[0].type === "text" ? result.content[0].text : "{}")).toMatchObject({
+			worktreeId: "tree-a",
+		});
+		await expect(call(tool, { profile: "diff-check", worktreeId: "tree-b" })).rejects.toThrow(
+			"worktreeId must match the active task assignment",
+		);
+	});
+
+	it("fails closed when an assigned worktree cannot be resolved and keeps root validation in root cwd", async () => {
+		const unresolved = createValidationTool(repoRoot, {
+			getIdentity: () => ({ ownerId: "root", taskId: "task", agentId: "agent", attempt: 1, worktreeId: "missing" }),
+			resolveWorktree: async () => undefined,
+		});
+		await expect(call(unresolved, { profile: "diff-check" })).rejects.toThrow("Cannot resolve worktree missing");
+
+		const calls: Array<{ cwd: string }> = [];
+		const rootTool = createValidationTool(repoRoot, {
+			getIdentity: () => undefined,
+			spawnProcess: ((_executable: string, _args: readonly string[], options: { cwd: string }) => {
+				calls.push({ cwd: options.cwd });
+				const child = fakeProcess();
+				queueMicrotask(() => child.emit("close", 0));
+				return child as never;
+			}) as never,
+		});
+		await call(rootTool, { profile: "diff-check" });
+		expect(calls[0]?.cwd).toBe(repoRoot.replace(/\/$/, ""));
+		await expect(call(rootTool, { profile: "diff-check", worktreeId: "model-selected" })).rejects.toThrow(
+			"worktreeId must match the active task assignment",
+		);
+	});
+
 	it("passes only the explicit non-secret subprocess environment allowlist", async () => {
 		vi.stubEnv("DATABASE_URL", "postgres://user:password@example.invalid/db");
 		vi.stubEnv("NODE_OPTIONS", "--require ./untrusted.js");
