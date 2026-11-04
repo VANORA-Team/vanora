@@ -13,7 +13,7 @@ For programmatic creation, persistence, and tree navigation, see the [`SessionMa
 
 By default, `<session-id>` is a UUID. Callers can supply a custom ID through the SDK or `--session-id`. For `<path>`, Vanora removes the leading path separator and replaces `/`, `\\`, and `:` with `-`.
 
-Subagent sessions created by the orchestrator are stored one level deeper, under the parent session's own ID:
+Child sessions created by the orchestrator are stored one level deeper, under the parent session's own ID:
 
 ```
 ~/.vanora/agent/sessions/--<path>--/<parent-session-id>/children/<timestamp>_<session-id>.jsonl

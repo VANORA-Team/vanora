@@ -361,8 +361,8 @@ export function isOrchestratorTool(name: string): boolean {
 }
 
 /**
- * A work queue over persistent SessionHost conversations. Logical task groups hold requests while
- * each assignment owns one agent conversation; later feedback reuses that assignment's conversation.
+ * A work queue over persistent SessionHost sessions. Logical task groups hold requests while
+ * each assignment owns one child agent; later feedback reuses that assignment's agent.
  * Only the root owns this scheduler. Children receive a messaging tool, never a delegation tool.
  */
 export class TaskScheduler {

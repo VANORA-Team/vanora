@@ -388,7 +388,7 @@ export function createChildObserveTool(
 				: undefined;
 			if (params.taskId && !task) throw new Error("Task does not belong to the current root session");
 			const id = task?.agentId ?? params.sessionId;
-			if (!id) throw new Error("Task has no associated child session");
+			if (!id) throw new Error("Task has no associated child agent");
 			const hosted = host.list(scheduler.root.sessionId).find((child) => child.id === id);
 			const runtime = hosted && !hosted.closed ? host.session(id) : undefined;
 			const sessionManager = readonlyChildSession(host, scheduler, id, references);

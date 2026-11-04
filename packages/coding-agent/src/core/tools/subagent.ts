@@ -9,8 +9,8 @@ export function createSubagentTool(host: SessionHost, parentId: string) {
 		name: "subagent",
 		label: "Subagent",
 		description:
-			"Create or continue a persistent child conversation. Reuse sessionId for review feedback; do not create a replacement agent. Background work returns immediately and reports completion automatically. Do not poll. Only delegate when the user or applicable instructions request it.",
-		promptSnippet: "Create, continue, inspect, or stop a persistent child conversation",
+			"Create or continue a persistent child agent. Reuse sessionId for review feedback; do not create a replacement agent. Background work returns immediately and reports completion automatically. Do not poll. Only delegate when the user or applicable instructions request it.",
+		promptSnippet: "Create, continue, inspect, or stop a persistent child agent",
 		exposure: "model-only",
 		parameters: Type.Object({
 			action: Type.Union(

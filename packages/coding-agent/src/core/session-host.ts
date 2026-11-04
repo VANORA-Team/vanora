@@ -612,7 +612,7 @@ export class SessionHost {
 		}
 	}
 
-	/** Restore child conversations and pending reports, never unfinished model work. */
+	/** Restore child agents and pending reports, never unfinished model work. */
 	async restore(parentId: string): Promise<void> {
 		const parent = this.get(parentId);
 		for (const entry of parent.session.sessionManager.getEntries()) {
@@ -730,7 +730,7 @@ export class SessionHost {
 
 	private get(id: string, allowClosed = false): HostedSession {
 		const entry = this.sessions.get(id);
-		if (!entry) throw new Error(`Unknown hosted session: ${id}`);
+		if (!entry) throw new Error(`Unknown child session: ${id}`);
 		if (entry.closed && !allowClosed) throw new Error(`Session is closed: ${id}`);
 		return entry;
 	}

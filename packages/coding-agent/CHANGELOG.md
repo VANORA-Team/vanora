@@ -59,6 +59,7 @@
 - Separated assignment completion from main-task acceptance. Agent runs finish as `completed` or `failed` without a child self-report or mandatory reviewer gate. The root submits the overall result for user acceptance only after linked assignments settle.
 - Orchestration tool rows show compact actions and statuses. Partial tool updates are accumulated from deltas rather than repeatedly sending full output snapshots.
 - The `planner` role no longer has file-reading tools and works from findings instead.
+- Child agents are now described consistently as agents, with "session" reserved for their persisted records. The child-agent system prompt and the `subagent` and `delegate` tool descriptions were clarified accordingly.
 
 ### Removed
 
