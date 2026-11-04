@@ -293,6 +293,8 @@ describe("interactive orchestration bindings", () => {
 		expect(sections).toContain("Do not ask children to self-report completion");
 		expect(sections).toContain("Worker packets must state goal, allowed files or symbols, concrete instructions");
 		expect(sections).toContain("keep the affected worker unassigned");
+		expect(sections).toContain("include a scoped commit in implementation packets");
+		expect(sections).toContain("rebase the root worktree onto the completed integration branch");
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("tasks");
