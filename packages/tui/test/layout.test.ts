@@ -330,6 +330,24 @@ describe("viewport layout", () => {
 		}
 	});
 
+	it("closes a preserved scrollbar background at the view boundary", () => {
+		const background = "\x1b[42m";
+		const content = {
+			render: (width: number) => Array.from({ length: 8 }, () => `${background}${"x".repeat(width)}`),
+			invalidate: () => {},
+		};
+		const scrollView = new ScrollView(content, {
+			scrollbar: "auto",
+			scrollbarTrackStyle: (text) => text,
+			scrollbarThumbStyle: (text) => text,
+		});
+		renderLayoutFrame(scrollView, 6, 4, () => {});
+		scrollView.scrollBy(1);
+		const frame = renderLayoutFrame(scrollView, 6, 4, () => {});
+
+		for (const line of frame.lines) assert.ok(line.endsWith("\x1b[0m\x1b]8;;\x07"));
+	});
+
 	it("updates reserved scrollbar layout at runtime", () => {
 		const scrollView = new ScrollView(new Text("123456", 0, 0), { scrollbar: "always" });
 		const render = () => renderLayoutFrame(new HStack([scrollView], { align: "start" }), 6, 2, () => {});

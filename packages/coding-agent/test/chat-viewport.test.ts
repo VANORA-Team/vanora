@@ -135,6 +135,36 @@ function rendererSelection(ui: TuiAltScreen): unknown {
 }
 
 describe("chat viewport selection wiring", () => {
+	test("omits message sender bars when copying transcript rows", async () => {
+		const terminal = new VirtualTerminal(60, 12);
+		const copied: string[] = [];
+		const ui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		const viewport = baseViewport({
+			document: new VirtualText(["▌ hello", "▌", "▌ Hello. What would you like to work on?"]),
+			scrollbar: "hidden",
+			copySelection: (text) => ui.copyTextToClipboard(text),
+			copyOnSelect: () => ui.getCopyOnSelect(),
+		});
+		ui.setLayoutRoot(viewport.root);
+		ui.start();
+		try {
+			await terminal.waitForRender();
+			// Start at the first content cell; the sender bar must stay outside the selection.
+			terminal.sendInput("\x1b[<0;2;2M");
+			terminal.sendInput("\x1b[<32;55;4M");
+			terminal.sendInput("\x1b[<0;55;4m");
+			expect(viewport.transcript.selection.selectedText).toBe("hello\n\nHello. What would you like to work on?");
+			expect(copied).toEqual(["hello\n\nHello. What would you like to work on?"]);
+		} finally {
+			ui.stop();
+		}
+	});
+
 	test("copies undecorated virtual rows across lines and clamps a drag into the sidebar", async () => {
 		const terminal = new VirtualTerminal(60, 12);
 		const copied: string[] = [];

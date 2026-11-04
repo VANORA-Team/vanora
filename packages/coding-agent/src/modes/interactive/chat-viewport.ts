@@ -7,13 +7,17 @@ import {
 	type Focusable,
 	Frame,
 	getKeybindings,
+	getTextSelectionLineColumns,
 	HStack,
 	isFocusable,
 	isImageLine,
 	isVirtualDocument,
+	joinSelectedLines,
 	ScrollView,
 	type ScrollViewOptions,
 	type ScrollViewScrollbar,
+	sliceByColumn,
+	stripTerminalSequences,
 	TextSelectionController,
 	type TextSelectionServices,
 	type TuiMouseDispatchResult,
@@ -33,8 +37,30 @@ import {
 	DEFAULT_CHAT_SEARCH_STYLES,
 } from "./chat-search.ts";
 import { keyDisplayText } from "./components/keybinding-hints.ts";
+import { MESSAGE_SENDER_BAR } from "./components/message-block.ts";
 import { InputPane } from "./input-pane.ts";
 import { theme } from "./theme/theme.ts";
+
+/** Number of leading painted cells that belong to a message block instead of its text. */
+function messageSelectionPrefixWidth(line: string): number {
+	const plain = stripTerminalSequences(line);
+	if (!plain.startsWith(MESSAGE_SENDER_BAR)) return 0;
+	return plain.startsWith(`${MESSAGE_SENDER_BAR} `) ? 2 : 1;
+}
+
+/** Remove the sender decoration and the output padding from one selected message row. */
+function stripMessageSelectionPrefix(text: string, sourceLine: string, startColumn: number): string {
+	const prefixWidth = messageSelectionPrefixWidth(sourceLine);
+	if (prefixWidth === 0 || startColumn >= prefixWidth) return text;
+	if (startColumn === 0 && text.startsWith(MESSAGE_SENDER_BAR)) text = text.slice(MESSAGE_SENDER_BAR.length);
+	if (text.startsWith(" ")) text = text.slice(1);
+	return text;
+}
+
+/** Last visible cell before the right-side fill added by a message component. */
+function messageSelectionTextEnd(line: string): number {
+	return visibleWidth(stripTerminalSequences(line).trimEnd());
+}
 
 /** Cells the jump-to-latest label occupies on the transcript's last visible row. */
 interface JumpToLatestSpan {
@@ -157,7 +183,15 @@ class ChatPaneDocument extends Container implements VirtualDocument {
 		}
 
 		const view = this.view();
-		if (view?.selection.range) result = view.selection.highlightLines(result, start);
+		if (view?.selection.range) {
+			result = view.selection.highlightLines(result, start, {
+				minColumnAt: (line) => {
+					const prefixWidth = messageSelectionPrefixWidth(line);
+					return prefixWidth > 0 ? prefixWidth : undefined;
+				},
+				maxColumnAt: (line) => messageSelectionTextEnd(line),
+			});
+		}
 		// The label only belongs on the range that reaches the transcript's last visible row.
 		if (view && end === view.scrollTop + view.viewportHeight) {
 			const span = view.jumpToLatestSpan(width);
@@ -259,25 +293,72 @@ export class FocusableTranscriptScrollView extends ScrollView implements Focusab
 		this.jumpToLatestLabel = jumpToLatestLabel;
 		this.keyboardOwner = keyboardOwner;
 		this.selection = new TextSelectionController({
-			pointAt: ({ x, y }) =>
-				this.lastContentHeight > 0 && this.viewportHeight > 0
-					? {
-							row: Math.max(
-								0,
-								Math.min(
-									this.lastContentHeight - 1,
-									this.scrollTop + Math.max(0, Math.min(this.viewportHeight - 1, y)),
-								),
-							),
-							col: Math.max(0, Math.min(this.getContentWidth(this.viewportWidth) - 1, x)),
-						}
-					: undefined,
+			pointAt: ({ x, y }) => {
+				if (this.lastContentHeight <= 0 || this.viewportHeight <= 0) return undefined;
+				const row = Math.max(
+					0,
+					Math.min(this.lastContentHeight - 1, this.scrollTop + Math.max(0, Math.min(this.viewportHeight - 1, y))),
+				);
+				const width = this.getContentWidth(this.viewportWidth);
+				const line =
+					component instanceof ChatPaneDocument ? (component.sourceLines(row, row + 1)[0] ?? "") : undefined;
+				const maxColumn = Math.max(0, width - 1);
+				const minColumn = Math.min(maxColumn, messageSelectionPrefixWidth(line ?? ""));
+				return { row, col: Math.max(minColumn, Math.min(maxColumn, Math.max(0, x))) };
+			},
 			lineAt: (row) =>
 				component instanceof ChatPaneDocument
 					? (component.sourceLines(row, row + 1)[0] ?? "")
 					: isVirtualDocument(component)
 						? (component.renderLines(this.getContentWidth(this.viewportWidth), row, row + 1)[0] ?? "")
 						: (component.render(this.getContentWidth(this.viewportWidth))[row] ?? ""),
+			extract:
+				component instanceof ChatPaneDocument
+					? (range) => {
+							const selectedRows: Array<{ text: string; source: string }> = [];
+							for (let row = range.start.row; row <= range.end.row; row++) {
+								const sourceLine = component.sourceLines(row, row + 1)[0] ?? "";
+								const localRow = row - range.start.row;
+								const columns = getTextSelectionLineColumns(sourceLine, localRow, {
+									start: { ...range.start, row: 0 },
+									end: { ...range.end, row: range.end.row - range.start.row },
+								});
+								const selected = stripTerminalSequences(
+									sliceByColumn(sourceLine, columns.start, Math.max(0, columns.end - columns.start), true),
+								);
+								selectedRows.push({
+									text: stripMessageSelectionPrefix(selected, sourceLine, columns.start),
+									source: sourceLine,
+								});
+							}
+							const isEmptyPaintedRow = (row: { text: string; source: string }): boolean => {
+								const sourceText = stripTerminalSequences(row.source).trim();
+								return row.text.trim() === "" && (sourceText === "" || sourceText === MESSAGE_SENDER_BAR);
+							};
+							const isMessageSeparator = (index: number): boolean => {
+								if (!isEmptyPaintedRow(selectedRows[index]!)) return false;
+								let previous = index - 1;
+								while (previous >= 0 && isEmptyPaintedRow(selectedRows[previous]!)) previous--;
+								let next = index + 1;
+								while (next < selectedRows.length && isEmptyPaintedRow(selectedRows[next]!)) next++;
+								return (
+									previous >= 0 &&
+									next < selectedRows.length &&
+									messageSelectionPrefixWidth(selectedRows[previous]!.source) > 0 &&
+									messageSelectionPrefixWidth(selectedRows[next]!.source) > 0
+								);
+							};
+							const lines: string[] = [];
+							for (let index = 0; index < selectedRows.length; index++) {
+								if (isMessageSeparator(index)) {
+									if (lines[lines.length - 1] !== "") lines.push("");
+								} else {
+									lines.push(selectedRows[index]!.text);
+								}
+							}
+							return joinSelectedLines(lines);
+						}
+					: undefined,
 			requestRender: () => this.requestSelectionRender(),
 			...(copy === undefined ? {} : { copy }),
 			...(copyOnSelect === undefined ? {} : { copyOnSelect }),

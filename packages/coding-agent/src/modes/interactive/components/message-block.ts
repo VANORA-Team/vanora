@@ -21,12 +21,12 @@ function sameLines(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** The half-width cell that marks the speaker on every row of the block. */
-const SENDER_BAR = "▌";
+export const MESSAGE_SENDER_BAR = "▌";
 
 function senderBar(sender: MessageSender): string {
-	if (sender === "user") return `${theme.getFgAnsi("accent")}${SENDER_BAR}\x1b[39m`;
+	if (sender === "user") return `${theme.getFgAnsi("accent")}${MESSAGE_SENDER_BAR}\x1b[39m`;
 	const color = theme.appearance === "light" ? rgbColor(0, 126, 151) : rgbColor(47, 190, 201);
-	return `${foregroundAnsi(color, theme.getColorMode())}${SENDER_BAR}\x1b[39m`;
+	return `${foregroundAnsi(color, theme.getColorMode())}${MESSAGE_SENDER_BAR}\x1b[39m`;
 }
 
 function senderBackground(sender: MessageSender): string {

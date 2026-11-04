@@ -363,7 +363,11 @@ function replaceScrollbarCell(
 	const cellPaddingBefore = " ".repeat(Math.max(0, column - start));
 	const cellPaddingAfter = " ".repeat(Math.max(0, end - column - 1));
 	const targetStyle = `\x1b[0m\x1b]8;;\x07${preserveTargetBackground ? getActiveBackgroundAnsi(targetPrefix) : ""}`;
-	return `${before}${beforePadding}${targetStyle}${cellPaddingBefore}${replacement}${cellPaddingAfter}${after}`;
+	// The scrollbar occupies the last cell of the view. The source line may put its reset after
+	// that cell, which sliceByColumn cannot carry into `after`; close the preserved background here
+	// so it cannot bleed into the adjacent pane or frame border.
+	const reset = "\x1b[0m\x1b]8;;\x07";
+	return `${before}${beforePadding}${targetStyle}${cellPaddingBefore}${replacement}${cellPaddingAfter}${reset}${after}`;
 }
 
 export function getScrollbarGeometry(box: LayoutBox, includeHiddenAuto = false): ScrollbarGeometry | undefined {

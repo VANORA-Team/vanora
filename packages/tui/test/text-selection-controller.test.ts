@@ -63,6 +63,20 @@ describe("component text selection controller", () => {
 		assert.deepEqual(copied, ["first  \nsec"]);
 	});
 
+	it("closes a background style after highlighting a clipped line", () => {
+		const line = "\x1b[42mhello     \x1b[49m";
+		const selection = new TextSelectionController({
+			pointAt: ({ x, y }) => ({ row: y, col: x }),
+			lineAt: () => line,
+			requestRender: () => {},
+		});
+		selection.press({ x: 0, y: 0 });
+		selection.drag({ x: 5, y: 0 });
+		selection.release({ x: 5, y: 0 });
+
+		assert.ok(selection.highlightLines([line], 0)[0]?.endsWith("\x1b[49m"));
+	});
+
 	it("supports word and line clicks without automatically copying when disabled", () => {
 		const { selection, copied } = fixture(false);
 		const p = { x: 2, y: 0 };

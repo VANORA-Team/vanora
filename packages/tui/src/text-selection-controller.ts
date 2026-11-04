@@ -9,6 +9,7 @@ import {
 	getTextSelectionRange,
 	highlightSelectedText,
 	isSameTextSelectionPoint,
+	type TextSelectionHighlightOptions,
 	type TextSelectionPoint,
 	type TextSelectionRange,
 	type TextSelectionState,
@@ -103,7 +104,7 @@ export class TextSelectionController {
 	}
 
 	/** Highlight the intersection with a rendered document slice without changing the source lines. */
-	highlightLines(lines: readonly string[], startRow: number): string[] {
+	highlightLines(lines: readonly string[], startRow: number, options: TextSelectionHighlightOptions = {}): string[] {
 		const range = this.range;
 		if (!range) return [...lines];
 		const localRange = {
@@ -111,13 +112,16 @@ export class TextSelectionController {
 			end: { ...range.end, row: range.end.row - startRow },
 		};
 		const result = [...lines];
-		for (const highlight of getTextSelectionHighlights(localRange, lines)) {
+		for (const highlight of getTextSelectionHighlights(localRange, lines, options)) {
 			const line = result[highlight.row];
 			if (line === undefined || isImageLine(line)) continue;
 			const before = sliceByColumn(line, 0, highlight.startCol, true);
 			const selected = sliceByColumn(line, highlight.startCol, highlight.endCol - highlight.startCol, true);
 			const after = sliceByColumn(line, highlight.endCol, Math.max(0, visibleWidth(line) - highlight.endCol), true);
-			result[highlight.row] = `${before}${highlightSelectedText(selected)}${after}`;
+			// A clipped slice can drop a trailing background reset that follows the selected cells.
+			// Restore it so a message background cannot bleed into the next pane.
+			const backgroundReset = line.includes("\x1b[49m") ? "\x1b[49m" : "";
+			result[highlight.row] = `${before}${highlightSelectedText(selected)}${after}${backgroundReset}`;
 		}
 		return result;
 	}

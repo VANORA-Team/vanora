@@ -65,6 +65,10 @@ export interface TextSelectionHighlightOptions {
 	maxRow?: number;
 	minColumn?: number;
 	maxColumn?: number;
+	/** Per-line lower column bound for painted decorations that are not selectable. */
+	minColumnAt?: (line: string, row: number) => number | undefined;
+	/** Per-line upper column bound for painted decorations that are not selectable. */
+	maxColumnAt?: (line: string, row: number) => number | undefined;
 }
 
 /** Screen geometry needed to turn a pointer cell into a content point. */
@@ -282,7 +286,14 @@ export function getTextSelectionHighlights(
 	const lastRow = Math.min(options.maxRow ?? lines.length - 1, lines.length - 1, range.end.row);
 	const highlights: TextSelectionHighlight[] = [];
 	for (let row = firstRow; row <= lastRow; row++) {
-		const columns = getTextSelectionLineColumns(lines[row] ?? "", row, range, options.minColumn, options.maxColumn);
+		const line = lines[row] ?? "";
+		const columns = getTextSelectionLineColumns(
+			line,
+			row,
+			range,
+			options.minColumnAt?.(line, row) ?? options.minColumn,
+			options.maxColumnAt?.(line, row) ?? options.maxColumn,
+		);
 		if (columns.end <= columns.start) continue;
 		highlights.push({ row, startCol: columns.start, endCol: columns.end });
 	}
