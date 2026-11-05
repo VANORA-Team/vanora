@@ -130,10 +130,12 @@ export interface ResolvedPlannerStep {
 
 export const TaskRequestSchema = Type.Object({
 	role: AgentRoleSchema,
+	title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
 	task: Type.String({ minLength: 1, maxLength: 16000 }),
 	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	scope: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String({ minLength: 1 })),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
@@ -196,14 +198,6 @@ function readAssignmentSnapshot(data: unknown): { task: Assignment; repaired: bo
 	if (!Value.Check(AssignmentSchema, repaired)) return undefined;
 	return { task: structuredClone(repaired) as Assignment, repaired: true };
 }
-export interface TaskAssignmentRequest {
-	role: AgentRole;
-	scope?: string;
-	worktreeId?: string;
-	planStepId?: string;
-	assignmentPacket?: AssignmentPacket;
-}
-
 export interface TaskSchedulerOptions {
 	host: SessionHost;
 	root: AgentSession;
@@ -292,7 +286,7 @@ function requireWorkerPacket(packet: unknown): WorkerExecutionPacket {
 }
 
 function planningGateError(): string {
-	return "A direct worker assignment requires either a planner-backed planStepId or an explicit skipPlanningReason on the task group. Record why planning is unnecessary, or create the task group with plannerPath and pass planStepId.";
+	return "A direct worker assignment requires either a planner-backed planStepId or an explicit skipPlanningReason on the task assignment. Record why planning is unnecessary, or create the assignment with plannerPath and pass planStepId.";
 }
 
 function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPacket {
@@ -353,8 +347,8 @@ export function isOrchestratorTool(name: string): boolean {
 }
 
 /**
- * A work queue over persistent SessionHost sessions. Logical task groups hold requests while
- * each assignment owns one child agent; later feedback reuses that assignment's agent.
+ * A work queue over persistent SessionHost sessions. An assignment is the logical task and owns
+ * one child agent; later feedback reuses that assignment's agent.
  * Only the root owns this scheduler. Children receive a messaging tool, never a delegation tool.
  */
 export class TaskScheduler {
@@ -658,68 +652,24 @@ export class TaskScheduler {
 		return task;
 	}
 
-	listTaskGroups(): TaskGroupSnapshot[] {
-		const groups = new Map<string, TaskGroup>();
-		for (const entry of this.root.sessionManager.getBranch()) {
-			if (
-				entry.type !== "custom" ||
-				entry.customType !== TASK_GROUP_ENTRY ||
-				!Value.Check(TaskGroupSchema, entry.data)
-			)
-				continue;
-			if (entry.data.ownerId === this.root.sessionId) groups.set(entry.data.id, structuredClone(entry.data));
-		}
-		return [...groups.values()].map((group) => this.taskGroupSnapshot(group));
-	}
-
-	inspectTaskGroup(id: string): TaskGroupSnapshot {
-		const group = this.listTaskGroups().find((candidate) => candidate.id === id);
-		if (!group) throw new Error(`Unknown task on the current branch: ${id}`);
-		return group;
-	}
-
-	createTaskGroup(request: TaskGroupRequest): TaskGroupSnapshot {
-		if (!Value.Check(TaskGroupRequestSchema, request) || !request.task.trim())
-			throw new Error("Invalid task request");
+	async createAssignment(request: TaskRequest, signal?: AbortSignal): Promise<Assignment> {
+		if (!Value.Check(TaskRequestSchema, request) || !request.task.trim()) throw new Error("Invalid task request");
 		if (request.skipPlanningReason !== undefined && !request.skipPlanningReason.trim())
 			throw new Error("skipPlanningReason must be a non-empty reason");
-		for (const dependency of request.dependsOn ?? []) {
-			if (!this.listTaskGroups().some((group) => group.id === dependency)) this.inspect(dependency);
-		}
-		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
-		const mainTask = this.getMainTask();
-		const group: TaskGroup = {
-			id: randomUUID(),
-			ownerId: this.root.sessionId,
-			request: {
-				...structuredClone(request),
-				title: request.title?.trim().slice(0, 160) || request.task.trim().slice(0, 160),
-				...(request.skipPlanningReason !== undefined
-					? { skipPlanningReason: request.skipPlanningReason.trim() }
-					: {}),
-			},
-			...(mainTask && ["pending_approval", "running", "awaiting_acceptance"].includes(mainTask.status)
-				? { mainTaskId: mainTask.id }
-				: {}),
-			requestAnchorId: this.latestUserMessageId(),
-			createdAt: Date.now(),
-		};
-		this.saveTaskGroup(group);
-		return this.inspectTaskGroup(group.id);
-	}
-
-	async createAssignment(
-		taskGroupId: string,
-		request: TaskAssignmentRequest,
-		signal?: AbortSignal,
-	): Promise<Assignment> {
-		const group = this.inspectTaskGroup(taskGroupId);
 		const creationNavigationGeneration = this.root.sessionManager.getNavigationGeneration();
-		if (group.cancelledAt !== undefined) throw new Error(`Task ${taskGroupId} is cancelled`);
 		if (!Value.Check(AgentRoleSchema, request.role)) throw new Error("Invalid agent role");
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
-		this.assertWriteAllowed(request.role, group.mainTaskId);
+		const mainTask = this.getMainTask();
+		const mainTaskId =
+			mainTask && ["pending_approval", "running", "awaiting_acceptance"].includes(mainTask.status)
+				? mainTask.id
+				: undefined;
+		this.assertWriteAllowed(request.role, mainTaskId);
+		const knownIds = new Set(this.list().map((item) => item.id));
+		for (const dependency of request.dependsOn ?? []) {
+			if (!knownIds.has(dependency)) throw new Error(`Unknown dependency assignment: ${dependency}`);
+		}
 		let cwd: string | undefined;
 		if (request.worktreeId) {
 			if (!this.options.resolveWorktree) throw new Error(`Cannot resolve worktree ${request.worktreeId}`);
@@ -728,18 +678,18 @@ export class TaskScheduler {
 				throw new Error(`Cannot resolve worktree ${request.worktreeId}`);
 			cwd = resolved.cwd;
 		}
-		if (request.planStepId && !group.request.plannerPath)
-			throw new Error("planStepId requires a task group linked to a plannerPath");
-		if (request.assignmentPacket && request.role === "worker" && group.request.plannerPath)
+		if (request.planStepId && !request.plannerPath)
+			throw new Error("planStepId requires a task assignment linked to a plannerPath");
+		if (request.assignmentPacket && request.role === "worker" && request.plannerPath)
 			throw new Error("A planner-linked assignment must use its resolved planner step packet");
 		let assignmentPacket: AssignmentPacket;
-		if (request.role === "worker" && group.request.plannerPath) {
+		if (request.role === "worker" && request.plannerPath) {
 			if (!request.planStepId) throw new Error("A planner-linked worker assignment requires planStepId");
 			if (!this.options.resolvePlannerStep)
-				throw new Error(`Cannot resolve planner step ${request.planStepId} in ${group.request.plannerPath}`);
-			const resolved = await this.options.resolvePlannerStep(group.request.plannerPath, request.planStepId);
+				throw new Error(`Cannot resolve planner step ${request.planStepId} in ${request.plannerPath}`);
+			const resolved = await this.options.resolvePlannerStep(request.plannerPath, request.planStepId);
 			if (!resolved || resolved.step.id !== request.planStepId)
-				throw new Error(`Unknown planner step ${request.planStepId} in ${group.request.plannerPath}`);
+				throw new Error(`Unknown planner step ${request.planStepId} in ${request.plannerPath}`);
 			if (resolved.status !== "ready") {
 				throw new Error(
 					`Planner step ${request.planStepId} needs a root decision: ${JSON.stringify(resolved.rootDecisions)}`,
@@ -747,7 +697,7 @@ export class TaskScheduler {
 			}
 			assignmentPacket = plannerExecutionPacket(resolved.step);
 			for (const dependencyId of resolved.step.dependencies) {
-				const dependency = await this.options.resolvePlannerStep(group.request.plannerPath, dependencyId);
+				const dependency = await this.options.resolvePlannerStep(request.plannerPath, dependencyId);
 				if (!dependency || dependency.step.id !== dependencyId)
 					throw new Error(`Unknown dependency step ${dependencyId} for planner step ${request.planStepId}`);
 				if (dependency.status !== "ready") {
@@ -756,8 +706,7 @@ export class TaskScheduler {
 					);
 				}
 				const dependencyAssignments = this.list().filter(
-					(assignment) =>
-						assignment.plannerPath === group.request.plannerPath && assignment.planStepId === dependencyId,
+					(assignment) => assignment.plannerPath === request.plannerPath && assignment.planStepId === dependencyId,
 				);
 				if (
 					dependencyAssignments.length === 0 ||
@@ -772,32 +721,41 @@ export class TaskScheduler {
 			// Creation is the only decision point: legacy direct assignments are grandfathered so resuming a
 			// session mid-run never re-gates work that was already accepted. The gate only checks that a
 			// declaration exists; it never judges whether the declaration is correct.
-			if (assignmentPacket.role === "worker" && !group.request.skipPlanningReason)
-				throw new Error(planningGateError());
+			if (assignmentPacket.role === "worker" && !request.skipPlanningReason) throw new Error(planningGateError());
 		}
+		const normalized: TaskRequest = {
+			...structuredClone(request),
+			title: request.title?.trim().slice(0, 160) || request.task.trim().slice(0, 160),
+			...(request.skipPlanningReason !== undefined ? { skipPlanningReason: request.skipPlanningReason.trim() } : {}),
+		};
+		const requestAnchorId = this.latestUserMessageId();
 		const task: Assignment = {
 			id: randomUUID(),
 			ownerId: this.root.sessionId,
-			taskGroupId: group.id,
-			...(group.mainTaskId ? { mainTaskId: group.mainTaskId } : {}),
+			...(mainTaskId ? { mainTaskId } : {}),
 			...(request.worktreeId ? { worktreeId: request.worktreeId } : {}),
-			...(group.request.plannerPath ? { plannerPath: group.request.plannerPath } : {}),
-			...(group.request.skipPlanningReason ? { skipPlanningReason: group.request.skipPlanningReason } : {}),
+			...(request.plannerPath ? { plannerPath: request.plannerPath } : {}),
+			...(normalized.skipPlanningReason ? { skipPlanningReason: normalized.skipPlanningReason } : {}),
 			...(request.planStepId ? { planStepId: request.planStepId } : {}),
 			assignmentPacket,
 			...(request.scope?.trim() ? { scope: request.scope.trim() } : {}),
 			request: {
-				role: request.role,
-				task: group.request.task,
-				context: group.request.context,
-				acceptance: group.request.acceptance,
-				dependsOn: group.request.dependsOn,
+				role: normalized.role,
+				task: normalized.task,
+				...(normalized.title ? { title: normalized.title } : {}),
+				context: normalized.context,
+				acceptance: normalized.acceptance,
+				dependsOn: normalized.dependsOn,
 			},
-			requestAnchorId: group.requestAnchorId,
+			requestAnchorId,
 			status: "created",
 			attempt: 1,
-			message: this.taskMessage(group.request, request.scope, assignmentPacket, request.planStepId),
+			message: this.taskMessage(normalized, request.scope, assignmentPacket, request.planStepId),
 		};
+		// Persist the created assignment before child creation, mirroring the old group snapshot: an
+		// interrupted or rejected creation leaves a readable created assignment rather than a gap, and
+		// the isCurrent guard below can observe it on the active branch.
+		this.save(task);
 		const roleConfig = this.settingsManager.getRoleConfig(request.role);
 		const child = await this.host.create({
 			parentId: this.root.sessionId,
@@ -806,18 +764,18 @@ export class TaskScheduler {
 			thinkingLevel: roleConfig?.thinkingLevel,
 			role: request.role,
 			isCurrent: () =>
-				this.root.sessionId === group.ownerId &&
+				this.root.sessionId === task.ownerId &&
 				this.root.sessionManager.getNavigationGeneration() === creationNavigationGeneration &&
-				(!group.requestAnchorId ||
-					this.root.sessionManager.getBranch().some((entry) => entry.id === group.requestAnchorId)) &&
-				this.listTaskGroups().some((candidate) => candidate.id === group.id),
-			name: `${request.role}: ${group.request.task.slice(0, 80)}`,
+				(!task.requestAnchorId ||
+					this.root.sessionManager.getBranch().some((entry) => entry.id === task.requestAnchorId)) &&
+				this.list().some((item) => item.id === task.id),
+			name: `${request.role}: ${request.task.slice(0, 80)}`,
 			tools: childRoleTools(request.role, () => this.options.getWorkerTools()),
 			excludeTools: CHILD_EXCLUDED_TOOLS,
 			systemPrompt: this.childSystemPrompt(request.role),
 		});
 		try {
-			const assigned = { ...task, agentId: child.id };
+			const assigned = { ...(this.tasks.get(task.id) ?? task), agentId: child.id };
 			this.save(assigned);
 			this.options.configureAgent?.(this.host.session(child.id), structuredClone(assigned));
 			return this.inspect(assigned.id);
@@ -913,40 +871,16 @@ export class TaskScheduler {
 	}
 
 	private assertMainTaskExecutionsSettled(mainTask: MainTask): void {
-		const groups = this.listTaskGroups().filter((group) => group.mainTaskId === mainTask.id);
-		for (const group of groups) {
-			if (
-				group.status === "unassigned" ||
-				group.status === "created" ||
-				group.status === "queued" ||
-				group.status === "running" ||
-				group.status === "stalled"
-			)
-				throw new Error(`Main task has unsettled executions in task ${group.id} (${group.status})`);
+		for (const task of this.list()) {
+			if (task.mainTaskId !== mainTask.id) continue;
+			if (["created", "queued", "running"].includes(task.status))
+				throw new Error(`Main task has unsettled executions in task ${task.id} (${task.status})`);
 		}
 	}
 
 	/** Internal convenience for host integrations. The model-facing lifecycle uses task and subagent tools. */
 	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<TaskDelegationResult> {
-		if (!Value.Check(TaskRequestSchema, request) || !request.task.trim()) throw new Error("Invalid task request");
-		const group = this.createTaskGroup({
-			task: request.task,
-			plannerPath: request.plannerPath,
-			skipPlanningReason: request.skipPlanningReason,
-			context: request.context,
-			acceptance: request.acceptance,
-			dependsOn: request.dependsOn,
-		});
-		const assignment = await this.createAssignment(
-			group.id,
-			{
-				role: request.role,
-				worktreeId: request.worktreeId,
-				planStepId: request.planStepId,
-				assignmentPacket: request.assignmentPacket,
-			},
-			signal,
-		);
+		const assignment = await this.createAssignment(request, signal);
 		return (await this.sendAssignment(assignment.id, undefined, signal)) as TaskDelegationResult;
 	}
 
@@ -1052,14 +986,6 @@ export class TaskScheduler {
 		await this.active.get(id);
 		this.pump();
 		return this.inspect(id);
-	}
-
-	async cancelTaskGroup(id: string): Promise<TaskGroupSnapshot> {
-		let group = this.inspectTaskGroup(id);
-		await Promise.all(group.assignments.map((task) => this.cancel(task.id)));
-		group = { ...group, cancelledAt: Date.now() };
-		this.saveTaskGroup(group);
-		return this.inspectTaskGroup(id);
 	}
 
 	/** Omitted worktree IDs inherit the root session's cwd, so treat those assignments as using root. */
@@ -1291,47 +1217,19 @@ export class TaskScheduler {
 		return structuredClone(snapshot);
 	}
 
-	private taskGroupSnapshot(group: TaskGroup): TaskGroupSnapshot {
-		const assignments = this.list().filter((task) => task.taskGroupId === group.id);
-		let status: TaskGroupSnapshot["status"];
-		if (group.cancelledAt !== undefined) status = "cancelled";
-		else if (assignments.length === 0) status = "unassigned";
-		else if (assignments.some((task) => task.status === "running")) status = "running";
-		else if (assignments.some((task) => task.status === "queued")) status = "queued";
-		else if (assignments.some((task) => task.status === "created")) status = "created";
-		else if (assignments.some((task) => task.status === "stalled")) status = "stalled";
-		else if (assignments.some((task) => task.status === "failed" || task.status === "interrupted")) status = "failed";
-		else if (assignments.some((task) => task.status === "cancelled")) status = "cancelled";
-		else status = "completed";
-		return { ...structuredClone(group), status, assignments };
-	}
-
 	private inspectDependency(id: string): {
-		assignmentId?: string;
-		taskId?: string;
+		taskId: string;
 		status: string;
-		assignments?: Array<{ assignmentId: string; agentId?: string; output?: string }>;
+		agentId?: string;
 		output?: string;
 	} {
 		const assignment = this.list().find((task) => task.id === id);
-		if (assignment) {
-			return {
-				assignmentId: assignment.id,
-				...(assignment.taskGroupId ? { taskId: assignment.taskGroupId } : {}),
-				status: assignment.status,
-				...(assignment.agentId ? { agentId: assignment.agentId } : {}),
-				...(assignment.result ? { output: assignment.result.slice(0, 16000) } : {}),
-			};
-		}
-		const group = this.inspectTaskGroup(id);
+		if (!assignment) throw new Error(`Unknown dependency task: ${id}`);
 		return {
-			taskId: group.id,
-			status: group.status,
-			assignments: group.assignments.map((task) => ({
-				assignmentId: task.id,
-				...(task.agentId ? { agentId: task.agentId } : {}),
-				...(task.result ? { output: task.result.slice(0, 16000) } : {}),
-			})),
+			taskId: assignment.id,
+			status: assignment.status,
+			...(assignment.agentId ? { agentId: assignment.agentId } : {}),
+			...(assignment.result ? { output: assignment.result.slice(0, 16000) } : {}),
 		};
 	}
 
@@ -1613,8 +1511,7 @@ export class TaskScheduler {
 		const output = task.result ?? "";
 		const outputPreview = output.slice(0, 2400);
 		const summary = {
-			taskId: task.taskGroupId,
-			assignmentId: task.id,
+			taskId: task.id,
 			agentId: task.agentId,
 			role: task.request.role,
 			status: task.status,
@@ -1675,7 +1572,7 @@ export class TaskScheduler {
 	}
 
 	private taskMessage(
-		request: TaskGroupRequest,
+		request: TaskRequest,
 		scope?: string,
 		assignmentPacket?: AssignmentPacket,
 		planStepId?: string,
