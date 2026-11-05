@@ -391,6 +391,10 @@ export class TaskScheduler {
 	private indexedLeafId: string | undefined;
 	/** Assignment ids whose persisted snapshot used a removed status value and needs rewriting on restore. */
 	private readonly repaired = new Set<string>();
+	private readonly visibleTasks = new Map<string, Assignment>();
+	private branchVersion: string | undefined;
+	private indexedEntryCount = 0;
+	private indexedLeafId: string | undefined;
 	private readonly active = new Map<string, Promise<void>>();
 	private readonly attemptBindings = new Map<
 		string,
