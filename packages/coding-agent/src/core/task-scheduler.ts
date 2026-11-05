@@ -948,6 +948,24 @@ export class TaskScheduler {
 			if (["created", "queued", "running"].includes(task.status))
 				throw new Error(`Main task has unsettled executions in task ${task.id} (${task.status})`);
 		}
+		const unreviewed = this.list().find(
+			(assignment) =>
+				assignment.mainTaskId === mainTask.id &&
+				assignment.status === "completed" &&
+				!isReviewSatisfied(assignment),
+		);
+		if (unreviewed) {
+			const gate = reviewGateState(unreviewed);
+			const reason =
+				gate === "stale"
+					? "review was invalidated by a new attempt"
+					: gate === "failed"
+						? `review outcome was ${unreviewed.review?.outcome}`
+						: "has not been reviewed";
+			throw new Error(
+				`Cannot submit the main task while assignment ${unreviewed.id} (${unreviewed.request.role}) ${reason}`,
+			);
+		}
 	}
 
 	/** Internal convenience for host integrations. The model-facing lifecycle uses task and subagent tools. */
@@ -988,6 +1006,9 @@ export class TaskScheduler {
 			message,
 			result: undefined,
 			error: undefined,
+			review: undefined,
+			reviewTargetAssignmentId: undefined,
+			reviewTargetAttempt: undefined,
 			reviewOutcome: undefined,
 			reviewScope: undefined,
 			reviewEvidence: undefined,
@@ -1637,13 +1658,19 @@ export class TaskScheduler {
 			status: task.status,
 			...(output ? { outputPreview, outputTruncated: output.length > outputPreview.length } : {}),
 			...(task.error ? { error: task.error.slice(0, 1000) } : {}),
+			...(requiresReview(task) ? { reviewGate: reviewGateState(task) } : {}),
 		};
+		const reviewGate = reviewGateState(task);
+		const reviewNotice =
+			reviewGate === "pending" || reviewGate === "stale"
+				? " This assignment requires a passing review before dependents release or the main task can be submitted."
+				: "";
 		// Do not await the parent's entire run while holding a worker slot.
 		void this.root
 			.sendCustomMessage(
 				{
 					customType: TASK_REPORT,
-					content: `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.\n${JSON.stringify(summary)}`,
+					content: `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.${reviewNotice}\n${JSON.stringify(summary)}`,
 					display: true,
 					details: { ...summary, attempt: task.attempt, deliveryId: result?.deliveryId },
 				},
