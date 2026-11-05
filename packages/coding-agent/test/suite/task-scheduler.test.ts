@@ -24,10 +24,10 @@ import {
 	type AssignmentPacket,
 	AssignmentSchema,
 	childRoleTools,
+	LEGACY_TASK_GROUP_ENTRY,
 	type ResolvedPlannerStep,
 	TASK_ATTEMPT_ENTRY,
 	TASK_ENTRY,
-	TASK_GROUP_ENTRY,
 	TASK_REPORT,
 	type TaskRequest,
 	TaskScheduler,
@@ -83,9 +83,18 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 }
 
 function withTestPacket(request: TaskRequest): TaskRequest {
+	// Most tests exercise scheduling mechanics rather than the planning boundary, so direct worker
+	// delegations declare why planning is unnecessary. Planner-linked requests keep planStepId and
+	// never gain skipPlanningReason.
+	const skipPlanningReason =
+		request.skipPlanningReason ??
+		(request.role === "worker" && !request.plannerPath && !request.planStepId
+			? "trivial scheduling assertion"
+			: undefined);
 	return {
 		...request,
 		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, request.task),
+		...(skipPlanningReason ? { skipPlanningReason } : {}),
 	};
 }
 
@@ -432,26 +441,28 @@ describe("orchestrator task scheduling", () => {
 		orchestrators.push(orchestrator);
 		const scheduler = orchestrator.scheduler;
 		const anchor = root.sessionManager.appendCustomEntry("async-create.anchor", {});
-		const task = scheduler.createTaskGroup({ task: "create child during navigation" });
-		const groupEntry = root.sessionManager
+		const assignment = scheduler.createAssignment({
+			role: "scout",
+			task: "create child during navigation",
+			assignmentPacket: testAssignmentPacket("scout", "create child during navigation"),
+		});
+		await creationStarted;
+		// The created assignment snapshot is persisted before child creation, so it can be located on
+		// the branch and used to navigate back while the child factory is still parked.
+		const createdEntry = root.sessionManager
 			.getBranch()
 			.findLast(
 				(entry) =>
 					entry.type === "custom" &&
-					entry.customType === TASK_GROUP_ENTRY &&
-					typeof entry.data === "object" &&
-					entry.data !== null &&
-					"id" in entry.data &&
-					entry.data.id === task.id,
+					entry.customType === TASK_ENTRY &&
+					Value.Check(AssignmentSchema, entry.data) &&
+					entry.data.status === "created",
 			);
-		if (!groupEntry) throw new Error("Task group snapshot was not saved");
-		const assignment = scheduler.createAssignment(task.id, {
-			role: "scout",
-			assignmentPacket: testAssignmentPacket("scout", task.request.task),
-		});
-		await creationStarted;
+		if (!createdEntry) throw new Error("Created assignment snapshot was not saved");
+		const createdId = scheduler.list()[0]?.id;
+		if (!createdId) throw new Error("Created assignment was not listed");
 		root.sessionManager.branch(anchor);
-		root.sessionManager.branch(groupEntry.id);
+		root.sessionManager.branch(createdEntry.id);
 		releaseCreation();
 		await factoryReturned;
 		await expect(assignment).rejects.toThrow("Session host is shutting down");
@@ -459,7 +470,10 @@ describe("orchestrator task scheduling", () => {
 		expect(
 			root.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === HOST_CHILD),
 		).toBe(false);
-		expect(scheduler.inspectTaskGroup(task.id).status).toBe("unassigned");
+		// The interrupted creation leaves a readable created assignment with no child agent.
+		const restored = scheduler.inspect(createdId);
+		expect(restored.status).toBe("created");
+		expect(restored.agentId).toBeUndefined();
 	});
 
 	it("reconciles a navigated-to running snapshot and allows explicit continuation", async () => {
@@ -915,7 +929,7 @@ describe("orchestrator task scheduling", () => {
 		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 	});
 
-	it("creates separate task groups for identical requests", async () => {
+	it("creates separate tasks for identical requests", async () => {
 		const gate = barrier();
 		const { scheduler, children } = await setup({ response: () => [gate.response] });
 		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
@@ -929,14 +943,20 @@ describe("orchestrator task scheduling", () => {
 	it("requires a complete role packet before creating an agent session", async () => {
 		const { scheduler, children } = await setup();
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			const group = scheduler.createTaskGroup({ task: `assign ${role}` });
-			await expect(scheduler.createAssignment(group.id, { role })).rejects.toThrow("structured assignment packet");
+			await expect(
+				scheduler.createAssignment({
+					role,
+					task: `assign ${role}`,
+					...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
+				}),
+			).rejects.toThrow("structured assignment packet");
 			expect(children).toHaveLength(0);
 		}
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			const group = scheduler.createTaskGroup({ task: `assign ${role}` });
-			const assignment = await scheduler.createAssignment(group.id, {
+			const assignment = await scheduler.createAssignment({
 				role,
+				task: `assign ${role}`,
+				...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
 				assignmentPacket: testAssignmentPacket(role, `assign ${role}`),
 			});
 			expect(assignment.status).toBe("created");
@@ -954,14 +974,24 @@ describe("orchestrator task scheduling", () => {
 		const { scheduler, children } = await setup({
 			resolvePlannerStep: async (_path, stepId) => steps.get(stepId),
 		});
-		const group = scheduler.createTaskGroup({ task: "execute plan", plannerPath: ".vanora/plans/plan.md" });
+		const plannerPath = ".vanora/plans/plan.md";
 		await expect(
-			scheduler.createAssignment(group.id, { role: "worker", planStepId: "needs-decision" }),
+			scheduler.createAssignment({
+				role: "worker",
+				task: "execute plan",
+				plannerPath,
+				planStepId: "needs-decision",
+			}),
 		).rejects.toThrow("needs a root decision");
-		await expect(scheduler.createAssignment(group.id, { role: "worker", planStepId: "downstream" })).rejects.toThrow(
-			"depends on blocked step",
-		);
-		const assignment = await scheduler.createAssignment(group.id, { role: "worker", planStepId: "independent" });
+		await expect(
+			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "downstream" }),
+		).rejects.toThrow("depends on blocked step");
+		const assignment = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "independent",
+		});
 		expect(assignment.assignmentPacket).toMatchObject({
 			role: "worker",
 			goal: "Implement independent",
@@ -977,17 +1007,32 @@ describe("orchestrator task scheduling", () => {
 			["next", plannerStep("next", "ready", ["base"])],
 		]);
 		const { scheduler } = await setup({ resolvePlannerStep: async (_path, stepId) => steps.get(stepId) });
-		const group = scheduler.createTaskGroup({ task: "execute plan", plannerPath: ".vanora/plans/plan.md" });
-		const first = await scheduler.createAssignment(group.id, { role: "worker", planStepId: "base" });
-		const second = await scheduler.createAssignment(group.id, { role: "worker", planStepId: "base" });
+		const plannerPath = ".vanora/plans/plan.md";
+		const first = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "base",
+		});
+		const second = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "base",
+		});
 		await scheduler.sendAssignment(first.id);
 		await finished(scheduler, first.id);
-		await expect(scheduler.createAssignment(group.id, { role: "worker", planStepId: "next" })).rejects.toThrow(
-			"depends on incomplete step base",
-		);
+		await expect(
+			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "next" }),
+		).rejects.toThrow("depends on incomplete step base");
 		await scheduler.sendAssignment(second.id);
 		await finished(scheduler, second.id);
-		const next = await scheduler.createAssignment(group.id, { role: "worker", planStepId: "next" });
+		const next = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "next",
+		});
 		expect(next).toMatchObject({
 			status: "created",
 			assignmentPacket: { dependencies: ["base"] },
@@ -1760,15 +1805,15 @@ describe("orchestrator task scheduling", () => {
 		const evidence = messages.map(getMessageText).join("\n");
 		expect(evidence).toContain("child result");
 		expect(evidence).toContain(upstream.id);
-		// The dependency payload names the assignment as assignmentId and keeps taskId for its TaskGroup.
+		// The dependency payload names the upstream assignment under the taskId key.
 		const prompt = messages.find((message) => message.role === "user");
 		const payload = JSON.parse(getMessageText(prompt)) as {
 			instruction: string;
 			dependencies: Array<{ assignmentId?: string; taskId?: string }>;
 		};
 		expect(payload.dependencies).toHaveLength(1);
-		expect(payload.dependencies[0]?.assignmentId).toBe(upstream.id);
-		expect(payload.dependencies[0]?.taskId).toBe(upstream.taskGroupId);
+		expect(payload.dependencies[0]?.taskId).toBe(upstream.id);
+		expect(payload.dependencies[0]).not.toHaveProperty("assignmentId");
 	});
 
 	it("gives worker harnesses write tools without giving the orchestrator write tools", async () => {
@@ -1852,28 +1897,21 @@ describe("orchestrator task scheduling", () => {
 		const { scheduler, root } = await setup();
 		root.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("tasks", { action: "create", task: "inspect entry", context: ["only inspect"] })],
+				[
+					fauxToolCall("subagent", {
+						action: "create",
+						task: "inspect entry",
+						context: ["only inspect"],
+						role: "scout",
+						assignmentPacket: testAssignmentPacket("scout", "inspect entry"),
+					}),
+				],
 				{ stopReason: "toolUse" },
 			),
 			async () => {
-				const task = scheduler.listTaskGroups()[0];
-				if (!task) throw new Error("Task group was not created");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall("subagent", {
-							action: "create",
-							taskId: task.id,
-							role: "scout",
-							assignmentPacket: testAssignmentPacket("scout", "inspect entry"),
-						}),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			async () => {
-				const assignment = scheduler.list()[0];
-				if (!assignment) throw new Error("Task assignment was not created");
-				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", assignmentId: assignment.id })], {
+				const task = scheduler.list()[0];
+				if (!task) throw new Error("Task was not created");
+				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", taskId: task.id })], {
 					stopReason: "toolUse",
 				});
 			},
@@ -1888,7 +1926,6 @@ describe("orchestrator task scheduling", () => {
 			).toBe(true),
 		);
 		await root.session.waitForIdle();
-		expect(getToolResult(root, "tasks").isError).toBe(false);
 		expect(getToolResult(root, "subagent").isError).toBe(false);
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("tasks");
@@ -1903,100 +1940,79 @@ describe("orchestrator task scheduling", () => {
 		const { root, scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("first run"), fauxAssistantMessage("feedback handled")],
 		});
-		const group = scheduler.createTaskGroup({ task: "inspect a parser" });
 		const subagent = root.session.getToolDefinition("subagent");
 		if (!subagent) throw new Error("subagent tool is missing");
 		const created = await subagent.execute(
 			"create",
 			{
 				action: "create",
-				taskId: group.id,
+				task: "inspect a parser",
 				role: "scout",
-				assignmentPacket: testAssignmentPacket("scout", group.request.task),
+				assignmentPacket: testAssignmentPacket("scout", "inspect a parser"),
 			},
 			undefined,
 			undefined,
 			undefined as never,
 		);
 		const createdSummary = created.details as {
-			assignmentId: string;
 			taskId: string;
 			agentId: string;
 			status: string;
 		};
 		expect(createdSummary.status).toBe("created");
-		// assignmentSummary returns assignmentId plus taskId = the TaskGroup id, never the reverse.
-		expect(createdSummary.assignmentId).not.toBe(group.id);
-		expect(createdSummary.taskId).toBe(group.id);
+		// taskId is the assignment id; there is no separate assignmentId on the model-facing surface.
+		expect(createdSummary).not.toHaveProperty("assignmentId");
+		expect(createdSummary.taskId).toBe(scheduler.list()[0]?.id);
 		expect(children).toHaveLength(1);
 		expect(children[0]?.faux.state.callCount).toBe(0);
-		expect(scheduler.inspect(createdSummary.assignmentId).status).toBe("created");
+		expect(scheduler.inspect(createdSummary.taskId).status).toBe("created");
 
-		// tasks and subagent inspect/list still take taskId as the TaskGroup id.
+		// tasks list and inspect key on the same assignment taskId.
 		const tasksTool = root.session.getToolDefinition("tasks");
 		if (!tasksTool) throw new Error("tasks tool is missing");
 		const inspected = await tasksTool.execute(
-			"inspect-group",
-			{ action: "inspect", taskId: group.id },
+			"inspect-task",
+			{ action: "inspect", taskId: createdSummary.taskId },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		const inspectedGroup = inspected.details as {
-			taskId: string;
-			assignments: Array<{ assignmentId: string; taskId?: string }>;
-		};
-		expect(inspectedGroup.taskId).toBe(group.id);
-		expect(inspectedGroup.assignments).toHaveLength(1);
-		expect(inspectedGroup.assignments[0]?.assignmentId).toBe(createdSummary.assignmentId);
-		expect(inspectedGroup.assignments[0]?.taskId).toBe(group.id);
-		const listedAssignments = await subagent.execute(
-			"list-group",
-			{ action: "list", taskId: group.id },
+		const inspectedTask = inspected.details as { taskId: string; role: string };
+		expect(inspectedTask.taskId).toBe(createdSummary.taskId);
+		expect(inspectedTask.role).toBe("scout");
+		const listedTasks = await tasksTool.execute(
+			"list-tasks",
+			{ action: "list" },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		const listedDetails = listedAssignments.details as {
-			items: Array<{ assignmentId: string; taskId?: string }>;
+		const listedDetails = listedTasks.details as {
+			items: Array<{ taskId: string }>;
 		};
 		expect(listedDetails.items).toHaveLength(1);
-		expect(listedDetails.items[0]?.assignmentId).toBe(createdSummary.assignmentId);
-		expect(listedDetails.items[0]?.taskId).toBe(group.id);
-		const inspectedAssignmentGroup = await subagent.execute(
-			"inspect-group",
-			{ action: "inspect", taskId: group.id },
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const inspectedAssignmentGroupDetails = inspectedAssignmentGroup.details as {
-			taskId: string;
-			assignments: Array<{ assignmentId: string }>;
-		};
-		expect(inspectedAssignmentGroupDetails.taskId).toBe(group.id);
-		expect(inspectedAssignmentGroupDetails.assignments[0]?.assignmentId).toBe(createdSummary.assignmentId);
+		expect(listedDetails.items[0]?.taskId).toBe(createdSummary.taskId);
 
 		await subagent.execute(
 			"send",
-			{ action: "send", assignmentId: createdSummary.assignmentId },
+			{ action: "send", taskId: createdSummary.taskId },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		await finished(scheduler, createdSummary.assignmentId);
-		expect(scheduler.inspect(createdSummary.assignmentId).agentId).toBe(createdSummary.agentId);
+		await finished(scheduler, createdSummary.taskId);
+		expect(scheduler.inspect(createdSummary.taskId).agentId).toBe(createdSummary.agentId);
 		expect(children[0]?.faux.state.callCount).toBe(1);
 
 		await subagent.execute(
 			"continue",
-			{ action: "send", assignmentId: createdSummary.assignmentId, message: "check one edge case" },
+			{ action: "send", taskId: createdSummary.taskId, message: "check one edge case" },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		await finished(scheduler, createdSummary.assignmentId);
-		expect(scheduler.inspect(createdSummary.assignmentId).agentId).toBe(createdSummary.agentId);
+		await finished(scheduler, createdSummary.taskId);
+		expect(scheduler.inspect(createdSummary.taskId).agentId).toBe(createdSummary.agentId);
 		expect(children).toHaveLength(1);
 		expect(children[0]?.faux.state.callCount).toBe(2);
 	});
@@ -2261,6 +2277,121 @@ describe("orchestrator task scheduling", () => {
 			expect(scheduler.inspect("restore-failed").status).toBe("failed");
 		} finally {
 			await scheduler.dispose();
+		}
+	});
+});
+
+describe("legacy task group restore migration", () => {
+	function legacyAssignment(
+		ownerId: string,
+		id: string,
+		options: { taskGroupId?: string; dependsOn?: string[] } = {},
+	): Assignment {
+		return {
+			id,
+			ownerId,
+			...(options.taskGroupId ? { taskGroupId: options.taskGroupId } : {}),
+			request: {
+				role: "worker",
+				task: `legacy ${id}`,
+				...(options.dependsOn ? { dependsOn: options.dependsOn } : {}),
+			},
+			status: "completed",
+			attempt: 1,
+			message: `legacy ${id}`,
+		};
+	}
+
+	async function restoreScheduler(root: Harness): Promise<TaskScheduler> {
+		const scheduler = new TaskScheduler({
+			host: new SessionHost({
+				createSession: async () => {
+					throw new Error("restore must not create a child session without an agent reference");
+				},
+			}),
+			root: root.session,
+			settingsManager: root.settingsManager,
+			getWorkerTools: () => [],
+		});
+		await scheduler.restore();
+		return scheduler;
+	}
+
+	it("backfills planner linkage and translates legacy group dependencies", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const ownerId = root.session.sessionId;
+		root.sessionManager.appendCustomEntry(LEGACY_TASK_GROUP_ENTRY, {
+			id: "legacy-group",
+			ownerId,
+			request: {
+				role: "worker",
+				task: "legacy grouped work",
+				plannerPath: ".vanora/plans/legacy.md",
+				skipPlanningReason: "trivial legacy work",
+			},
+			createdAt: 1,
+		});
+		root.sessionManager.appendCustomEntry(
+			TASK_ENTRY,
+			legacyAssignment(ownerId, "legacy-a", { taskGroupId: "legacy-group" }),
+		);
+		root.sessionManager.appendCustomEntry(
+			TASK_ENTRY,
+			legacyAssignment(ownerId, "legacy-b", { taskGroupId: "legacy-group" }),
+		);
+		root.sessionManager.appendCustomEntry(
+			TASK_ENTRY,
+			legacyAssignment(ownerId, "legacy-dependent", { dependsOn: ["legacy-group"] }),
+		);
+		const scheduler = await restoreScheduler(root);
+		try {
+			expect(scheduler.inspect("legacy-a")).toMatchObject({
+				plannerPath: ".vanora/plans/legacy.md",
+				skipPlanningReason: "trivial legacy work",
+			});
+			expect(scheduler.inspect("legacy-b")).toMatchObject({
+				plannerPath: ".vanora/plans/legacy.md",
+				skipPlanningReason: "trivial legacy work",
+			});
+			// The legacy group dependency expands to the assignments restored for that group, in order.
+			expect(scheduler.inspect("legacy-dependent").request.dependsOn).toEqual(["legacy-a", "legacy-b"]);
+			// No assignment snapshot written by this build keeps the removed group link.
+			for (const task of scheduler.list()) expect(task).not.toHaveProperty("taskGroupId");
+		} finally {
+			await scheduler.dispose();
+		}
+	});
+
+	it("ignores a legacy group entry after migration", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const ownerId = root.session.sessionId;
+		root.sessionManager.appendCustomEntry(
+			TASK_ENTRY,
+			legacyAssignment(ownerId, "migrated", { taskGroupId: "legacy-group" }),
+		);
+		root.sessionManager.appendCustomEntry(LEGACY_TASK_GROUP_ENTRY, {
+			id: "legacy-group",
+			ownerId,
+			request: { role: "worker", task: "legacy group work", plannerPath: ".vanora/plans/legacy.md" },
+			createdAt: 1,
+		});
+		const first = await restoreScheduler(root);
+		try {
+			expect(first.list().map((task) => task.id)).toEqual(["migrated"]);
+			expect(first.inspect("migrated").plannerPath).toBe(".vanora/plans/legacy.md");
+			expect(first.inspect("migrated")).not.toHaveProperty("taskGroupId");
+			// A later restore sees the normalized assignment and never materializes the group as a task.
+			const second = await restoreScheduler(root);
+			try {
+				expect(second.list().map((task) => task.id)).toEqual(["migrated"]);
+				expect(second.inspect("migrated").plannerPath).toBe(".vanora/plans/legacy.md");
+			} finally {
+				await second.dispose();
+			}
+		} finally {
+			await first.dispose();
 		}
 	});
 });

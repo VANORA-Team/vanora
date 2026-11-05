@@ -17,7 +17,7 @@ import {
 } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
-import type { AssignmentPacket, TaskAssignmentRequest } from "../../src/core/task-scheduler.ts";
+import type { AssignmentPacket, TaskRequest } from "../../src/core/task-scheduler.ts";
 import { createHarness, getToolResult, type Harness } from "./harness.ts";
 
 const pending = proposePlan(undefined, "Fix parser", "Update parser and verify", { id: "main-1", now: 100 });
@@ -217,8 +217,13 @@ async function setup(
 	return { root, children, scheduler: orchestrator.scheduler };
 }
 
-async function runAssignment(scheduler: Orchestrator["scheduler"], taskId: string, role: AgentRole = "worker") {
-	const assignment = await createTestAssignment(scheduler, taskId, { role });
+async function runAssignment(
+	scheduler: Orchestrator["scheduler"],
+	task: string,
+	role: AgentRole = "worker",
+	request: Partial<TaskRequest> = {},
+) {
+	const assignment = await createTestAssignment(scheduler, { role, task, ...request });
 	await scheduler.sendAssignment(assignment.id);
 	await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
 	return scheduler.inspect(assignment.id);
@@ -267,32 +272,37 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 	}
 }
 
-function createTestAssignment(scheduler: Orchestrator["scheduler"], taskId: string, request: TaskAssignmentRequest) {
-	const task = scheduler.inspectTaskGroup(taskId);
-	return scheduler.createAssignment(taskId, {
+function createTestAssignment(scheduler: Orchestrator["scheduler"], request: TaskRequest) {
+	return scheduler.createAssignment({
 		...request,
-		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, task.request.task),
+		...(request.role === "worker" && !request.plannerPath && !request.skipPlanningReason
+			? { skipPlanningReason: "trivial scheduling assertion" }
+			: {}),
+		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, request.task),
 	});
 }
 
 describe("task assignment lifecycle", () => {
-	it("creates separate logical tasks and permits multiple agents on one task", async () => {
+	it("creates separate tasks and permits multiple agents", async () => {
 		const { scheduler } = await setup();
-		const task = scheduler.createTaskGroup({ task: "Inspect parser behavior", title: "Parser investigation" });
-		const first = await createTestAssignment(scheduler, task.id, { role: "scout" });
-		const second = await createTestAssignment(scheduler, task.id, { role: "reviewer", scope: "Confirm edge cases" });
+		const first = await createTestAssignment(scheduler, {
+			role: "scout",
+			task: "Inspect parser behavior",
+			title: "Parser investigation",
+		});
+		const second = await createTestAssignment(scheduler, {
+			role: "reviewer",
+			task: "Inspect parser behavior",
+			scope: "Confirm edge cases",
+		});
 		expect(first.id).not.toBe(second.id);
 		expect(first.agentId).not.toBe(second.agentId);
-		expect(scheduler.inspectTaskGroup(task.id).assignments.map((assignment) => assignment.id)).toEqual([
-			first.id,
-			second.id,
-		]);
+		expect(scheduler.list().map((assignment) => assignment.id)).toEqual([first.id, second.id]);
 	});
 
 	it("continues feedback on the same assignment and agent", async () => {
 		const { scheduler, children } = await setup();
-		const task = scheduler.createTaskGroup({ task: "Implement parser changes" });
-		const assignment = await runAssignment(scheduler, task.id);
+		const assignment = await runAssignment(scheduler, "Implement parser changes");
 		const agentId = assignment.agentId;
 		children[0]!.appendResponses([fauxAssistantMessage("rework complete")]);
 		await scheduler.sendAssignment(assignment.id, "Also handle empty input");
@@ -301,14 +311,13 @@ describe("task assignment lifecycle", () => {
 		expect(children).toHaveLength(1);
 	});
 
-	it("closes a finished agent while allowing another agent on the same logical task", async () => {
+	it("closes a finished agent while allowing another assignment", async () => {
 		const { scheduler, children } = await setup();
-		const task = scheduler.createTaskGroup({ task: "Implement parser changes" });
-		const assignment = await runAssignment(scheduler, task.id, "scout");
+		const assignment = await runAssignment(scheduler, "Implement parser changes", "scout");
 		await scheduler.closeAssignment(assignment.id);
-		expect(scheduler.inspectTaskGroup(task.id).status).toBe("completed");
+		expect(scheduler.inspect(assignment.id).status).toBe("completed");
 		expect(scheduler.host.inspect(assignment.agentId!).closed).toBe(true);
-		const second = await createTestAssignment(scheduler, task.id, { role: "reviewer" });
+		const second = await createTestAssignment(scheduler, { role: "reviewer", task: "Implement parser changes" });
 		expect(second.agentId).not.toBe(assignment.agentId);
 		await scheduler.sendAssignment(second.id);
 		await vi.waitFor(() => expect(scheduler.inspect(second.id).status).toBe("completed"));
@@ -317,18 +326,21 @@ describe("task assignment lifecycle", () => {
 
 	it("fails closed for a missing worktree and passes the resolved cwd to child creation", async () => {
 		const missing = await setup();
-		const missingTask = missing.scheduler.createTaskGroup({ task: "Work in assigned tree" });
 		await expect(
-			createTestAssignment(missing.scheduler, missingTask.id, { role: "worker", worktreeId: "missing" }),
+			createTestAssignment(missing.scheduler, {
+				role: "worker",
+				task: "Work in assigned tree",
+				worktreeId: "missing",
+			}),
 		).rejects.toThrow("Cannot resolve worktree missing");
 		expect(missing.children).toHaveLength(0);
 
 		const resolved = await setup(undefined, {
 			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: "/tmp/worktree-a" } : undefined),
 		});
-		const task = resolved.scheduler.createTaskGroup({ task: "Work in assigned tree" });
-		const assignment = await createTestAssignment(resolved.scheduler, task.id, {
+		const assignment = await createTestAssignment(resolved.scheduler, {
 			role: "worker",
+			task: "Work in assigned tree",
 			worktreeId: "tree-a",
 		});
 		expect(assignment.worktreeId).toBe("tree-a");
@@ -339,8 +351,11 @@ describe("task assignment lifecycle", () => {
 		const { scheduler } = await setup(undefined, {
 			resolveWorktree: async (id) => (id === "tree-a" ? { id, cwd: "/tmp/worktree-a" } : undefined),
 		});
-		const task = scheduler.createTaskGroup({ task: "Use this tree" });
-		const assignment = await createTestAssignment(scheduler, task.id, { role: "worker", worktreeId: "tree-a" });
+		const assignment = await createTestAssignment(scheduler, {
+			role: "worker",
+			task: "Use this tree",
+			worktreeId: "tree-a",
+		});
 		expect(scheduler.isWorktreeInUse("tree-a")).toBe(true);
 		await scheduler.sendAssignment(assignment.id);
 		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
@@ -353,10 +368,8 @@ describe("main task acceptance", () => {
 		const { scheduler } = await setup();
 		const main = scheduler.proposePlan("Fix parser", "Implement and verify");
 		scheduler.approvePlan();
-		const task = scheduler.createTaskGroup({ task: "Implement parser" });
-		expect(task.mainTaskId).toBe(main.id);
-		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow("unsettled");
-		const assignment = await createTestAssignment(scheduler, task.id, { role: "worker" });
+		const assignment = await createTestAssignment(scheduler, { role: "worker", task: "Implement parser" });
+		expect(assignment.mainTaskId).toBe(main.id);
 		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow("created");
 		await scheduler.sendAssignment(assignment.id);
 		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
@@ -372,8 +385,7 @@ describe("main task acceptance", () => {
 		const { scheduler, children } = await setup();
 		const main = scheduler.proposePlan("Fix parser", "Implement and verify");
 		scheduler.approvePlan();
-		const task = scheduler.createTaskGroup({ task: "Implement parser" });
-		const assignment = await runAssignment(scheduler, task.id);
+		const assignment = await runAssignment(scheduler, "Implement parser");
 		const agentId = assignment.agentId;
 		scheduler.submitResult({ summary: "Done", evidence: ["first test run"] });
 		const rework = scheduler.rejectResult("Handle empty input");
@@ -390,24 +402,26 @@ describe("main task acceptance", () => {
 	it("lets a blocked plan dispatch scouts but rejects workers until plan approval", async () => {
 		const { scheduler } = await setup();
 		scheduler.proposePlan("Fix parser", "Implement and verify");
-		const scoutTask = scheduler.createTaskGroup({ task: "Inspect current parser" });
-		await expect(runAssignment(scheduler, scoutTask.id, "scout")).resolves.toMatchObject({ status: "completed" });
-		const workerTask = scheduler.createTaskGroup({ task: "Change parser" });
-		await expect(createTestAssignment(scheduler, workerTask.id, { role: "worker" })).rejects.toThrow(
+		await expect(runAssignment(scheduler, "Inspect current parser", "scout")).resolves.toMatchObject({
+			status: "completed",
+		});
+		await expect(createTestAssignment(scheduler, { role: "worker", task: "Change parser" })).rejects.toThrow(
 			"方案待用户确认",
 		);
 		scheduler.rejectPlan();
-		const rejectedTask = scheduler.createTaskGroup({ task: "Another change" });
-		await expect(createTestAssignment(scheduler, rejectedTask.id, { role: "worker" })).rejects.toThrow("拒绝或放弃");
+		await expect(createTestAssignment(scheduler, { role: "worker", task: "Another change" })).rejects.toThrow(
+			"拒绝或放弃",
+		);
 	});
 
-	it("cancels an unassigned logical task so it does not block main-task submission", async () => {
+	it("cancels a created assignment by taskId so it does not block main-task submission", async () => {
 		const { scheduler } = await setup();
 		scheduler.proposePlan("Fix parser", "Implement and verify");
 		scheduler.approvePlan();
-		const task = scheduler.createTaskGroup({ task: "Possible follow-up" });
+		const assignment = await createTestAssignment(scheduler, { role: "worker", task: "Possible follow-up" });
 		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["verified"] })).toThrow("unsettled");
-		expect((await scheduler.cancelTaskGroup(task.id)).status).toBe("cancelled");
+		expect((await scheduler.cancel(assignment.id)).status).toBe("cancelled");
+		expect(scheduler.inspect(assignment.id).status).toBe("cancelled");
 		expect(scheduler.submitResult({ summary: "Done", evidence: ["verified"] }).status).toBe("awaiting_acceptance");
 	});
 
@@ -441,34 +455,25 @@ describe("main task acceptance", () => {
 	it("exposes task creation, assignment, and submission without exposing user acceptance", async () => {
 		const { root, scheduler } = await setup();
 		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("tasks", { action: "create", task: "Implement parser" })], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("task created"),
-		]);
-		await root.session.prompt("create a task");
-		const createdTask = getToolResult(root, "tasks").details as { taskId: string };
-		const taskId = createdTask.taskId;
-		root.setResponses([
 			fauxAssistantMessage(
 				[
 					fauxToolCall("subagent", {
 						action: "create",
-						taskId,
+						task: "Implement parser",
 						role: "worker",
 						assignmentPacket: testAssignmentPacket("worker", "Implement parser"),
+						skipPlanningReason: "trivial scheduling assertion",
 					}),
 				],
-				{
-					stopReason: "toolUse",
-				},
+				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage("assignment created"),
 		]);
-		await root.session.prompt("assign a worker");
-		expect(getToolResult(root, "subagent").details).toMatchObject({ taskId, status: "created" });
-		const createdAssignment = getToolResult(root, "subagent").details as { assignmentId: string };
-		const assignmentId = createdAssignment.assignmentId;
+		await root.session.prompt("create a task");
+		expect(getToolResult(root, "subagent").details).toMatchObject({ status: "created" });
+		const createdAssignment = getToolResult(root, "subagent").details as { taskId: string };
+		const taskId = createdAssignment.taskId;
+		expect(createdAssignment).not.toHaveProperty("assignmentId");
 		root.setResponses([
 			fauxAssistantMessage([fauxToolCall("tasks", { action: "submit", summary: "Done", evidence: ["verified"] })], {
 				stopReason: "toolUse",
@@ -483,7 +488,7 @@ describe("main task acceptance", () => {
 		]);
 		await root.session.prompt("try to accept");
 		expect(getToolResult(root, "tasks").isError).toBe(true);
-		expect(scheduler.inspect(assignmentId).status).toBe("created");
+		expect(scheduler.inspect(taskId).status).toBe("created");
 	});
 
 	it("does not publish or apply a transition whose persistence fails", async () => {

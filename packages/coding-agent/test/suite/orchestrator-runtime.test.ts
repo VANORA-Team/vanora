@@ -107,9 +107,17 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 }
 
 function withTestPacket(request: TaskRequest): TaskRequest {
+	// Direct worker delegations declare why planning is unnecessary so these tests exercise the
+	// role plumbing rather than the planning boundary. Planner-linked requests keep planStepId.
+	const skipPlanningReason =
+		request.skipPlanningReason ??
+		(request.role === "worker" && !request.plannerPath && !request.planStepId
+			? "trivial scheduling assertion"
+			: undefined);
 	return {
 		...request,
 		assignmentPacket: request.assignmentPacket ?? testAssignmentPacket(request.role, request.task),
+		...(skipPlanningReason ? { skipPlanningReason } : {}),
 	};
 }
 
@@ -200,10 +208,11 @@ describe("interactive orchestration bindings", () => {
 			undefined as never,
 		);
 		const worktree = (created.details as { worktree: { id: string; path: string } }).worktree;
-		const task = orchestrator.scheduler.createTaskGroup({ task: "Implement the authentication module" });
-		const assignment = await orchestrator.scheduler.createAssignment(task.id, {
+		const assignment = await orchestrator.scheduler.createAssignment({
 			role: "worker",
+			task: "Implement the authentication module",
 			worktreeId: worktree.id,
+			skipPlanningReason: "trivial scheduling assertion",
 			assignmentPacket: testAssignmentPacket("worker", "Implement the authentication module"),
 		});
 		if (!assignment.agentId) throw new Error("Assignment has no child agent");
@@ -242,28 +251,22 @@ describe("interactive orchestration bindings", () => {
 		const ui = createTestUiContext({ setWidget: vi.fn(), setStatus: vi.fn(), confirm: vi.fn(), select: vi.fn() });
 		await root.session.bindExtensions({ mode: "tui", uiContext: ui });
 		root.setResponses([
-			fauxAssistantMessage([fauxToolCall("tasks", { action: "create", task: "fix the parser" })], {
-				stopReason: "toolUse",
-			}),
-			async () => {
-				const task = orchestrator!.scheduler.listTaskGroups()[0];
-				if (!task) throw new Error("Task group was not created");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall("subagent", {
-							action: "create",
-							taskId: task.id,
-							role: "worker",
-							assignmentPacket: testAssignmentPacket("worker", "fix the parser"),
-						}),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
+			fauxAssistantMessage(
+				[
+					fauxToolCall("subagent", {
+						action: "create",
+						task: "fix the parser",
+						role: "worker",
+						skipPlanningReason: "trivial scheduling assertion",
+						assignmentPacket: testAssignmentPacket("worker", "fix the parser"),
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
 			async () => {
 				const assignment = orchestrator!.scheduler.list()[0];
 				if (!assignment) throw new Error("Task assignment was not created");
-				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", assignmentId: assignment.id })], {
+				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", taskId: assignment.id })], {
 					stopReason: "toolUse",
 				});
 			},
@@ -273,7 +276,6 @@ describe("interactive orchestration bindings", () => {
 		await root.session.prompt("fix the parser");
 		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("completed"));
 		await root.session.waitForIdle();
-		expect(getToolResult(root, "tasks").isError).toBe(false);
 		expect(getToolResult(root, "subagent").isError).toBe(false);
 		expect(ui.setWidget).not.toHaveBeenCalled();
 		expect(ui.setStatus).not.toHaveBeenCalled();
@@ -283,7 +285,7 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("tasks.create");
+		expect(sections).toContain("tasks.list");
 		expect(sections).toContain("subagent.create");
 		expect(sections).toContain("subagent.send");
 		expect(sections).toContain("Do not ask children to self-report completion");
