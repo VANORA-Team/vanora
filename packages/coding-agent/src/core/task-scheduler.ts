@@ -92,6 +92,7 @@ export const WorkerExecutionPacketSchema = Type.Object(
 export const ReviewerAssignmentPacketSchema = Type.Object(
 	{
 		role: AGENT_ROLE_SCHEMAS.reviewer,
+		reviewedAssignmentId: Type.String({ minLength: 1 }),
 		target: Type.String({ minLength: 1, maxLength: 2000 }),
 		scope: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
 		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
@@ -144,6 +145,49 @@ export const TaskRequestSchema = Type.Object({
 });
 export type TaskRequest = Static<typeof TaskRequestSchema>;
 
+export const ReviewRecordSchema = Type.Object(
+	{
+		reviewerAssignmentId: Type.String({ minLength: 1 }),
+		reviewedAttempt: Type.Integer({ minimum: 1 }),
+		outcome: StringEnum(["passed", "issues_found", "incomplete"] as const),
+		scope: Type.Array(Type.String()),
+		evidence: Type.Array(Type.String()),
+		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+		recordedAt: Type.String({ minLength: 1 }),
+	},
+	{ additionalProperties: false },
+);
+export type ReviewRecord = Static<typeof ReviewRecordSchema>;
+
+/** Roles whose completion is gated on a passing review of their current attempt. */
+export const REVIEW_REQUIRED_ROLES = ["worker", "planner"] as const satisfies readonly AgentRole[];
+export type ReviewGateState = "not_required" | "pending" | "stale" | "failed" | "passed";
+
+export function requiresReview(assignment: Assignment): boolean {
+	return (REVIEW_REQUIRED_ROLES as readonly AgentRole[]).includes(assignment.request.role);
+}
+
+/**
+ * A review only counts for the attempt it was recorded against. Any new attempt makes the previous
+ * review stale, so a reworked assignment can never be released by an old passing verdict.
+ */
+export function reviewGateState(assignment: Assignment): ReviewGateState {
+	if (!requiresReview(assignment)) return "not_required";
+	if (!assignment.review) return "pending";
+	if (assignment.review.reviewedAttempt !== assignment.attempt) return "stale";
+	return assignment.review.outcome === "passed" ? "passed" : "failed";
+}
+
+export function isReviewSatisfied(assignment: Assignment): boolean {
+	const state = reviewGateState(assignment);
+	return state === "not_required" || state === "passed";
+}
+
+/** A dependency only releases work once it is completed and its review gate is satisfied. */
+export function isDependencyReleased(assignment: Assignment): boolean {
+	return assignment.status === "completed" && isReviewSatisfied(assignment);
+}
+
 export const AssignmentSchema = Type.Object({
 	id: Type.String(),
 	ownerId: Type.String(),
@@ -179,6 +223,9 @@ export const AssignmentSchema = Type.Object({
 	reviewScope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	reviewEvidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+	review: Type.Optional(ReviewRecordSchema),
+	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
+	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
 	scoutArchiveStatus: Type.Optional(StringEnum(["pending", "complete", "failed"] as const)),
 	scoutArchiveError: Type.Optional(Type.String()),
@@ -315,13 +362,14 @@ function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPa
 	}
 	if (checked.role === "reviewer") {
 		if (
+			!checked.reviewedAssignmentId.trim() ||
 			!checked.target.trim() ||
 			!checked.scope.some((item) => item.trim()) ||
 			!checked.acceptance.some((item) => item.trim()) ||
 			!checked.evidenceRequirements.some((item) => item.trim())
 		)
 			throw new Error(
-				"Reviewer packet requires a target, review scope, acceptance items, and evidence requirements",
+				"Reviewer packet requires reviewedAssignmentId, target, review scope, acceptance items, and evidence requirements",
 			);
 	}
 	return structuredClone(checked);
@@ -683,6 +731,8 @@ export class TaskScheduler {
 		if (request.assignmentPacket && request.role === "worker" && request.plannerPath)
 			throw new Error("A planner-linked assignment must use its resolved planner step packet");
 		let assignmentPacket: AssignmentPacket;
+		let reviewTargetAssignmentId: string | undefined;
+		let reviewTargetAttempt: number | undefined;
 		if (request.role === "worker" && request.plannerPath) {
 			if (!request.planStepId) throw new Error("A planner-linked worker assignment requires planStepId");
 			if (!this.options.resolvePlannerStep)
@@ -722,6 +772,20 @@ export class TaskScheduler {
 			// session mid-run never re-gates work that was already accepted. The gate only checks that a
 			// declaration exists; it never judges whether the declaration is correct.
 			if (assignmentPacket.role === "worker" && !request.skipPlanningReason) throw new Error(planningGateError());
+			if (assignmentPacket.role === "reviewer") {
+				const targetId = assignmentPacket.reviewedAssignmentId;
+				const target = this.list().find((assignment) => assignment.id === targetId);
+				if (!target) throw new Error("Reviewer packet reviewedAssignmentId must match a persisted assignment");
+				if (!(REVIEW_REQUIRED_ROLES as readonly AgentRole[]).includes(target.request.role))
+					throw new Error(
+						`Only worker and planner assignments are reviewable; ${target.request.role} assignments are not`,
+					);
+				const targetWorktree = target.worktreeId;
+				if (targetWorktree && targetWorktree !== request.worktreeId)
+					throw new Error(`Reviewer assignment must use the reviewed assignment's worktree ${targetWorktree}`);
+				reviewTargetAssignmentId = target.id;
+				reviewTargetAttempt = target.attempt;
+			}
 		}
 		const normalized: TaskRequest = {
 			...structuredClone(request),
@@ -739,6 +803,8 @@ export class TaskScheduler {
 			...(request.planStepId ? { planStepId: request.planStepId } : {}),
 			assignmentPacket,
 			...(request.scope?.trim() ? { scope: request.scope.trim() } : {}),
+			...(reviewTargetAssignmentId ? { reviewTargetAssignmentId } : {}),
+			...(reviewTargetAttempt ? { reviewTargetAttempt } : {}),
 			request: {
 				role: normalized.role,
 				task: normalized.task,
@@ -952,6 +1018,16 @@ export class TaskScheduler {
 		const task = this.inspect(id);
 		if (task.request.role !== "reviewer" || task.status !== "completed")
 			throw new Error("Review outcomes require a completed reviewer task");
+		if (!task.reviewTargetAssignmentId)
+			throw new Error("Review outcomes require a reviewer assignment with a reviewedAssignmentId");
+		const target = this.list().find((assignment) => assignment.id === task.reviewTargetAssignmentId);
+		if (!target) throw new Error(`Reviewer packet reviewedAssignmentId must match a persisted assignment`);
+		if (target.status !== "completed")
+			throw new Error(`Review requires the reviewed assignment to be completed; ${target.id} is ${target.status}`);
+		if (target.attempt !== task.reviewTargetAttempt)
+			throw new Error(
+				`Review applies to attempt ${task.reviewTargetAttempt}, but assignment ${target.id} is at attempt ${target.attempt}; create a new reviewer assignment`,
+			);
 		const normalize = (items: string[], label: string) => {
 			const values = items.map((item) => item.trim()).filter(Boolean);
 			if (values.length > 100 || values.some((item) => item.length > 4000))
@@ -966,6 +1042,19 @@ export class TaskScheduler {
 			throw new Error("A conclusive review outcome requires evidence");
 		if (validationCallId && !this.findValidationResult(task, validationCallId))
 			throw new Error("validationCallId must identify an actual validation call in this task attempt");
+		// Save the reviewed assignment first so a partially applied write can only leave the stricter state.
+		this.save({
+			...target,
+			review: {
+				reviewerAssignmentId: task.id,
+				reviewedAttempt: target.attempt,
+				outcome,
+				scope: normalizedScope,
+				evidence: normalizedEvidence,
+				...(validationCallId ? { validationCallId } : {}),
+				recordedAt: new Date().toISOString(),
+			},
+		});
 		const updated = {
 			...task,
 			reviewOutcome: outcome,
