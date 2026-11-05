@@ -829,33 +829,34 @@ describe("orchestrator panel", () => {
 	});
 
 	test("shows the missing-metric placeholders and formats present metrics", () => {
-		expect(buildMetricsCells(undefined)).toEqual(["TTFT —", "CTX —", "TPS —", "CACHE 0"]);
-		expect(buildMetricsCells({})).toEqual(["TTFT —", "CTX —", "TPS —", "CACHE 0"]);
-		expect(buildMetricsCells({ ttftMs: 150, contextPercent: 42.4, tokensPerSecond: 12.34, cacheRounds: 3 })).toEqual([
+		expect(buildMetricsCells(undefined)).toEqual(["TTFT —", "CTX —", "TPS —", "MISS 0"]);
+		expect(buildMetricsCells({})).toEqual(["TTFT —", "CTX —", "TPS —", "MISS 0"]);
+		expect(buildMetricsCells({ ttftMs: 150, contextPercent: 42.4, tokensPerSecond: 12.34, cacheMisses: 3 })).toEqual([
 			"TTFT 150ms",
 			"CTX 42%",
 			"TPS 12.3",
-			"CACHE 3",
+			"MISS 3",
 		]);
+		expect(buildMetricsCells({ cacheMisses: 0 })).toContain("MISS 0");
 	});
 
-	test("renders the cache warm rounds cell and drops it when the width is too small", () => {
+	test("renders the cache miss cell and drops it when the width is too small", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" })]);
-		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9, cacheRounds: 3 });
+		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9, cacheMisses: 3 });
 
 		const footer = stripTerminalSequences(renderPanel(panel, 38, 20).at(-1) ?? "");
-		expect(footer).toContain("CACHE 3");
+		expect(footer).toContain("MISS 3");
 
-		// 30 columns fit TTFT, CTX, and TPS, so CACHE is the first cell dropped.
+		// 30 columns fit TTFT, CTX, and TPS, so MISS is the first cell dropped.
 		const narrow = stripTerminalSequences(renderPanel(panel, 30, 20).at(-1) ?? "");
-		expect(narrow).not.toContain("CACHE");
+		expect(narrow).not.toContain("MISS");
 		expect(narrow).toContain("CTX 12%");
 		expect(narrow).not.toContain("…");
 
-		// 14 columns only fit the bare values, so the CACHE cell is dropped entirely.
+		// 14 columns only fit the bare values, so the MISS cell is dropped entirely.
 		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14, 20).at(-1) ?? "");
-		expect(valuesOnly).not.toContain("CACHE");
+		expect(valuesOnly).not.toContain("MISS");
 	});
 
 	test("reports time to first token in ms and switches to seconds past one second", () => {

@@ -10,6 +10,7 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentSession } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
+import { computeCacheWaste } from "../../src/core/cache-stats.ts";
 import { computeRequestMetrics } from "../../src/core/request-metrics.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
@@ -43,16 +44,20 @@ function usage(output: number): Usage {
 	};
 }
 
-function assistantMessage(content: AssistantMessage["content"], outputTokens: number): AssistantMessage {
+function assistantMessage(
+	content: AssistantMessage["content"],
+	outputTokens: number,
+	overrides: { usage?: Usage; provider?: string; model?: string; timestamp?: number } = {},
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content,
 		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: usage(outputTokens),
+		provider: overrides.provider ?? "anthropic",
+		model: overrides.model ?? "claude-sonnet-4-5",
+		usage: overrides.usage ?? usage(outputTokens),
 		stopReason: "stop",
-		timestamp: Date.now(),
+		timestamp: overrides.timestamp ?? Date.now(),
 	};
 }
 
@@ -348,25 +353,89 @@ describe("AgentSession request metrics", () => {
 	});
 });
 
-describe("AgentSession cache warm rounds", () => {
-	const sessions: AgentSession[] = [];
+describe("AgentSession cache misses", () => {
+	const harnesses: Harness[] = [];
 
 	afterEach(() => {
-		while (sessions.length > 0) sessions.pop()?.dispose();
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
 	});
 
-	it("counts persisted cache_warm usage entries and updates when one is appended", async () => {
-		const session = await createNonStreamingSession(0, 0);
-		sessions.push(session);
-		const warmUsage = usage(0);
+	function cacheUsage(options: { input?: number; cacheRead?: number; cacheWrite?: number }): Usage {
+		const input = options.input ?? 0;
+		const cacheRead = options.cacheRead ?? 0;
+		const cacheWrite = options.cacheWrite ?? 0;
+		return {
+			input,
+			output: 1,
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + cacheRead + cacheWrite + 1,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+	}
 
-		expect(session.cacheWarmRounds).toBe(0);
+	/** The exact expression `currentSessionMetrics()` uses to fill the sidebar cell. */
+	function cacheMisses(harness: Harness): number {
+		return computeCacheWaste(harness.session.sessionManager.getEntries(), harness.session.modelRuntime).missCount;
+	}
 
-		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
-		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
-		expect(session.cacheWarmRounds).toBe(2);
+	it("counts cache misses from assistant usage on a non-Anthropic model", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const model = harness.session.model!;
+		expect(model.provider).not.toBe("anthropic");
+		expect(model.promptCache).toBeUndefined();
 
-		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
-		expect(session.cacheWarmRounds).toBe(3);
+		const append = (message: AssistantMessage) => harness.sessionManager.appendMessage(message);
+		const message = (options: { input?: number; cacheRead?: number; cacheWrite?: number }, timestamp: number) =>
+			assistantMessage([{ type: "text", text: "answer" }], 1, {
+				usage: cacheUsage(options),
+				provider: model.provider,
+				model: model.id,
+				timestamp,
+			});
+
+		expect(cacheMisses(harness)).toBe(0);
+
+		// Turn 1 writes the whole 100k prompt into the cache.
+		append(message({ cacheWrite: 100_000 }, 1_000));
+		expect(cacheMisses(harness)).toBe(0);
+
+		// Turn 2 re-bills those same 100k tokens as fresh input instead of cache reads.
+		append(message({ input: 100_000 }, 2_000));
+		expect(cacheMisses(harness)).toBe(1);
+		expect(cacheMisses(harness)).toBeGreaterThan(0);
+
+		// A non-usage entry does not disturb the scan.
+		harness.sessionManager.appendMessage({ role: "user", content: "follow up", timestamp: 3_000 });
+		expect(cacheMisses(harness)).toBe(1);
+
+		// Another re-billed prompt adds a second miss.
+		append(message({ input: 100_000 }, 4_000));
+		expect(cacheMisses(harness)).toBe(2);
+	});
+
+	it("regression: non-Anthropic models without promptCache still report cache misses", async () => {
+		// The old CACHE cell counted `cache_warm` usage entries, which non-Anthropic models never emit, so it always
+		// rendered 0. The miss count comes from assistant-message usage instead, so cache activity is enough.
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const model = harness.session.model!;
+		expect(model.promptCache).toBeUndefined();
+
+		const append = (options: { input?: number; cacheRead?: number; cacheWrite?: number }, timestamp: number) =>
+			harness.sessionManager.appendMessage(
+				assistantMessage([{ type: "text", text: "answer" }], 1, {
+					usage: cacheUsage(options),
+					provider: model.provider,
+					model: model.id,
+					timestamp,
+				}),
+			);
+
+		append({ cacheWrite: 100_000 }, 1_000);
+		append({ input: 100_000 }, 2_000);
+
+		expect(cacheMisses(harness)).toBe(1);
 	});
 });

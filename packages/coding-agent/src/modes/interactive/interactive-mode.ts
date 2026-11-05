@@ -760,6 +760,11 @@ export class InteractiveMode {
 	private mainTaskPromptOpen = false;
 	/** The panel is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
+	// Cache-waste memo for the sidebar metrics. `currentSessionMetrics()` runs on every panel render
+	// (setMetricsProvider below), and `computeCacheWaste` is O(entries), so cache the miss count and
+	// recompute only when the branch version changes (any append or leaf switch).
+	private _cacheWasteVersion = "";
+	private _cacheWasteMisses = 0;
 
 	// Built-in header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
@@ -4005,11 +4010,19 @@ export class InteractiveMode {
 		if (!session) return undefined;
 		const metrics = session.getRequestMetrics();
 		const contextPercent = metrics?.contextPercent ?? session.getContextUsage()?.percent ?? undefined;
+		const version = session.sessionManager.getBranchVersion();
+		if (version !== this._cacheWasteVersion) {
+			this._cacheWasteMisses = computeCacheWaste(
+				session.sessionManager.getEntries(),
+				session.modelRuntime,
+			).missCount;
+			this._cacheWasteVersion = version;
+		}
 		return {
 			ttftMs: metrics?.ttftMs,
 			contextPercent,
 			tokensPerSecond: metrics?.tokensPerSecond,
-			cacheRounds: session.cacheWarmRounds,
+			cacheMisses: this._cacheWasteMisses,
 		};
 	}
 

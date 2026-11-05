@@ -23,7 +23,7 @@
 	"orchestrator.panel.ttft": "TTFT",
 	"orchestrator.panel.context": "CTX",
 	"orchestrator.panel.tps": "TPS",
-	"orchestrator.panel.cache": "缓存",
+	"orchestrator.panel.cacheMiss": "未命中",
 	"orchestrator.panel.moreTodos": "… 还有 {count} 项",
 	"orchestrator.review.passed": "审查通过",
 	"orchestrator.review.issues_found": "审查发现问题",

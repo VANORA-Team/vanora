@@ -26,7 +26,7 @@ export interface OrchestratorPanelMetrics {
 	ttftMs?: number;
 	contextPercent?: number;
 	tokensPerSecond?: number;
-	cacheRounds?: number;
+	cacheMisses?: number;
 }
 
 export interface OrchestratorPanelAgent {
@@ -586,13 +586,13 @@ export function formatContextPercent(value: number | undefined): string {
 	return safe === undefined ? "—" : `${Math.round(safe)}%`;
 }
 
-/** Fixed four-cell footer: TTFT, context usage, output speed, and cache warm rounds. Missing values stay explicit. */
+/** Fixed four-cell footer: TTFT, context usage, output speed, and session cache misses. Missing values stay explicit. */
 export function buildMetricsCells(metrics: OrchestratorPanelMetrics | undefined): [string, string, string, string] {
 	return [
 		`${t("orchestrator.panel.ttft")} ${formatTtft(metrics?.ttftMs)}`,
 		`${t("orchestrator.panel.context")} ${formatContextPercent(metrics?.contextPercent)}`,
 		`${t("orchestrator.panel.tps")} ${formatTokensPerSecond(metrics?.tokensPerSecond)}`,
-		`${t("orchestrator.panel.cache")} ${String(metrics?.cacheRounds ?? 0)}`,
+		`${t("orchestrator.panel.cacheMiss")} ${String(metrics?.cacheMisses ?? 0)}`,
 	];
 }
 
@@ -605,7 +605,7 @@ function renderMetricsLine(metrics: OrchestratorPanelMetrics | undefined, width:
 	const cells = buildMetricsCells(metrics);
 	const full = cells.join(" ");
 	if (visibleWidth(full) <= lineWidth) return full;
-	// Cache rounds are the newest reading, so they go before the established cells are cut.
+	// Cache misses are the newest reading, so they go before the established cells are cut.
 	const withoutCache = `${cells[0]} ${cells[1]} ${cells[2]}`;
 	if (visibleWidth(withoutCache) <= lineWidth) return withoutCache;
 	const timings = `${cells[0]} ${cells[2]}`;
