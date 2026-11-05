@@ -3694,10 +3694,12 @@ export class InteractiveMode {
 		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
 		const orchestrator = this.runtimeHost.orchestrator;
 		const worktrees = this.orchestratorWorktreeControls();
+		// Render from the status cache so binding never waits for a git status spawn.
 		this.orchestratorPanel?.setWorktreeProvider(
-			worktrees ? () => this.orchestratorWorktreeControls()?.list() ?? Promise.resolve([]) : undefined,
+			worktrees ? () => this.orchestratorWorktreeControls()?.listCached() ?? Promise.resolve([]) : undefined,
 			worktrees ? (id) => this.orchestratorWorktreeControls()?.isInUse(id) ?? true : undefined,
 		);
+		if (worktrees) void this.refreshWorktreeStatusesOnce(worktrees);
 		if (!orchestrator) return;
 		const refresh = () => this.orchestratorPanel?.refresh();
 		this.orchestratorPanelUnsubscribes.push(
@@ -3739,6 +3741,20 @@ export class InteractiveMode {
 
 	private orchestratorWorktreeControls(): OrchestratorPanelWorktreeControls | undefined {
 		return this.runtimeHost.orchestrator?.worktrees;
+	}
+
+	/**
+	 * The cached list warms worktree statuses in the background. Re-render once that warm-up settles so
+	 * dirty markers appear, without turning the panel's own refresh into a status polling loop.
+	 */
+	private async refreshWorktreeStatusesOnce(controls: OrchestratorPanelWorktreeControls): Promise<void> {
+		try {
+			await controls.refreshStatuses();
+		} catch {
+			// The cache warm-up is best-effort; the accurate list() surfaces status errors.
+			return;
+		}
+		this.orchestratorPanel?.refreshWorktreesNow();
 	}
 
 	private async createWorktreeFromPanel(): Promise<void> {

@@ -42,6 +42,10 @@ export interface OrchestratorPanelAgent {
 
 export interface OrchestratorPanelWorktreeControls {
 	list(): Promise<WorktreeSnapshot[]>;
+	/** Cache-first list for rendering; mutations re-list through list(). */
+	listCached(): Promise<WorktreeSnapshot[]>;
+	/** Warm the status cache in the background. */
+	refreshStatuses(): Promise<void>;
 	isInUse(id: string): boolean;
 	create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot>;
 	integrate(

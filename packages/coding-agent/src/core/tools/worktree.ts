@@ -52,6 +52,8 @@ export interface WorktreeIntegrationResult {
 
 interface WorktreeLifecycle {
 	list(): Promise<WorktreeSnapshot[]>;
+	listCached(): Promise<WorktreeSnapshot[]>;
+	refreshStatuses(): Promise<void>;
 	inspect(id: string): Promise<WorktreeSnapshot>;
 	create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot>;
 	integrate(sourceId: string, targetId: string): Promise<WorktreeIntegrationResult>;
@@ -76,6 +78,8 @@ function createWorktreeLifecycle(
 ): WorktreeLifecycle {
 	return {
 		list: () => manager.list(),
+		listCached: () => manager.listCached(),
+		refreshStatuses: () => manager.refreshStatuses(),
 		inspect: (id) => manager.inspect(id),
 		create: (input) => manager.create(input),
 		async integrate(sourceId, targetId) {
