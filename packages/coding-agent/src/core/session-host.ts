@@ -24,13 +24,17 @@ const MAX_PARENT_COMPLETION_ERROR_CHARS = 500;
 const COMPLETION_SUMMARY_OMISSION = "\n\n[... omitted; inspect child session with child_observe ...]\n\n";
 
 export type SubagentStage = "working" | "waiting_review" | "waiting_acceptance" | "completed";
-export type SubagentExecution = "idle" | "running" | "failed" | "cancelled" | "interrupted";
+export type SubagentExecution = "idle" | "running" | "failed" | "cancelled" | "interrupted" | "stalled";
 
 export interface SubagentResult {
 	sessionId: string;
 	/** Delivery receipt, not a separately addressable execution. */
 	deliveryId?: string;
-	status: "completed" | "failed" | "cancelled" | "interrupted";
+	/**
+	 * `failed` is reserved for a genuine agent or program error. A model request that still fails after
+	 * the agent session exhausted its retries is `stalled`: the conversation is intact and re-runnable.
+	 */
+	status: "completed" | "failed" | "cancelled" | "interrupted" | "stalled";
 	output: string;
 	error?: string;
 }
@@ -418,13 +422,16 @@ export class SessionHost {
 				if (last?.role === "assistant" && last.stopReason === "error")
 					error = last.errorMessage ?? "Model request failed";
 				if (!error && !last && !entry.cancelled) error = "Prompt finished without an assistant response";
+				const modelFailure = last?.role === "assistant" && last.stopReason === "error";
 				const status = this.disposing
 					? "interrupted"
 					: entry.cancelled || (last?.role === "assistant" && last.stopReason === "aborted")
 						? "cancelled"
-						: error
-							? "failed"
-							: "completed";
+						: modelFailure
+							? "stalled"
+							: error
+								? "failed"
+								: "completed";
 				const textEntries = recent.flatMap((item) =>
 					item.type === "message" && item.message.role === "assistant"
 						? [item.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")]

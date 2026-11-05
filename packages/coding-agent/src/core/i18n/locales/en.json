@@ -8,7 +8,7 @@
 	"orchestrator.failed": "Failed",
 	"orchestrator.cancelled": "Cancelled",
 	"orchestrator.interrupted": "Interrupted",
-	"orchestrator.blocked": "Blocked",
+	"orchestrator.stalled": "Stalled",
 	"orchestrator.panel.sidebarTitle": "Orchestration",
 	"orchestrator.panel.agentsTab": "Agents",
 	"orchestrator.panel.worktreesTab": "Worktrees",

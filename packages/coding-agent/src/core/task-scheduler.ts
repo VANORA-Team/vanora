@@ -146,7 +146,7 @@ export const TaskGroupSchema = Type.Object({
 });
 export type TaskGroup = Static<typeof TaskGroupSchema>;
 export type TaskGroupSnapshot = TaskGroup & {
-	status: "unassigned" | "created" | "queued" | "running" | "completed" | "failed" | "cancelled" | "blocked";
+	status: "unassigned" | "created" | "queued" | "running" | "completed" | "failed" | "cancelled" | "stalled";
 	assignments: Assignment[];
 };
 
@@ -177,7 +177,7 @@ export const AssignmentSchema = Type.Object({
 		"failed",
 		"cancelled",
 		"interrupted",
-		"blocked",
+		"stalled",
 	] as const),
 	agentId: Type.Optional(Type.String()),
 	taskGroupId: Type.Optional(Type.String()),
@@ -204,6 +204,19 @@ export const AssignmentSchema = Type.Object({
 });
 export type Assignment = Static<typeof AssignmentSchema>;
 export type TaskDelegationResult = Assignment & { reused?: true; duplicateOf?: string; note?: string };
+
+/**
+ * Read one persisted assignment snapshot. A snapshot whose only defect is a removed or unknown status
+ * value is repaired to `interrupted`, so an obsolete status label cannot make a task unreadable or
+ * crash restoration. Every other schema violation stays fatal to the caller.
+ */
+function readAssignmentSnapshot(data: unknown): { task: Assignment; repaired: boolean } | undefined {
+	if (Value.Check(AssignmentSchema, data)) return { task: structuredClone(data), repaired: false };
+	if (typeof data !== "object" || data === null || !("status" in data)) return undefined;
+	const repaired = { ...(data as Record<string, unknown>), status: "interrupted" };
+	if (!Value.Check(AssignmentSchema, repaired)) return undefined;
+	return { task: structuredClone(repaired) as Assignment, repaired: true };
+}
 export interface TaskAssignmentRequest {
 	role: AgentRole;
 	scope?: string;
@@ -376,6 +389,8 @@ export class TaskScheduler {
 	private branchVersion: string | undefined;
 	private indexedEntryCount = 0;
 	private indexedLeafId: string | undefined;
+	/** Assignment ids whose persisted snapshot used a removed status value and needs rewriting on restore. */
+	private readonly repaired = new Set<string>();
 	private readonly active = new Map<string, Promise<void>>();
 	private readonly attemptBindings = new Map<
 		string,
@@ -413,8 +428,10 @@ export class TaskScheduler {
 		}
 		for (const entry of this.root.sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === TASK_ENTRY) {
-				if (!Value.Check(AssignmentSchema, entry.data)) throw new Error("Invalid persisted scheduler task");
-				if (entry.data.ownerId === this.root.sessionId) this.tasks.set(entry.data.id, structuredClone(entry.data));
+				const snapshot = readAssignmentSnapshot(entry.data);
+				if (!snapshot) throw new Error("Invalid persisted scheduler task");
+				if (snapshot.repaired) this.repaired.add(snapshot.task.id);
+				if (snapshot.task.ownerId === this.root.sessionId) this.tasks.set(snapshot.task.id, snapshot.task);
 			}
 			if (
 				entry.type === "custom" &&
@@ -461,7 +478,7 @@ export class TaskScheduler {
 				}
 				this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
 			}
-			if (task.status === "running" || task.status === "queued") {
+			if (this.repaired.has(task.id) || task.status === "running" || task.status === "queued") {
 				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
 			}
 			// save() already refreshed this.tasks, so avoid a per-task branch rescan. A snapshot whose
@@ -520,13 +537,15 @@ export class TaskScheduler {
 	}
 
 	private indexTaskEntry(entry: SessionEntry): void {
-		if (entry.type !== "custom" || entry.customType !== TASK_ENTRY || !Value.Check(AssignmentSchema, entry.data))
-			return;
-		if (entry.data.ownerId !== this.root.sessionId) return;
-		const snapshot = { ...structuredClone(entry.data), anchorId: entry.data.anchorId ?? entry.id };
+		if (entry.type !== "custom" || entry.customType !== TASK_ENTRY) return;
+		const stored = readAssignmentSnapshot(entry.data);
+		if (!stored) return;
+		if (stored.task.ownerId !== this.root.sessionId) return;
+		if (stored.repaired) this.repaired.add(stored.task.id);
+		const snapshot = { ...stored.task, anchorId: stored.task.anchorId ?? entry.id };
 		// Old versions called an execution report "reported" until a second root-owned ceremony.
 		if (snapshot.status === "reported") snapshot.status = "completed";
-		this.visibleTasks.set(entry.data.id, snapshot);
+		this.visibleTasks.set(stored.task.id, snapshot);
 	}
 
 	inspect(id: string): Assignment {
@@ -797,7 +816,7 @@ export class TaskScheduler {
 				group.status === "created" ||
 				group.status === "queued" ||
 				group.status === "running" ||
-				group.status === "blocked"
+				group.status === "stalled"
 			)
 				throw new Error(`Main task has unsettled executions in task ${group.id} (${group.status})`);
 		}
@@ -923,7 +942,7 @@ export class TaskScheduler {
 
 	async cancel(id: string): Promise<Assignment> {
 		const task = this.inspect(id);
-		if (!["created", "running", "queued", "blocked"].includes(task.status)) return task;
+		if (!["created", "running", "queued", "stalled"].includes(task.status)) return task;
 		this.save({ ...task, status: "cancelled" });
 		if (task.status === "running" && task.agentId && this.active.has(id)) await this.host.stop(task.agentId);
 		await this.active.get(id);
@@ -1176,7 +1195,7 @@ export class TaskScheduler {
 		else if (assignments.some((task) => task.status === "running")) status = "running";
 		else if (assignments.some((task) => task.status === "queued")) status = "queued";
 		else if (assignments.some((task) => task.status === "created")) status = "created";
-		else if (assignments.some((task) => task.status === "blocked")) status = "blocked";
+		else if (assignments.some((task) => task.status === "stalled")) status = "stalled";
 		else if (assignments.some((task) => task.status === "failed" || task.status === "interrupted")) status = "failed";
 		else if (assignments.some((task) => task.status === "cancelled")) status = "cancelled";
 		else status = "completed";
@@ -1288,28 +1307,28 @@ export class TaskScheduler {
 			try {
 				this.assertWriteAllowed(task.request.role, task.mainTaskId);
 			} catch (error) {
-				const blocked: Assignment = {
+				const stalled: Assignment = {
 					...task,
-					status: "blocked",
+					status: "stalled",
 					error: error instanceof Error ? error.message : String(error),
 				};
-				this.save(blocked);
-				this.notify(blocked);
+				this.save(stalled);
+				this.notify(stalled);
 				continue;
 			}
 			const dependencies = (task.request.dependsOn ?? []).map((id) => this.inspectDependency(id));
 			if (
 				dependencies.some((dependency) =>
-					["failed", "cancelled", "interrupted", "blocked"].includes(dependency.status),
+					["failed", "cancelled", "interrupted", "stalled"].includes(dependency.status),
 				)
 			) {
-				const blocked: Assignment = {
+				const stalled: Assignment = {
 					...task,
-					status: "blocked",
+					status: "stalled",
 					error: "A dependency did not complete; continue explicitly after resolving it.",
 				};
-				this.save(blocked);
-				this.notify(blocked);
+				this.save(stalled);
+				this.notify(stalled);
 				continue;
 			}
 			if (dependencies.some((dependency) => dependency.status !== "completed")) continue;

@@ -8,7 +8,7 @@
 	"orchestrator.failed": "失败",
 	"orchestrator.cancelled": "已取消",
 	"orchestrator.interrupted": "已中断",
-	"orchestrator.blocked": "受阻",
+	"orchestrator.stalled": "停滞",
 	"orchestrator.panel.sidebarTitle": "编排",
 	"orchestrator.panel.agentsTab": "子代理",
 	"orchestrator.panel.worktreesTab": "Worktree",

@@ -149,7 +149,7 @@ export function statusMarker(status: Assignment["status"]): string {
 			return "⊘";
 		case "interrupted":
 			return "⋯";
-		case "blocked":
+		case "stalled":
 			return "!";
 	}
 }
@@ -171,7 +171,7 @@ export function statusColor(status: Assignment["status"]): ThemeColor {
 			return "muted";
 		case "interrupted":
 			return "warning";
-		case "blocked":
+		case "stalled":
 			return "warning";
 	}
 }
@@ -194,8 +194,8 @@ export function formatAssignmentStatus(status: Assignment["status"]): string {
 			return t("orchestrator.cancelled");
 		case "interrupted":
 			return t("orchestrator.interrupted");
-		case "blocked":
-			return t("orchestrator.blocked");
+		case "stalled":
+			return t("orchestrator.stalled");
 	}
 }
 
@@ -209,7 +209,7 @@ export function agentStatusTier(status: Assignment["status"]): 0 | 1 | 2 {
 		case "queued":
 			return 0;
 		case "created":
-		case "blocked":
+		case "stalled":
 			return 1;
 		case "completed":
 		case "failed":
