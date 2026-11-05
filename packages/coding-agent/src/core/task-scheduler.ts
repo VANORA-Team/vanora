@@ -1449,12 +1449,8 @@ export class TaskScheduler {
 			// A completed dependency only releases work once its own attempt has a passing review.
 			let reviewWaiting = false;
 			let reviewFailure: { id: string; outcome?: string } | undefined;
-			const dependencyIds = dependencies.flatMap((dependency) => [
-				...(dependency.assignmentId ? [dependency.assignmentId] : []),
-				...(dependency.assignments ?? []).map((assignment) => assignment.assignmentId),
-			]);
-			for (const dependencyId of dependencyIds) {
-				const assignment = this.list().find((item) => item.id === dependencyId);
+			for (const dependency of dependencies) {
+				const assignment = this.list().find((item) => item.id === dependency.taskId);
 				if (!assignment) continue;
 				const gate = reviewGateState(assignment);
 				if (gate === "failed") reviewFailure = { id: assignment.id, outcome: assignment.review?.outcome };

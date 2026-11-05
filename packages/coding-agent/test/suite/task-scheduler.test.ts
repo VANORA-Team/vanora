@@ -1020,10 +1020,6 @@ describe("orchestrator task scheduling", () => {
 			expect(children).toHaveLength(0);
 		}
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			const assignment = await scheduler.createAssignment({
-				role,
-				task: `assign ${role}`,
-				...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
 			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
 			const assignment = await scheduler.createAssignment({
 				role,
