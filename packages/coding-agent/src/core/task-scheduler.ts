@@ -758,11 +758,17 @@ export class TaskScheduler {
 				const dependencyAssignments = this.list().filter(
 					(assignment) => assignment.plannerPath === request.plannerPath && assignment.planStepId === dependencyId,
 				);
-				if (
-					dependencyAssignments.length === 0 ||
-					dependencyAssignments.some((assignment) => assignment.status !== "completed")
-				)
+				if (dependencyAssignments.length === 0)
 					throw new Error(`Planner step ${request.planStepId} depends on incomplete step ${dependencyId}`);
+				const failedReview = dependencyAssignments.find((assignment) => reviewGateState(assignment) === "failed");
+				if (failedReview)
+					throw new Error(
+						`Planner step ${request.planStepId} depends on step ${dependencyId}, whose review outcome was ${failedReview.review?.outcome}`,
+					);
+				if (dependencyAssignments.some((assignment) => !isDependencyReleased(assignment)))
+					throw new Error(
+						`Planner step ${request.planStepId} depends on step ${dependencyId}, which has not passed review`,
+					);
 			}
 			assignmentPacket = { ...assignmentPacket, dependencies: [...resolved.step.dependencies] };
 		} else {
@@ -1419,6 +1425,31 @@ export class TaskScheduler {
 				continue;
 			}
 			if (dependencies.some((dependency) => dependency.status !== "completed")) continue;
+			// A completed dependency only releases work once its own attempt has a passing review.
+			let reviewWaiting = false;
+			let reviewFailure: { id: string; outcome?: string } | undefined;
+			const dependencyIds = dependencies.flatMap((dependency) => [
+				...(dependency.assignmentId ? [dependency.assignmentId] : []),
+				...(dependency.assignments ?? []).map((assignment) => assignment.assignmentId),
+			]);
+			for (const dependencyId of dependencyIds) {
+				const assignment = this.list().find((item) => item.id === dependencyId);
+				if (!assignment) continue;
+				const gate = reviewGateState(assignment);
+				if (gate === "failed") reviewFailure = { id: assignment.id, outcome: assignment.review?.outcome };
+				else if (gate === "pending" || gate === "stale") reviewWaiting = true;
+			}
+			if (reviewFailure) {
+				const stalled: Assignment = {
+					...task,
+					status: "stalled",
+					error: `Depends on assignment ${reviewFailure.id}, whose review outcome was ${reviewFailure.outcome}`,
+				};
+				this.save(stalled);
+				this.notify(stalled);
+				continue;
+			}
+			if (reviewWaiting) continue;
 			let persisted = false;
 			const run = Promise.resolve()
 				.then(() => {
