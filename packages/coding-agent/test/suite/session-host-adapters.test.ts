@@ -331,7 +331,7 @@ describe("native subagent adapters", () => {
 		await parent.session.prompt("start child work");
 		expect(getToolResult(parent, "subagent")).toMatchObject({
 			isError: true,
-			details: { status: "failed", output: "partial result", error: "request failed" },
+			details: { status: "stalled", output: "partial result", error: "request failed" },
 		});
 	});
 

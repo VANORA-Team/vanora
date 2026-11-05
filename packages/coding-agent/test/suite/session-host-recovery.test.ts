@@ -34,7 +34,7 @@ async function setup(manager: SessionManager) {
 
 it.each([
 	{ status: "completed", savedResult: true },
-	{ status: "failed", savedResult: true },
+	{ status: "stalled", savedResult: true },
 	{ status: "cancelled", savedResult: true },
 	{ status: "completed", savedResult: false },
 ] as const)(
@@ -59,8 +59,8 @@ it.each([
 				return status === "completed"
 					? fauxAssistantMessage("durable final report")
 					: fauxAssistantMessage("durable final report", {
-							stopReason: status === "failed" ? "error" : "aborted",
-							errorMessage: status === "failed" ? "final request failed" : undefined,
+							stopReason: status === "stalled" ? "error" : "aborted",
+							errorMessage: status === "stalled" ? "final request failed" : undefined,
 						});
 			},
 		]);

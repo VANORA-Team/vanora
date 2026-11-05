@@ -85,7 +85,7 @@ describe("native child sessions", () => {
 		expect(children[1].session.messages.map(getMessageText)).not.toContain("first task");
 	});
 
-	it("returns a final failure instead of reusing a previous successful answer", async () => {
+	it("returns a final stall instead of reusing a previous successful answer", async () => {
 		const { host, root, children } = await setup();
 		const child = await host.create({ parentId: root.session.sessionId });
 		children[0].settingsManager.setRetryEnabled(false);
@@ -96,7 +96,53 @@ describe("native child sessions", () => {
 		await host.send(child.id, "first task");
 		await host.wait(child.id);
 		await host.send(child.id, "second task");
-		expect(await host.wait(child.id)).toMatchObject({ status: "failed", output: "", error: "invalid request" });
+		expect(await host.wait(child.id)).toMatchObject({ status: "stalled", output: "", error: "invalid request" });
+	});
+
+	it("stalls a retryable model failure after retries are exhausted and keeps the conversation", async () => {
+		const { host, root, children } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		children[0].settingsManager.setRetryEnabled(false);
+		children[0].setResponses([
+			fauxAssistantMessage("partial findings", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+		]);
+		await host.send(child.id, "investigate the retry path");
+		expect(await host.wait(child.id)).toMatchObject({
+			status: "stalled",
+			output: "partial findings",
+			error: "429 Too Many Requests",
+		});
+		expect(host.inspect(child.id).execution).toBe("stalled");
+		// The stalled execution is not terminal: the same conversation accepts new work.
+		children[0].appendResponses([fauxAssistantMessage("resumed findings")]);
+		await host.send(child.id, "continue after the stall");
+		expect(await host.wait(child.id)).toMatchObject({ status: "completed", output: "resumed findings" });
+		expect(children).toHaveLength(1);
+		expect(children[0].session.messages.map(getMessageText)).toContain("continue after the stall");
+	});
+
+	it("stalls a non-retryable quota model failure instead of failing it", async () => {
+		const { host, root, children } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		children[0].settingsManager.setRetryEnabled(false);
+		children[0].setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota: billing limit reached" }),
+		]);
+		await host.send(child.id, "use the paid model");
+		expect(await host.wait(child.id)).toMatchObject({
+			status: "stalled",
+			output: "",
+			error: "insufficient_quota: billing limit reached",
+		});
+	});
+
+	it("keeps a thrown agent error terminal as failed", async () => {
+		const { host, root, children } = await setup();
+		const child = await host.create({ parentId: root.session.sessionId });
+		vi.spyOn(children[0].session, "prompt").mockRejectedValue(new Error("agent runtime exploded"));
+		await host.send(child.id, "break the runtime");
+		expect(await host.wait(child.id)).toMatchObject({ status: "failed", error: "agent runtime exploded" });
+		expect(host.inspect(child.id).execution).toBe("failed");
 	});
 
 	it("automatically delivers a background result exactly once without copying child history", async () => {

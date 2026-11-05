@@ -298,6 +298,31 @@ describe("orchestrator task scheduling", () => {
 		expect(Value.Check(AssignmentSchema, { ...snapshot, status: "awaiting_confirmation" })).toBe(false);
 	});
 
+	it("repairs a persisted assignment whose status value was removed", async () => {
+		const owner = await createHarness();
+		harnesses.push(owner);
+		// A snapshot written before the blocked -> stalled rename; the schema no longer accepts it.
+		owner.sessionManager.appendCustomEntry(TASK_ENTRY, {
+			id: "legacy-blocked-task",
+			ownerId: owner.session.sessionId,
+			request: { role: "scout", task: "legacy stalled work" },
+			status: "blocked",
+			attempt: 1,
+			message: "legacy stalled work",
+			error: "A dependency did not complete",
+		});
+		const snapshot = SessionManager.inMemory(
+			owner.tempDir,
+			undefined,
+			structuredClone([owner.sessionManager.getHeader()!, ...owner.sessionManager.getEntries()]),
+		);
+		const recovered = await setup({ manager: snapshot });
+		expect(recovered.scheduler.inspect("legacy-blocked-task")).toMatchObject({
+			status: "interrupted",
+			error: "Work interrupted; continue explicitly to resume.",
+		});
+	});
+
 	it("does not overwrite or archive a scout report after stopAll branch navigation", async () => {
 		const gate = barrier();
 		const { root, scheduler, children } = await setup({ response: () => [gate.response] });
@@ -922,17 +947,17 @@ describe("orchestrator task scheduling", () => {
 
 	it("rejects blocked planner steps while allowing unrelated ready steps", async () => {
 		const steps = new Map([
-			["blocked", plannerStep("blocked", "needs_root_decision")],
+			["needs-decision", plannerStep("needs-decision", "needs_root_decision")],
 			["independent", plannerStep("independent")],
-			["downstream", plannerStep("downstream", "ready", ["blocked"])],
+			["downstream", plannerStep("downstream", "ready", ["needs-decision"])],
 		]);
 		const { scheduler, children } = await setup({
 			resolvePlannerStep: async (_path, stepId) => steps.get(stepId),
 		});
 		const group = scheduler.createTaskGroup({ task: "execute plan", plannerPath: ".vanora/plans/plan.md" });
-		await expect(scheduler.createAssignment(group.id, { role: "worker", planStepId: "blocked" })).rejects.toThrow(
-			"needs a root decision",
-		);
+		await expect(
+			scheduler.createAssignment(group.id, { role: "worker", planStepId: "needs-decision" }),
+		).rejects.toThrow("needs a root decision");
 		await expect(scheduler.createAssignment(group.id, { role: "worker", planStepId: "downstream" })).rejects.toThrow(
 			"depends on blocked step",
 		);
@@ -969,7 +994,7 @@ describe("orchestrator task scheduling", () => {
 		});
 	});
 
-	it.each(["completed", "failed", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
+	it.each(["completed", "stalled", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
 		const gate = barrier();
 		const { scheduler, children } = await setup({
 			response: (index) =>
@@ -978,8 +1003,8 @@ describe("orchestrator task scheduling", () => {
 							status === "cancelled"
 								? gate.response
 								: fauxAssistantMessage("first result", {
-										stopReason: status === "failed" ? "error" : "stop",
-										errorMessage: status === "failed" ? "invalid input" : undefined,
+										stopReason: status === "stalled" ? "error" : "stop",
+										errorMessage: status === "stalled" ? "invalid input" : undefined,
 									}),
 						]
 					: [fauxAssistantMessage("new result")],
@@ -1011,7 +1036,7 @@ describe("orchestrator task scheduling", () => {
 		);
 		gate.release();
 		await finished(scheduler, blocker.id);
-		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("blocked"));
+		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("stalled"));
 		expect(children).toHaveLength(2);
 		expect(scheduler.inspect(worker.id).error).toContain("方案待用户确认");
 	});
@@ -1465,7 +1490,7 @@ describe("orchestrator task scheduling", () => {
 		expect(scheduler.inspect(task.id).result).toBe("feedback fixed");
 	});
 
-	it("waits for dependencies and blocks dependents when upstream work fails", async () => {
+	it("waits for dependencies and stalls dependents when upstream work stalls", async () => {
 		const gate = barrier();
 		const { scheduler, children } = await setup({
 			response: (index) =>
@@ -1479,9 +1504,30 @@ describe("orchestrator task scheduling", () => {
 		await vi.waitFor(() => expect(children).toHaveLength(3));
 		expect(scheduler.inspect(second.id).status).toBe("queued");
 		gate.release();
-		await finished(scheduler, second.id, "failed");
-		await finished(scheduler, third.id, "blocked");
+		await finished(scheduler, second.id, "stalled");
+		await finished(scheduler, third.id, "stalled");
 		expect(children).toHaveLength(3);
+	});
+
+	it("re-queues a stalled assignment through continue and resets its previous outcome", async () => {
+		const { scheduler, children } = await setup({
+			configureChild: (child) => child.settingsManager.setRetryEnabled(false),
+			response: () => [
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+			],
+		});
+		const task = await scheduler.delegate({ role: "worker", task: "inspect under rate limit" });
+		const stalled = await finished(scheduler, task.id, "stalled");
+		expect(stalled.error).toBe("429 Too Many Requests");
+		expect(stalled.result).toBe("partial work");
+
+		children[0].appendResponses([fauxAssistantMessage("completed after the stall")]);
+		await scheduler.continue(task.id, "retry after the rate limit reset");
+		const resumed = await finished(scheduler, task.id, "completed");
+		expect(resumed.attempt).toBe(2);
+		expect(resumed.error).toBeUndefined();
+		expect(resumed.result).toBe("completed after the stall");
+		expect(children).toHaveLength(1);
 	});
 
 	it("keeps direct peer messages authenticated, context-only, and within the current root", async () => {
