@@ -435,7 +435,11 @@ describe("controlled validation tool", () => {
 				const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", shell: false });
 				if (result.status !== 0) throw new Error(result.stderr);
 			}
-			const manager = await WorktreeManager.open({ repoPath: repo, worktreeRoot: join(temporaryRoot, "worktrees") });
+			const manager = await WorktreeManager.open({
+				repoPath: repo,
+				worktreeRoot: join(temporaryRoot, "worktrees"),
+				sessionId: "validation-test-session",
+			});
 			const worktree = await manager.create({ name: "Feature" });
 			const calls: Array<{ cwd: string; args: string[] }> = [];
 			const tool = createValidationTool(repo, {

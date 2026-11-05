@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 export interface WorktreeManagerOptions {
 	repoPath: string;
 	worktreeRoot?: string;
+	sessionId: string;
 }
 
 export interface WorktreeSnapshot {
@@ -36,6 +37,8 @@ interface StoredWorktree {
 	name: string;
 	path: string;
 	createdAt: string;
+	/** Owning session id. Legacy records written before session scoping have no owner until claimed. */
+	sessionId?: string;
 	baseRef?: string;
 }
 
@@ -169,6 +172,7 @@ async function canonicalPath(path: string): Promise<string> {
 export class WorktreeManager {
 	private readonly requestedRepoPath: string;
 	private readonly requestedWorktreeRoot?: string;
+	private readonly sessionId: string;
 	private repoRoot = "";
 	private gitCommonDir = "";
 	private registryPath = "";
@@ -179,6 +183,7 @@ export class WorktreeManager {
 	private constructor(options: WorktreeManagerOptions) {
 		this.requestedRepoPath = options.repoPath;
 		this.requestedWorktreeRoot = options.worktreeRoot;
+		this.sessionId = options.sessionId;
 	}
 
 	static async open(options: WorktreeManagerOptions): Promise<WorktreeManager> {
@@ -193,6 +198,7 @@ export class WorktreeManager {
 			const records = await this.refreshRegistry();
 			const snapshots: WorktreeSnapshot[] = [];
 			for (const record of records) {
+				if (!this.ownsRecord(record)) continue;
 				const gitWorktree = await this.gitWorktreeForPath(record.path);
 				if (!gitWorktree || gitWorktree.prunable) continue;
 				const status = await this.git(gitWorktree.path, [
@@ -252,7 +258,8 @@ export class WorktreeManager {
 				`${baseRef}^{commit}`,
 			]);
 			if (base.code !== 0 || !base.stdout.trim()) throw new Error(`Unknown worktree base revision: ${baseRef}`);
-			const branch = input.branch?.trim() || `vanora/${slug(name)}-${id.slice(3)}`;
+			const requestedBranch = input.branch?.trim();
+			const branch = requestedBranch || (await this.nextAvailableBranch(`vanora/${slug(name)}`));
 			if (!branch || branch.startsWith("-")) throw new Error("Invalid branch name");
 			const branchCheck = await this.git(this.repoRoot, ["check-ref-format", "--branch", branch]);
 			if (branchCheck.code !== 0) throw new Error(`Invalid branch name: ${branch}`);
@@ -274,7 +281,14 @@ export class WorktreeManager {
 				throw new Error(`Could not create worktree: ${added.stderr.trim() || added.stdout.trim()}`);
 			const canonical = await canonicalPath(path);
 			const records = await this.readRegistry();
-			records.push({ id, name, path: canonical, createdAt: new Date().toISOString(), baseRef });
+			records.push({
+				id,
+				name,
+				path: canonical,
+				createdAt: new Date().toISOString(),
+				sessionId: this.sessionId,
+				baseRef,
+			});
 			await this.writeRegistry(records);
 			const snapshot = await this.gitWorktreeForPath(canonical);
 			if (!snapshot) throw new Error(`Git created worktree but it could not be listed: ${canonical}`);
@@ -304,8 +318,8 @@ export class WorktreeManager {
 			await this.ensureReady();
 			if (sourceId === targetId) throw new Error("Source and target worktrees must differ");
 			const records = await this.refreshRegistry();
-			const sourceRecord = records.find((record) => record.id === sourceId);
-			const targetRecord = records.find((record) => record.id === targetId);
+			const sourceRecord = records.find((record) => record.id === sourceId && this.ownsRecord(record));
+			const targetRecord = records.find((record) => record.id === targetId && this.ownsRecord(record));
 			if (!sourceRecord || !targetRecord) throw new Error("Source or target worktree is unknown or missing");
 			const source = await this.gitWorktreeForPath(sourceRecord.path);
 			const target = await this.gitWorktreeForPath(targetRecord.path);
@@ -364,7 +378,7 @@ export class WorktreeManager {
 			await this.ensureReady();
 			if (id === "root") throw new Error("The primary worktree cannot be removed");
 			const records = await this.refreshRegistry();
-			const record = records.find((worktree) => worktree.id === id);
+			const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
 			if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
 			const worktree = await this.gitWorktreeForPath(record.path);
 			if (!worktree) throw new Error(`Worktree is missing: ${record.path}`);
@@ -437,22 +451,44 @@ export class WorktreeManager {
 		const records: StoredWorktree[] = [];
 		for (const worktree of worktrees) {
 			const primary = pathKey(worktree.path) === pathKey(this.repoRoot);
+			if (primary) {
+				records.push({ id: "root", name: "Primary worktree", path: worktree.path, createdAt: "" });
+				continue;
+			}
 			const existing = recordsByPath.get(pathKey(worktree.path));
-			const record: StoredWorktree = primary
-				? { id: "root", name: "Primary worktree", path: worktree.path, createdAt: "" }
-				: (existing ?? {
-						id: `wt-${randomUUID().slice(0, 8)}`,
-						name: basename(worktree.path),
-						path: worktree.path,
-						createdAt: new Date().toISOString(),
-					});
-			record.path = worktree.path;
-			records.push(record);
+			if (!existing) {
+				// Git worktrees created outside Vanora are external and stay invisible to sessions.
+				continue;
+			}
+			if (!existing.sessionId) {
+				// Legacy record from before session scoping: the first reading session claims it.
+				existing.sessionId = this.sessionId;
+			}
+			existing.path = worktree.path;
+			records.push(existing);
 		}
 		const oldContent = JSON.stringify({ version: 1, worktrees: disk });
 		const newContent = JSON.stringify({ version: 1, worktrees: records });
 		if (oldContent !== newContent) await this.writeRegistry(records);
 		return records;
+	}
+
+	private ownsRecord(record: StoredWorktree): boolean {
+		return record.id === "root" || record.sessionId === this.sessionId;
+	}
+
+	private async branchExists(branch: string): Promise<boolean> {
+		const result = await this.git(this.repoRoot, ["rev-parse", "--verify", "--end-of-options", `${branch}^{commit}`]);
+		return result.code === 0;
+	}
+
+	private async nextAvailableBranch(base: string): Promise<string> {
+		if (!(await this.branchExists(base))) return base;
+		for (let suffix = 2; suffix < 1000; suffix++) {
+			const candidate = `${base}-${suffix}`;
+			if (!(await this.branchExists(candidate))) return candidate;
+		}
+		throw new Error(`Could not find an available branch name for ${base}`);
 	}
 
 	private async readRegistry(): Promise<StoredWorktree[]> {
@@ -467,7 +503,8 @@ export class WorktreeManager {
 					typeof record.name !== "string" ||
 					typeof record.path !== "string" ||
 					typeof record.createdAt !== "string" ||
-					(record.baseRef !== undefined && typeof record.baseRef !== "string")
+					(record.baseRef !== undefined && typeof record.baseRef !== "string") ||
+					(record.sessionId !== undefined && typeof record.sessionId !== "string")
 				) {
 					throw new Error("invalid worktree record");
 				}

@@ -126,7 +126,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	}
 	let worktreeManager: WorktreeManager | undefined;
 	try {
-		worktreeManager = await WorktreeManager.open({ repoPath: root.sessionManager.getCwd() });
+		worktreeManager = await WorktreeManager.open({
+			repoPath: root.sessionManager.getCwd(),
+			sessionId: root.sessionId,
+		});
 	} catch (error) {
 		if (!(error instanceof Error) || !error.message.startsWith("Not a Git worktree:")) throw error;
 	}

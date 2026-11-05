@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,6 +12,14 @@ function git(cwd: string, args: string[]): string {
 	const result = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", shell: false });
 	if (result.status !== 0) throw new Error(result.stderr || `git ${args[0]} failed`);
 	return result.stdout.trim();
+}
+
+function worktreeRoot(): string {
+	return join(temporaryRoot as string, "worktrees");
+}
+
+function openManager(repo: string, sessionId: string): Promise<WorktreeManager> {
+	return WorktreeManager.open({ repoPath: repo, worktreeRoot: worktreeRoot(), sessionId });
 }
 
 async function createRepository(): Promise<string> {
@@ -36,35 +44,89 @@ afterEach(async () => {
 describe("WorktreeManager", () => {
 	it("creates stable, resolvable worktree refs and lists existing worktrees", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const created = await manager.create({ name: "Authentication module", branch: "agent/auth", baseRef: "HEAD" });
 
 		expect(created.id).toMatch(/^wt-[0-9a-f]{8}$/);
 		expect(created.branch).toBe("agent/auth");
-		expect(created.path.startsWith(join(temporaryRoot as string, "worktrees"))).toBe(true);
+		expect(created.path.startsWith(worktreeRoot())).toBe(true);
 		expect(await manager.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
 		expect(await manager.resolveWorktree("unknown")).toBeUndefined();
 		expect((await manager.list()).map((worktree) => worktree.id)).toEqual(
 			expect.arrayContaining(["root", created.id]),
 		);
 
-		const reopened = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const reopened = await openManager(repo, "session-a");
 		expect(await reopened.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
 		expect(JSON.parse(await readFile(join(repo, ".git", "vanora-worktrees.json"), "utf8")).worktrees).toHaveLength(2);
 	});
 
+	it("scopes worktrees to their owning session", async () => {
+		const repo = await createRepository();
+		const managerA = await openManager(repo, "session-a");
+		const managerB = await openManager(repo, "session-b");
+		const created = await managerA.create({ name: "Owned by A" });
+
+		expect((await managerA.list()).map((worktree) => worktree.id)).toEqual(
+			expect.arrayContaining(["root", created.id]),
+		);
+		expect((await managerB.list()).map((worktree) => worktree.id)).toEqual(["root"]);
+		expect(await managerB.resolveWorktree(created.id)).toBeUndefined();
+		await expect(managerB.inspect(created.id)).rejects.toThrow("Unknown or missing worktree");
+		await expect(managerB.remove(created.id)).rejects.toThrow("Unknown or missing worktree");
+		await expect(managerB.integrate(created.id, "root")).rejects.toThrow("unknown or missing");
+		await expect(managerA.integrate("root", created.id)).resolves.toBeDefined();
+	});
+
+	it("claims legacy registry records without a sessionId for the first reader", async () => {
+		const repo = await createRepository();
+		const managerA = await openManager(repo, "session-a");
+		const created = await managerA.create({ name: "Legacy" });
+		const registryPath = join(repo, ".git", "vanora-worktrees.json");
+		const registry = JSON.parse(await readFile(registryPath, "utf8")) as {
+			version: 1;
+			worktrees: Array<Record<string, unknown>>;
+		};
+		for (const record of registry.worktrees) delete record.sessionId;
+		await writeFile(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
+
+		const managerB = await openManager(repo, "session-b");
+		expect((await managerB.list()).map((worktree) => worktree.id)).toEqual(
+			expect.arrayContaining(["root", created.id]),
+		);
+		const managerC = await openManager(repo, "session-c");
+		expect((await managerC.list()).map((worktree) => worktree.id)).toEqual(["root"]);
+		const persisted = JSON.parse(await readFile(registryPath, "utf8")) as {
+			worktrees: Array<{ id: string; sessionId?: string }>;
+		};
+		expect(persisted.worktrees.find((record) => record.id === created.id)?.sessionId).toBe("session-b");
+	});
+
+	it("derives the default branch as vanora/<name> and suffixes collisions", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const first = await manager.create({ name: "Authentication module" });
+		const second = await manager.create({ name: "Authentication module" });
+
+		expect(first.branch).toBe("vanora/authentication-module");
+		expect(second.branch).toBe("vanora/authentication-module-2");
+		expect(first.id).not.toBe(second.id);
+		expect(first.path).not.toBe(second.path);
+	});
+
+	it("does not list worktrees created outside Vanora", async () => {
+		const repo = await createRepository();
+		const externalPath = join(temporaryRoot as string, "external");
+		await mkdir(externalPath, { recursive: true });
+		git(repo, ["worktree", "add", "-b", "external-branch", "--", externalPath, "HEAD"]);
+
+		const manager = await openManager(repo, "session-a");
+		expect((await manager.list()).map((worktree) => worktree.id)).toEqual(["root"]);
+	});
+
 	it("rejects paths outside the configured root and refuses missing worktree refs", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 
 		await expect(manager.create({ name: "escape", path: "../outside" })).rejects.toThrow("must not contain");
 		await expect(
@@ -75,10 +137,7 @@ describe("WorktreeManager", () => {
 
 	it("requires clean worktrees before removal and leaves the branch intact", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const created = await manager.create({ name: "Storage" });
 		await writeFile(join(created.path, "uncommitted.txt"), "keep me\n");
 		await expect(manager.remove(created.id)).rejects.toThrow("uncommitted changes");
@@ -96,10 +155,7 @@ describe("WorktreeManager", () => {
 
 	it("rebases the selected target onto the source without creating a merge commit", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const feature = await manager.create({ name: "Feature" });
 		await writeFile(join(feature.path, "feature.txt"), "feature\n");
 		git(feature.path, ["add", "feature.txt"]);
@@ -115,10 +171,7 @@ describe("WorktreeManager", () => {
 
 	it("rebases multiple worktrees into one target in sequence", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const auth = await manager.create({ name: "Authentication" });
 		const storage = await manager.create({ name: "Storage" });
 		await writeFile(join(auth.path, "auth.txt"), "auth\n");
@@ -140,10 +193,7 @@ describe("WorktreeManager", () => {
 
 	it("reports rebase conflicts in the target without changing the source", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const feature = await manager.create({ name: "Conflicting feature" });
 		await writeFile(join(feature.path, "shared.txt"), "feature\n");
 		git(feature.path, ["add", "shared.txt"]);
@@ -165,10 +215,7 @@ describe("WorktreeManager", () => {
 
 	it("keeps tool output compact and refuses to remove a worktree assigned to an active task", async () => {
 		const repo = await createRepository();
-		const manager = await WorktreeManager.open({
-			repoPath: repo,
-			worktreeRoot: join(temporaryRoot as string, "worktrees"),
-		});
+		const manager = await openManager(repo, "session-a");
 		const worktree = await manager.create({ name: "Assigned task" });
 		const tool = createWorktreeTool(manager, { isWorktreeInUse: (id) => id === worktree.id });
 
