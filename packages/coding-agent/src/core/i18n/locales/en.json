@@ -25,6 +25,8 @@
 	"orchestrator.panel.agentMessage": "Agent {from} → {to}: {content}",
 	"orchestrator.panel.hint.select": "Select",
 	"orchestrator.panel.hint.open": "Open",
+	"orchestrator.panel.hint.toggle": "Expand/collapse",
+
 	"orchestrator.panel.hint.cancel": "Cancel",
 	"orchestrator.panel.hint.cancelTurn": "Cancel turn",
 	"orchestrator.worktree.empty": "No worktrees found",

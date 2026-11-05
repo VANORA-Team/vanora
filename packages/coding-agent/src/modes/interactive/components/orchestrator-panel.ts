@@ -69,8 +69,8 @@ export interface OrchestratorPanelInput {
 	worktrees?: readonly { readonly id: string; readonly name: string }[];
 	/** Selected worktree group header, if any. */
 	selectedWorktreeId?: string;
-	/** Worktree group whose agents are expanded; undefined collapses every group. */
-	expandedWorktreeId?: string;
+	/** Worktree groups whose agents are expanded; absent collapses every group. */
+	expandedWorktreeIds?: readonly string[];
 }
 
 export interface OrchestratorPanelRow {
@@ -237,7 +237,11 @@ function panelHint(selectedWorktreeId?: string): string {
 	const separator = theme.fg("dim", " · ");
 	const hints = [
 		keyHints(["tui.select.up", "tui.select.down"], t("orchestrator.panel.hint.select")),
-		keyHint("tui.select.confirm", t("orchestrator.panel.hint.open")),
+		// On a group header the confirm key toggles expansion instead of opening an agent.
+		keyHint(
+			"tui.select.confirm",
+			t(selectedWorktreeId !== undefined ? "orchestrator.panel.hint.toggle" : "orchestrator.panel.hint.open"),
+		),
 		keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")),
 		keyHint("app.interrupt", t("orchestrator.panel.hint.cancelTurn")),
 	];
@@ -396,9 +400,10 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		}
 	};
 	if (input.worktreeGrouping === true) {
+		const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
 		for (const group of groupAgentsByWorktree(input.agents, worktrees, true)) {
 			const selected = input.selectedWorktreeId === group.worktreeId;
-			const expanded = input.expandedWorktreeId === group.worktreeId;
+			const expanded = expandedWorktreeIds.has(group.worktreeId);
 			const prefix = selected ? "› " : GROUP_INDENT;
 			rows.push({
 				kind: "worktreeGroup",
@@ -572,6 +577,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private selectedTaskId: string | undefined;
 	/** In-memory only: the worktree group header that owns the cursor. */
 	private selectedWorktreeId: string | undefined;
+	/** In-memory only: worktree groups whose agents are expanded, independent of the cursor. */
+	private readonly expandedWorktreeIds = new Set<string>();
 	private worktrees: WorktreeSnapshot[] = [];
 	/** True while the main session row, not an agent row, is the highlighted entry. */
 	private mainSelected = false;
@@ -710,7 +717,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.worktreeRefreshTimer = undefined;
 		if (!provider) {
 			// Grouping is off, so a selected group header falls back to the main row while an agent
-			// selection survives.
+			// selection survives. Expansion only exists while groups are rendered.
+			this.expandedWorktreeIds.clear();
 			if (this.selectedWorktreeId !== undefined) {
 				this.selectedWorktreeId = undefined;
 				if (this.selectedTaskId === undefined) this.mainSelected = true;
@@ -778,6 +786,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
 		const groupingEnabled = this.worktreeProvider !== undefined;
 		if (!groupingEnabled) {
+			this.expandedWorktreeIds.clear();
 			this.selectedWorktreeId = undefined;
 			const preserved = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
 			if (preserved) {
@@ -795,6 +804,12 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.selectedTaskId = this.agents[0]?.taskId;
 			this.mainSelected = this.agents.length === 0;
 			return;
+		}
+		// Expansion is independent of selection: only groups that disappeared are dropped.
+		const groups = groupAgentsByWorktree(this.agents, this.worktrees, true);
+		const existingGroups = new Set(groups.map((group) => group.worktreeId));
+		for (const worktreeId of [...this.expandedWorktreeIds]) {
+			if (!existingGroups.has(worktreeId)) this.expandedWorktreeIds.delete(worktreeId);
 		}
 		// With no agents the main row is the only entry, so it carries the cursor.
 		if (this.agents.length === 0) {
@@ -817,7 +832,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.mainSelected = false;
 			return;
 		}
-		const groups = groupAgentsByWorktree(this.agents, this.worktrees, true);
 		const groupExists = (worktreeId: string): boolean => groups.some((group) => group.worktreeId === worktreeId);
 		const fallbackGroup =
 			previousWorktreeId !== undefined && groupExists(previousWorktreeId)
@@ -841,15 +855,16 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return this.selectedTaskId ? this.agents.findIndex((agent) => agent.taskId === this.selectedTaskId) : -1;
 	}
 
-	/**
-	 * The group expanded by the current selection: the selected header, else the selected agent's
-	 * group. `selectedWorktreeId`, `selectedTaskId`, and `mainSelected` are mutually exclusive.
-	 */
-	expandedWorktreeId(): string | undefined {
-		if (this.selectedWorktreeId !== undefined) return this.selectedWorktreeId;
-		if (this.selectedTaskId === undefined) return undefined;
-		const agent = this.agents.find((candidate) => candidate.taskId === this.selectedTaskId);
-		return agent ? (agent.worktreeId ?? "root") : undefined;
+	/** Worktree groups whose agents are currently expanded. */
+	getExpandedWorktreeIds(): string[] {
+		return [...this.expandedWorktreeIds];
+	}
+
+	/** Toggle one group's expansion without touching the cursor. */
+	private toggleWorktreeExpansion(worktreeId: string): void {
+		if (this.expandedWorktreeIds.has(worktreeId)) this.expandedWorktreeIds.delete(worktreeId);
+		else this.expandedWorktreeIds.add(worktreeId);
+		this.selectionChanged();
 	}
 
 	/** Row index of the selected entry in an already-built row list, or -1 when there is none. */
@@ -880,7 +895,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				worktreeGrouping: this.worktreeProvider !== undefined,
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
 				selectedWorktreeId: this.selectedWorktreeId,
-				expandedWorktreeId: this.expandedWorktreeId(),
+				expandedWorktreeIds: [...this.expandedWorktreeIds],
 			},
 			this.getSelectedTaskId(),
 		);
@@ -979,6 +994,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				this.onOpenMain?.();
 				return;
 			}
+			// A selected group header toggles its expansion; an agent row opens its transcript.
+			if (this.selectedWorktreeId !== undefined) {
+				this.toggleWorktreeExpansion(this.selectedWorktreeId);
+				return;
+			}
 			const taskId = this.getSelectedTaskId();
 			if (taskId) this.onOpenAgent?.(taskId);
 		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.create")) {
@@ -1043,12 +1063,16 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.pressedRow = undefined;
 		const row = pressed ?? this.rowAt(event.y);
 		const changed = row ? this.selectRow(row) : false;
+		// Clicking a group header selects it and toggles its expansion; the keyboard only selects.
+		if (row?.kind === "worktreeGroup" && row.worktreeId !== undefined) {
+			this.toggleWorktreeExpansion(row.worktreeId);
+		}
 		// A row that opens another view hands the keyboard to that view, so the panel must not take
 		// focus back after the click dispatched the action.
 		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "main") this.onOpenMain?.();
 		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
-		return { handled: true, ...(navigates ? {} : { focus: true }), render: changed };
+		return { handled: true, ...(navigates ? {} : { focus: true }), render: changed || row?.kind === "worktreeGroup" };
 	}
 
 	private currentMetrics(): OrchestratorPanelMetrics | undefined {
@@ -1084,7 +1108,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		if (row.kind === "worktreeGroup") {
 			if (row.worktreeId === undefined) return false;
-			// Clicking the selected header keeps it expanded; collapse happens by moving away.
+			// Selection never changes expansion; the click handler toggles it separately.
 			if (this.selectedWorktreeId === row.worktreeId && !this.mainSelected && this.selectedTaskId === undefined) {
 				return false;
 			}
