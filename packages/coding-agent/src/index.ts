@@ -248,6 +248,15 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
+export {
+	moduleRootOf,
+	PLANNING_POLICY,
+	type PlanningDecision,
+	type PlanningFootprint,
+	packageRootOf,
+	planningGateError,
+	requiresPlan,
+} from "./core/planning-policy.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // SDK for programmatic usage
