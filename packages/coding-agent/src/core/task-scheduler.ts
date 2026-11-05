@@ -24,7 +24,11 @@ import type { SessionEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 
 export const TASK_ENTRY = "vanora.orchestrator.task";
-export const TASK_GROUP_ENTRY = "vanora.orchestrator.task-group";
+/**
+ * Read-only legacy entry written before an assignment became the logical task. Its only reader is the
+ * one-way restore migration below, which copies planner linkage onto assignments. Nothing writes it.
+ */
+export const LEGACY_TASK_GROUP_ENTRY = "vanora.orchestrator.task-group";
 export const TASK_ATTEMPT_ENTRY = "vanora.orchestrator.attempt";
 export const TASK_REPORT = "vanora.orchestrator.report";
 const TASK_DISPATCH = "vanora.orchestrator.dispatch";
@@ -124,32 +128,6 @@ export interface ResolvedPlannerStep {
 	}>;
 }
 
-export const TaskGroupRequestSchema = Type.Object({
-	title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-	task: Type.String({ minLength: 1, maxLength: 16000 }),
-	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
-	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-});
-export type TaskGroupRequest = Static<typeof TaskGroupRequestSchema>;
-
-export const TaskGroupSchema = Type.Object({
-	id: Type.String({ minLength: 1 }),
-	ownerId: Type.String({ minLength: 1 }),
-	request: TaskGroupRequestSchema,
-	mainTaskId: Type.Optional(Type.String()),
-	requestAnchorId: Type.Optional(Type.String()),
-	cancelledAt: Type.Optional(Type.Number({ minimum: 0 })),
-	createdAt: Type.Number({ minimum: 0 }),
-});
-export type TaskGroup = Static<typeof TaskGroupSchema>;
-export type TaskGroupSnapshot = TaskGroup & {
-	status: "unassigned" | "created" | "queued" | "running" | "completed" | "failed" | "cancelled" | "stalled";
-	assignments: Assignment[];
-};
-
 export const TaskRequestSchema = Type.Object({
 	role: AgentRoleSchema,
 	task: Type.String({ minLength: 1, maxLength: 16000 }),
@@ -180,6 +158,7 @@ export const AssignmentSchema = Type.Object({
 		"stalled",
 	] as const),
 	agentId: Type.Optional(Type.String()),
+	// @deprecated Legacy restore only: read by the one-way TASK_GROUP_ENTRY migration; never written.
 	taskGroupId: Type.Optional(Type.String()),
 	mainTaskId: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String()),
@@ -243,7 +222,6 @@ export interface TaskSchedulerOptions {
 
 export type TaskSchedulerEvent =
 	| { type: "task"; task: Assignment }
-	| { type: "task_group"; task: TaskGroupSnapshot }
 	| { type: "main_task_changed"; task: MainTask }
 	| { type: "message"; from: string; to: string; id: string }
 	| { type: "error"; error: string };
@@ -391,6 +369,10 @@ export class TaskScheduler {
 	private indexedLeafId: string | undefined;
 	/** Assignment ids whose persisted snapshot used a removed status value and needs rewriting on restore. */
 	private readonly repaired = new Set<string>();
+	/** Assignment ids normalized by the one-way legacy group migration and awaiting a persisted rewrite. */
+	private readonly pendingRestoreMigrationIds = new Set<string>();
+	private pendingRestoreMigration = false;
+	private readonly migrationWarnings: string[] = [];
 	private readonly active = new Map<string, Promise<void>>();
 	private readonly attemptBindings = new Map<
 		string,
@@ -435,12 +417,6 @@ export class TaskScheduler {
 			}
 			if (
 				entry.type === "custom" &&
-				entry.customType === TASK_GROUP_ENTRY &&
-				!Value.Check(TaskGroupSchema, entry.data)
-			)
-				throw new Error("Invalid persisted task group");
-			if (
-				entry.type === "custom" &&
 				typeof entry.data === "object" &&
 				entry.data !== null &&
 				"ownerId" in entry.data &&
@@ -460,6 +436,7 @@ export class TaskScheduler {
 	/** Restore identities and histories, but never replay queued or interrupted work automatically. */
 	async restore(): Promise<void> {
 		const entries = this.root.sessionManager.getEntries();
+		this.migrateLegacyTaskGroups(entries);
 		const hosted = new Set(this.host.list(this.root.sessionId).map((item) => item.id));
 		for (const task of this.list()) {
 			if (task.agentId) {
@@ -480,6 +457,8 @@ export class TaskScheduler {
 			}
 			if (this.repaired.has(task.id) || task.status === "running" || task.status === "queued") {
 				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
+				// save() persisted the normalized snapshot too, so the migration is already durable.
+				this.pendingRestoreMigrationIds.delete(task.id);
 			}
 			// save() already refreshed this.tasks, so avoid a per-task branch rescan. A snapshot whose
 			// anchor is not the one on the current branch belongs to an abandoned branch; use the
@@ -501,6 +480,131 @@ export class TaskScheduler {
 			) {
 				this.archiveScoutReport(restored);
 			}
+		}
+		// restore() may append entries, so the migration can be made durable immediately. The flag-based
+		// flush in pump()/notify() remains a safety net for callers that never run restore().
+		this.flushRestoreMigration();
+	}
+
+	/**
+	 * One-way migration for sessions written before an assignment was the logical task. Legacy
+	 * `TASK_GROUP_ENTRY` records are read (never written) to backfill planner linkage onto each
+	 * assignment, and any dependsOn naming a legacy group id is expanded to that group's assignments.
+	 * The normalized snapshots are rewritten through the normal assignment save path on the first
+	 * pump()/notify() tick, because the constructor cannot safely append session entries.
+	 */
+	private migrateLegacyTaskGroups(entries: SessionEntry[]): void {
+		// Populate the branch-aware projection first so the migration runs on exactly the assignments
+		// list() would serve, and so the incremental index never exposes pre-migration snapshots.
+		this.refreshVisibleTasks();
+		const assignments = [...this.visibleTasks.values()];
+		if (assignments.length === 0) return;
+		const legacyGroups = new Map<string, { plannerPath?: string; skipPlanningReason?: string }>();
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== LEGACY_TASK_GROUP_ENTRY) continue;
+			if (typeof entry.data !== "object" || entry.data === null) continue;
+			const record = entry.data as Record<string, unknown>;
+			if (record.ownerId !== this.root.sessionId || typeof record.id !== "string") continue;
+			const request =
+				typeof record.request === "object" && record.request !== null
+					? (record.request as Record<string, unknown>)
+					: {};
+			legacyGroups.set(record.id, {
+				...(typeof request.plannerPath === "string" ? { plannerPath: request.plannerPath } : {}),
+				...(typeof request.skipPlanningReason === "string"
+					? { skipPlanningReason: request.skipPlanningReason }
+					: {}),
+			});
+		}
+		const assignmentIds = new Set(assignments.map((task) => task.id));
+		// Assignment snapshots have no createdAt, so persisted entry order (creation order) is the
+		// stable substitute for the legacy group's createdAt ordering.
+		const groupAssignmentIds = new Map<string, string[]>();
+		for (const task of assignments) {
+			if (!task.taskGroupId) continue;
+			const members = groupAssignmentIds.get(task.taskGroupId) ?? [];
+			members.push(task.id);
+			groupAssignmentIds.set(task.taskGroupId, members);
+		}
+		for (const task of assignments) {
+			let plannerPath = task.plannerPath;
+			let skipPlanningReason = task.skipPlanningReason;
+			if (plannerPath === undefined && task.taskGroupId) {
+				const legacyGroup = legacyGroups.get(task.taskGroupId);
+				if (legacyGroup?.plannerPath) plannerPath = legacyGroup.plannerPath;
+				if (skipPlanningReason === undefined && legacyGroup?.skipPlanningReason)
+					skipPlanningReason = legacyGroup.skipPlanningReason;
+			}
+			const dependsOn = task.request.dependsOn;
+			let translatedDependsOn: string[] | undefined;
+			if (dependsOn) {
+				const seen = new Set<string>();
+				translatedDependsOn = [];
+				for (const dependencyId of dependsOn) {
+					const resolved = assignmentIds.has(dependencyId)
+						? [dependencyId]
+						: (groupAssignmentIds.get(dependencyId) ?? []);
+					if (resolved.length === 0) {
+						const reason = legacyGroups.has(dependencyId)
+							? "its legacy task group has no restored assignments"
+							: "it matches neither an assignment nor a legacy task group";
+						this.migrationWarnings.push(`Assignment ${task.id} depends on ${dependencyId}, but ${reason}`);
+						continue;
+					}
+					for (const id of resolved) {
+						if (seen.has(id)) continue;
+						seen.add(id);
+						translatedDependsOn.push(id);
+					}
+				}
+			}
+			const dependsOnChanged =
+				dependsOn !== undefined && JSON.stringify(dependsOn) !== JSON.stringify(translatedDependsOn ?? []);
+			if (
+				plannerPath === task.plannerPath &&
+				skipPlanningReason === task.skipPlanningReason &&
+				!dependsOnChanged &&
+				task.taskGroupId === undefined
+			)
+				continue;
+			// The migrated snapshot never keeps the deprecated group link: legacy entries stay
+			// readable, but no assignment snapshot written by this build carries a group id.
+			const withoutGroup = structuredClone(task);
+			delete withoutGroup.taskGroupId;
+			const normalized: Assignment = {
+				...withoutGroup,
+				...(plannerPath !== undefined ? { plannerPath } : {}),
+				...(skipPlanningReason !== undefined ? { skipPlanningReason } : {}),
+				...(dependsOnChanged ? { request: { ...task.request, dependsOn: translatedDependsOn } } : {}),
+			};
+			this.visibleTasks.set(task.id, normalized);
+			this.tasks.set(task.id, normalized);
+			this.pendingRestoreMigrationIds.add(task.id);
+			this.pendingRestoreMigration = true;
+		}
+	}
+
+	/** Persist restore-migration results once, before the first tick that can dispatch or report work. */
+	private flushRestoreMigration(): void {
+		if (this.pendingRestoreMigration) {
+			this.pendingRestoreMigration = false;
+			const ids = [...this.pendingRestoreMigrationIds];
+			this.pendingRestoreMigrationIds.clear();
+			for (const id of ids) {
+				const task = this.tasks.get(id) ?? this.visibleTasks.get(id);
+				if (!task) continue;
+				try {
+					this.save(structuredClone(task));
+				} catch (error) {
+					this.reportError(
+						`Could not persist the legacy task group migration for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+		}
+		if (this.migrationWarnings.length > 0) {
+			this.reportError(`Legacy task group migration warnings: ${this.migrationWarnings.join("; ")}`);
+			this.migrationWarnings.length = 0;
 		}
 	}
 
@@ -1265,12 +1369,6 @@ export class TaskScheduler {
 		this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
 	}
 
-	private saveTaskGroup(group: TaskGroup): void {
-		const snapshot = structuredClone(group);
-		this.root.sessionManager.appendCustomEntry(TASK_GROUP_ENTRY, snapshot);
-		this.emit({ type: "task_group", task: this.taskGroupSnapshot(snapshot) });
-	}
-
 	private assertWriteAllowed(role: AgentRole, mainTaskId?: string): void {
 		if (roleClass(role) !== "write") return;
 		const mainTask = this.getMainTask();
@@ -1298,7 +1396,9 @@ export class TaskScheduler {
 	}
 
 	private pump(): void {
-		if (this.disposed || this.suspended || this.stopping || this.storageFailed) return;
+		if (this.disposed || this.stopping || this.storageFailed) return;
+		this.flushRestoreMigration();
+		if (this.suspended) return;
 		for (const { id } of this.list()) {
 			if (this.disposed || this.suspended || this.stopping || this.storageFailed) break;
 			// A previous notification may have changed this task or the active branch.
@@ -1508,6 +1608,7 @@ export class TaskScheduler {
 	}
 
 	private notify(task: Assignment, result?: SubagentResult): void {
+		this.flushRestoreMigration();
 		if (task.anchorId && !this.root.sessionManager.getBranch().some((entry) => entry.id === task.anchorId)) return;
 		const output = task.result ?? "";
 		const outputPreview = output.slice(0, 2400);
