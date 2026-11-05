@@ -71,6 +71,10 @@ describe("WorktreeManager", () => {
 			expect.arrayContaining(["root", created.id]),
 		);
 		expect((await managerB.list()).map((worktree) => worktree.id)).toEqual(["root"]);
+		expect((await managerA.listCached()).map((worktree) => worktree.id)).toEqual(
+			expect.arrayContaining(["root", created.id]),
+		);
+		expect((await managerB.listCached()).map((worktree) => worktree.id)).toEqual(["root"]);
 		expect(await managerB.resolveWorktree(created.id)).toBeUndefined();
 		await expect(managerB.inspect(created.id)).rejects.toThrow("Unknown or missing worktree");
 		await expect(managerB.remove(created.id)).rejects.toThrow("Unknown or missing worktree");
@@ -114,6 +118,46 @@ describe("WorktreeManager", () => {
 		expect(first.path).not.toBe(second.path);
 	});
 
+	it("serves cached statuses without blocking and warms them in the background", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const created = await manager.create({ name: "Dirty cache" });
+		await writeFile(join(created.path, "shared.txt"), "changed\n");
+
+		const cached = (await manager.listCached()).find((worktree) => worktree.id === created.id);
+		expect(cached?.dirty).toBe(false);
+
+		await manager.refreshStatuses();
+		const warmed = (await manager.listCached()).find((worktree) => worktree.id === created.id);
+		expect(warmed?.dirty).toBe(true);
+	});
+
+	it("reports accurate statuses from list() without a cache warm-up", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const created = await manager.create({ name: "Dirty listing" });
+		await writeFile(join(created.path, "shared.txt"), "changed\n");
+
+		const listed = (await manager.list()).find((worktree) => worktree.id === created.id);
+		expect(listed).toMatchObject({ path: created.path, dirty: true });
+	});
+
+	it("resolves worktrees from metadata without touching the status cache", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const created = await manager.create({ name: "Metadata only" });
+
+		await manager.refreshStatuses();
+		await writeFile(join(created.path, "shared.txt"), "changed\n");
+
+		expect(await manager.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
+		// The cache still holds the pre-warm clean value because resolveWorktree is metadata-only.
+		expect((await manager.listCached()).find((worktree) => worktree.id === created.id)?.dirty).toBe(false);
+
+		const listed = (await manager.list()).find((worktree) => worktree.id === created.id);
+		expect(listed).toMatchObject({ path: created.path, branch: created.branch, dirty: true });
+	});
+
 	it("does not list worktrees created outside Vanora", async () => {
 		const repo = await createRepository();
 		const externalPath = join(temporaryRoot as string, "external");
@@ -141,6 +185,10 @@ describe("WorktreeManager", () => {
 		const created = await manager.create({ name: "Storage" });
 		await writeFile(join(created.path, "uncommitted.txt"), "keep me\n");
 		await expect(manager.remove(created.id)).rejects.toThrow("uncommitted changes");
+		const unusedTool = createWorktreeTool(manager, { isWorktreeInUse: () => false });
+		await expect(
+			unusedTool.execute("remove", { action: "remove", id: created.id }, undefined, undefined, undefined as never),
+		).rejects.toThrow("uncommitted changes");
 
 		await rm(join(created.path, "uncommitted.txt"));
 		await writeFile(join(created.path, "ignored.txt"), "keep this too\n");
