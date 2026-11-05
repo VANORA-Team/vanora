@@ -20,6 +20,7 @@ import {
 } from "./main-task.ts";
 import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
+import type { SessionEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 
 export const TASK_ENTRY = "vanora.orchestrator.task";
@@ -364,6 +365,10 @@ export class TaskScheduler {
 	readonly settingsManager: SettingsManager;
 	private readonly options: TaskSchedulerOptions;
 	private readonly tasks = new Map<string, Assignment>();
+	private readonly visibleTasks = new Map<string, Assignment>();
+	private branchVersion: string | undefined;
+	private indexedEntryCount = 0;
+	private indexedLeafId: string | undefined;
 	private readonly active = new Map<string, Promise<void>>();
 	private readonly attemptBindings = new Map<
 		string,
@@ -430,30 +435,42 @@ export class TaskScheduler {
 
 	/** Restore identities and histories, but never replay queued or interrupted work automatically. */
 	async restore(): Promise<void> {
+		const entries = this.root.sessionManager.getEntries();
+		const hosted = new Set(this.host.list(this.root.sessionId).map((item) => item.id));
 		for (const task of this.list()) {
 			if (task.agentId) {
-				if (!this.host.list(this.root.sessionId).some((child) => child.id === task.agentId)) {
-					const reference = this.root.sessionManager
-						.getEntries()
-						.find(
-							(entry) =>
-								entry.type === "custom" &&
-								entry.customType === HOST_CHILD &&
-								Value.Check(ChildSchema, entry.data) &&
-								entry.data.id === task.agentId,
-						);
+				if (!hosted.has(task.agentId)) {
+					const reference = entries.find(
+						(entry) =>
+							entry.type === "custom" &&
+							entry.customType === HOST_CHILD &&
+							Value.Check(ChildSchema, entry.data) &&
+							entry.data.id === task.agentId,
+					);
 					if (reference?.type !== "custom" || !Value.Check(ChildSchema, reference.data))
 						throw new Error(`Missing child session for task ${task.id}`);
 					await this.host.open(reference.data.path, { id: task.agentId, parentId: this.root.sessionId });
+					hosted.add(task.agentId);
 				}
 				this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
 			}
 			if (task.status === "running" || task.status === "queued") {
 				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
 			}
-			const restored = this.list().find((item) => item.id === task.id);
+			// save() already refreshed this.tasks, so avoid a per-task branch rescan. A snapshot whose
+			// anchor is not the one on the current branch belongs to an abandoned branch; use the
+			// branch-aware view for it instead.
+			const saved = this.tasks.get(task.id);
+			const restored =
+				saved && saved.anchorId === task.anchorId
+					? {
+							...structuredClone(saved),
+							// Old versions called an execution report "reported" until a second root-owned ceremony.
+							status: saved.status === "reported" ? ("completed" as const) : saved.status,
+						}
+					: this.inspect(task.id);
 			if (
-				restored?.request.role === "scout" &&
+				restored.request.role === "scout" &&
 				restored.result &&
 				["completed", "failed", "cancelled", "interrupted"].includes(restored.status) &&
 				restored.scoutArchiveStatus !== "complete"
@@ -464,17 +481,45 @@ export class TaskScheduler {
 	}
 
 	list(): Assignment[] {
-		const visible = new Map<string, Assignment>();
-		for (const entry of this.root.sessionManager.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== TASK_ENTRY || !Value.Check(AssignmentSchema, entry.data))
-				continue;
-			if (entry.data.ownerId !== this.root.sessionId) continue;
-			const snapshot = { ...structuredClone(entry.data), anchorId: entry.data.anchorId ?? entry.id };
-			// Old versions called an execution report "reported" until a second root-owned ceremony.
-			if (snapshot.status === "reported") snapshot.status = "completed";
-			visible.set(entry.data.id, snapshot);
+		return this.refreshVisibleTasks().map((task) => structuredClone(task));
+	}
+
+	/**
+	 * Maintains a branch-aware task projection keyed by leaf id and entry count. Entries are only
+	 * ever appended as children of the current leaf, so the slice after the indexed count extends
+	 * the indexed branch exactly when its first delta's parent is the previously indexed leaf.
+	 * Any other shape (tree navigation to a different leaf) or a shrunk list forces a full rebuild.
+	 */
+	private refreshVisibleTasks(): Assignment[] {
+		const version = this.root.sessionManager.getBranchVersion();
+		if (this.branchVersion === version) return [...this.visibleTasks.values()];
+		const leafId = this.root.sessionManager.getLeafId() ?? undefined;
+		const count = this.root.sessionManager.getEntryCount();
+		let deltas: SessionEntry[] | undefined;
+		if (this.branchVersion !== undefined && count > this.indexedEntryCount) {
+			const appended = this.root.sessionManager.getEntries().slice(this.indexedEntryCount);
+			if (appended[0]?.parentId === this.indexedLeafId) deltas = appended;
 		}
-		return [...visible.values()];
+		if (deltas) {
+			for (const entry of deltas) this.indexTaskEntry(entry);
+		} else {
+			this.visibleTasks.clear();
+			for (const entry of this.root.sessionManager.getBranch()) this.indexTaskEntry(entry);
+		}
+		this.indexedEntryCount = count;
+		this.indexedLeafId = leafId;
+		this.branchVersion = version;
+		return [...this.visibleTasks.values()];
+	}
+
+	private indexTaskEntry(entry: SessionEntry): void {
+		if (entry.type !== "custom" || entry.customType !== TASK_ENTRY || !Value.Check(AssignmentSchema, entry.data))
+			return;
+		if (entry.data.ownerId !== this.root.sessionId) return;
+		const snapshot = { ...structuredClone(entry.data), anchorId: entry.data.anchorId ?? entry.id };
+		// Old versions called an execution report "reported" until a second root-owned ceremony.
+		if (snapshot.status === "reported") snapshot.status = "completed";
+		this.visibleTasks.set(entry.data.id, snapshot);
 	}
 
 	inspect(id: string): Assignment {
