@@ -1,5 +1,6 @@
+import { StringEnum } from "@vanora/ai";
 import { type TProperties, Type } from "typebox";
-import { AGENT_ROLE_SCHEMAS } from "../agent-roles.ts";
+import { AGENT_ROLE_SCHEMAS, AgentRoleSchema } from "../agent-roles.ts";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
 import type { MainTask } from "../main-task.ts";
 import {
@@ -7,7 +8,6 @@ import {
 	PlannerAssignmentPacketSchema,
 	ReviewerAssignmentPacketSchema,
 	ScoutAssignmentPacketSchema,
-	type TaskGroupSnapshot,
 	type TaskScheduler,
 	WorkerExecutionPacketSchema,
 } from "../task-scheduler.ts";
@@ -30,62 +30,28 @@ function preview(value: string | undefined, limit = 1800): { preview?: string; t
 	return value.length > limit ? { preview: value.slice(0, limit), truncated: true } : { preview: value };
 }
 
-/** Summarizes one assignment; returns assignmentId = assignment id and taskId = TaskGroup id. */
+/** Summarizes one assignment; taskId is the assignment id. */
 function assignmentSummary(task: Assignment, includeResult = false) {
 	const errorPreview = task.error?.slice(0, includeResult ? 1000 : 240);
 	return {
-		assignmentId: task.id,
-		...(task.taskGroupId ? { taskId: task.taskGroupId } : {}),
+		taskId: task.id,
 		role: task.request.role,
 		status: task.status,
+		title: task.request.title,
+		task: task.request.task,
 		...(task.agentId ? { agentId: task.agentId } : {}),
 		...(task.worktreeId ? { worktreeId: task.worktreeId } : {}),
 		...(task.plannerPath ? { plannerPath: task.plannerPath } : {}),
 		...(task.planStepId ? { planStepId: task.planStepId } : {}),
+		dependsOn: task.request.dependsOn ?? [],
+		...(task.mainTaskId ? { mainTaskId: task.mainTaskId } : {}),
+		...(task.reviewOutcome ? { reviewOutcome: task.reviewOutcome } : {}),
 		attempt: task.attempt,
 		...(errorPreview
 			? { error: errorPreview, ...(task.error!.length > errorPreview.length ? { errorTruncated: true } : {}) }
 			: {}),
 		...(includeResult ? { assignmentPacket: task.assignmentPacket } : {}),
 		...(includeResult ? preview(task.result, 4000) : {}),
-	};
-}
-
-function groupListSummary(group: TaskGroupSnapshot) {
-	return {
-		taskId: group.id,
-		title: group.request.title,
-		status: group.status,
-		...(group.request.plannerPath ? { plannerPath: group.request.plannerPath } : {}),
-		assignmentCount: group.assignments.length,
-		activeAssignmentCount: group.assignments.filter((task) => ["created", "queued", "running"].includes(task.status))
-			.length,
-	};
-}
-
-/** Summarizes one TaskGroup; returns taskId = TaskGroup id. */
-function groupSummary(group: TaskGroupSnapshot, includeRequest = false) {
-	const assignmentLimit = 20;
-	return {
-		taskId: group.id,
-		title: group.request.title,
-		status: group.status,
-		...(group.request.plannerPath ? { plannerPath: group.request.plannerPath } : {}),
-		assignments: group.assignments.slice(0, assignmentLimit).map((task) => assignmentSummary(task)),
-		...(group.assignments.length > assignmentLimit
-			? { moreAssignments: group.assignments.length - assignmentLimit }
-			: {}),
-		...(includeRequest
-			? {
-					request: {
-						task: group.request.task.slice(0, 2000),
-						taskTruncated: group.request.task.length > 2000,
-						context: (group.request.context ?? []).slice(0, 5).map((item) => item.slice(0, 300)),
-						acceptance: (group.request.acceptance ?? []).slice(0, 10).map((item) => item.slice(0, 300)),
-						dependsOn: group.request.dependsOn ?? [],
-					},
-				}
-			: {}),
 	};
 }
 
@@ -114,28 +80,24 @@ function rejectUnexpectedFields(action: string, params: object, allowedFields: r
 	}
 }
 
-const taskCreateParameters = Type.Object(
-	{
-		action: Type.Literal("create"),
-		task: Type.String({ minLength: 1, maxLength: 16000 }),
-		title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-		context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-		acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-		dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-		plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-		skipPlanningReason: Type.Optional(
-			Type.String({
-				maxLength: 500,
-				description:
-					"Why this task group needs no planner-backed plan. Only when creating the task group; the declaration is persisted for review.",
-			}),
-		),
-	},
-	{ additionalProperties: false },
-);
+const ASSIGNMENT_STATUSES = [
+	"created",
+	"queued",
+	"running",
+	"reported",
+	"completed",
+	"failed",
+	"cancelled",
+	"interrupted",
+	"stalled",
+] as const;
+
 const taskListParameters = Type.Object(
 	{
 		action: Type.Literal("list"),
+		status: Type.Optional(StringEnum(ASSIGNMENT_STATUSES, { description: "Optional task status filter." })),
+		role: Type.Optional(AgentRoleSchema),
+		worktreeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
 		offset: Type.Optional(Type.Integer({ minimum: 0 })),
 		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
 	},
@@ -144,28 +106,12 @@ const taskListParameters = Type.Object(
 const taskInspectParameters = Type.Object(
 	{
 		action: Type.Literal("inspect"),
-		taskId: Type.String({
-			minLength: 1,
-			description: "TaskGroup id to inspect (the logical task), not an assignment id.",
-		}),
-	},
-	{ additionalProperties: false },
-);
-const taskCancelParameters = Type.Object(
-	{
-		action: Type.Literal("cancel"),
-		taskId: Type.String({
-			minLength: 1,
-			description: "TaskGroup id to cancel (the logical task), not an assignment id.",
-		}),
+		taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to inspect." }),
 	},
 	{ additionalProperties: false },
 );
 const taskReviewCommonFields = {
-	assignmentId: Type.String({
-		minLength: 1,
-		description: "Assignment id for the assignment being reviewed (one agent execution), not a TaskGroup id.",
-	}),
+	taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to review." }),
 	reviewScope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
@@ -231,10 +177,8 @@ const taskSubmitParameters = Type.Object(
 	{ additionalProperties: false },
 );
 const taskParameters = Type.Union([
-	taskCreateParameters,
 	taskListParameters,
 	taskInspectParameters,
-	taskCancelParameters,
 	taskReviewDefaultParameters,
 	taskReviewIncompleteParameters,
 	taskReviewPassedParameters,
@@ -244,7 +188,7 @@ const taskParameters = Type.Union([
 	taskSubmitParameters,
 ]);
 
-/** Creates and inspects logical tasks; agent assignments have a separate subagent lifecycle. */
+/** Read-only task view plus main-task review, propose, and submit ceremony. */
 export function createTasksTool(
 	getScheduler: () => TaskScheduler,
 	resolvePlannerArtifact?: (path: string) => ResolvedPlannerArtifact | undefined,
@@ -253,64 +197,46 @@ export function createTasksTool(
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Create logical tasks with `create` using required task and optional title/context/acceptance/dependsOn/plannerPath; page concise summaries with `list`, inspect details by taskId (the TaskGroup id), and cancel by taskId (the TaskGroup id). Use `review` with assignmentId (one assignment) and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Use subagent.list to page individual assignments. Keep tasks unassigned while a design or scope decision is open. Link planner-backed tasks with plannerPath; do not create a worker assignment for a blocked planner step. A logical task can have multiple agent assignments. Use subagent.create to create an assignment and subagent.send to start or continue that assignment. Main-task proposal and submission remain separate from agent completion.",
+			"Read-only view of tasks (one task per assignment). `list` pages task summaries and optionally filters by status, role, or worktreeId; `inspect` returns one task by taskId. Use `review` with taskId and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Create and operate tasks with subagent.create and subagent.send; subagent.stop cancels execution and subagent.close releases the agent session. Link planner-backed tasks with plannerPath; do not create a worker task for a blocked planner step. Main-task proposal and submission remain separate from agent completion.",
 		exposure: "model-only",
 		parameters: taskParameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
 			signal?.throwIfAborted();
 			const scheduler = getScheduler();
 			switch (params.action) {
-				case "create": {
-					rejectUnexpectedFields(params.action, params, [
-						"task",
-						"title",
-						"context",
-						"acceptance",
-						"dependsOn",
-						"plannerPath",
-						"skipPlanningReason",
-					]);
-					if (!params.task?.trim()) throw new Error("task is required");
-					const task = scheduler.createTaskGroup({
-						task: params.task,
-						title: params.title,
-						plannerPath: params.plannerPath,
-						skipPlanningReason: params.skipPlanningReason,
-						context: params.context,
-						acceptance: params.acceptance,
-						dependsOn: params.dependsOn,
-					});
-					return result(groupSummary(task));
-				}
 				case "list": {
-					rejectUnexpectedFields(params.action, params, ["offset", "limit"]);
-					const groups = scheduler.listTaskGroups().map(groupListSummary);
-					const unlinkedAssignments = scheduler.list().filter((task) => !task.taskGroupId);
-					return result({
-						...page(groups, params.offset, params.limit),
-						...(unlinkedAssignments.length ? { unlinkedAssignmentCount: unlinkedAssignments.length } : {}),
-					});
+					rejectUnexpectedFields(params.action, params, ["status", "role", "worktreeId", "offset", "limit"]);
+					const tasks = scheduler
+						.list()
+						.filter(
+							(task) =>
+								(!params.status || task.status === params.status) &&
+								(!params.role || task.request.role === params.role) &&
+								(!params.worktreeId || task.worktreeId === params.worktreeId),
+						);
+					return result(
+						page(
+							tasks.map((task) => assignmentSummary(task)),
+							params.offset,
+							params.limit,
+						),
+					);
 				}
 				case "inspect": {
 					rejectUnexpectedFields(params.action, params, ["taskId"]);
 					if (!params.taskId) throw new Error("taskId is required");
-					return result(groupSummary(scheduler.inspectTaskGroup(params.taskId), true));
-				}
-				case "cancel": {
-					rejectUnexpectedFields(params.action, params, ["taskId"]);
-					if (!params.taskId) throw new Error("taskId is required");
-					return result(groupSummary(await scheduler.cancelTaskGroup(params.taskId)));
+					return result(assignmentSummary(scheduler.inspect(params.taskId), true));
 				}
 				case "review": {
 					rejectUnexpectedFields(params.action, params, [
-						"assignmentId",
+						"taskId",
 						"reviewOutcome",
 						"reviewScope",
 						"reviewEvidence",
 						"reviewNotRun",
 						"validationCallId",
 					]);
-					if (!params.assignmentId) throw new Error("assignmentId is required");
+					if (!params.taskId) throw new Error("taskId is required");
 					if (!params.reviewScope?.length || params.reviewScope.some((item) => !item.trim()))
 						throw new Error("review requires a non-empty reviewScope");
 					const reviewOutcome = "reviewOutcome" in params ? params.reviewOutcome : undefined;
@@ -322,7 +248,7 @@ export function createTasksTool(
 					)
 						throw new Error("Conclusive review outcomes require non-empty reviewEvidence");
 					const review = scheduler.recordReviewOutcome(
-						params.assignmentId,
+						params.taskId,
 						reviewOutcome ?? "incomplete",
 						params.reviewScope ?? [],
 						reviewEvidence ?? [],
@@ -416,19 +342,25 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 		subagentCreateDirectWorker,
 		subagentCreatePlannerWorker,
 		subagentSendParameters,
-		subagentListParameters,
-		subagentInspectAssignmentParameters,
-		subagentInspectTaskParameters,
 		subagentStopParameters,
 		subagentCloseParameters,
 	]);
 }
 
 const optionalWorktreeTaskFields = {
-	taskId: Type.String({
-		minLength: 1,
-		description: "TaskGroup id that this assignment belongs to (the logical task), not an assignment id.",
-	}),
+	task: Type.String({ minLength: 1, maxLength: 16000 }),
+	title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+	skipPlanningReason: Type.Optional(
+		Type.String({
+			maxLength: 500,
+			description:
+				"Why this task needs no planner-backed plan. Only when creating the task; the declaration is persisted for review.",
+		}),
+	),
 	scope: Type.Optional(Type.String({ maxLength: 4000 })),
 	worktreeId: Type.Optional(
 		Type.String({
@@ -439,11 +371,7 @@ const optionalWorktreeTaskFields = {
 	),
 };
 const requiredWorktreeTaskFields = {
-	taskId: Type.String({
-		minLength: 1,
-		description: "TaskGroup id that this assignment belongs to (the logical task), not an assignment id.",
-	}),
-	scope: Type.Optional(Type.String({ maxLength: 4000 })),
+	...optionalWorktreeTaskFields,
 	worktreeId: Type.String({
 		minLength: 1,
 		maxLength: 200,
@@ -453,65 +381,22 @@ const requiredWorktreeTaskFields = {
 const subagentSendParameters = Type.Object(
 	{
 		action: Type.Literal("send"),
-		assignmentId: Type.String({
-			minLength: 1,
-			description: "Assignment id (one agent execution), not a TaskGroup id.",
-		}),
+		taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to start or continue." }),
 		message: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
-	},
-	{ additionalProperties: false },
-);
-const subagentListParameters = Type.Object(
-	{
-		action: Type.Literal("list"),
-		taskId: Type.Optional(
-			Type.String({
-				minLength: 1,
-				description: "Optional TaskGroup id filter (the logical task), not an assignment id.",
-			}),
-		),
-		offset: Type.Optional(Type.Integer({ minimum: 0 })),
-		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
-	},
-	{ additionalProperties: false },
-);
-const subagentInspectAssignmentParameters = Type.Object(
-	{
-		action: Type.Literal("inspect"),
-		assignmentId: Type.String({
-			minLength: 1,
-			description: "Assignment id to inspect (one agent execution), not a TaskGroup id.",
-		}),
-	},
-	{ additionalProperties: false },
-);
-const subagentInspectTaskParameters = Type.Object(
-	{
-		action: Type.Literal("inspect"),
-		taskId: Type.String({
-			minLength: 1,
-			description: "TaskGroup id to inspect (the logical task), not an assignment id.",
-		}),
 	},
 	{ additionalProperties: false },
 );
 const subagentStopParameters = Type.Object(
 	{
 		action: Type.Literal("stop"),
-		assignmentId: Type.String({
-			minLength: 1,
-			description: "Assignment id to stop (one agent execution), not a TaskGroup id.",
-		}),
+		taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to stop." }),
 	},
 	{ additionalProperties: false },
 );
 const subagentCloseParameters = Type.Object(
 	{
 		action: Type.Literal("close"),
-		assignmentId: Type.String({
-			minLength: 1,
-			description: "Assignment id to close (one agent execution), not a TaskGroup id.",
-		}),
+		taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to close." }),
 	},
 	{ additionalProperties: false },
 );
@@ -527,7 +412,7 @@ function mainTaskSummary(task: MainTask) {
 	};
 }
 
-/** Creates and operates agent assignments attached to logical task IDs. */
+/** Creates and operates tasks; each task is one assignment with one agent. */
 export function createTaskSubagentTool(
 	getScheduler: () => TaskScheduler,
 	options: { requireWorktreeId?: boolean } = {},
@@ -538,8 +423,8 @@ export function createTaskSubagentTool(
 		name: "subagent",
 		label: "Subagent",
 		description: requireWorktreeId
-			? "Create and manage agent assignments. Every `create` requires taskId (the TaskGroup id), role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId (one assignment); omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId (the TaskGroup id) and paginates. `inspect` requires exactly one of assignmentId (one assignment) or taskId (the TaskGroup id). `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments."
-			: "Create and manage agent assignments. Use `create` with taskId (the TaskGroup id) and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. Optional scope narrows the assignment. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires assignmentId (one assignment); omit message to start a created assignment, or provide feedback to start or continue it. `list` optionally filters by taskId (the TaskGroup id) and paginates. `inspect` requires exactly one of assignmentId (one assignment) or taskId (the TaskGroup id). `stop` cancels execution; `close` releases the agent session without completing its logical task. A task may have multiple assignments.",
+			? "Create and manage tasks, one assignment per task. Every `create` requires task, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks."
+			: "Create and manage tasks, one assignment per task. Use `create` with task and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. Optional scope narrows the task. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks.",
 		exposure: "model-only",
 		parameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
@@ -553,20 +438,32 @@ export function createTaskSubagentTool(
 						);
 					}
 					rejectUnexpectedFields(params.action, params, [
-						"taskId",
+						"task",
+						"title",
+						"context",
+						"acceptance",
+						"dependsOn",
+						"plannerPath",
+						"skipPlanningReason",
 						"role",
 						"scope",
 						"worktreeId",
 						"planStepId",
 						"assignmentPacket",
 					]);
-					if (!params.taskId) throw new Error("taskId is required");
+					if (!params.task?.trim()) throw new Error("task is required");
 					if ("planStepId" in params === "assignmentPacket" in params)
 						throw new Error("create requires either a planner-backed planStepId or a direct assignmentPacket");
 					const task = await scheduler.createAssignment(
-						params.taskId,
 						{
 							role: params.role,
+							task: params.task,
+							title: params.title,
+							context: params.context,
+							acceptance: params.acceptance,
+							dependsOn: params.dependsOn,
+							plannerPath: params.plannerPath,
+							skipPlanningReason: params.skipPlanningReason,
 							scope: params.scope,
 							worktreeId: params.worktreeId,
 							...(params.role === "worker" && "planStepId" in params ? { planStepId: params.planStepId } : {}),
@@ -577,39 +474,20 @@ export function createTaskSubagentTool(
 					return result(assignmentSummary(task));
 				}
 				case "send": {
-					rejectUnexpectedFields(params.action, params, ["assignmentId", "message"]);
-					if (!params.assignmentId) throw new Error("assignmentId is required");
-					const task = await scheduler.sendAssignment(params.assignmentId, params.message, signal);
+					rejectUnexpectedFields(params.action, params, ["taskId", "message"]);
+					if (!params.taskId) throw new Error("taskId is required");
+					const task = await scheduler.sendAssignment(params.taskId, params.message, signal);
 					return result(assignmentSummary(task));
 				}
-				case "list": {
-					rejectUnexpectedFields(params.action, params, ["taskId", "offset", "limit"]);
-					const tasks = params.taskId ? scheduler.inspectTaskGroup(params.taskId).assignments : scheduler.list();
-					return result({
-						...page(
-							tasks.map((task) => assignmentSummary(task)),
-							params.offset,
-							params.limit,
-						),
-					});
-				}
-				case "inspect": {
-					rejectUnexpectedFields(params.action, params, ["assignmentId", "taskId"]);
-					if ("assignmentId" in params === "taskId" in params)
-						throw new Error("inspect requires exactly one of assignmentId or taskId");
-					if ("assignmentId" in params)
-						return result(assignmentSummary(scheduler.inspect(params.assignmentId), true));
-					return result(groupSummary(scheduler.inspectTaskGroup(params.taskId), true));
-				}
 				case "stop": {
-					rejectUnexpectedFields(params.action, params, ["assignmentId"]);
-					if (!params.assignmentId) throw new Error("assignmentId is required");
-					return result(assignmentSummary(await scheduler.cancel(params.assignmentId)));
+					rejectUnexpectedFields(params.action, params, ["taskId"]);
+					if (!params.taskId) throw new Error("taskId is required");
+					return result(assignmentSummary(await scheduler.cancel(params.taskId)));
 				}
 				case "close": {
-					rejectUnexpectedFields(params.action, params, ["assignmentId"]);
-					if (!params.assignmentId) throw new Error("assignmentId is required");
-					return result(assignmentSummary(await scheduler.closeAssignment(params.assignmentId)));
+					rejectUnexpectedFields(params.action, params, ["taskId"]);
+					if (!params.taskId) throw new Error("taskId is required");
+					return result(assignmentSummary(await scheduler.closeAssignment(params.taskId)));
 				}
 			}
 		},
@@ -652,8 +530,6 @@ export function createAgentMessageTool(getScheduler: () => TaskScheduler, sender
 						.list()
 						.filter((task) => task.agentId)
 						.map((task) => ({
-							assignmentId: task.id,
-							taskId: task.taskGroupId,
 							agentId: task.agentId,
 							role: task.request.role,
 							status: task.status,
