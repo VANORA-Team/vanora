@@ -1713,6 +1713,14 @@ export class SessionManager {
 		return this.byId.size;
 	}
 
+	/**
+	 * O(1) fingerprint of the current branch state. Changes on any append and on any leaf switch.
+	 * Intended as a cache key, e.g. for incremental list projections.
+	 */
+	getBranchVersion(): string {
+		return `${this.leafId ?? ""}:${this.getEntryCount()}`;
+	}
+
 	/** Number of persisted usage entries of one kind, without copying the entries like `getEntries()`. */
 	countUsageEntries(kind: UsageEntry["kind"]): number {
 		let count = 0;
