@@ -128,6 +128,7 @@ export const TaskGroupRequestSchema = Type.Object({
 	title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
 	task: Type.String({ minLength: 1, maxLength: 16000 }),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
 	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
@@ -157,6 +158,7 @@ export const TaskRequestSchema = Type.Object({
 	dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	worktreeId: Type.Optional(Type.String({ minLength: 1 })),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
 	planStepId: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
 	assignmentPacket: Type.Optional(AssignmentPacketSchema),
 });
@@ -182,6 +184,7 @@ export const AssignmentSchema = Type.Object({
 	mainTaskId: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String()),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
 	planStepId: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
 	assignmentPacket: Type.Optional(AssignmentPacketSchema),
 	scope: Type.Optional(Type.String()),
@@ -551,6 +554,8 @@ export class TaskScheduler {
 	createTaskGroup(request: TaskGroupRequest): TaskGroupSnapshot {
 		if (!Value.Check(TaskGroupRequestSchema, request) || !request.task.trim())
 			throw new Error("Invalid task request");
+		if (request.skipPlanningReason !== undefined && !request.skipPlanningReason.trim())
+			throw new Error("skipPlanningReason must be a non-empty reason");
 		for (const dependency of request.dependsOn ?? []) {
 			if (!this.listTaskGroups().some((group) => group.id === dependency)) this.inspect(dependency);
 		}
@@ -562,6 +567,9 @@ export class TaskScheduler {
 			request: {
 				...structuredClone(request),
 				title: request.title?.trim().slice(0, 160) || request.task.trim().slice(0, 160),
+				...(request.skipPlanningReason !== undefined
+					? { skipPlanningReason: request.skipPlanningReason.trim() }
+					: {}),
 			},
 			...(mainTask && ["pending_approval", "running", "awaiting_acceptance"].includes(mainTask.status)
 				? { mainTaskId: mainTask.id }
@@ -642,6 +650,7 @@ export class TaskScheduler {
 			...(group.mainTaskId ? { mainTaskId: group.mainTaskId } : {}),
 			...(request.worktreeId ? { worktreeId: request.worktreeId } : {}),
 			...(group.request.plannerPath ? { plannerPath: group.request.plannerPath } : {}),
+			...(group.request.skipPlanningReason ? { skipPlanningReason: group.request.skipPlanningReason } : {}),
 			...(request.planStepId ? { planStepId: request.planStepId } : {}),
 			assignmentPacket,
 			...(request.scope?.trim() ? { scope: request.scope.trim() } : {}),
@@ -791,6 +800,7 @@ export class TaskScheduler {
 		const group = this.createTaskGroup({
 			task: request.task,
 			plannerPath: request.plannerPath,
+			skipPlanningReason: request.skipPlanningReason,
 			context: request.context,
 			acceptance: request.acceptance,
 			dependsOn: request.dependsOn,
