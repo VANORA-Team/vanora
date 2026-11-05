@@ -1038,13 +1038,13 @@ describe("orchestrator panel", () => {
 		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
-	test("shows the active count on a collapsed group header and nothing for an idle group", () => {
+	test("shows the phase badge on a collapsed group header and nothing for an idle group", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [
 					agent({ taskId: "a1", worktreeId: "wt-busy" }),
 					agent({ taskId: "a2", worktreeId: "wt-busy" }),
-					agent({ taskId: "b1", status: "completed", worktreeId: "wt-idle" }),
+					agent({ taskId: "b1", status: "stalled", worktreeId: "wt-idle" }),
 				],
 				selectedIndex: 0,
 				worktreeGrouping: true,
@@ -1055,17 +1055,18 @@ describe("orchestrator panel", () => {
 			},
 			undefined,
 		);
-		// Every group starts collapsed, so this is the core requirement: the count is visible
+		// Every group starts collapsed, so this is the core requirement: the phase is visible
 		// without expanding the group.
 		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(0);
 		const busy = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-busy")!;
 		const idle = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-idle")!;
-		expect(busy.text.endsWith(` ${t("orchestrator.groupActiveCount", { count: 2 })}`)).toBe(true);
-		expect(idle.text).not.toContain("running");
-		expect(idle.text).not.toContain("(");
+		expect(busy.text.endsWith(` ${t("orchestrator.groupPhase.executing", { count: 2 })}`)).toBe(true);
+		// A stalled agent does not participate in any phase, so its group has no badge at all.
+		expect(idle.badge).toBeUndefined();
+		expect(idle.text).not.toContain("stalled");
 	});
 
-	test("counts only running and queued agents in the group badge", () => {
+	test("shows the executed phase with only the running agents counted", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [
@@ -1079,7 +1080,76 @@ describe("orchestrator panel", () => {
 			undefined,
 		);
 		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
-		expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
+		expect(header.text).toContain(t("orchestrator.groupPhase.executing", { count: 1 }));
+	});
+
+	test("falls back to the done phase when no agent is active", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "a1", status: "completed", worktreeId: "wt-a" }),
+					agent({ taskId: "a2", status: "completed", worktreeId: "wt-a" }),
+					agent({ taskId: "a3", status: "failed", worktreeId: "wt-a" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+		expect(header.text).toContain(t("orchestrator.groupPhase.done", { count: 2 }));
+	});
+
+	test("shows no badge for a group with only a stalled agent", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "a1", status: "stalled", worktreeId: "wt-a" })],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+		expect(header.badge).toBeUndefined();
+		expect(header.text).toBe(`  ${GROUP_GLYPH_COLLAPSED} alpha`);
+	});
+
+	test("prioritizes the investigating phase over executing", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "w1", role: "worker", status: "running", worktreeId: "wt-a" }),
+					agent({ taskId: "s1", role: "scout", status: "running", worktreeId: "wt-a" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+		expect(header.text).toContain(t("orchestrator.groupPhase.investigating", { count: 1 }));
+		expect(header.text).not.toContain("executing");
+	});
+
+	test("prioritizes a running reviewer over completed agents", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "r1", role: "reviewer", status: "running", worktreeId: "wt-a" }),
+					agent({ taskId: "a1", status: "completed", worktreeId: "wt-a" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+		expect(header.text).toContain(t("orchestrator.groupPhase.reviewing", { count: 1 }));
+		expect(header.text).not.toContain(t("orchestrator.groupPhase.done", { count: 1 }));
 	});
 
 	test("renders the group badge in zh", () => {
@@ -1095,8 +1165,8 @@ describe("orchestrator panel", () => {
 				undefined,
 			);
 			const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
-			expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
-			expect(header.text).toContain("运行中");
+			expect(header.text).toContain(t("orchestrator.groupPhase.executing", { count: 1 }));
+			expect(header.text).toContain("执行中");
 		} finally {
 			setLocale("en");
 		}
@@ -1116,8 +1186,9 @@ describe("orchestrator panel", () => {
 			undefined,
 		);
 		const labels = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.text);
-		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} wt-unknown`);
-		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.root")}`);
+		const done = t("orchestrator.groupPhase.done", { count: 1 });
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} wt-unknown ${done}`);
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.root")} ${done}`);
 
 		setLocale("zh");
 		try {
@@ -1131,7 +1202,7 @@ describe("orchestrator panel", () => {
 				undefined,
 			);
 			expect(localized.find((row) => row.kind === "worktreeGroup")?.text).toBe(
-				`  ${GROUP_GLYPH_COLLAPSED} 根 worktree`,
+				`  ${GROUP_GLYPH_COLLAPSED} 根 worktree ${t("orchestrator.groupPhase.done", { count: 1 })}`,
 			);
 		} finally {
 			setLocale("en");
@@ -1564,7 +1635,8 @@ describe("orchestrator panel", () => {
 		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-long")!;
 		expect(header.text).toContain("…");
 		// The badge shares the same budget, so a long label plus a badge still fits on one line.
-		expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
+		expect(header.text).toContain(t("orchestrator.groupPhase.executing", { count: 1 }));
+		expect(visibleWidth(header.text)).toBeLessThanOrEqual(38);
 		const wrapped = wrapRowText(header, 38);
 		expect(wrapped).toHaveLength(1);
 		for (const line of wrapped) expect(visibleWidth(line)).toBeLessThanOrEqual(38);
