@@ -41,23 +41,14 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 
 	switch (toolName) {
 		case "subagent": {
-			const assignmentId = field(params, "assignmentId", "assignment");
-			const taskId = field(params, "taskId", "task");
 			switch (action) {
 				case "create": {
-					if (!taskId) {
-						return join([
-							"Create child session",
-							field(params, "name", "agent"),
-							field(params, "message", "task"),
-						]);
-					}
 					const packet = asRecord(params.assignmentPacket);
 					const role = stringField(params, "role") ?? stringField(packet, "role");
 					const objectiveKey = role === "scout" ? "question" : role === "reviewer" ? "target" : "goal";
 					return join([
 						`Create ${role ?? "agent"} assignment`,
-						taskId,
+						field(params, "task", "task"),
 						field(packet ?? {}, objectiveKey, objectiveKey),
 						field(params, "planStepId", "step"),
 						field(params, "worktreeId", "worktree"),
@@ -65,47 +56,28 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 				}
 				case "send":
 					return join([
-						assignmentId ? "Start or continue assignment" : "Send work to child session",
-						assignmentId ?? field(params, "sessionId", "session"),
+						"Start or continue assignment",
+						field(params, "taskId", "task"),
 						field(params, "message", "message"),
 					]);
-				case "list":
-					return taskId ? `List assignments for ${taskId}` : "List agent assignments";
-				case "inspect":
-					return join([
-						"Inspect",
-						assignmentId ?? taskId ?? field(params, "sessionId", "session") ?? "agent assignments",
-					]);
 				case "stop":
-					return join(["Stop assignment", assignmentId ?? field(params, "sessionId", "session")]);
+					return join(["Stop assignment", field(params, "taskId", "task")]);
 				case "close":
-					return join(["Close assignment", assignmentId ?? field(params, "sessionId", "session")]);
-				case "wait":
-					return join(["Wait for child session", field(params, "sessionId", "session")]);
-				case "stage":
-					return join([
-						"Change child stage",
-						field(params, "sessionId", "session"),
-						field(params, "stage", "stage"),
-					]);
+					return join(["Close assignment", field(params, "taskId", "task")]);
 				default:
 					return `subagent · ${cleanLine(action, 48)}`;
 			}
 		}
 		case "tasks":
 			switch (action) {
-				case "create":
-					return join(["Create task", field(params, "title", "title") ?? field(params, "task", "task")]);
 				case "list":
 					return "List tasks";
 				case "inspect":
 					return join(["Inspect task", field(params, "taskId", "task")]);
-				case "cancel":
-					return join(["Cancel task", field(params, "taskId", "task")]);
 				case "review":
 					return join([
 						"Record review",
-						field(params, "assignmentId", "assignment"),
+						field(params, "taskId", "task"),
 						field(params, "reviewOutcome", "outcome"),
 					]);
 				case "propose":
@@ -229,7 +201,7 @@ export function formatOrchestrationActivityOutcome(
 				const total = asRecord(result.pagination)?.total;
 				return typeof total === "number" ? `${total} assignments` : undefined;
 			}
-			const id = stringField(result, "assignmentId") ?? stringField(result, "id");
+			const id = stringField(result, "taskId") ?? stringField(result, "id");
 			const role = stringField(result, "role");
 			return join([
 				id ? `${role ?? "Agent"} ${shortId(id)}` : role,
