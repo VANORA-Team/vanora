@@ -18,7 +18,7 @@ import {
 import { createOrchestrator, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
 import type { AssignmentPacket, TaskRequest } from "../../src/core/task-scheduler.ts";
-import { createHarness, getToolResult, type Harness } from "./harness.ts";
+import { completeAssignmentWithReview, createHarness, getToolResult, type Harness } from "./harness.ts";
 
 const pending = proposePlan(undefined, "Fix parser", "Update parser and verify", { id: "main-1", now: 100 });
 const transitions: {
@@ -229,7 +229,7 @@ async function runAssignment(
 	return scheduler.inspect(assignment.id);
 }
 
-function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {
@@ -263,6 +263,7 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 		case "reviewer":
 			return {
 				role,
+				reviewedAssignmentId: reviewedAssignmentId ?? "",
 				target: task,
 				scope: [task],
 				acceptance: [task],
@@ -282,9 +283,15 @@ function createTestAssignment(scheduler: Orchestrator["scheduler"], request: Tas
 	});
 }
 
+/** A persisted worker assignment that a reviewer packet can name as its target. */
+async function createReviewTarget(scheduler: Orchestrator["scheduler"]) {
+	return createTestAssignment(scheduler, { role: "worker", task: "Implement the reviewed change" });
+}
+
 describe("task assignment lifecycle", () => {
 	it("creates separate tasks and permits multiple agents", async () => {
 		const { scheduler } = await setup();
+		const target = await createReviewTarget(scheduler);
 		const first = await createTestAssignment(scheduler, {
 			role: "scout",
 			task: "Inspect parser behavior",
@@ -294,10 +301,11 @@ describe("task assignment lifecycle", () => {
 			role: "reviewer",
 			task: "Inspect parser behavior",
 			scope: "Confirm edge cases",
+			assignmentPacket: testAssignmentPacket("reviewer", "Inspect parser behavior", target.id),
 		});
 		expect(first.id).not.toBe(second.id);
 		expect(first.agentId).not.toBe(second.agentId);
-		expect(scheduler.list().map((assignment) => assignment.id)).toEqual([first.id, second.id]);
+		expect(scheduler.list().map((assignment) => assignment.id)).toEqual([target.id, first.id, second.id]);
 	});
 
 	it("continues feedback on the same assignment and agent", async () => {
@@ -313,15 +321,21 @@ describe("task assignment lifecycle", () => {
 
 	it("closes a finished agent while allowing another assignment", async () => {
 		const { scheduler, children } = await setup();
+		const target = await createReviewTarget(scheduler);
 		const assignment = await runAssignment(scheduler, "Implement parser changes", "scout");
 		await scheduler.closeAssignment(assignment.id);
 		expect(scheduler.inspect(assignment.id).status).toBe("completed");
 		expect(scheduler.host.inspect(assignment.agentId!).closed).toBe(true);
-		const second = await createTestAssignment(scheduler, { role: "reviewer", task: "Implement parser changes" });
+		const second = await createTestAssignment(scheduler, {
+			role: "reviewer",
+			task: "Implement parser changes",
+			assignmentPacket: testAssignmentPacket("reviewer", "Implement parser changes", target.id),
+		});
 		expect(second.agentId).not.toBe(assignment.agentId);
 		await scheduler.sendAssignment(second.id);
 		await vi.waitFor(() => expect(scheduler.inspect(second.id).status).toBe("completed"));
-		expect(children).toHaveLength(2);
+		// The review target worker is a third child that never runs.
+		expect(children).toHaveLength(3);
 	});
 
 	it("fails closed for a missing worktree and passes the resolved cwd to child creation", async () => {
@@ -373,6 +387,11 @@ describe("main task acceptance", () => {
 		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow("created");
 		await scheduler.sendAssignment(assignment.id);
 		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
+		// Completion alone does not settle the main task: the attempt needs a passing review.
+		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["tests passed"] })).toThrow(
+			"has not been reviewed",
+		);
+		await completeAssignmentWithReview(scheduler, assignment.id);
 		const submitted = scheduler.submitResult({
 			summary: "Parser handles empty input",
 			evidence: [`assignment: ${assignment.id}`],
@@ -387,6 +406,7 @@ describe("main task acceptance", () => {
 		scheduler.approvePlan();
 		const assignment = await runAssignment(scheduler, "Implement parser");
 		const agentId = assignment.agentId;
+		await completeAssignmentWithReview(scheduler, assignment.id);
 		scheduler.submitResult({ summary: "Done", evidence: ["first test run"] });
 		const rework = scheduler.rejectResult("Handle empty input");
 		expect(rework.task).toMatchObject({ id: main.id, status: "running", result: undefined });
@@ -394,6 +414,11 @@ describe("main task acceptance", () => {
 		await scheduler.sendAssignment(assignment.id, rework.feedback);
 		await vi.waitFor(() => expect(scheduler.inspect(assignment.id).status).toBe("completed"));
 		expect(scheduler.inspect(assignment.id)).toMatchObject({ id: assignment.id, agentId, attempt: 2 });
+		// The rework cleared the first review, so attempt 2 needs its own passing review.
+		expect(() => scheduler.submitResult({ summary: "Rework complete", evidence: ["verified"] })).toThrow(
+			"has not been reviewed",
+		);
+		await completeAssignmentWithReview(scheduler, assignment.id);
 		scheduler.submitResult({ summary: "Rework complete", evidence: [`assignment: ${assignment.id}`] });
 		expect(scheduler.abandonResult()).toMatchObject({ id: main.id, status: "rejected" });
 		await expect(scheduler.delegate({ role: "worker", task: "write after abandon" })).rejects.toThrow("拒绝或放弃");

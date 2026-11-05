@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
@@ -11,7 +12,14 @@ import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
 import { defineTool, type ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createOrchestrator, isOrchestrationEnabled, type Orchestrator } from "../../src/core/orchestrator.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { AGENT_MESSAGE, type AssignmentPacket, type TaskRequest } from "../../src/core/task-scheduler.ts";
+import {
+	AGENT_MESSAGE,
+	type Assignment,
+	type AssignmentPacket,
+	AssignmentSchema,
+	TASK_ENTRY,
+	type TaskRequest,
+} from "../../src/core/task-scheduler.ts";
 import { createOrchestratorExtension } from "../../src/extensions/orchestrator/index.ts";
 import { shouldEnableOrchestration } from "../../src/main.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
@@ -63,7 +71,7 @@ function runFindingsTool(root: Harness, params: Record<string, unknown>) {
 	return getFindingsTool(root).execute("test", params as never, undefined, undefined);
 }
 
-function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {
@@ -97,6 +105,7 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 		case "reviewer":
 			return {
 				role,
+				reviewedAssignmentId: reviewedAssignmentId ?? "",
 				target: task,
 				scope: [task],
 				acceptance: [task],
@@ -104,6 +113,21 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 				deliverable: "passed_issues_found_or_incomplete_with_evidence",
 			};
 	}
+}
+
+/** Persist a completed worker snapshot to act as a reviewer packet target without running a child. */
+function persistedReviewTarget(root: Harness, id = "review-target"): Assignment {
+	const task: Assignment = {
+		id,
+		ownerId: root.session.sessionId,
+		request: { role: "worker", task: "persisted review target" },
+		status: "completed",
+		attempt: 1,
+		message: "persisted review target",
+	};
+	if (!Value.Check(AssignmentSchema, task)) throw new Error("Persisted review target is not a valid assignment");
+	root.sessionManager.appendCustomEntry(TASK_ENTRY, task);
+	return task;
 }
 
 function withTestPacket(request: TaskRequest): TaskRequest {
@@ -308,7 +332,16 @@ describe("interactive orchestration bindings", () => {
 		harnesses.push(root);
 		const orchestrator = await attach(root);
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			const task = await orchestrator.scheduler.delegate({ role, task: `check ${role} capabilities` });
+			// A direct worker declares why planning is unnecessary; a reviewer names a persisted target.
+			const target = role === "reviewer" ? persistedReviewTarget(root) : undefined;
+			const task = await orchestrator.scheduler.delegate({
+				role,
+				task: `check ${role} capabilities`,
+				...(role === "worker" ? { skipPlanningReason: "trivial capability assertion" } : {}),
+				...(target
+					? { assignmentPacket: testAssignmentPacket(role, `check ${role} capabilities`, target.id) }
+					: {}),
+			});
 			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
 			const agentId = orchestrator.scheduler.inspect(task.id).agentId;
 			if (!agentId) throw new Error("Task did not create a child agent");
@@ -437,7 +470,11 @@ describe("interactive orchestration bindings", () => {
 		});
 		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
-		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "check runtime tool metadata" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "worker",
+			task: "check runtime tool metadata",
+			skipPlanningReason: "trivial capability assertion",
+		});
 		await vi.waitFor(() =>
 			expect(
 				orchestrator.scheduler.inspect(task.id),
@@ -537,9 +574,11 @@ describe("interactive orchestration bindings", () => {
 				await promptGate;
 			});
 		});
+		const reviewTarget = persistedReviewTarget(root);
 		const task = await orchestrator.scheduler.delegate({
 			role: "reviewer",
 			task: "inspect default SDK tool identities",
+			assignmentPacket: testAssignmentPacket("reviewer", "inspect default SDK tool identities", reviewTarget.id),
 		});
 		await promptStarted;
 		const child = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(task.id).agentId!);
@@ -606,7 +645,11 @@ describe("interactive orchestration bindings", () => {
 		});
 		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
-		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "edit code" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "worker",
+			task: "edit code",
+			skipPlanningReason: "trivial capability assertion",
+		});
 		await vi.waitFor(() => expect(childHarness).toBeDefined());
 		const child = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(task.id).agentId!);
 		await vi.waitFor(() => expect(childHarness!.faux.state.callCount).toBe(1));
@@ -671,7 +714,11 @@ describe("interactive orchestration bindings", () => {
 		});
 		withTestPackets(orchestrator);
 		orchestrators.push(orchestrator);
-		const task = await orchestrator.scheduler.delegate({ role: "worker", task: "test cancellation write barrier" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "worker",
+			task: "test cancellation write barrier",
+			skipPlanningReason: "trivial capability assertion",
+		});
 		await pauseStarted;
 		const agentId = orchestrator.scheduler.inspect(task.id).agentId!;
 		const child = orchestrator.scheduler.host.session(agentId);

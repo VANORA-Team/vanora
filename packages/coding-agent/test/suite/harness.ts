@@ -23,6 +23,7 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import type { Assignment, AssignmentPacket, TaskScheduler } from "../../src/core/task-scheduler.ts";
 import type { InlineExtension, ResourceLoader } from "../../src/index.ts";
 import { theme } from "../../src/modes/interactive/theme/theme.ts";
 import {
@@ -60,6 +61,53 @@ export function getAssistantTexts(harness: Harness): string[] {
 	return harness.session.messages
 		.filter((message) => message.role === "assistant")
 		.map((message) => getMessageText(message));
+}
+
+/** Wait for a scheduler assignment to leave the active states, failing on a non-completed settlement. */
+async function waitForSettledAssignment(scheduler: TaskScheduler, id: string): Promise<Assignment> {
+	for (let attempt = 0; attempt < 600; attempt += 1) {
+		const task = scheduler.inspect(id);
+		if (["completed", "failed", "cancelled", "stalled", "interrupted"].includes(task.status)) {
+			if (task.status !== "completed")
+				throw new Error(`Reviewer assignment ${id} settled as ${task.status}: ${task.error ?? ""}`);
+			return task;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	throw new Error(`Reviewer assignment ${id} did not settle`);
+}
+
+/**
+ * Produce a real review record for `assignmentId` by running a reviewer assignment whose packet names that
+ * assignment as its target, then recording the verdict through the scheduler. Tests never write review fields
+ * directly, so a passing review always proves the reviewer -> recordReviewOutcome path works.
+ */
+export async function completeAssignmentWithReview(
+	scheduler: TaskScheduler,
+	assignmentId: string,
+	outcome: "passed" | "issues_found" | "incomplete" = "passed",
+	evidence: string[] = ["Reviewed the recorded attempt and confirmed its stated acceptance criteria."],
+): Promise<Assignment> {
+	const target = scheduler.inspect(assignmentId);
+	const reviewScope = [`assignment ${assignmentId}`];
+	const packet: AssignmentPacket = {
+		role: "reviewer",
+		reviewedAssignmentId: assignmentId,
+		target: target.request.task,
+		scope: reviewScope,
+		acceptance: target.request.acceptance?.length ? target.request.acceptance : ["the attempt matches its packet"],
+		evidenceRequirements: ["cite the concrete result or validation evidence"],
+		deliverable: "passed_issues_found_or_incomplete_with_evidence",
+	};
+	const reviewer = await scheduler.createAssignment({
+		role: "reviewer",
+		task: `review assignment ${assignmentId}`,
+		...(target.worktreeId ? { worktreeId: target.worktreeId } : {}),
+		assignmentPacket: packet,
+	});
+	await scheduler.sendAssignment(reviewer.id);
+	await waitForSettledAssignment(scheduler, reviewer.id);
+	return scheduler.recordReviewOutcome(reviewer.id, outcome, reviewScope, evidence);
 }
 
 /** The latest result of `toolName` in the session transcript. */

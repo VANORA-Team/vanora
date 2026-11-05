@@ -33,13 +33,13 @@ import {
 	TaskScheduler,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
-import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
+import { completeAssignmentWithReview, createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
 
 const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
 const temporaryDirs: string[] = [];
 
-function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
 		case "scout":
 			return {
@@ -73,6 +73,7 @@ function testAssignmentPacket(role: AgentRole, task: string): AssignmentPacket {
 		case "reviewer":
 			return {
 				role,
+				reviewedAssignmentId: reviewedAssignmentId ?? "",
 				target: task,
 				scope: [task],
 				acceptance: [task],
@@ -522,7 +523,13 @@ describe("orchestrator task scheduling", () => {
 				fauxAssistantMessage("Checks pass; the parser behavior matches the requested scope."),
 			],
 		});
-		const task = await scheduler.delegate({ role: "reviewer", task: "verify patch" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the patch under review" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "verify patch",
+			assignmentPacket: testAssignmentPacket("reviewer", "verify patch", target.id),
+		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
 		expect(completed.status).toBe("completed");
@@ -535,9 +542,15 @@ describe("orchestrator task scheduling", () => {
 		const { scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("Source review completed.")],
 		});
-		const task = await scheduler.delegate({ role: "reviewer", task: "inspect the patch and source" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "inspect the patch and source",
+			assignmentPacket: testAssignmentPacket("reviewer", "inspect the patch and source", target.id),
+		});
 		await finished(scheduler, task.id);
-		const child = children[0];
+		const child = children[1];
 		expect(
 			child.sessionManager
 				.getBranch()
@@ -565,15 +578,23 @@ describe("orchestrator task scheduling", () => {
 			configureChild: initializeValidationRepo,
 			response: (index) =>
 				index === 0
-					? [fauxAssistantMessage("Review complete without running validation.")]
-					: [
-							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
-								stopReason: "toolUse",
-							}),
-							fauxAssistantMessage("Review complete; diff-check passed."),
-						],
+					? [fauxAssistantMessage("worker finished")]
+					: index === 1
+						? [fauxAssistantMessage("Review complete without running validation.")]
+						: [
+								fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+									stopReason: "toolUse",
+								}),
+								fauxAssistantMessage("Review complete; diff-check passed."),
+							],
 		});
-		const noValidationTask = await scheduler.delegate({ role: "reviewer", task: "review without validation" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const noValidationTask = await scheduler.delegate({
+			role: "reviewer",
+			task: "review without validation",
+			assignmentPacket: testAssignmentPacket("reviewer", "review without validation", target.id),
+		});
 		await finished(scheduler, noValidationTask.id);
 		expect(() =>
 			scheduler.recordReviewOutcome(
@@ -623,7 +644,11 @@ describe("orchestrator task scheduling", () => {
 			reviewOutcome: "issues_found",
 		});
 
-		const task = await scheduler.delegate({ role: "reviewer", task: "review the patch" });
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "review the patch",
+			assignmentPacket: testAssignmentPacket("reviewer", "review the patch", target.id),
+		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
 		const child = scheduler.host.session(completed.agentId!);
@@ -668,12 +693,23 @@ describe("orchestrator task scheduling", () => {
 		expect(TASK_ATTEMPT_ENTRY).toBe("vanora.orchestrator.attempt");
 		const { scheduler, root } = await setup({
 			configureChild: initializeValidationRepo,
-			response: () => [
-				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
-				fauxAssistantMessage("Review complete; diff-check passed."),
-			],
+			response: (index) =>
+				index === 0
+					? [fauxAssistantMessage("worker finished")]
+					: [
+							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+								stopReason: "toolUse",
+							}),
+							fauxAssistantMessage("Review complete; diff-check passed."),
+						],
 		});
-		const task = await scheduler.delegate({ role: "reviewer", task: "review with persisted attempt" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "review with persisted attempt",
+			assignmentPacket: testAssignmentPacket("reviewer", "review with persisted attempt", target.id),
+		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
 		const child = scheduler.host.session(completed.agentId!);
@@ -739,13 +775,24 @@ describe("orchestrator task scheduling", () => {
 	it("does not reuse validation output from a previous task attempt", async () => {
 		const { scheduler } = await setup({
 			configureChild: initializeValidationRepo,
-			response: () => [
-				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
-				fauxAssistantMessage("Attempt one verified the patch."),
-				fauxAssistantMessage("Attempt two did not run validation."),
-			],
+			response: (index) =>
+				index === 0
+					? [fauxAssistantMessage("worker finished")]
+					: [
+							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+								stopReason: "toolUse",
+							}),
+							fauxAssistantMessage("Attempt one verified the patch."),
+							fauxAssistantMessage("Attempt two did not run validation."),
+						],
 		});
-		const task = await scheduler.delegate({ role: "reviewer", task: "review across attempts" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "review across attempts",
+			assignmentPacket: testAssignmentPacket("reviewer", "review across attempts", target.id),
+		});
 		await finished(scheduler, task.id);
 		const firstAttempt = scheduler.inspect(task.id);
 		const child = scheduler.host.session(firstAttempt.agentId!);
@@ -775,6 +822,8 @@ describe("orchestrator task scheduling", () => {
 			reviewNotRun: undefined,
 			validationCallId: undefined,
 		});
+		// A new attempt also drops the reviewer's target link, so a stale validation call cannot be reused
+		// through this reviewer row at all: a fresh reviewer assignment is required.
 		expect(() =>
 			scheduler.recordReviewOutcome(
 				task.id,
@@ -784,15 +833,19 @@ describe("orchestrator task scheduling", () => {
 				[],
 				firstCall.id,
 			),
-		).toThrow("actual validation call");
+		).toThrow("reviewer assignment with a reviewedAssignmentId");
 	});
 
 	it("allows a source-based issues_found judgment despite non-zero validation output", async () => {
 		const validationCwd = mkdtempSync(join(tmpdir(), "orchestrator-validation-"));
 		temporaryDirs.push(validationCwd);
+		// Both the worker and the reviewer child share one cwd, so initialize the baseline repository once.
+		let initialized = false;
 		const { scheduler } = await setup({
 			manager: SessionManager.inMemory(validationCwd),
 			configureChild: (child) => {
+				if (initialized) return;
+				initialized = true;
 				const cwd = child.sessionManager.getCwd();
 				execFileSync("git", ["init"], { cwd, stdio: "ignore" });
 				execFileSync("git", ["config", "user.email", "test@example.com"], { cwd });
@@ -818,12 +871,23 @@ describe("orchestrator task scheduling", () => {
 				writeFileSync(file, "trailing whitespace \n");
 				expect(() => execFileSync("git", ["diff", "--check"], { cwd })).toThrow();
 			},
-			response: () => [
-				fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
-				fauxAssistantMessage("Review found trailing whitespace."),
-			],
+			response: (index) =>
+				index === 0
+					? [fauxAssistantMessage("worker finished")]
+					: [
+							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+								stopReason: "toolUse",
+							}),
+							fauxAssistantMessage("Review found trailing whitespace."),
+						],
 		});
-		const task = await scheduler.delegate({ role: "reviewer", task: "check whitespace" });
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "check whitespace",
+			assignmentPacket: testAssignmentPacket("reviewer", "check whitespace", target.id),
+		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
 		const child = scheduler.host.session(completed.agentId!);
@@ -890,12 +954,15 @@ describe("orchestrator task scheduling", () => {
 		"creates a new task for identical running tasks for %s",
 		async (role) => {
 			const gate = barrier();
-			const { scheduler, children } = await setup({ response: () => [gate.response] });
-			const first = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
-			const second = await scheduler.delegate({ role, task: "Inspect parser edge cases" });
+			const { root, scheduler, children } = await setup({ response: () => [gate.response] });
+			// A reviewer can only be created against a persisted worker or planner assignment.
+			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
+			const packet = testAssignmentPacket(role, "Inspect parser edge cases", target?.id);
+			const first = await scheduler.delegate({ role, task: "Inspect parser edge cases", assignmentPacket: packet });
+			const second = await scheduler.delegate({ role, task: "Inspect parser edge cases", assignmentPacket: packet });
 			expect(second.id).not.toBe(first.id);
 			expect(second).not.toHaveProperty("reused");
-			expect(scheduler.list()).toHaveLength(2);
+			expect(scheduler.list().filter((task) => task.id !== target?.id)).toHaveLength(2);
 			await vi.waitFor(() => expect(children).toHaveLength(2));
 			gate.release();
 			await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
@@ -941,7 +1008,7 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("requires a complete role packet before creating an agent session", async () => {
-		const { scheduler, children } = await setup();
+		const { root, scheduler, children } = await setup();
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
 			await expect(
 				scheduler.createAssignment({
@@ -957,7 +1024,12 @@ describe("orchestrator task scheduling", () => {
 				role,
 				task: `assign ${role}`,
 				...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
-				assignmentPacket: testAssignmentPacket(role, `assign ${role}`),
+			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
+			const assignment = await scheduler.createAssignment({
+				role,
+				task: `assign ${role}`,
+				...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
+				assignmentPacket: testAssignmentPacket(role, `assign ${role}`, target?.id),
 			});
 			expect(assignment.status).toBe("created");
 		}
@@ -1043,11 +1115,14 @@ describe("orchestrator task scheduling", () => {
 		});
 		await scheduler.sendAssignment(first.id);
 		await finished(scheduler, first.id);
+		// A completed step no longer releases its dependents: the attempt needs a passing review.
 		await expect(
 			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "next" }),
-		).rejects.toThrow("depends on incomplete step base");
+		).rejects.toThrow("which has not passed review");
 		await scheduler.sendAssignment(second.id);
 		await finished(scheduler, second.id);
+		await completeAssignmentWithReview(scheduler, first.id);
+		await completeAssignmentWithReview(scheduler, second.id);
 		const next = await scheduler.createAssignment({
 			role: "worker",
 			task: "execute plan",
@@ -1558,14 +1633,20 @@ describe("orchestrator task scheduling", () => {
 
 	it("waits for dependencies and stalls dependents when upstream work stalls", async () => {
 		const gate = barrier();
-		const { scheduler, children } = await setup({
+		const { root, scheduler, children } = await setup({
 			response: (index) =>
 				index === 0
 					? [gate.response]
 					: [fauxAssistantMessage("invalid input", { stopReason: "error", errorMessage: "invalid input" })],
 		});
+		const target = persistedTask(root, "review-target", "completed");
 		const first = await scheduler.delegate({ role: "scout", task: "find entry" });
-		const second = await scheduler.delegate({ role: "reviewer", task: "review entry", dependsOn: [first.id] });
+		const second = await scheduler.delegate({
+			role: "reviewer",
+			task: "review entry",
+			dependsOn: [first.id],
+			assignmentPacket: testAssignmentPacket("reviewer", "review entry", target.id),
+		});
 		const third = await scheduler.delegate({ role: "scout", task: "follow review", dependsOn: [second.id] });
 		await vi.waitFor(() => expect(children).toHaveLength(3));
 		expect(scheduler.inspect(second.id).status).toBe("queued");
@@ -1599,8 +1680,13 @@ describe("orchestrator task scheduling", () => {
 	it("keeps direct peer messages authenticated, context-only, and within the current root", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
+		const target = persistedTask(root, "review-target", "completed");
 		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
-		const second = await scheduler.delegate({ role: "reviewer", task: "review parser" });
+		const second = await scheduler.delegate({
+			role: "reviewer",
+			task: "review parser",
+			assignmentPacket: testAssignmentPacket("reviewer", "review parser", target.id),
+		});
 		await vi.waitFor(() => expect(children).toHaveLength(2));
 		await vi.waitFor(() => expect(children.every((child) => child.faux.state.callCount === 1)).toBe(true));
 		const a = scheduler.inspect(first.id);
@@ -1634,7 +1720,12 @@ describe("orchestrator task scheduling", () => {
 			const { root, scheduler } = await setup({
 				initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
 			});
-			const readTask = await scheduler.delegate({ role, task: "decide the change order" });
+			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
+			const readTask = await scheduler.delegate({
+				role,
+				task: "decide the change order",
+				assignmentPacket: testAssignmentPacket(role, "decide the change order", target?.id),
+			});
 			const reader = await finished(scheduler, readTask.id);
 			await root.session.waitForIdle();
 			const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
@@ -1810,7 +1901,8 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("passes completed dependency evidence to the next task", async () => {
-		const { scheduler } = await setup();
+		const { root, scheduler } = await setup();
+		const target = persistedTask(root, "review-target", "completed");
 		const upstream = await scheduler.delegate({ role: "scout", task: "locate parser" });
 		await finished(scheduler, upstream.id);
 		expect(scheduler.inspect(upstream.id).status).toBe("completed");
@@ -1818,6 +1910,7 @@ describe("orchestrator task scheduling", () => {
 			role: "reviewer",
 			task: "review located parser",
 			dependsOn: [upstream.id],
+			assignmentPacket: testAssignmentPacket("reviewer", "review located parser", target.id),
 		});
 		await finished(scheduler, next.id);
 		const done = scheduler.inspect(next.id);
