@@ -2,7 +2,7 @@ import type { AgentMessage } from "@vanora/agent";
 import { getKeybindings, setKeybindings, stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@vanora/tui";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
-import { setLocale, t } from "../src/core/i18n/index.ts";
+import { getMessageKeys, setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { MainTaskStatus } from "../src/core/main-task.ts";
 import type { WorktreeSnapshot } from "../src/core/worktree-manager.ts";
@@ -11,6 +11,7 @@ import {
 	agentStatusTier,
 	buildAgentRows,
 	buildMetricsCells,
+	formatAssignmentStatus,
 	formatContextPercent,
 	formatTokensPerSecond,
 	formatTtft,
@@ -332,7 +333,7 @@ describe("orchestrator panel", () => {
 
 	test("shows the state as a single character and never as a word", () => {
 		// The fixture is already in status-tier order, which is the order the panel emits.
-		const statuses = ["queued", "running", "blocked", "completed", "failed", "cancelled", "interrupted"] as const;
+		const statuses = ["queued", "running", "stalled", "completed", "failed", "cancelled", "interrupted"] as const;
 		const rows = buildAgentRows(
 			{
 				agents: statuses.map((status, index) => agent({ taskId: `task-${index}`, status })),
@@ -345,7 +346,16 @@ describe("orchestrator panel", () => {
 		for (const [index, status] of statuses.entries()) {
 			const line = agentRows[index]!.text;
 			expect(line).toContain(statusMarker(status));
-			for (const word of ["Queued", "Running", "Completed", "Failed", "Cancelled", "Interrupted", "Blocked"]) {
+			for (const word of [
+				"Queued",
+				"Running",
+				"Completed",
+				"Failed",
+				"Cancelled",
+				"Interrupted",
+				"Stalled",
+				"Blocked",
+			]) {
 				expect(line).not.toContain(word);
 			}
 			// The state character keeps its own slot between the connector and the role.
@@ -368,12 +378,12 @@ describe("orchestrator panel", () => {
 
 	test("maps markers and colors to every task state", () => {
 		expect(
-			["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"].map((status) =>
+			["queued", "running", "completed", "failed", "cancelled", "interrupted", "stalled"].map((status) =>
 				statusMarker(status as OrchestratorPanelAgent["status"]),
 			),
 		).toEqual(["⏸", "▶", "✓", "✕", "⊘", "⋯", "!"]);
 		expect(
-			["queued", "running", "completed", "failed", "cancelled", "interrupted", "blocked"].map((status) =>
+			["queued", "running", "completed", "failed", "cancelled", "interrupted", "stalled"].map((status) =>
 				statusColor(status as OrchestratorPanelAgent["status"]),
 			),
 		).toEqual(["dim", "accent", "success", "error", "muted", "warning", "warning"]);
@@ -381,7 +391,7 @@ describe("orchestrator panel", () => {
 
 	test("keeps the state characters visible in a narrow panel", () => {
 		// The fixture is already in status-tier order, which is the order the panel emits.
-		const statuses = ["queued", "running", "blocked", "completed", "failed", "cancelled", "interrupted"] as const;
+		const statuses = ["queued", "running", "stalled", "completed", "failed", "cancelled", "interrupted"] as const;
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents(
 			statuses.map((status, index) => agent({ taskId: `task-${index}`, status, task: "x".repeat(80) })),
@@ -923,11 +933,25 @@ describe("orchestrator panel", () => {
 		expect(footer()).toContain("TTFT 40ms");
 	});
 
+	test("renders the stalled state label in en and zh", () => {
+		expect(formatAssignmentStatus("stalled")).toBe("Stalled");
+		setLocale("zh");
+		try {
+			expect(formatAssignmentStatus("stalled")).toBe("停滞");
+			expect(formatAssignmentStatus("interrupted")).toBe("已中断");
+		} finally {
+			setLocale("en");
+		}
+		// The removed label must not linger in either catalog.
+		expect(getMessageKeys()).not.toContain("orchestrator.blocked");
+		expect(getMessageKeys()).toContain("orchestrator.stalled");
+	});
+
 	test("tiers every task state for ordering", () => {
 		expect(agentStatusTier("running")).toBe(0);
 		expect(agentStatusTier("queued")).toBe(0);
 		expect(agentStatusTier("created")).toBe(1);
-		expect(agentStatusTier("blocked")).toBe(1);
+		expect(agentStatusTier("stalled")).toBe(1);
 		for (const status of ["completed", "cancelled", "failed", "interrupted", "reported"] as const) {
 			expect(agentStatusTier(status)).toBe(2);
 		}
@@ -937,7 +961,7 @@ describe("orchestrator panel", () => {
 		const input = [
 			agent({ taskId: "a", status: "completed" }),
 			agent({ taskId: "b", status: "running" }),
-			agent({ taskId: "c", status: "blocked" }),
+			agent({ taskId: "c", status: "stalled" }),
 			agent({ taskId: "d", status: "queued" }),
 			agent({ taskId: "e", status: "failed" }),
 			agent({ taskId: "f", status: "created" }),
@@ -1146,7 +1170,7 @@ describe("orchestrator panel", () => {
 				agents: [
 					agent({ taskId: "root-done", status: "completed" }),
 					agent({ taskId: "active", status: "running", worktreeId: "wt-active" }),
-					agent({ taskId: "blocked", status: "blocked", worktreeId: "wt-blocked" }),
+					agent({ taskId: "stalled", status: "stalled", worktreeId: "wt-stalled" }),
 					agent({ taskId: "done", status: "completed", worktreeId: "wt-done" }),
 				],
 				selectedIndex: 0,
@@ -1155,13 +1179,13 @@ describe("orchestrator panel", () => {
 					{ id: "wt-empty", name: "empty" },
 					{ id: "wt-done", name: "done" },
 					{ id: "wt-active", name: "active" },
-					{ id: "wt-blocked", name: "blocked" },
+					{ id: "wt-stalled", name: "stalled" },
 				],
 			},
 			undefined,
 		);
 		const headers = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.worktreeId);
-		expect(headers).toEqual(["root", "wt-active", "wt-blocked", "wt-done", "wt-empty"]);
+		expect(headers).toEqual(["root", "wt-active", "wt-stalled", "wt-done", "wt-empty"]);
 	});
 
 	test("starts every group collapsed so no agent row appears until a header is expanded", async () => {
