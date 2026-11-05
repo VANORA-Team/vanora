@@ -206,6 +206,7 @@ export class ModelRuntime implements Models {
 		modelsStore: ModelsStore,
 		createDefaultProviders: () => readonly Provider[],
 		modelNetworkEnabled: boolean,
+		options: { deferInitialRebuild?: boolean } = {},
 	) {
 		this.credentials = credentials;
 		this.config = config;
@@ -216,7 +217,7 @@ export class ModelRuntime implements Models {
 		this.defaultBuiltins = new Map(createDefaultProviders().map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
-		this.rebuildProviders();
+		if (!options.deferInitialRebuild) this.rebuildProviders();
 	}
 
 	static async create(options: CreateModelRuntimeOptions = {}): Promise<ModelRuntime> {
@@ -293,13 +294,14 @@ export class ModelRuntime implements Models {
 			modelsStore,
 			this.createDefaultProviders,
 			this.modelNetworkEnabled,
+			{ deferInitialRebuild: true },
 		);
 		for (const [id, provider] of this.nativeExtensionProviders) runtime.nativeExtensionProviders.set(id, provider);
 		for (const [id, config] of this.extensionProviders) runtime.extensionProviders.set(id, { ...config });
 		for (const [id, models] of this.virtualModels) runtime.virtualModels.set(id, new Map(models));
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
-		await runtime.refresh({ allowNetwork: false });
+		await runtime.refreshAvailability();
 		return runtime;
 	}
 
@@ -897,9 +899,17 @@ export class ModelRuntime implements Models {
 		} else {
 			this.rebuildProviders();
 		}
-		const refreshOptions = {
+		return this.refreshAvailability({
 			...options,
 			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
+		});
+	}
+
+	/** Refresh provider catalogs and availability without reloading config or recomposing providers. */
+	private async refreshAvailability(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
+		const refreshOptions = {
+			...options,
+			allowNetwork: options.allowNetwork ?? false,
 		};
 		// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
 		// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
