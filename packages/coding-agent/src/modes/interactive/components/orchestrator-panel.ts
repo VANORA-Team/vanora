@@ -87,6 +87,8 @@ export interface OrchestratorPanelRow {
 	agentIndex?: number;
 	selected?: boolean;
 	status?: Assignment["status"];
+	/** Trailing active-agent count badge on a worktree group header, styled apart from the label. */
+	badge?: string;
 }
 
 const MAX_TASK_LENGTH = 48;
@@ -108,6 +110,10 @@ export const GROUP_INDENT = "  ";
 export const GROUP_GLYPH_COLLAPSED = "▸";
 export const GROUP_GLYPH_EXPANDED = "▾";
 export const MAX_GROUP_LABEL_LENGTH = 36;
+/** Sidebar body width the group header budget is computed against. */
+const GROUP_HEADER_WIDTH = 38;
+/** Cells before the label: two prefix cells, the glyph, and its separating space. */
+const GROUP_HEADER_LEAD = 4;
 
 function cleanText(value: string): string {
 	return value
@@ -406,12 +412,26 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			const selected = input.selectedWorktreeId === group.worktreeId;
 			const expanded = expandedWorktreeIds.has(group.worktreeId);
 			const prefix = selected ? "› " : GROUP_INDENT;
+			// A group can be collapsed while its agents keep running, so the header carries the count
+			// itself: active means the tier-0 states, running or queued.
+			const activeCount = group.agentIndices.reduce(
+				(count, index) => count + (agentStatusTier(input.agents[index]!.status) === 0 ? 1 : 0),
+				0,
+			);
+			const badge = activeCount > 0 ? t("orchestrator.groupActiveCount", { count: activeCount }) : undefined;
+			// The badge is budgeted into the label so the header stays on one line at the sidebar width.
+			const labelBudget =
+				badge === undefined
+					? MAX_GROUP_LABEL_LENGTH
+					: Math.max(1, GROUP_HEADER_WIDTH - GROUP_HEADER_LEAD - 1 - visibleWidth(badge));
+			const label = truncateText(group.label, labelBudget);
 			rows.push({
 				kind: "worktreeGroup",
 				worktreeId: group.worktreeId,
 				selected,
 				prefix,
-				text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${group.label}`,
+				badge,
+				text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${label}${badge === undefined ? "" : ` ${badge}`}`,
 			});
 			if (!expanded) continue;
 			const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
@@ -1183,7 +1203,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			}
 			if (row.kind === "worktreeGroup") {
 				for (const line of wrapRowText(row, lineWidth)) {
-					const styled = theme.fg("accent", line);
+					// The badge is a distinct span at the end of the header: the label keeps the header
+					// accent while the count reads as healthy active work.
+					const badge = row.badge;
+					const badgeIndex = badge !== undefined && line.endsWith(badge) ? line.length - badge.length : -1;
+					const styled =
+						badgeIndex > 0
+							? `${theme.fg("accent", line.slice(0, badgeIndex))}${theme.fg("success", line.slice(badgeIndex))}`
+							: theme.fg("accent", line);
 					lines.push(row.selected && this._focused ? theme.bg("selectedBg", styled) : styled);
 				}
 				continue;

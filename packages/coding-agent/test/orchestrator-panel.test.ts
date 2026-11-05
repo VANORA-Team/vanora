@@ -1014,10 +1014,77 @@ describe("orchestrator panel", () => {
 		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
+	test("shows the active count on a collapsed group header and nothing for an idle group", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "a1", worktreeId: "wt-busy" }),
+					agent({ taskId: "a2", worktreeId: "wt-busy" }),
+					agent({ taskId: "b1", status: "completed", worktreeId: "wt-idle" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [
+					{ id: "wt-busy", name: "busy" },
+					{ id: "wt-idle", name: "idle" },
+				],
+			},
+			undefined,
+		);
+		// Every group starts collapsed, so this is the core requirement: the count is visible
+		// without expanding the group.
+		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(0);
+		const busy = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-busy")!;
+		const idle = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-idle")!;
+		expect(busy.text.endsWith(` ${t("orchestrator.groupActiveCount", { count: 2 })}`)).toBe(true);
+		expect(idle.text).not.toContain("running");
+		expect(idle.text).not.toContain("(");
+	});
+
+	test("counts only running and queued agents in the group badge", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "a1", status: "running", worktreeId: "wt-a" }),
+					agent({ taskId: "a2", status: "completed", worktreeId: "wt-a" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+		expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
+	});
+
+	test("renders the group badge in zh", () => {
+		setLocale("zh");
+		try {
+			const rows = buildAgentRows(
+				{
+					agents: [agent({ taskId: "a1", status: "queued", worktreeId: "wt-a" })],
+					selectedIndex: 0,
+					worktreeGrouping: true,
+					worktrees: [{ id: "wt-a", name: "alpha" }],
+				},
+				undefined,
+			);
+			const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-a")!;
+			expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
+			expect(header.text).toContain("运行中");
+		} finally {
+			setLocale("en");
+		}
+	});
+
 	test("falls back to the raw worktree id and localizes the root label", () => {
 		const rows = buildAgentRows(
 			{
-				agents: [agent({ taskId: "task-1", worktreeId: "wt-unknown" }), agent({ taskId: "task-2" })],
+				agents: [
+					agent({ taskId: "task-1", status: "completed", worktreeId: "wt-unknown" }),
+					agent({ taskId: "task-2", status: "completed" }),
+				],
 				selectedIndex: 0,
 				worktreeGrouping: true,
 				worktrees: [{ id: "wt-known", name: "known" }],
@@ -1031,7 +1098,12 @@ describe("orchestrator panel", () => {
 		setLocale("zh");
 		try {
 			const localized = buildAgentRows(
-				{ agents: [agent({ taskId: "task-1" })], selectedIndex: 0, worktreeGrouping: true, worktrees: [] },
+				{
+					agents: [agent({ taskId: "task-1", status: "completed" })],
+					selectedIndex: 0,
+					worktreeGrouping: true,
+					worktrees: [],
+				},
 				undefined,
 			);
 			expect(localized.find((row) => row.kind === "worktreeGroup")?.text).toBe(
@@ -1467,7 +1539,11 @@ describe("orchestrator panel", () => {
 		);
 		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-long")!;
 		expect(header.text).toContain("…");
-		for (const line of wrapRowText(header, 38)) expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+		// The badge shares the same budget, so a long label plus a badge still fits on one line.
+		expect(header.text).toContain(t("orchestrator.groupActiveCount", { count: 1 }));
+		const wrapped = wrapRowText(header, 38);
+		expect(wrapped).toHaveLength(1);
+		for (const line of wrapped) expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 
 		const panel = new OrchestratorPanelComponent();
 		const provider = fakeWorktreeProvider([worktree({ id: "wt-long", name: "x".repeat(60) })]);

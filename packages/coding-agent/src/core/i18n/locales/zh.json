@@ -15,6 +15,7 @@
 	"orchestrator.panel.switchView": "切换视图",
 	"orchestrator.panel.root": "编排者",
 	"orchestrator.panel.empty": "暂无子代理",
+	"orchestrator.groupActiveCount": "({count} 运行中)",
 	"orchestrator.panel.ttft": "TTFT",
 	"orchestrator.panel.context": "CTX",
 	"orchestrator.panel.tps": "TPS",
