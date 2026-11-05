@@ -965,6 +965,27 @@ describe("orchestrator task scheduling", () => {
 		expect(children.every((child) => child.faux.state.callCount === 0)).toBe(true);
 	});
 
+	it("requires a skipPlanningReason before creating a direct worker assignment", async () => {
+		const { scheduler, children } = await setup();
+		await expect(
+			scheduler.createAssignment({
+				role: "worker",
+				task: "direct worker without planning declaration",
+				assignmentPacket: testAssignmentPacket("worker", "direct worker without planning declaration"),
+			}),
+		).rejects.toThrow("explicit skipPlanningReason");
+		expect(children).toHaveLength(0);
+
+		const assignment = await scheduler.createAssignment({
+			role: "worker",
+			task: "direct worker with planning declaration",
+			skipPlanningReason: "trivial scheduling assertion",
+			assignmentPacket: testAssignmentPacket("worker", "direct worker with planning declaration"),
+		});
+		expect(assignment.skipPlanningReason).toBe("trivial scheduling assertion");
+		expect(children).toHaveLength(1);
+	});
+
 	it("rejects blocked planner steps while allowing unrelated ready steps", async () => {
 		const steps = new Map([
 			["needs-decision", plannerStep("needs-decision", "needs_root_decision")],
