@@ -30,6 +30,7 @@ import {
 	TASK_GROUP_ENTRY,
 	TASK_REPORT,
 	type TaskRequest,
+	TaskScheduler,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
@@ -110,6 +111,21 @@ function initializeValidationRepo(child: Harness): void {
 		],
 		{ stdio: "ignore" },
 	);
+}
+
+/** Persist a scheduler snapshot directly, bypassing dispatch, to exercise the list()/restore() cache. */
+function persistedTask(root: Harness, id: string, status: Assignment["status"], anchorId?: string): Assignment {
+	const task: Assignment = {
+		id,
+		ownerId: root.session.sessionId,
+		request: { role: "worker", task: `persisted ${id}` },
+		status,
+		attempt: 1,
+		message: `persisted ${id}`,
+		...(anchorId ? { anchorId } : {}),
+	};
+	root.sessionManager.appendCustomEntry(TASK_ENTRY, task);
+	return task;
 }
 
 function plannerStep(
@@ -2082,5 +2098,123 @@ describe("orchestrator task scheduling", () => {
 		const child = scheduler.host.session(scheduler.inspect(task.id).agentId!);
 		expect(child.model?.id).toBe(root.session.model?.id);
 		expect(child.thinkingLevel).toBe(root.session.thinkingLevel);
+	});
+
+	// Regression tests for the incremental TaskScheduler.list() projection and single-pass restore().
+	// The scheduler keeps a branch-keyed cache (visibleTasks/branchVersion/indexedEntryCount/indexedLeafId);
+	// these tests pin the cache-correctness contract so a future refactor cannot silently return stale tasks.
+	it("serves repeated list calls from the cache without cross-call mutation", async () => {
+		const { root, scheduler } = await setup();
+		persistedTask(root, "cache-a", "completed");
+		persistedTask(root, "cache-b", "failed");
+		const getBranch = vi.spyOn(root.sessionManager, "getBranch");
+		const first = scheduler.list();
+		expect(getBranch.mock.calls.length).toBeLessThanOrEqual(1);
+		const callsAfterFirst = getBranch.mock.calls.length;
+		const second = scheduler.list();
+		// The second call must be a pure cache hit, regardless of whether the first rebuilt or extended.
+		expect(getBranch.mock.calls.length).toBe(callsAfterFirst);
+		expect(getBranch.mock.calls.length).toBeLessThanOrEqual(1);
+		expect(second).toEqual(first);
+		expect(second[0]).not.toBe(first[0]);
+		first[0]!.request.task = "mutated by the caller";
+		expect(second[0]!.request.task).toBe("persisted cache-a");
+		expect(scheduler.list()[0]!.request.task).toBe("persisted cache-a");
+	});
+
+	it("extends the cached projection when entries are appended to the current leaf", async () => {
+		const { root, scheduler } = await setup();
+		persistedTask(root, "append-a", "completed");
+		expect(scheduler.list().map((task) => task.id)).toEqual(["append-a"]);
+		const getBranch = vi.spyOn(root.sessionManager, "getBranch");
+		persistedTask(root, "append-b", "failed");
+		const listed = scheduler.list();
+		expect(getBranch).not.toHaveBeenCalled();
+		expect(listed.map((task) => task.id)).toEqual(["append-a", "append-b"]);
+		expect(listed.find((task) => task.id === "append-a")?.status).toBe("completed");
+		expect(listed.find((task) => task.id === "append-b")?.status).toBe("failed");
+	});
+
+	it("drops abandoned-branch tasks and matches a full rebuild after navigating", async () => {
+		const { root, scheduler } = await setup();
+		const base = root.sessionManager.appendCustomEntry("cache.base", {});
+		persistedTask(root, "branch-a", "completed", base);
+		const leafA = root.sessionManager.getLeafId()!;
+		expect(scheduler.list().map((task) => task.id)).toEqual(["branch-a"]);
+		root.sessionManager.branch(base);
+		persistedTask(root, "branch-b", "failed", base);
+		expect(scheduler.list().map((task) => task.id)).toEqual(["branch-b"]);
+		root.sessionManager.branch(leafA);
+		const listed = scheduler.list();
+		expect(listed.map((task) => task.id)).toEqual(["branch-a"]);
+		const expected = root.sessionManager
+			.getBranch()
+			.filter(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === TASK_ENTRY &&
+					Value.Check(AssignmentSchema, entry.data) &&
+					entry.data.ownerId === root.session.sessionId,
+			)
+			.map((entry) => (entry.type === "custom" ? (entry.data as Assignment).id : ""));
+		expect(listed.map((task) => task.id)).toEqual(expected);
+	});
+
+	it("rebuilds from the branch when the observed entry count shrinks", async () => {
+		const { root, scheduler } = await setup();
+		persistedTask(root, "shrink-a", "completed");
+		persistedTask(root, "shrink-b", "failed");
+		expect(scheduler.list()).toHaveLength(2);
+		const entryCount = vi.spyOn(root.sessionManager, "getEntryCount").mockReturnValue(0);
+		try {
+			const getBranch = vi.spyOn(root.sessionManager, "getBranch");
+			const listed = scheduler.list();
+			expect(getBranch).toHaveBeenCalledTimes(1);
+			expect(listed.map((task) => task.id)).toEqual(["shrink-a", "shrink-b"]);
+		} finally {
+			entryCount.mockRestore();
+		}
+	});
+
+	it("restores every task from one entries read and one host listing", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		// Anchor every task to the same request entry so restore() reuses the save() snapshot instead
+		// of falling back to a branch-aware inspect for an unanchored task.
+		const anchor = root.sessionManager.appendCustomEntry("restore.anchor", {});
+		persistedTask(root, "restore-running", "running", anchor);
+		persistedTask(root, "restore-queued", "queued", anchor);
+		persistedTask(root, "restore-completed", "completed", anchor);
+		persistedTask(root, "restore-failed", "failed", anchor);
+		const host = new SessionHost({
+			createSession: async () => {
+				throw new Error("restore must not create a child session without an agent reference");
+			},
+		});
+		const scheduler = new TaskScheduler({
+			host,
+			root: root.session,
+			settingsManager: root.settingsManager,
+			getWorkerTools: () => [],
+		});
+		const getEntries = vi.spyOn(root.sessionManager, "getEntries");
+		const hostList = vi.spyOn(host, "list");
+		try {
+			await scheduler.restore();
+			expect(getEntries).toHaveBeenCalledTimes(1);
+			expect(hostList).toHaveBeenCalledTimes(1);
+			expect(scheduler.inspect("restore-running")).toMatchObject({
+				status: "interrupted",
+				error: "Work interrupted; continue explicitly to resume.",
+			});
+			expect(scheduler.inspect("restore-queued")).toMatchObject({
+				status: "interrupted",
+				error: "Work interrupted; continue explicitly to resume.",
+			});
+			expect(scheduler.inspect("restore-completed").status).toBe("completed");
+			expect(scheduler.inspect("restore-failed").status).toBe("failed");
+		} finally {
+			await scheduler.dispose();
+		}
 	});
 });
