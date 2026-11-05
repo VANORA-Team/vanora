@@ -33,6 +33,9 @@
 - Added the reviewer `validation` tool with a fixed command allowlist and a non-writing `check:readonly` profile, verified against structured execution facts. Approved scripts still run repository code with this process's permissions; this is an argument allowlist, not an OS sandbox.
 - `child_observe` distinguishes live effective tool capabilities from historical or unknown declarations. Agent completion is recorded by the scheduler; child self-report and mandatory review gates are not required.
 - Added main-task confirmation in interactive mode. A proposed plan asks for approval or a rejection reason, and a submitted result asks to accept, rework with feedback, or abandon, using the same question UI as `ask`. The panel's root row shows the main-task state. Dismissing a question keeps the decision pending; pressing Enter on the panel's root row asks again with the current content, and resuming a session asks once when a decision is still waiting.
+- Added `SessionManager.getBranchVersion()`, an O(1) accessor combining the leaf id and entry count, used as a cheap cache key for incremental projections.
+- Added an incremental `TaskScheduler.list()` projection keyed on the branch version. Appends only index the new entries, and a repeated call with no branch change returns the cached list without re-validating or cloning history.
+- Added cache-first worktree listing: `WorktreeManager.listCached()` builds snapshots from the registry without spawning `git status`, and `refreshStatuses()` warms the dirty cache in the background behind an in-flight guard.
 
 ### Changed
 
@@ -61,6 +64,9 @@
 - The `planner` role no longer has file-reading tools and works from findings instead.
 - Child agents are now described consistently as agents, with "session" reserved for their persisted records. The child-agent system prompt and the `subagent` and `delegate` tool descriptions were clarified accordingly.
 - Changed orchestration tool parameters so `taskId` always means the logical task group id and `assignmentId` always means one agent execution.
+- `ModelRuntime.fork()` no longer rebuilds providers redundantly. The child is constructed with `deferInitialRebuild`, composes once after copying registrations, and refreshes availability only, instead of recomposing the same providers about three times per fork.
+- `WorktreeManager.resolveWorktree()` is metadata-only and no longer computes worktree statuses, while still rejecting unknown and foreign ids.
+- Worktree listing resolves the Git worktree list once per read instead of re-running `git worktree list` per record, and the serialized lock now covers only the registry refresh and snapshot building; per-worktree `git status` calls run concurrently afterwards.
 
 ### Removed
 
@@ -96,6 +102,7 @@
 - Fixed the read-only child-agent view leaving the input frame on screen. Opening the view hides the whole input box, border and title included, and the conversation fills the pane; leaving the view restores the input.
 - Fixed the orchestration panel truncating long rows. Rows now wrap at the panel width, a child agent's todo keeps its tree connectors across wrapped lines, and agent rows show state with a single status character (`▶`, `⏸`, `✓`, `✕`, `⊘`, `⋯`, `!`).
 - Fixed mouse drag-selection in the fullscreen chat transcript. The conversation pane captures the pointer press and owns the selection, the highlighting, and the copy, while clicks still focus the pane, including clicks on nested expandable message rows.
+- Fixed startup and resume lag: the serialized worktree lock no longer holds while one `git status` per worktree is spawned, and the sidebar renders the worktree list from the status cache instead of waiting for git before painting.
 
 ## [1.4.0] - 2026-10-21
 
