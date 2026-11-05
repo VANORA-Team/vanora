@@ -351,10 +351,6 @@ export {
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export {
 	type Assignment,
-	type TaskAssignmentRequest,
-	type TaskGroup,
-	type TaskGroupRequest,
-	type TaskGroupSnapshot,
 	type TaskRequest,
 	TaskScheduler,
 	type TaskSchedulerEvent,
