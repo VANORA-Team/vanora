@@ -347,3 +347,26 @@ describe("AgentSession request metrics", () => {
 		expect(metrics?.tokensPerSecond).toBeUndefined();
 	});
 });
+
+describe("AgentSession cache warm rounds", () => {
+	const sessions: AgentSession[] = [];
+
+	afterEach(() => {
+		while (sessions.length > 0) sessions.pop()?.dispose();
+	});
+
+	it("counts persisted cache_warm usage entries and updates when one is appended", async () => {
+		const session = await createNonStreamingSession(0, 0);
+		sessions.push(session);
+		const warmUsage = usage(0);
+
+		expect(session.cacheWarmRounds).toBe(0);
+
+		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
+		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
+		expect(session.cacheWarmRounds).toBe(2);
+
+		session.sessionManager.appendUsage("cache_warm", "anthropic", "claude-sonnet-4-5", warmUsage);
+		expect(session.cacheWarmRounds).toBe(3);
+	});
+});

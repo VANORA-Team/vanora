@@ -3984,6 +3984,7 @@ export class InteractiveMode {
 			ttftMs: metrics?.ttftMs,
 			contextPercent,
 			tokensPerSecond: metrics?.tokensPerSecond,
+			cacheRounds: session.cacheWarmRounds,
 		};
 	}
 

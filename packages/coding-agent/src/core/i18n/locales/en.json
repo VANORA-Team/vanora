@@ -18,6 +18,7 @@
 	"orchestrator.panel.ttft": "TTFT",
 	"orchestrator.panel.context": "CTX",
 	"orchestrator.panel.tps": "TPS",
+	"orchestrator.panel.cache": "CACHE",
 	"orchestrator.panel.moreTodos": "… {count} more",
 	"orchestrator.review.passed": "review passed",
 	"orchestrator.review.issues_found": "review found issues",

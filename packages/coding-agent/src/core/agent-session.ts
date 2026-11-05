@@ -504,6 +504,10 @@ export class AgentSession {
 	/** Monotonic timestamp of when the provider started answering, for requests that stream no blocks. */
 	private _responseStartedAt?: number;
 
+	// Cache warm rounds, memoized on the session entry count
+	private _cacheWarmRounds = 0;
+	private _cacheWarmRoundsEntryCount = -1;
+
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
 	/** Created on the first `ctx.executeTool()` call. */
@@ -1558,6 +1562,16 @@ export class AgentSession {
 	/** Current cache-warming state and the policy inputs that produced it. */
 	get cacheWarmingStatus(): CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
+	}
+
+	/** Number of persisted cache-warm usage entries, recomputed only when the session grows. */
+	get cacheWarmRounds(): number {
+		const entryCount = this.sessionManager.getEntryCount();
+		if (entryCount !== this._cacheWarmRoundsEntryCount) {
+			this._cacheWarmRounds = this.sessionManager.countUsageEntries("cache_warm");
+			this._cacheWarmRoundsEntryCount = entryCount;
+		}
+		return this._cacheWarmRounds;
 	}
 
 	/** Persist the cache-warming mode and immediately reconcile active warming. */

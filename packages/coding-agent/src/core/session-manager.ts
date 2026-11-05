@@ -1713,6 +1713,15 @@ export class SessionManager {
 		return this.byId.size;
 	}
 
+	/** Number of persisted usage entries of one kind, without copying the entries like `getEntries()`. */
+	countUsageEntries(kind: UsageEntry["kind"]): number {
+		let count = 0;
+		for (const entry of this.fileEntries) {
+			if (entry.type === "usage" && entry.kind === kind) count++;
+		}
+		return count;
+	}
+
 	/**
 	 * Get all session entries (excludes header). Returns a shallow copy.
 	 * The session is append-only: use appendXXX() to add entries, branch() to
