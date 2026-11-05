@@ -419,13 +419,20 @@ function mainTaskPromptKey(task: MainTask): string {
 	return `${task.id}:${task.status}:${task.updatedAt}`;
 }
 
-/** Resolve a task's child session, tolerating tasks the scheduler has already dropped. */
-function findTaskSession(orchestrator: Orchestrator | undefined, taskId: string): AgentSession | undefined {
+/**
+ * Resolve a task's child session, tolerating tasks the scheduler has already dropped. Callers that
+ * already know the task's agentId pass it as the optional third argument to skip the scheduler scan.
+ */
+function findTaskSession(
+	orchestrator: Orchestrator | undefined,
+	taskId: string,
+	agentId?: string,
+): AgentSession | undefined {
 	if (!orchestrator) return undefined;
-	const task = orchestrator.scheduler.list().find((item) => item.id === taskId);
-	if (!task?.agentId) return undefined;
+	const resolvedAgentId = agentId ?? orchestrator.scheduler.list().find((item) => item.id === taskId)?.agentId;
+	if (!resolvedAgentId) return undefined;
 	try {
-		return orchestrator.scheduler.host.session(task.agentId);
+		return orchestrator.scheduler.host.session(resolvedAgentId);
 	} catch {
 		return undefined;
 	}
@@ -436,13 +443,15 @@ function findTaskTranscriptManager(
 	orchestrator: Orchestrator | undefined,
 	taskId: string,
 	parentSession: SessionManager,
+	agentId?: string,
 ): SessionManager | undefined {
-	const task = orchestrator?.scheduler.list().find((item) => item.id === taskId);
-	if (!task?.agentId) return undefined;
-	const session = findTaskSession(orchestrator, taskId);
+	if (!orchestrator) return undefined;
+	const resolvedAgentId = agentId ?? orchestrator.scheduler.list().find((item) => item.id === taskId)?.agentId;
+	if (!resolvedAgentId) return undefined;
+	const session = findTaskSession(orchestrator, taskId, resolvedAgentId);
 	if (session) {
 		try {
-			if (!orchestrator?.scheduler.host.inspect(task.agentId).closed) return session.sessionManager;
+			if (!orchestrator.scheduler.host.inspect(resolvedAgentId).closed) return session.sessionManager;
 		} catch {
 			// The persisted child reference below is the read-only fallback.
 		}
@@ -454,12 +463,12 @@ function findTaskTranscriptManager(
 				entry.type === "custom" &&
 				entry.customType === HOST_CHILD &&
 				Value.Check(ChildSchema, entry.data) &&
-				entry.data.id === task.agentId,
+				entry.data.id === resolvedAgentId,
 		);
 	if (reference?.type !== "custom" || !Value.Check(ChildSchema, reference.data)) return undefined;
 	try {
 		const manager = SessionManager.open(reference.data.path);
-		return manager.getSessionId() === task.agentId ? manager : undefined;
+		return manager.getSessionId() === resolvedAgentId ? manager : undefined;
 	} catch {
 		return undefined;
 	}
@@ -3853,7 +3862,7 @@ export class InteractiveMode {
 		const orchestrator = this.runtimeHost.orchestrator;
 		if (!orchestrator) return [];
 		return orchestrator.scheduler.list().map((task) => {
-			const session = findTaskSession(orchestrator, task.id);
+			const session = findTaskSession(orchestrator, task.id, task.agentId);
 			return {
 				taskId: task.id,
 				...(task.agentId ? { agentId: task.agentId } : {}),
@@ -4065,11 +4074,12 @@ export class InteractiveMode {
 		const active = this.agentView;
 		if (!active) return;
 		const task = this.runtimeHost.orchestrator?.scheduler.list().find((item) => item.id === active.taskId);
-		const session = findTaskSession(this.runtimeHost.orchestrator, active.taskId);
+		const session = findTaskSession(this.runtimeHost.orchestrator, active.taskId, task?.agentId);
 		const transcriptManager = findTaskTranscriptManager(
 			this.runtimeHost.orchestrator,
 			active.taskId,
 			this.sessionManager,
+			task?.agentId,
 		);
 		let messages: AgentMessage[] | undefined;
 		if (transcriptManager) {
