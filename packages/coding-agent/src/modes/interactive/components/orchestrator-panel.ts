@@ -91,8 +91,61 @@ export interface OrchestratorPanelRow {
 	agentIndex?: number;
 	selected?: boolean;
 	status?: Assignment["status"];
-	/** Trailing active-agent count badge on a worktree group header, styled apart from the label. */
+	/** Trailing phase badge on a worktree group header, styled apart from the label. */
 	badge?: string;
+}
+
+/** Phases a worktree group can report, in descending priority. */
+const GROUP_PHASES = ["investigating", "planning", "executing", "reviewing", "done"] as const;
+type GroupPhase = (typeof GROUP_PHASES)[number];
+
+/**
+ * Phase of one agent, or undefined when its state does not describe active work. Active phases come
+ * from the role; completion is a phase of its own, while stalled, failed, and cancelled agents do
+ * not participate in the header badge.
+ */
+function agentPhase(agent: OrchestratorPanelAgent): GroupPhase | undefined {
+	if (agent.status === "completed") return "done";
+	if (agent.status !== "running" && agent.status !== "queued") return undefined;
+	switch (agent.role) {
+		case "scout":
+			return "investigating";
+		case "planner":
+			return "planning";
+		case "worker":
+			return "executing";
+		case "reviewer":
+			return "reviewing";
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * One-line phase badge for a group: the highest-priority active phase and how many agents are in it,
+ * falling back to completed agents. A group with neither shows no badge.
+ */
+function groupPhaseBadge(agents: readonly OrchestratorPanelAgent[]): string | undefined {
+	const counts = new Map<GroupPhase, number>();
+	for (const agent of agents) {
+		const phase = agentPhase(agent);
+		if (phase !== undefined) counts.set(phase, (counts.get(phase) ?? 0) + 1);
+	}
+	for (const phase of GROUP_PHASES) {
+		const count = counts.get(phase);
+		if (count !== undefined) return t(`orchestrator.groupPhase.${phase}`, { count });
+	}
+	return undefined;
+}
+
+/**
+ * Widest phase badge a group can show, so a changing phase never shifts the label budget on one
+ * header. The widest count is the group size, since a phase cannot hold more agents than the group.
+ */
+function maxGroupBadgeWidth(groupSize: number): number {
+	return Math.max(
+		...GROUP_PHASES.map((phase) => visibleWidth(t(`orchestrator.groupPhase.${phase}`, { count: groupSize }))),
+	);
 }
 
 const MAX_TASK_LENGTH = 48;
@@ -416,18 +469,18 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			const selected = input.selectedWorktreeId === group.worktreeId;
 			const expanded = expandedWorktreeIds.has(group.worktreeId);
 			const prefix = selected ? "› " : GROUP_INDENT;
-			// A group can be collapsed while its agents keep running, so the header carries the count
-			// itself: active means the tier-0 states, running or queued.
-			const activeCount = group.agentIndices.reduce(
-				(count, index) => count + (agentStatusTier(input.agents[index]!.status) === 0 ? 1 : 0),
-				0,
-			);
-			const badge = activeCount > 0 ? t("orchestrator.groupActiveCount", { count: activeCount }) : undefined;
+			// A group can be collapsed while its agents keep working, so the header names the phase
+			// itself instead of only counting running agents.
+			const badge = groupPhaseBadge(group.agentIndices.map((index) => input.agents[index]!));
 			// The badge is budgeted into the label so the header stays on one line at the sidebar width.
+			// Reserving the widest phase keeps the label budget stable as the phase changes.
 			const labelBudget =
 				badge === undefined
 					? MAX_GROUP_LABEL_LENGTH
-					: Math.max(1, GROUP_HEADER_WIDTH - GROUP_HEADER_LEAD - 1 - visibleWidth(badge));
+					: Math.max(
+							1,
+							GROUP_HEADER_WIDTH - GROUP_HEADER_LEAD - 1 - maxGroupBadgeWidth(group.agentIndices.length),
+						);
 			const label = truncateText(group.label, labelBudget);
 			rows.push({
 				kind: "worktreeGroup",
