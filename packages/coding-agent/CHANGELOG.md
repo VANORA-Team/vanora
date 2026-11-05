@@ -103,6 +103,7 @@
 - Fixed the orchestration panel truncating long rows. Rows now wrap at the panel width, a child agent's todo keeps its tree connectors across wrapped lines, and agent rows show state with a single status character (`▶`, `⏸`, `✓`, `✕`, `⊘`, `⋯`, `!`).
 - Fixed mouse drag-selection in the fullscreen chat transcript. The conversation pane captures the pointer press and owns the selection, the highlighting, and the copy, while clicks still focus the pane, including clicks on nested expandable message rows.
 - Fixed startup and resume lag: the serialized worktree lock no longer holds while one `git status` per worktree is spawned, and the sidebar renders the worktree list from the status cache instead of waiting for git before painting.
+- Fixed the orchestrator sidebar CACHE cell always showing 0 by showing the session cache miss count from the same computation as /session.
 
 ## [1.4.0] - 2026-10-21
 
