@@ -55,8 +55,6 @@ export interface OrchestratorPanelWorktreeControls {
 	remove(id: string): Promise<void>;
 }
 
-type OrchestratorPanelView = "agents" | "worktrees";
-
 export interface OrchestratorPanelInput {
 	agents: readonly OrchestratorPanelAgent[];
 	selectedIndex: number;
@@ -65,24 +63,18 @@ export interface OrchestratorPanelInput {
 	/** Main-task state shown on the root row; absent before the first goal. */
 	mainTaskStatus?: MainTaskStatus;
 	maxTodosPerAgent?: number;
-	/** Group the agent rows by worktree; enabled by the host when a worktree provider exists. */
-	groupByWorktree?: boolean;
+	/** Single-view grouping switch; enabled by the host when a worktree provider exists. */
+	worktreeGrouping?: boolean;
 	/** Cached worktree snapshot list, used for group labels and empty groups. */
 	worktrees?: readonly { readonly id: string; readonly name: string }[];
+	/** Selected worktree group header, if any. */
+	selectedWorktreeId?: string;
+	/** Worktree group whose agents are expanded; undefined collapses every group. */
+	expandedWorktreeId?: string;
 }
 
 export interface OrchestratorPanelRow {
-	kind:
-		| "tabs"
-		| "main"
-		| "agent"
-		| "agentGroup"
-		| "todo"
-		| "empty"
-		| "worktree"
-		| "worktreeMeta"
-		| "worktreeDetail"
-		| "assignment";
+	kind: "main" | "agent" | "worktreeGroup" | "todo" | "empty";
 	text: string;
 	/**
 	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
@@ -92,18 +84,13 @@ export interface OrchestratorPanelRow {
 	taskId?: string;
 	worktreeId?: string;
 	agentIndex?: number;
-	worktreeIndex?: number;
 	selected?: boolean;
 	status?: Assignment["status"];
-	tabTargets?: Array<{ start: number; end: number; view: OrchestratorPanelView }>;
 }
 
 const MAX_TASK_LENGTH = 48;
 const MAX_TODO_LENGTH = 56;
 const DEFAULT_MAX_TODOS = 4;
-const MAX_WORKTREE_NAME_LENGTH = 20;
-const MAX_BRANCH_LENGTH = 24;
-const MAX_ASSIGNMENT_TASK_LENGTH = 32;
 /** Tree connectors, so the root row reads as the parent of the agents below it. */
 const BRANCH = "├";
 const LAST_BRANCH = "└";
@@ -115,6 +102,11 @@ const CURSOR_COLUMN = " ";
  * the same column as the agent's branch connector, so the tree stays connected.
  */
 const TODO_INDENT = "  ";
+/** Single-view group header: agents nest one level below their worktree group header. */
+export const GROUP_INDENT = "  ";
+export const GROUP_GLYPH_COLLAPSED = "▸";
+export const GROUP_GLYPH_EXPANDED = "▾";
+export const MAX_GROUP_LABEL_LENGTH = 36;
 
 function cleanText(value: string): string {
 	return value
@@ -241,53 +233,95 @@ export function formatMainTaskStatus(status: MainTaskStatus): string | undefined
 }
 
 /** Panel footer hints. Key names come from the keybinding table, never from literals. */
-function panelHint(): string {
+function panelHint(selectedWorktreeId?: string): string {
 	const separator = theme.fg("dim", " · ");
-	return [
+	const hints = [
 		keyHints(["tui.select.up", "tui.select.down"], t("orchestrator.panel.hint.select")),
 		keyHint("tui.select.confirm", t("orchestrator.panel.hint.open")),
 		keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")),
 		keyHint("app.interrupt", t("orchestrator.panel.hint.cancelTurn")),
-	].join(separator);
-}
-
-interface AgentGroup {
-	worktreeId: string;
-	agents: OrchestratorPanelAgent[];
-}
-
-/** One group per referenced worktree, ordered root-first, then active groups, then the rest. */
-function buildAgentGroups(
-	ordered: readonly OrchestratorPanelAgent[],
-	worktrees: readonly { readonly id: string; readonly name: string }[],
-): AgentGroup[] {
-	const groups = new Map<string, OrchestratorPanelAgent[]>();
-	for (const agent of ordered) {
-		const worktreeId = agent.worktreeId ?? "root";
-		const group = groups.get(worktreeId);
-		if (group) group.push(agent);
-		else groups.set(worktreeId, [agent]);
+	];
+	// Worktree actions are contextual: they only exist while a group header owns the cursor.
+	if (selectedWorktreeId !== undefined) {
+		hints.push(keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create")));
+		if (selectedWorktreeId !== "root") {
+			hints.push(keyHint("app.orchestrator.worktree.integrate", t("orchestrator.worktree.hint.integrate")));
+			hints.push(keyHint("app.orchestrator.worktree.remove", t("orchestrator.worktree.hint.remove")));
+		}
 	}
-	const hasActiveAgent = (agents: readonly OrchestratorPanelAgent[]): boolean =>
-		agents.some((agent) => agentStatusTier(agent.status) === 0);
-	const rank = (group: AgentGroup): number => (group.worktreeId === "root" ? 0 : hasActiveAgent(group.agents) ? 1 : 2);
-	// Unreferenced worktrees join the same ranking pass, so an empty root still sorts first.
-	for (const worktree of worktrees) {
-		if (!groups.has(worktree.id)) groups.set(worktree.id, []);
-	}
-	const grouped = [...groups].map(([worktreeId, agents]) => ({ worktreeId, agents }));
-	// The sort is stable, so groups of the same rank keep their first-appearance order.
-	grouped.sort((left, right) => rank(left) - rank(right));
-	return grouped;
+	return hints.join(separator);
 }
 
-/** Group label: the translated root label, else the cached worktree name, else the raw id. */
-function agentGroupLabel(
+/**
+ * Single-view group header label. It matches the Worktrees view display name, truncates to the
+ * sidebar width, and falls back to the raw id when the worktree list has not loaded the entry yet.
+ */
+export function worktreeGroupLabel(
 	worktreeId: string,
 	worktrees: readonly { readonly id: string; readonly name: string }[],
 ): string {
-	if (worktreeId === "root") return t("orchestrator.worktree.root");
-	return worktrees.find((worktree) => worktree.id === worktreeId)?.name ?? worktreeId;
+	if (worktreeId === "root") return truncateText(t("orchestrator.worktree.root"), MAX_GROUP_LABEL_LENGTH);
+	const label = worktrees.find((worktree) => worktree.id === worktreeId)?.name ?? worktreeId;
+	return truncateText(cleanText(label), MAX_GROUP_LABEL_LENGTH);
+}
+
+export interface WorktreeAgentGroup {
+	worktreeId: string;
+	label: string;
+	agentIndices: number[];
+}
+
+/**
+ * Group agent indices by worktree for the single-view hierarchy. Root is always first, then groups
+ * with a running or queued agent, then other populated groups, then empty worktrees. Within a bucket
+ * the best status tier wins, then the first agent appearance, then the worktree-list order.
+ */
+export function groupAgentsByWorktree(
+	agents: readonly OrchestratorPanelAgent[],
+	worktrees: readonly { readonly id: string; readonly name: string }[],
+	enabled: boolean,
+): WorktreeAgentGroup[] {
+	if (!enabled) return [];
+	const groups = new Map<string, number[]>();
+	for (const [index, agent] of agents.entries()) {
+		const worktreeId = agent.worktreeId ?? "root";
+		const indices = groups.get(worktreeId);
+		if (indices) indices.push(index);
+		else groups.set(worktreeId, [index]);
+	}
+	// The root group exists even when no agent references it, so the hierarchy always has a root.
+	if (!groups.has("root")) groups.set("root", []);
+	for (const worktree of worktrees) {
+		if (!groups.has(worktree.id)) groups.set(worktree.id, []);
+	}
+	const worktreeOrder = new Map(worktrees.map((worktree, index) => [worktree.id, index]));
+	const entries = [...groups].map(([worktreeId, agentIndices]) => {
+		const bestTier =
+			agentIndices.length === 0
+				? Number.POSITIVE_INFINITY
+				: Math.min(...agentIndices.map((index) => agentStatusTier(agents[index]!.status)));
+		const firstAppearance = agentIndices.length === 0 ? Number.POSITIVE_INFINITY : Math.min(...agentIndices);
+		return { worktreeId, agentIndices, bestTier, firstAppearance };
+	});
+	const bucket = (group: (typeof entries)[number]): number => {
+		if (group.worktreeId === "root") return 0;
+		if (group.agentIndices.length === 0) return 3;
+		return group.bestTier === 0 ? 1 : 2;
+	};
+	entries.sort((left, right) => {
+		const bucketDiff = bucket(left) - bucket(right);
+		if (bucketDiff !== 0) return bucketDiff;
+		if (left.bestTier !== right.bestTier) return left.bestTier - right.bestTier;
+		if (left.firstAppearance !== right.firstAppearance) return left.firstAppearance - right.firstAppearance;
+		const leftOrder = worktreeOrder.get(left.worktreeId) ?? Number.POSITIVE_INFINITY;
+		const rightOrder = worktreeOrder.get(right.worktreeId) ?? Number.POSITIVE_INFINITY;
+		return leftOrder - rightOrder;
+	});
+	return entries.map(({ worktreeId, agentIndices }) => ({
+		worktreeId,
+		label: worktreeGroupLabel(worktreeId, worktrees),
+		agentIndices,
+	}));
 }
 
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
@@ -311,16 +345,21 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 
 	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
 	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
-	// The selection names an input agent, while the rows are emitted in status-tier order.
-	const selectedAgent = input.mainSelected === true ? undefined : input.agents[selectedIndex];
+	// The selection names an input agent, while the rows are emitted in status-tier order. A selected
+	// group header owns the cursor, so no agent row is marked in that case.
+	const selectedAgent =
+		input.mainSelected === true || input.selectedWorktreeId !== undefined ? undefined : input.agents[selectedIndex];
 	const ordered = orderAgentsByStatus(input.agents);
 	const worktrees = input.worktrees ?? [];
-	const emitAgent = (agent: OrchestratorPanelAgent, index: number, last: boolean): void => {
+	const emitAgent = (agent: OrchestratorPanelAgent, index: number, last: boolean, grouped = false): void => {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = selectedAgent !== undefined && agent === selectedAgent;
 		const cursor = selected ? "›" : CURSOR_COLUMN;
+		// Grouped agents sit one level below their worktree header, so the indent joins both the
+		// prefix and the leading cells of the text that wrapRowText slices off.
+		const indent = grouped ? GROUP_INDENT : "";
 		// The state stays a single colored character: the word would eat the width the task needs.
-		const agentPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK} `;
+		const agentPrefix = `${indent}${CURSOR_COLUMN}${last ? " " : TRUNK} `;
 		// The selected agent's row carries its full task; the renderer wraps it to the panel width.
 		const task = cleanText(agent.task);
 		const taskText = agent.taskId === selectedTaskId ? task : truncateText(task, MAX_TASK_LENGTH);
@@ -331,11 +370,11 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			selected,
 			status: agent.status,
 			prefix: agentPrefix,
-			text: `${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role}${agent.reviewOutcome ? ` · ${t(`orchestrator.review.${agent.reviewOutcome}`)}` : ""} · ${taskText}`,
+			text: `${indent}${cursor}${last ? LAST_BRANCH : BRANCH} ${statusMarker(agent.status)} ${agent.role}${agent.reviewOutcome ? ` · ${t(`orchestrator.review.${agent.reviewOutcome}`)}` : ""} · ${taskText}`,
 		});
 		// Todos hang off their agent's branch, so they stay aligned under the agent row. The trunk is
 		// only drawn while the agent has a following sibling; a closing branch aligns with spaces.
-		const childPrefix = `${CURSOR_COLUMN}${last ? " " : TRUNK}${TODO_INDENT}`;
+		const childPrefix = `${indent}${CURSOR_COLUMN}${last ? " " : TRUNK}${TODO_INDENT}`;
 		const visibleTodos = agent.todos.slice(0, maxTodos);
 		for (const todo of visibleTodos) {
 			rows.push({
@@ -356,46 +395,34 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			});
 		}
 	};
-	if (input.groupByWorktree === true) {
-		for (const group of buildAgentGroups(ordered, worktrees)) {
+	if (input.worktreeGrouping === true) {
+		for (const group of groupAgentsByWorktree(input.agents, worktrees, true)) {
+			const selected = input.selectedWorktreeId === group.worktreeId;
+			const expanded = input.expandedWorktreeId === group.worktreeId;
+			const prefix = selected ? "› " : GROUP_INDENT;
 			rows.push({
-				kind: "agentGroup",
+				kind: "worktreeGroup",
 				worktreeId: group.worktreeId,
-				prefix: "  ",
-				text: `  ${agentGroupLabel(group.worktreeId, worktrees)}`,
+				selected,
+				prefix,
+				text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${group.label}`,
 			});
-			// Each group closes its own tree, so the last agent of every group ends the branch.
-			for (const [index, agent] of group.agents.entries()) {
-				emitAgent(agent, index, index === group.agents.length - 1);
+			if (!expanded) continue;
+			const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
+			for (const [index, agent] of groupAgents.entries()) {
+				emitAgent(agent, index, index === groupAgents.length - 1, true);
 			}
 		}
-	} else {
-		for (const [index, agent] of ordered.entries()) emitAgent(agent, index, index === ordered.length - 1);
+		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint(input.selectedWorktreeId)}` });
+		return rows;
 	}
+
+	for (const [index, agent] of ordered.entries()) emitAgent(agent, index, index === ordered.length - 1);
 	rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 	return rows;
 }
 
-interface OrchestratorPanelWorktreeInput {
-	worktrees: readonly WorktreeSnapshot[];
-	agents: readonly OrchestratorPanelAgent[];
-	selectedIndex: number;
-	isInUse: (worktreeId: string) => boolean | undefined;
-}
-
-function formatShortHead(head: string): string {
-	return head.length > 12 ? head.slice(0, 12) : head;
-}
-
-function worktreeDisplayName(worktree: WorktreeSnapshot): string {
-	return worktree.primary ? t("orchestrator.worktree.root") : worktree.name;
-}
-
-function worktreeAssignments(worktreeId: string, agents: readonly OrchestratorPanelAgent[]): OrchestratorPanelAgent[] {
-	return agents.filter((agent) => (agent.worktreeId ?? "root") === worktreeId);
-}
-
-function worktreeActionBlockReason(
+export function worktreeActionBlockReason(
 	worktree: WorktreeSnapshot,
 	isInUse: (worktreeId: string) => boolean | undefined,
 	action: "integrate" | "remove",
@@ -407,122 +434,6 @@ function worktreeActionBlockReason(
 	if (worktree.dirty) return t("orchestrator.worktree.dirty", { count: worktree.changedFiles });
 	if (action === "integrate" && !worktree.branch) return t("orchestrator.worktree.detached");
 	return undefined;
-}
-
-/** Build a root-first worktree list and details for the selected checkout. */
-export function buildWorktreeRows(input: OrchestratorPanelWorktreeInput): OrchestratorPanelRow[] {
-	if (input.worktrees.length === 0) {
-		return [
-			{ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.worktree.empty")}` },
-			{
-				kind: "empty",
-				prefix: "  ",
-				text: `  ${keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create"))}`,
-			},
-		];
-	}
-	const worktrees = [...input.worktrees].sort((left, right) => Number(right.primary) - Number(left.primary));
-	const selectedIndex = Math.max(0, Math.min(worktrees.length - 1, input.selectedIndex));
-	const rows: OrchestratorPanelRow[] = [];
-	for (const [index, worktree] of worktrees.entries()) {
-		const assignments = worktreeAssignments(worktree.id, input.agents);
-		const dirtyLabel = worktree.dirty
-			? t("orchestrator.worktree.changed", { count: worktree.changedFiles })
-			: t("orchestrator.worktree.clean");
-		rows.push({
-			kind: "worktree",
-			worktreeId: worktree.id,
-			worktreeIndex: index,
-			selected: index === selectedIndex,
-			prefix: "  ",
-			text: `${index === selectedIndex ? "›" : " "} ${truncateText(cleanText(worktreeDisplayName(worktree)), MAX_WORKTREE_NAME_LENGTH)} · ${truncateText(cleanText(worktree.branch ?? t("orchestrator.worktree.detachedBranch")), MAX_BRANCH_LENGTH)}`,
-		});
-		rows.push({
-			kind: "worktreeMeta",
-			worktreeId: worktree.id,
-			worktreeIndex: index,
-			prefix: "   ",
-			text: `   ${dirtyLabel} · ${t("orchestrator.worktree.assignmentCount", { count: assignments.length })}`,
-		});
-	}
-
-	const selected = worktrees[selectedIndex];
-	if (!selected) return rows;
-	const assignments = worktreeAssignments(selected.id, input.agents);
-	rows.push({ kind: "worktreeDetail", prefix: "  ", text: "  ─────────────────────────" });
-	rows.push({
-		kind: "worktreeDetail",
-		worktreeId: selected.id,
-		prefix: "  ",
-		text: `  ${t("orchestrator.worktree.detail", { name: cleanText(worktreeDisplayName(selected)) })}`,
-	});
-	rows.push({
-		kind: "worktreeDetail",
-		worktreeId: selected.id,
-		prefix: "  ",
-		text: `  ${t("orchestrator.worktree.head", { head: formatShortHead(selected.head) })}`,
-	});
-	rows.push({
-		kind: "worktreeDetail",
-		worktreeId: selected.id,
-		prefix: "  ",
-		text: `  ${t("orchestrator.worktree.path", { path: cleanText(selected.path) })}`,
-	});
-	rows.push({
-		kind: "worktreeDetail",
-		worktreeId: selected.id,
-		prefix: "  ",
-		text: `  ${t("orchestrator.worktree.assignments", { count: assignments.length })}`,
-	});
-	if (assignments.length === 0) {
-		rows.push({
-			kind: "empty",
-			worktreeId: selected.id,
-			prefix: "   ",
-			text: `   ${t("orchestrator.worktree.noAssignments")}`,
-		});
-	} else {
-		for (const assignment of assignments) {
-			const task = truncateText(cleanText(assignment.task), MAX_ASSIGNMENT_TASK_LENGTH);
-			rows.push({
-				kind: "assignment",
-				taskId: assignment.taskId,
-				worktreeId: selected.id,
-				status: assignment.status,
-				prefix: "   ",
-				text: `   ${assignment.role} ${statusMarker(assignment.status)} ${formatAssignmentStatus(assignment.status)} · ${task}`,
-			});
-			if (assignment.agentId) {
-				rows.push({
-					kind: "worktreeDetail",
-					taskId: assignment.taskId,
-					worktreeId: selected.id,
-					prefix: "    ",
-					text: `    ${t("orchestrator.worktree.agent", { id: assignment.agentId.slice(0, 8) })}`,
-				});
-			}
-		}
-	}
-
-	const integrateReason = worktreeActionBlockReason(selected, input.isInUse, "integrate");
-	const removeReason = worktreeActionBlockReason(selected, input.isInUse, "remove");
-	rows.push({ kind: "worktreeDetail", prefix: "  ", text: "  ─────────────────────────" });
-	rows.push({
-		kind: "worktreeDetail",
-		prefix: "  ",
-		text: `  ${keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create"))}`,
-	});
-	rows.push({
-		kind: "worktreeDetail",
-		prefix: "  ",
-		text: `  ${integrateReason ?? keyHint("app.orchestrator.worktree.integrate", t("orchestrator.worktree.hint.integrate"))}`,
-	});
-	rows.push({
-		kind: "worktreeDetail",
-		prefix: "  ",
-		text: `  ${removeReason ?? keyHint("app.orchestrator.worktree.remove", t("orchestrator.worktree.hint.remove"))}`,
-	});
-	return rows;
 }
 
 /**
@@ -547,8 +458,9 @@ export function wrapRowText(row: OrchestratorPanelRow, width: number): string[] 
 }
 
 /**
- * Next agent row in `direction`, skipping other non-agent rows. Returns -1 when no agent row lies in
- * that direction, so callers can apply their own boundary behavior.
+ * Next selectable row in `direction`: the main row, a worktree group header, or an agent. Todo and
+ * empty rows are skipped. Returns -1 when no selectable row lies in that direction, so callers can
+ * apply their own boundary behavior.
  */
 export function nextSelectableRowIndex(
 	rows: readonly OrchestratorPanelRow[],
@@ -557,7 +469,7 @@ export function nextSelectableRowIndex(
 ): number {
 	for (let index = fromIndex + direction; index >= 0 && index < rows.length; index += direction) {
 		const row = rows[index];
-		if (row?.kind === "agent") return index;
+		if (row?.kind === "main" || row?.kind === "worktreeGroup" || row?.kind === "agent") return index;
 	}
 	return -1;
 }
@@ -658,9 +570,9 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private agents: OrchestratorPanelAgent[] = [];
 	/** In-memory only: the task id that owns the cursor and the one expanded description. */
 	private selectedTaskId: string | undefined;
-	private view: OrchestratorPanelView = "agents";
+	/** In-memory only: the worktree group header that owns the cursor. */
+	private selectedWorktreeId: string | undefined;
 	private worktrees: WorktreeSnapshot[] = [];
-	private selectedWorktreeIndex = 0;
 	/** True while the main session row, not an agent row, is the highlighted entry. */
 	private mainSelected = false;
 	private _focused = false;
@@ -673,7 +585,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private mainTaskProvider?: () => MainTaskStatus | undefined;
 	private worktreeRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private worktreeRefreshGeneration = 0;
-	private worktreesLoading = false;
 	private readonly rowsView: ScrollView;
 	private readonly metricsView: OrchestratorMetricsComponent;
 	private pressedRow: OrchestratorPanelRow | undefined;
@@ -737,10 +648,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			scrollBy: (direction) => this.rowsView.scrollBy(direction) !== direction,
 		});
 		this.metricsView = new OrchestratorMetricsComponent((width) => {
-			if (this.view === "worktrees") {
-				this.sourceMetrics = "";
-				return "";
-			}
 			this.sourceMetrics = theme.fg("muted", renderMetricsLine(this.currentMetrics(), width));
 			return this.textSelection.range
 				? (this.textSelection.highlightLines([this.sourceMetrics], this.sourceRows.length)[0] ?? "")
@@ -802,11 +709,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		if (this.worktreeRefreshTimer) clearTimeout(this.worktreeRefreshTimer);
 		this.worktreeRefreshTimer = undefined;
 		if (!provider) {
-			if (this.view === "worktrees") this.setView("agents");
+			// Grouping is off, so a selected group header falls back to the main row while an agent
+			// selection survives.
+			if (this.selectedWorktreeId !== undefined) {
+				this.selectedWorktreeId = undefined;
+				if (this.selectedTaskId === undefined) this.mainSelected = true;
+			}
 			this.worktrees = [];
-			this.worktreeError = undefined;
-			this.worktreesLoading = false;
-		} else if (this.view === "worktrees" || this.view === "agents") {
+		} else {
 			this.refreshWorktrees(true);
 		}
 	}
@@ -849,7 +759,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			if (this.mainTaskStatus !== status) this.textSelection.clear();
 			this.mainTaskStatus = status;
 		}
-		if (this.view === "worktrees") this.refreshWorktrees();
 		this.invalidate();
 		this.onUpdate?.();
 	}
@@ -862,14 +771,69 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		if (JSON.stringify(this.agents) !== JSON.stringify(agents)) this.textSelection.clear();
 		const previousTaskId = this.selectedTaskId;
-		const previousIndex = this.selectedAgentIndex();
+		const previousWorktreeId = this.selectedWorktreeId;
+		const previousMainSelected = this.mainSelected;
+		const previousAgent = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
+		const previousAgentGroup = previousAgent ? (previousAgent.worktreeId ?? "root") : undefined;
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
-		const preservedIndex = previousTaskId ? this.agents.findIndex((agent) => agent.taskId === previousTaskId) : -1;
-		// A vanished selection falls back to the same slot, matching the old index clamp.
-		const fallbackIndex = Math.min(Math.max(0, previousIndex), Math.max(0, this.agents.length - 1));
-		this.selectedTaskId = this.agents[preservedIndex >= 0 ? preservedIndex : fallbackIndex]?.taskId;
+		const groupingEnabled = this.worktreeProvider !== undefined;
+		if (!groupingEnabled) {
+			this.selectedWorktreeId = undefined;
+			const preserved = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
+			if (preserved) {
+				this.selectedTaskId = preserved.taskId;
+				this.mainSelected = false;
+				return;
+			}
+			// A vanished group or agent selection, or a selected main row, falls back to main. With
+			// no previous selection the first agent keeps the cursor, matching the flat list.
+			if (previousMainSelected || previousTaskId !== undefined || previousWorktreeId !== undefined) {
+				this.selectedTaskId = undefined;
+				this.mainSelected = true;
+				return;
+			}
+			this.selectedTaskId = this.agents[0]?.taskId;
+			this.mainSelected = this.agents.length === 0;
+			return;
+		}
 		// With no agents the main row is the only entry, so it carries the cursor.
-		if (this.agents.length === 0) this.mainSelected = true;
+		if (this.agents.length === 0) {
+			this.selectedTaskId = undefined;
+			this.selectedWorktreeId = undefined;
+			this.mainSelected = true;
+			return;
+		}
+		// Groups start collapsed: with no previous selection the main row owns the cursor.
+		if (previousTaskId === undefined && previousWorktreeId === undefined) {
+			this.selectedTaskId = undefined;
+			this.selectedWorktreeId = undefined;
+			this.mainSelected = true;
+			return;
+		}
+		const preservedAgent = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
+		if (preservedAgent) {
+			this.selectedTaskId = preservedAgent.taskId;
+			this.selectedWorktreeId = undefined;
+			this.mainSelected = false;
+			return;
+		}
+		const groups = groupAgentsByWorktree(this.agents, this.worktrees, true);
+		const groupExists = (worktreeId: string): boolean => groups.some((group) => group.worktreeId === worktreeId);
+		const fallbackGroup =
+			previousWorktreeId !== undefined && groupExists(previousWorktreeId)
+				? previousWorktreeId
+				: previousAgentGroup !== undefined && groupExists(previousAgentGroup)
+					? previousAgentGroup
+					: undefined;
+		if (fallbackGroup !== undefined) {
+			this.selectedWorktreeId = fallbackGroup;
+			this.selectedTaskId = undefined;
+			this.mainSelected = false;
+			return;
+		}
+		this.selectedWorktreeId = undefined;
+		this.selectedTaskId = undefined;
+		this.mainSelected = true;
 	}
 
 	/** Index of the selected agent in the current list, or -1 when it is gone. */
@@ -877,10 +841,31 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return this.selectedTaskId ? this.agents.findIndex((agent) => agent.taskId === this.selectedTaskId) : -1;
 	}
 
-	/** Row index of the selected agent in an already-built row list, or -1 when there is none. */
+	/**
+	 * The group expanded by the current selection: the selected header, else the selected agent's
+	 * group. `selectedWorktreeId`, `selectedTaskId`, and `mainSelected` are mutually exclusive.
+	 */
+	expandedWorktreeId(): string | undefined {
+		if (this.selectedWorktreeId !== undefined) return this.selectedWorktreeId;
+		if (this.selectedTaskId === undefined) return undefined;
+		const agent = this.agents.find((candidate) => candidate.taskId === this.selectedTaskId);
+		return agent ? (agent.worktreeId ?? "root") : undefined;
+	}
+
+	/** Row index of the selected entry in an already-built row list, or -1 when there is none. */
 	private selectedRowIndex(rows: readonly OrchestratorPanelRow[]): number {
-		if (this.selectedTaskId === undefined) return -1;
-		return rows.findIndex((row) => row.kind === "agent" && row.taskId === this.selectedTaskId);
+		if (this.selectedWorktreeId !== undefined) {
+			const groupIndex = rows.findIndex(
+				(row) => row.kind === "worktreeGroup" && row.worktreeId === this.selectedWorktreeId,
+			);
+			if (groupIndex >= 0) return groupIndex;
+		}
+		if (this.selectedTaskId !== undefined) {
+			const agentIndex = rows.findIndex((row) => row.kind === "agent" && row.taskId === this.selectedTaskId);
+			if (agentIndex >= 0) return agentIndex;
+		}
+		if (this.mainSelected) return rows.findIndex((row) => row.kind === "main");
+		return -1;
 	}
 
 	/** Rows for the current selection, shared by navigation, hit testing, and rendering. */
@@ -892,29 +877,24 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				mainSelected: this.mainSelected,
 				mainTaskStatus: this.mainTaskStatus,
 				// Grouping is enabled by the host wiring a provider, not by how many worktrees exist yet.
-				groupByWorktree: this.worktreeProvider !== undefined,
+				worktreeGrouping: this.worktreeProvider !== undefined,
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
+				selectedWorktreeId: this.selectedWorktreeId,
+				expandedWorktreeId: this.expandedWorktreeId(),
 			},
 			this.getSelectedTaskId(),
 		);
 	}
 
 	private applyWorktrees(worktrees: readonly WorktreeSnapshot[]): void {
-		const previousId = this.worktrees[this.selectedWorktreeIndex]?.id;
 		if (JSON.stringify(this.worktrees) !== JSON.stringify(worktrees)) this.textSelection.clear();
 		this.worktrees = [...worktrees].sort((left, right) => Number(right.primary) - Number(left.primary));
-		const preservedIndex = previousId ? this.worktrees.findIndex((worktree) => worktree.id === previousId) : -1;
-		this.selectedWorktreeIndex =
-			preservedIndex >= 0
-				? preservedIndex
-				: Math.min(this.selectedWorktreeIndex, Math.max(0, this.worktrees.length - 1));
 	}
 
 	private refreshWorktrees(immediate = false): void {
-		if (!this.worktreeProvider || (this.view !== "worktrees" && this.view !== "agents")) return;
+		if (!this.worktreeProvider) return;
 		if (this.worktreeRefreshTimer) clearTimeout(this.worktreeRefreshTimer);
 		const generation = ++this.worktreeRefreshGeneration;
-		this.worktreesLoading = true;
 		this.invalidate();
 		this.onUpdate?.();
 		this.worktreeRefreshTimer = setTimeout(
@@ -922,23 +902,15 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				this.worktreeRefreshTimer = undefined;
 				void this.worktreeProvider?.()
 					.then((worktrees) => {
-						if (
-							generation !== this.worktreeRefreshGeneration ||
-							(this.view !== "worktrees" && this.view !== "agents")
-						)
-							return;
-						this.worktreeError = undefined;
-						this.worktreesLoading = false;
+						if (generation !== this.worktreeRefreshGeneration) return;
 						this.applyWorktrees(worktrees);
 						this.invalidate();
 						this.onUpdate?.();
 					})
 					.catch((error: unknown) => {
 						if (generation !== this.worktreeRefreshGeneration) return;
-						this.worktreeError = error instanceof Error ? error.message : String(error);
-						this.worktreesLoading = false;
 						this.invalidate();
-						this.onWorktreeError?.(this.worktreeError);
+						this.onWorktreeError?.(error instanceof Error ? error.message : String(error));
 						this.onUpdate?.();
 					});
 			},
@@ -946,66 +918,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		);
 	}
 
-	private worktreeError: string | undefined;
-
-	private setView(view: OrchestratorPanelView): void {
-		if (view === this.view || (view === "worktrees" && !this.worktreeProvider)) return;
-		this.view = view;
-		this.worktreeError = undefined;
-		this.textSelection.clear();
-		this.rowsView.scrollTo(0);
-		this.refreshWorktrees(true);
-		this.invalidate();
-		this.onUpdate?.();
-	}
-
-	private toggleView(): void {
-		this.setView(this.view === "agents" ? "worktrees" : "agents");
-	}
-
-	private panelRows(): OrchestratorPanelRow[] {
-		const content =
-			this.view === "agents"
-				? this.selectionRows()
-				: buildWorktreeRows({
-						worktrees: this.worktrees,
-						agents: this.agents,
-						selectedIndex: this.selectedWorktreeIndex,
-						isInUse: (id) => this.isWorktreeInUse(id),
-					});
-		if (this.view === "worktrees" && this.worktreesLoading && this.worktrees.length === 0) {
-			content.splice(0, content.length, {
-				kind: "empty",
-				prefix: "  ",
-				text: `  ${t("orchestrator.worktree.loading")}`,
-			});
-		}
-		if (this.view === "worktrees" && this.worktreeError) {
-			content.unshift({ kind: "empty", prefix: "  ", text: `  ${t("orchestrator.worktree.loadFailed")}` });
-		}
-		if (!this.worktreeProvider) return content;
-		const agentsTab = t("orchestrator.panel.agentsTab");
-		const worktreesTab = t("orchestrator.panel.worktreesTab");
-		const agentsSegment = this.view === "agents" ? `[${agentsTab}]` : ` ${agentsTab} `;
-		const separator = "   ";
-		const worktreesSegment = this.view === "worktrees" ? `[${worktreesTab}]` : ` ${worktreesTab} `;
-		const switchHint = keyHint("tui.input.tab", t("orchestrator.panel.switchView"));
-		const tabText = `  ${agentsSegment}${separator}${worktreesSegment} · ${switchHint}`;
-		const agentsStart = 2;
-		const worktreesStart = agentsStart + visibleWidth(agentsSegment + separator);
-		const tabRow: OrchestratorPanelRow = {
-			kind: "tabs",
-			prefix: "  ",
-			text: tabText,
-			tabTargets: [
-				{ start: agentsStart, end: worktreesStart - visibleWidth(separator), view: "agents" },
-				{ start: worktreesStart, end: worktreesStart + visibleWidth(worktreesSegment), view: "worktrees" },
-			],
-		};
-		return [tabRow, ...content];
-	}
-
-	private isWorktreeInUse(id: string): boolean | undefined {
+	isWorktreeInUse(id: string): boolean | undefined {
 		if (!this.worktreeInUseProvider) return undefined;
 		try {
 			return this.worktreeInUseProvider(id);
@@ -1015,48 +928,52 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	getSelectedTaskId(): string | undefined {
-		if (this.mainSelected) return undefined;
-		return this.agents.some((agent) => agent.taskId === this.selectedTaskId) ? this.selectedTaskId : undefined;
+		return this.selectedTaskId;
+	}
+
+	getSelectedWorktreeId(): string | undefined {
+		return this.selectedWorktreeId;
+	}
+
+	/**
+	 * Integrate and remove act on the selected group header. The root group only supports create, so
+	 * both actions report the same block reason the Worktrees view used for the primary worktree.
+	 */
+	private runWorktreeAction(action: "integrate" | "remove"): void {
+		const worktreeId = this.selectedWorktreeId;
+		if (worktreeId === undefined) return;
+		if (worktreeId === "root") {
+			this.onWorktreeBlocked?.(t("orchestrator.worktree.cannotRemoveRoot"));
+			return;
+		}
+		const worktree = this.worktrees.find((candidate) => candidate.id === worktreeId);
+		if (!worktree) {
+			this.onWorktreeBlocked?.(t("orchestrator.worktree.missing"));
+			return;
+		}
+		const reason = worktreeActionBlockReason(worktree, (id) => this.isWorktreeInUse(id), action);
+		if (reason !== undefined) {
+			this.onWorktreeBlocked?.(reason);
+			return;
+		}
+		if (action === "integrate") this.onIntegrateWorktree?.(worktreeId);
+		else this.onRemoveWorktree?.(worktreeId);
 	}
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
-		if (kb.matches(data, "tui.input.tab")) {
-			this.toggleView();
-			return;
-		}
-		if (this.view === "worktrees") {
-			this.handleWorktreeInput(data);
-			return;
-		}
 		if (kb.matches(data, "tui.select.up")) {
-			if (this.mainSelected) return;
 			const rows = this.selectionRows();
 			const rowIndex = this.selectedRowIndex(rows);
 			const nextIndex = rowIndex < 0 ? -1 : nextSelectableRowIndex(rows, rowIndex, -1);
-			// The root row is the boundary above the first agent, not part of agent navigation.
-			if (nextIndex < 0) {
-				this.setMainSelected();
-				return;
-			}
-			this.selectedTaskId = rows[nextIndex]?.taskId;
-			this.selectionChanged();
+			if (nextIndex < 0) return;
+			this.selectRow(rows[nextIndex]!);
 		} else if (kb.matches(data, "tui.select.down")) {
-			if (this.mainSelected) {
-				if (this.agents.length === 0) return;
-				this.mainSelected = false;
-				// The first rendered agent follows the group order, which differs from the input order.
-				const firstAgent = this.selectionRows().find((row) => row.kind === "agent");
-				if (this.selectedAgentIndex() < 0) this.selectedTaskId = firstAgent?.taskId ?? this.agents[0]?.taskId;
-				this.selectionChanged();
-				return;
-			}
 			const rows = this.selectionRows();
 			const rowIndex = this.selectedRowIndex(rows);
 			const nextIndex = rowIndex < 0 ? -1 : nextSelectableRowIndex(rows, rowIndex, 1);
 			if (nextIndex < 0) return;
-			this.selectedTaskId = rows[nextIndex]?.taskId;
-			this.selectionChanged();
+			this.selectRow(rows[nextIndex]!);
 		} else if (kb.matches(data, "tui.select.confirm")) {
 			if (this.mainSelected) {
 				this.onOpenMain?.();
@@ -1064,6 +981,12 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			}
 			const taskId = this.getSelectedTaskId();
 			if (taskId) this.onOpenAgent?.(taskId);
+		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.create")) {
+			this.onCreateWorktree?.();
+		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.integrate")) {
+			this.runWorktreeAction("integrate");
+		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.remove")) {
+			this.runWorktreeAction("remove");
 		} else if (kb.matches(data, "app.orchestrator.cancelAgent")) {
 			// The main session row is not a task, so cancelling on it has no effect.
 			const taskId = this.getSelectedTaskId();
@@ -1075,43 +998,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.onCancelTurn?.();
 		} else if (kb.matches(data, "tui.select.cancel")) {
 			// Ctrl+C still closes the panel.
-			this.onClose?.();
-		}
-	}
-
-	private handleWorktreeInput(data: string): void {
-		const kb = getKeybindings();
-		if (kb.matches(data, "tui.select.up")) {
-			if (this.selectedWorktreeIndex > 0) {
-				this.selectedWorktreeIndex--;
-				this.selectionChanged();
-			}
-		} else if (kb.matches(data, "tui.select.down")) {
-			if (this.selectedWorktreeIndex < this.worktrees.length - 1) {
-				this.selectedWorktreeIndex++;
-				this.selectionChanged();
-			}
-		} else if (kb.matches(data, "app.orchestrator.worktree.create")) {
-			this.onCreateWorktree?.();
-		} else if (kb.matches(data, "app.orchestrator.worktree.integrate")) {
-			const worktree = this.worktrees[this.selectedWorktreeIndex];
-			if (worktree) {
-				const reason = worktreeActionBlockReason(worktree, (id) => this.isWorktreeInUse(id), "integrate");
-				if (reason) this.onWorktreeBlocked?.(reason);
-				else this.onIntegrateWorktree?.(worktree.id);
-			}
-		} else if (kb.matches(data, "app.orchestrator.worktree.remove")) {
-			const worktree = this.worktrees[this.selectedWorktreeIndex];
-			if (worktree) {
-				const reason = worktreeActionBlockReason(worktree, (id) => this.isWorktreeInUse(id), "remove");
-				if (reason) this.onWorktreeBlocked?.(reason);
-				else this.onRemoveWorktree?.(worktree.id);
-			}
-		} else if (kb.matches(data, "app.message.copy")) {
-			this.onCopy?.();
-		} else if (kb.matches(data, "app.interrupt")) {
-			this.onCancelTurn?.();
-		} else if (kb.matches(data, "tui.select.cancel")) {
 			this.onClose?.();
 		}
 	}
@@ -1148,7 +1034,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		if (event.type === "press") {
 			const row = this.rowAt(event.y);
 			this.pressedRow = row;
-			if (row && row.kind !== "tabs") this.selectRow(row);
+			if (row) this.selectRow(row);
 			this.textSelection.press(event);
 			return { handled: true, focus: true, capture: true, selectionCapture: true };
 		}
@@ -1156,7 +1042,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		const pressed = this.pressedRow;
 		this.pressedRow = undefined;
 		const row = pressed ?? this.rowAt(event.y);
-		const changed = row ? this.selectRow(row, event.x) : false;
+		const changed = row ? this.selectRow(row) : false;
 		// A row that opens another view hands the keyboard to that view, so the panel must not take
 		// focus back after the click dispatched the action.
 		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
@@ -1171,6 +1057,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private setMainSelected(): void {
 		this.mainSelected = true;
+		this.selectedTaskId = undefined;
+		this.selectedWorktreeId = undefined;
 		this.selectionChanged();
 	}
 
@@ -1182,37 +1070,37 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Rows start at the panel's top edge, so the panel-local y is the rows viewport y. */
 	private rowAt(y: number): OrchestratorPanelRow | undefined {
 		if (y < 0 || y >= this.rowsView.viewportHeight) return undefined;
-		const rows = this.panelRows();
+		const rows = this.selectionRows();
 		const index = this.rowIndexAtLine(rows, Math.floor(y) + Math.max(0, Math.trunc(this.rowsView.scrollTop)));
 		const row = index === undefined ? undefined : rows[index];
 		return row?.kind === "empty" ? undefined : row;
 	}
 
-	private selectRow(row: OrchestratorPanelRow, x = 0): boolean {
-		if (row.kind === "tabs") {
-			const target = row.tabTargets?.find((range) => x >= range.start && x < range.end);
-			if (!target || target.view === this.view) return false;
-			this.setView(target.view);
-			return true;
-		}
+	private selectRow(row: OrchestratorPanelRow): boolean {
 		if (row.kind === "main") {
 			if (this.mainSelected) return false;
 			this.setMainSelected();
 			return true;
 		}
-		// Group headers are labels, not entries: clicking one leaves the selection alone.
-		if (row.kind === "agentGroup") return false;
-		if ((row.kind === "worktree" || row.kind === "worktreeMeta") && row.worktreeIndex !== undefined) {
-			if (row.worktreeIndex === this.selectedWorktreeIndex) return false;
-			this.selectedWorktreeIndex = row.worktreeIndex;
+		if (row.kind === "worktreeGroup") {
+			if (row.worktreeId === undefined) return false;
+			// Clicking the selected header keeps it expanded; collapse happens by moving away.
+			if (this.selectedWorktreeId === row.worktreeId && !this.mainSelected && this.selectedTaskId === undefined) {
+				return false;
+			}
+			this.selectedWorktreeId = row.worktreeId;
+			this.selectedTaskId = undefined;
+			this.mainSelected = false;
 			this.selectionChanged();
 			return true;
 		}
-		// Agent todo/description rows carry their parent taskId. Worktree assignment details do not
-		// change the hidden Agents selection while the Worktrees view is open.
-		if (this.view !== "agents" || row.agentIndex === undefined || row.taskId === undefined) return false;
-		if (row.taskId === this.selectedTaskId && !this.mainSelected) return false;
+		// Todo rows carry their parent taskId, so clicking one selects the agent without opening it.
+		if (row.agentIndex === undefined || row.taskId === undefined) return false;
+		if (row.taskId === this.selectedTaskId && !this.mainSelected && this.selectedWorktreeId === undefined) {
+			return false;
+		}
 		this.selectedTaskId = row.taskId;
+		this.selectedWorktreeId = undefined;
 		this.mainSelected = false;
 		this.selectionChanged();
 		return true;
@@ -1243,7 +1131,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		this.renderedWidth = lineWidth;
 		const lines: string[] = [];
-		for (const row of this.panelRows()) {
+		for (const row of this.selectionRows()) {
 			if (row.kind === "agent" && row.status) {
 				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
 				continue;
@@ -1252,28 +1140,18 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				lines.push(...this.renderMainRow(row, lineWidth));
 				continue;
 			}
-			if (row.kind === "tabs" || row.kind === "agentGroup") {
-				for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg("accent", line));
+			if (row.kind === "worktreeGroup") {
+				for (const line of wrapRowText(row, lineWidth)) {
+					const styled = theme.fg("accent", line);
+					lines.push(row.selected && this._focused ? theme.bg("selectedBg", styled) : styled);
+				}
 				continue;
 			}
-			if (row.kind === "worktree" || row.kind === "assignment") {
-				lines.push(...this.renderWorktreeRow(row, lineWidth));
-				continue;
-			}
-			const color: ThemeColor =
-				row.kind === "empty" ? "muted" : row.kind === "todo" || row.kind === "worktreeMeta" ? "dim" : "text";
+			const color: ThemeColor = row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : "text";
 			for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg(color, line));
 		}
 		this.sourceRows = lines;
 		return this.textSelection.range ? this.textSelection.highlightLines(lines, 0) : lines;
-	}
-
-	private renderWorktreeRow(row: OrchestratorPanelRow, width: number): string[] {
-		const color: ThemeColor = row.kind === "assignment" && row.status ? statusColor(row.status) : "text";
-		return wrapRowText(row, width).map((line) => {
-			const styled = theme.fg(row.selected ? "accent" : color, line);
-			return row.selected && this._focused ? theme.bg("selectedBg", styled) : styled;
-		});
 	}
 
 	private renderMainRow(row: OrchestratorPanelRow, width: number): string[] {

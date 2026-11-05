@@ -157,6 +157,9 @@ Used while the orchestration sidebar has focus.
 | Keybinding id | Default | Description |
 |---|---|---|
 | `app.orchestrator.cancelAgent` | `x` | Cancel the selected task and keep its conversation for continuation |
+| `app.orchestrator.worktree.create` | `c` | Create a worktree from the selected worktree group header |
+| `app.orchestrator.worktree.integrate` | `i` | Rebase another worktree onto the selected worktree group header (unavailable for the root worktree) |
+| `app.orchestrator.worktree.remove` | `d` | Remove the selected worktree group header (unavailable for the root worktree) |
 
 ### Agent transcript
 

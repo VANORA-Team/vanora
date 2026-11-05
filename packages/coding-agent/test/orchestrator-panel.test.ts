@@ -1,10 +1,11 @@
 import type { AgentMessage } from "@vanora/agent";
-import { setKeybindings, stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@vanora/tui";
+import { getKeybindings, setKeybindings, stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@vanora/tui";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
 import { setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { MainTaskStatus } from "../src/core/main-task.ts";
+import type { WorktreeSnapshot } from "../src/core/worktree-manager.ts";
 import { AgentTranscriptView, planAgentTranscript } from "../src/modes/interactive/components/agent-transcript.ts";
 import {
 	agentStatusTier,
@@ -13,6 +14,9 @@ import {
 	formatContextPercent,
 	formatTokensPerSecond,
 	formatTtft,
+	GROUP_GLYPH_COLLAPSED,
+	GROUP_GLYPH_EXPANDED,
+	GROUP_INDENT,
 	nextSelectableRowIndex,
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
@@ -22,7 +26,7 @@ import {
 	statusMarker,
 	wrapRowText,
 } from "../src/modes/interactive/components/orchestrator-panel.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 function agent(partial: Partial<OrchestratorPanelAgent> & { taskId: string }): OrchestratorPanelAgent {
 	return {
@@ -72,6 +76,54 @@ function mouseEvent(
 
 function renderPanel(panel: OrchestratorPanelComponent, width = 30, height = 12): string[] {
 	return renderLayoutFrame(panel, width, height, () => {}).lines;
+}
+
+function worktree(partial: Partial<WorktreeSnapshot> & { id: string }): WorktreeSnapshot {
+	return {
+		name: partial.id,
+		path: `/tmp/${partial.id}`,
+		head: "0000000",
+		primary: false,
+		dirty: false,
+		changedFiles: 0,
+		...partial,
+	};
+}
+
+/** Fake provider matching OrchestratorPanelWorktreeControls; no git repository is touched. */
+function fakeWorktreeProvider(worktrees: readonly WorktreeSnapshot[] = []) {
+	const list = vi.fn(async () => [...worktrees]);
+	return { list, isInUse: () => false };
+}
+
+/** The panel schedules its worktree refresh on a zero-delay timer. */
+async function flushWorktreeRefresh(): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+type WorktreeActionBinding =
+	| "app.orchestrator.worktree.create"
+	| "app.orchestrator.worktree.integrate"
+	| "app.orchestrator.worktree.remove";
+
+/** Resolve an action key through the singleton, the same way the panel matches it. */
+function actionKey(id: WorktreeActionBinding): string {
+	const keys = getKeybindings().getKeys(id);
+	expect(keys.length).toBeGreaterThan(0);
+	return keys[0]!;
+}
+
+/** Panel with grouping enabled and the fake provider's worktrees already loaded. */
+async function groupedPanel(
+	worktrees: readonly WorktreeSnapshot[],
+	agents: readonly OrchestratorPanelAgent[],
+): Promise<OrchestratorPanelComponent> {
+	const panel = new OrchestratorPanelComponent();
+	const provider = fakeWorktreeProvider(worktrees);
+	panel.setWorktreeProvider(provider.list, provider.isInUse);
+	await flushWorktreeRefresh();
+	panel.setAgents(agents);
+	return panel;
 }
 
 describe("orchestrator panel", () => {
@@ -655,7 +707,8 @@ describe("orchestrator panel", () => {
 			expect(rows[index]?.kind).toBe("agent");
 			expect(rows[index]?.taskId).toBeTruthy();
 		}
-		expect(nextSelectableRowIndex(rows, aIndex, -1)).toBe(-1);
+		// The main row is the boundary above the first agent, so Up from A lands on it.
+		expect(rows[nextSelectableRowIndex(rows, aIndex, -1)]?.kind).toBe("main");
 
 		// The live panel agrees: Down lands on B and Up returns to A.
 		const panel = new OrchestratorPanelComponent();
@@ -874,132 +927,8 @@ describe("orchestrator panel", () => {
 			},
 			undefined,
 		);
-		expect(rows.some((row) => row.kind === "agentGroup")).toBe(false);
+		expect(rows.some((row) => row.kind === "worktreeGroup")).toBe(false);
 		expect(rows.filter((row) => row.kind === "agent").map((row) => row.taskId)).toEqual(["active", "done"]);
-	});
-
-	test("groups agents under worktree headers with per-group closing branches", () => {
-		const rows = buildAgentRows(
-			{
-				agents: [
-					agent({ taskId: "wt1-a", worktreeId: "wt-1" }),
-					agent({ taskId: "wt1-b", worktreeId: "wt-1", status: "completed" }),
-					agent({ taskId: "wt2-a", worktreeId: "wt-2" }),
-					agent({ taskId: "root-a" }),
-				],
-				selectedIndex: 0,
-				groupByWorktree: true,
-				worktrees: [
-					{ id: "wt-1", name: "first" },
-					{ id: "wt-2", name: "second" },
-				],
-			},
-			undefined,
-		);
-		expect(rows[0]?.kind).toBe("main");
-		const headers = rows.filter((row) => row.kind === "agentGroup");
-		expect(headers.length).toBe(3);
-		for (const header of headers) {
-			expect(header.prefix).toBe("  ");
-			expect(header.text.startsWith("  ")).toBe(true);
-			expect(header.worktreeId).toBeTruthy();
-		}
-		for (const row of rows.filter((candidate) => candidate.kind === "agent")) {
-			// Agent rows keep the 3-cell connector: cursor, branch, space.
-			expect(visibleWidth(row.prefix)).toBe(3);
-			expect(row.text.slice(0, 3)).toMatch(/^[ ›][├└] $/);
-		}
-		// The last agent of every group closes its own tree.
-		for (const worktreeId of ["root", "wt-1", "wt-2"]) {
-			const headerIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === worktreeId);
-			expect(headerIndex).toBeGreaterThan(0);
-			const nextHeaderIndex = rows.findIndex((row, index) => index > headerIndex && row.kind === "agentGroup");
-			const groupRows = rows
-				.slice(headerIndex + 1, nextHeaderIndex < 0 ? rows.length : nextHeaderIndex)
-				.filter((row) => row.kind === "agent");
-			expect(groupRows.length).toBeGreaterThan(0);
-			expect(groupRows.at(-1)?.text.slice(0, 3)).toMatch(/^[ ›]└ $/);
-		}
-	});
-
-	test("orders groups root first, then active, then inactive, then empty", () => {
-		const rows = buildAgentRows(
-			{
-				agents: [
-					agent({ taskId: "idle", worktreeId: "wt-idle", status: "completed" }),
-					agent({ taskId: "busy", worktreeId: "wt-busy", status: "running" }),
-					agent({ taskId: "root-idle", status: "completed" }),
-				],
-				selectedIndex: 0,
-				groupByWorktree: true,
-				worktrees: [
-					{ id: "wt-busy", name: "busy" },
-					{ id: "wt-idle", name: "idle" },
-					{ id: "wt-empty", name: "empty" },
-				],
-			},
-			undefined,
-		);
-		const headers = rows.filter((row) => row.kind === "agentGroup");
-		expect(headers.map((row) => row.worktreeId)).toEqual(["root", "wt-busy", "wt-idle", "wt-empty"]);
-	});
-
-	test("keeps an empty root group first", () => {
-		const rows = buildAgentRows(
-			{
-				agents: [agent({ taskId: "task-1", worktreeId: "wt-1" })],
-				selectedIndex: 0,
-				groupByWorktree: true,
-				worktrees: [
-					{ id: "root", name: "root" },
-					{ id: "wt-1", name: "first" },
-				],
-			},
-			undefined,
-		);
-		const headers = rows.filter((row) => row.kind === "agentGroup");
-		expect(headers.map((row) => row.worktreeId)).toEqual(["root", "wt-1"]);
-		// No agent hangs off the empty root group: its next row is the following header.
-		const rootIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === "root");
-		expect(rows[rootIndex + 1]?.kind).toBe("agentGroup");
-		expect(rows[rootIndex + 1]?.worktreeId).toBe("wt-1");
-	});
-
-	test("keeps an empty non-root group after groups with agents", () => {
-		const rows = buildAgentRows(
-			{
-				agents: [agent({ taskId: "busy", worktreeId: "wt-busy", status: "running" })],
-				selectedIndex: 0,
-				groupByWorktree: true,
-				worktrees: [
-					{ id: "wt-empty", name: "empty" },
-					{ id: "wt-busy", name: "busy" },
-				],
-			},
-			undefined,
-		);
-		const headers = rows.filter((row) => row.kind === "agentGroup");
-		expect(headers.map((row) => row.worktreeId)).toEqual(["wt-busy", "wt-empty"]);
-	});
-
-	test("renders an empty group for an unreferenced worktree", () => {
-		const rows = buildAgentRows(
-			{
-				agents: [agent({ taskId: "task-1", worktreeId: "wt-1" })],
-				selectedIndex: 0,
-				groupByWorktree: true,
-				worktrees: [
-					{ id: "wt-1", name: "first" },
-					{ id: "wt-empty", name: "empty" },
-				],
-			},
-			undefined,
-		);
-		const headerIndex = rows.findIndex((row) => row.kind === "agentGroup" && row.worktreeId === "wt-empty");
-		expect(headerIndex).toBeGreaterThan(0);
-		expect(rows[headerIndex]?.text).toBe("  empty");
-		// The next row after an empty group header is the trailing hint, not an agent.
-		expect(rows[headerIndex + 1]?.kind).toBe("empty");
 	});
 
 	test("keeps the cursor and description on the same task after reordering", () => {
@@ -1019,20 +948,22 @@ describe("orchestrator panel", () => {
 		expect(rows.filter((row) => row.taskId === "task-done").map((row) => row.kind)).toEqual(["agent"]);
 	});
 
-	test("keeps the selection when a group header is clicked", () => {
+	test("selects and expands a group header when it is clicked", async () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setWorktreeProvider(
 			async () => [],
 			() => false,
 		);
+		await flushWorktreeRefresh();
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
-		const headerLine = lines.findIndex((line) => line.trim() === t("orchestrator.worktree.root"));
+		const headerLine = lines.findIndex((line) => line.includes(t("orchestrator.worktree.root")));
 		expect(headerLine).toBeGreaterThan(0);
 
 		panel.handleMouse(mouseEvent(headerLine));
 
-		expect(panel.getSelectedTaskId()).toBe("task-1");
+		expect(panel.getSelectedWorktreeId()).toBe("root");
+		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
 	test("falls back to the raw worktree id and localizes the root label", () => {
@@ -1040,25 +971,551 @@ describe("orchestrator panel", () => {
 			{
 				agents: [agent({ taskId: "task-1", worktreeId: "wt-unknown" }), agent({ taskId: "task-2" })],
 				selectedIndex: 0,
-				groupByWorktree: true,
+				worktreeGrouping: true,
 				worktrees: [{ id: "wt-known", name: "known" }],
 			},
 			undefined,
 		);
-		const labels = rows.filter((row) => row.kind === "agentGroup").map((row) => row.text);
-		expect(labels).toContain("  wt-unknown");
-		expect(labels).toContain(`  ${t("orchestrator.worktree.root")}`);
+		const labels = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.text);
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} wt-unknown`);
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.root")}`);
 
 		setLocale("zh");
 		try {
 			const localized = buildAgentRows(
-				{ agents: [agent({ taskId: "task-1" })], selectedIndex: 0, groupByWorktree: true, worktrees: [] },
+				{ agents: [agent({ taskId: "task-1" })], selectedIndex: 0, worktreeGrouping: true, worktrees: [] },
 				undefined,
 			);
-			expect(localized.find((row) => row.kind === "agentGroup")?.text).toBe("  根 worktree");
+			expect(localized.find((row) => row.kind === "worktreeGroup")?.text).toBe(
+				`  ${GROUP_GLYPH_COLLAPSED} 根 worktree`,
+			);
 		} finally {
 			setLocale("en");
 		}
+	});
+
+	test("renders one hierarchy with the main row first and no tabs row", async () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", worktreeId: "wt-a" })],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		expect(rows[0]?.kind).toBe("main");
+		// The single hierarchy has no tab row: every row is a main, group, agent, todo, or empty row.
+		const kinds = new Set(rows.map((row) => row.kind));
+		for (const kind of kinds) expect(["main", "worktreeGroup", "agent", "todo", "empty"]).toContain(kind);
+
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "task-1", worktreeId: "wt-a" })]);
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		expect(lines[0]).toContain(t("orchestrator.panel.root"));
+		expect(lines.some((line) => line.includes(t("orchestrator.panel.agentsTab")))).toBe(false);
+		expect(lines.some((line) => line.includes(t("orchestrator.panel.worktreesTab")))).toBe(false);
+	});
+
+	test("orders root first, then tier-0 groups, then populated groups, then empty groups", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "root-done", status: "completed" }),
+					agent({ taskId: "active", status: "running", worktreeId: "wt-active" }),
+					agent({ taskId: "blocked", status: "blocked", worktreeId: "wt-blocked" }),
+					agent({ taskId: "done", status: "completed", worktreeId: "wt-done" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [
+					{ id: "wt-empty", name: "empty" },
+					{ id: "wt-done", name: "done" },
+					{ id: "wt-active", name: "active" },
+					{ id: "wt-blocked", name: "blocked" },
+				],
+			},
+			undefined,
+		);
+		const headers = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.worktreeId);
+		expect(headers).toEqual(["root", "wt-active", "wt-blocked", "wt-done", "wt-empty"]);
+	});
+
+	test("starts every group collapsed so no agent row appears until a header is selected", async () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1", task: "hidden task", worktreeId: "wt-a" })],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+			},
+			undefined,
+		);
+		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(0);
+		expect(rows.filter((row) => row.kind === "worktreeGroup")).toHaveLength(2);
+
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "task-1", task: "hidden task", worktreeId: "wt-a" })]);
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		expect(lines.some((line) => line.includes("hidden task"))).toBe(false);
+	});
+
+	test("expands exactly the selected group and collapses the previous one", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([
+			worktree({ id: "wt-a", name: "alpha" }),
+			worktree({ id: "wt-b", name: "beta" }),
+		]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([
+			agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" }),
+			agent({ taskId: "b1", task: "beta work", worktreeId: "wt-b" }),
+		]);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+
+		const alphaHeader = lines().findIndex((line) => line.includes("alpha"));
+		expect(alphaHeader).toBeGreaterThan(0);
+		panel.handleMouse(mouseEvent(alphaHeader));
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+		expect(lines().some((line) => line.includes("alpha work"))).toBe(true);
+		expect(lines().some((line) => line.includes("beta work"))).toBe(false);
+
+		const betaHeader = lines().findIndex((line) => line.includes("beta"));
+		panel.handleMouse(mouseEvent(betaHeader));
+		expect(panel.getSelectedWorktreeId()).toBe("wt-b");
+		expect(lines().some((line) => line.includes("beta work"))).toBe(true);
+		expect(lines().some((line) => line.includes("alpha work"))).toBe(false);
+	});
+
+	test("keeps a group expanded while its agent is selected and collapses all on main", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })]);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha"))));
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha work"))));
+		expect(panel.getSelectedTaskId()).toBe("a1");
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(lines().some((line) => line.includes("alpha work"))).toBe(true);
+
+		panel.handleMouse(mouseEvent(0));
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(lines().some((line) => line.includes("alpha work"))).toBe(false);
+	});
+
+	test("navigates main, group headers, and agent rows while skipping todo and empty rows", async () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({
+						taskId: "a1",
+						worktreeId: "wt-a",
+						todos: [{ content: "a todo", status: "pending" }],
+					}),
+					agent({ taskId: "a2", status: "completed", worktreeId: "wt-a" }),
+					agent({ taskId: "b1", worktreeId: "wt-b" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [
+					{ id: "wt-a", name: "alpha" },
+					{ id: "wt-b", name: "beta" },
+				],
+				selectedWorktreeId: "wt-a",
+				expandedWorktreeId: "wt-a",
+			},
+			undefined,
+		);
+		const visited: string[] = [];
+		for (let index = 0; index !== -1; index = nextSelectableRowIndex(rows, index, 1)) {
+			visited.push(rows[index]!.kind);
+		}
+		expect(visited).toEqual(["main", "worktreeGroup", "worktreeGroup", "agent", "agent", "worktreeGroup"]);
+		expect(visited).not.toContain("todo");
+		expect(visited).not.toContain("empty");
+
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", worktreeId: "wt-a" })]);
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedWorktreeId()).toBe("root");
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedTaskId()).toBe("a1");
+	});
+
+	test("selects and expands a clicked group header", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })]);
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		const headerLine = lines.findIndex((line) => line.includes("alpha"));
+
+		panel.handleMouse(mouseEvent(headerLine));
+
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(
+			renderPanel(panel, 40, 20)
+				.map(stripTerminalSequences)
+				.some((line) => line.includes("alpha work")),
+		).toBe(true);
+	});
+
+	test("falls back to the group header when the selected agent disappears and to main when the group disappears", () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-b", name: "beta" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		panel.setAgents([
+			agent({ taskId: "a1", worktreeId: "wt-a" }),
+			agent({ taskId: "a2", worktreeId: "wt-a" }),
+			agent({ taskId: "b1", worktreeId: "wt-b" }),
+		]);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("wt-a"))));
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("worker"))));
+		expect(panel.getSelectedTaskId()).toBe("a1");
+
+		panel.setAgents([agent({ taskId: "a2", worktreeId: "wt-a" }), agent({ taskId: "b1", worktreeId: "wt-b" })]);
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+
+		panel.setAgents([agent({ taskId: "b1", worktreeId: "wt-b" })]);
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+	});
+
+	test("renders the flat list and clears group selection when grouping is disabled", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })]);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha"))));
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+
+		panel.setWorktreeProvider(undefined, undefined);
+
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		const flat = lines();
+		expect(flat.some((line) => line.includes(GROUP_GLYPH_COLLAPSED))).toBe(false);
+		expect(flat.some((line) => line.includes("alpha work"))).toBe(true);
+	});
+
+	test("styles the selected group header with the expanded glyph, accent color, and selected background", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([
+			worktree({ id: "wt-a", name: "alpha" }),
+			worktree({ id: "wt-b", name: "beta" }),
+		]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", worktreeId: "wt-a" }), agent({ taskId: "b1", worktreeId: "wt-b" })]);
+		panel.focused = true;
+		const stripped = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(stripped().findIndex((line) => line.includes("alpha"))));
+
+		const raw = renderPanel(panel, 40, 20);
+		const accentAnsi = theme.fg("accent", "X").slice(0, -"X\x1b[39m".length);
+		const selectedBgAnsi = theme.bg("selectedBg", "X").slice(0, -"X\x1b[49m".length);
+		const selectedHeader = raw.find((line) => stripTerminalSequences(line).includes("alpha"))!;
+		const otherHeader = raw.find((line) => stripTerminalSequences(line).includes("beta"))!;
+
+		expect(stripTerminalSequences(selectedHeader)).toContain(GROUP_GLYPH_EXPANDED);
+		expect(stripTerminalSequences(otherHeader)).toContain(GROUP_GLYPH_COLLAPSED);
+		expect(selectedHeader.startsWith(selectedBgAnsi + accentAnsi)).toBe(true);
+		expect(otherHeader.startsWith(accentAnsi)).toBe(true);
+		expect(otherHeader.startsWith(selectedBgAnsi)).toBe(false);
+	});
+
+	test("nests grouped agents and their todos under the group header with per-group connectors", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({
+						taskId: "a1",
+						worktreeId: "wt-a",
+						todos: [{ content: "a todo", status: "pending" }],
+					}),
+					agent({ taskId: "a2", status: "completed", worktreeId: "wt-a" }),
+				],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-a", name: "alpha" }],
+				selectedWorktreeId: "wt-a",
+				expandedWorktreeId: "wt-a",
+			},
+			undefined,
+		);
+		const agents = rows.filter((row) => row.kind === "agent");
+		const todo = rows.find((row) => row.kind === "todo")!;
+		expect(agents[0]?.text.startsWith(`${GROUP_INDENT} ├ `)).toBe(true);
+		expect(agents[1]?.text.startsWith(`${GROUP_INDENT} └ `)).toBe(true);
+		expect(todo.text.startsWith(`${GROUP_INDENT} │  `)).toBe(true);
+		expect(todo.text.indexOf("│")).toBe(agents[0]?.text.indexOf("├"));
+	});
+
+	test("renders an empty worktree header without agent rows", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "a1", worktreeId: "wt-a" })],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [
+					{ id: "wt-a", name: "alpha" },
+					{ id: "wt-empty", name: "empty" },
+				],
+				expandedWorktreeId: "wt-a",
+			},
+			undefined,
+		);
+		const emptyHeader = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-empty");
+		expect(emptyHeader?.text).toContain("empty");
+		expect(rows.filter((row) => row.kind === "agent")).toHaveLength(1);
+	});
+
+	test("keeps a long group header inside the 38-column body", async () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "a1", worktreeId: "wt-long" })],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [{ id: "wt-long", name: "x".repeat(60) }],
+			},
+			undefined,
+		);
+		const header = rows.find((row) => row.kind === "worktreeGroup" && row.worktreeId === "wt-long")!;
+		expect(header.text).toContain("…");
+		for (const line of wrapRowText(header, 38)) expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-long", name: "x".repeat(60) })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		panel.setAgents([agent({ taskId: "a1", worktreeId: "wt-long" })]);
+		const lines = renderPanel(panel, 38, 20).map(stripTerminalSequences);
+		expect(lines.some((line) => line.includes("…"))).toBe(true);
+		for (const line of renderPanel(panel, 38, 20)) expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+	});
+
+	test("refreshes worktrees on provider changes and mutations but not on plain re-renders", async () => {
+		const panel = new OrchestratorPanelComponent();
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		expect(provider.list).toHaveBeenCalledTimes(1);
+
+		renderPanel(panel, 40, 20);
+		renderPanel(panel, 40, 20);
+		renderPanel(panel, 40, 20);
+		expect(provider.list).toHaveBeenCalledTimes(1);
+
+		panel.refreshWorktreesNow();
+		await flushWorktreeRefresh();
+		expect(provider.list).toHaveBeenCalledTimes(2);
+
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		expect(provider.list).toHaveBeenCalledTimes(3);
+	});
+
+	test("runs create, integrate, and remove on the selected non-root group header", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha", branch: "feature" })],
+			[agent({ taskId: "a1", worktreeId: "wt-a" })],
+		);
+		const create = vi.fn();
+		const integrate = vi.fn();
+		const remove = vi.fn();
+		panel.onCreateWorktree = create;
+		panel.onIntegrateWorktree = integrate;
+		panel.onRemoveWorktree = remove;
+
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines.findIndex((line) => line.includes("alpha"))));
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+
+		panel.handleInput(actionKey("app.orchestrator.worktree.create"));
+		panel.handleInput(actionKey("app.orchestrator.worktree.integrate"));
+		panel.handleInput(actionKey("app.orchestrator.worktree.remove"));
+
+		expect(create).toHaveBeenCalledOnce();
+		expect(integrate).toHaveBeenCalledWith("wt-a");
+		expect(remove).toHaveBeenCalledWith("wt-a");
+	});
+
+	test("allows create on the root group header", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha" })],
+			[agent({ taskId: "a1", worktreeId: "wt-a" })],
+		);
+		const create = vi.fn();
+		panel.onCreateWorktree = create;
+
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines.findIndex((line) => line.includes(t("orchestrator.worktree.root")))));
+		expect(panel.getSelectedWorktreeId()).toBe("root");
+
+		panel.handleInput(actionKey("app.orchestrator.worktree.create"));
+
+		expect(create).toHaveBeenCalledOnce();
+	});
+
+	test("blocks integrate and remove on the root group header", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha" })],
+			[agent({ taskId: "a1", worktreeId: "wt-a" })],
+		);
+		const integrate = vi.fn();
+		const remove = vi.fn();
+		const blocked = vi.fn();
+		panel.onIntegrateWorktree = integrate;
+		panel.onRemoveWorktree = remove;
+		panel.onWorktreeBlocked = blocked;
+
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines.findIndex((line) => line.includes(t("orchestrator.worktree.root")))));
+
+		panel.handleInput(actionKey("app.orchestrator.worktree.integrate"));
+		panel.handleInput(actionKey("app.orchestrator.worktree.remove"));
+
+		expect(blocked).toHaveBeenCalledTimes(2);
+		expect(blocked).toHaveBeenNthCalledWith(1, t("orchestrator.worktree.cannotRemoveRoot"));
+		expect(blocked).toHaveBeenNthCalledWith(2, t("orchestrator.worktree.cannotRemoveRoot"));
+		expect(integrate).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+	});
+
+	test("does not run worktree actions when an agent or the main row is selected", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha", branch: "feature" })],
+			[agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })],
+		);
+		const create = vi.fn();
+		const integrate = vi.fn();
+		const remove = vi.fn();
+		panel.onCreateWorktree = create;
+		panel.onIntegrateWorktree = integrate;
+		panel.onRemoveWorktree = remove;
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		const actions: readonly WorktreeActionBinding[] = [
+			"app.orchestrator.worktree.create",
+			"app.orchestrator.worktree.integrate",
+			"app.orchestrator.worktree.remove",
+		];
+
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha"))));
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha work"))));
+		expect(panel.getSelectedTaskId()).toBe("a1");
+		for (const id of actions) panel.handleInput(actionKey(id));
+		expect(create).not.toHaveBeenCalled();
+		expect(integrate).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+
+		panel.handleMouse(mouseEvent(0));
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		for (const id of actions) panel.handleInput(actionKey(id));
+		expect(create).not.toHaveBeenCalled();
+		expect(integrate).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+	});
+
+	test("shows contextual worktree hints for a selected header and omits integrate and remove for root", () => {
+		const base = {
+			agents: [agent({ taskId: "a1", worktreeId: "wt-a" })],
+			selectedIndex: 0,
+			worktreeGrouping: true,
+			worktrees: [{ id: "wt-a", name: "alpha" }],
+		};
+		const footer = (selectedWorktreeId: string | undefined): string =>
+			stripTerminalSequences(
+				buildAgentRows({ ...base, selectedWorktreeId, expandedWorktreeId: selectedWorktreeId }, undefined).at(-1)
+					?.text ?? "",
+			);
+
+		const nonRoot = footer("wt-a");
+		expect(nonRoot).toContain(t("orchestrator.worktree.hint.create"));
+		expect(nonRoot).toContain(t("orchestrator.worktree.hint.integrate"));
+		expect(nonRoot).toContain(t("orchestrator.worktree.hint.remove"));
+
+		const root = footer("root");
+		expect(root).toContain(t("orchestrator.worktree.hint.create"));
+		expect(root).not.toContain(t("orchestrator.worktree.hint.integrate"));
+		expect(root).not.toContain(t("orchestrator.worktree.hint.remove"));
+
+		const none = footer(undefined);
+		expect(none).not.toContain(t("orchestrator.worktree.hint.create"));
+		expect(none).not.toContain(t("orchestrator.worktree.hint.integrate"));
+		expect(none).not.toContain(t("orchestrator.worktree.hint.remove"));
+	});
+
+	test("resolves worktree action bindings from the keybinding singleton", async () => {
+		const defaultCreateKey = new KeybindingsManager().getKeys("app.orchestrator.worktree.create")[0]!;
+		setKeybindings(new KeybindingsManager({ "app.orchestrator.worktree.create": "n" }));
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha" })],
+			[agent({ taskId: "a1", worktreeId: "wt-a" })],
+		);
+		const create = vi.fn();
+		panel.onCreateWorktree = create;
+
+		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		panel.handleMouse(mouseEvent(lines.findIndex((line) => line.includes("alpha"))));
+
+		panel.handleInput(defaultCreateKey);
+		expect(create).not.toHaveBeenCalled();
+
+		panel.handleInput(actionKey("app.orchestrator.worktree.create"));
+		expect(create).toHaveBeenCalledOnce();
+	});
+
+	test("does not run worktree actions without a selected group header", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha", branch: "feature" })],
+			[agent({ taskId: "a1", worktreeId: "wt-a" })],
+		);
+		const create = vi.fn();
+		const integrate = vi.fn();
+		const remove = vi.fn();
+		const blocked = vi.fn();
+		panel.onCreateWorktree = create;
+		panel.onIntegrateWorktree = integrate;
+		panel.onRemoveWorktree = remove;
+		panel.onWorktreeBlocked = blocked;
+
+		// Grouping starts with the main row selected, so no group header owns the cursor.
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		for (const id of [
+			"app.orchestrator.worktree.create",
+			"app.orchestrator.worktree.integrate",
+			"app.orchestrator.worktree.remove",
+		] as const) {
+			panel.handleInput(actionKey(id));
+		}
+
+		expect(create).not.toHaveBeenCalled();
+		expect(integrate).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+		expect(blocked).not.toHaveBeenCalled();
 	});
 });
 
