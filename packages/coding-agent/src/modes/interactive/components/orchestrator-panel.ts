@@ -946,6 +946,18 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return this.selectedTaskId;
 	}
 
+	/**
+	 * Task id of the selected agent row, or undefined when the cursor sits on the main row, a
+	 * worktree group header, a todo row, or nothing. ESC uses this to cancel only that agent.
+	 */
+	getSelectedAgentId(): string | undefined {
+		const rows = this.selectionRows();
+		const index = this.selectedRowIndex(rows);
+		if (index < 0) return undefined;
+		const row = rows[index];
+		return row?.kind === "agent" ? row.taskId : undefined;
+	}
+
 	getSelectedWorktreeId(): string | undefined {
 		return this.selectedWorktreeId;
 	}

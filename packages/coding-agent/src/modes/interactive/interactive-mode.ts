@@ -1178,19 +1178,13 @@ export class InteractiveMode {
 			this.syncSidebarFocus();
 			this.ui.requestRender();
 		};
-		this.orchestratorPanel.onCancelTurn = () => this.cancelRunningTurn();
+		this.orchestratorPanel.onCancelTurn = () => this.cancelCurrentOperation();
 		// The panel's clipboard services come from the renderer, like every other pane's.
 		this.orchestratorPanel.onCopy = () =>
 			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
 		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
 		this.orchestratorPanel.onOpenMain = () => this.handleMainRowAction();
-		this.orchestratorPanel.onCancelAgent = (taskId) => {
-			const scheduler = this.runtimeHost.orchestrator?.scheduler;
-			if (!scheduler) return;
-			void scheduler
-				.cancel(taskId)
-				.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
-		};
+		this.orchestratorPanel.onCancelAgent = (taskId) => this.cancelOrchestratorAgent(taskId);
 		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
 		this.orchestratorPanel.onWorktreeBlocked = (message) => this.showStatus(message);
 		this.orchestratorPanel.onCreateWorktree = () => void this.createWorktreeFromPanel();
@@ -1245,7 +1239,7 @@ export class InteractiveMode {
 				this.ui.getFocusedComponent() === this.editor ||
 				(TuiLayouts.isFocusable(this.editor) && this.editor.focused),
 			onClearEditorSelection: () => this.editor.clearTextSelection?.(),
-			onCancelTurn: () => this.cancelRunningTurn(),
+			onCancelTurn: () => this.cancelCurrentOperation(),
 			onCopy: () => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
 			// The read-only child transcript owns the pane's keys and click focus while it is open.
 			keyboardOwner: () => this.agentView?.view,
@@ -3375,7 +3369,17 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			if (this.session.isStreaming) {
+			// ESC is scoped to the selected orchestrator agent. Cancelling it must not abort the root
+			// run, which would stop every sibling through the scheduler's root-abort hook.
+			const selectedAgentId = this.orchestratorPanel?.getSelectedAgentId();
+			if (selectedAgentId !== undefined) {
+				this.cancelOrchestratorAgent(selectedAgentId);
+				return;
+			}
+			// In orchestration mode with no agent selected, ESC leaves the root run alone but still
+			// aborts bash and keeps the double-escape tree/fork navigation.
+			const orchestrationActive = this.runtimeHost.orchestrator !== undefined;
+			if (this.session.isStreaming && !orchestrationActive) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
@@ -3552,6 +3556,30 @@ export class InteractiveMode {
 		} else if (this.session.isBashRunning) {
 			this.session.abortBash();
 		}
+	}
+
+	/** Cancel one orchestrator agent without touching the root run or its siblings. */
+	private cancelOrchestratorAgent(taskId: string): void {
+		const scheduler = this.runtimeHost.orchestrator?.scheduler;
+		if (!scheduler) return;
+		void scheduler
+			.cancel(taskId)
+			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	/**
+	 * ESC scope: cancel the selected orchestrator agent when the panel has one. In orchestration mode
+	 * with no agent selected, ESC does not abort the root run. Outside orchestration it keeps the
+	 * previous cancel-the-running-turn behavior.
+	 */
+	private cancelCurrentOperation(): void {
+		const selectedAgentId = this.orchestratorPanel?.getSelectedAgentId();
+		if (selectedAgentId !== undefined) {
+			this.cancelOrchestratorAgent(selectedAgentId);
+			return;
+		}
+		if (this.runtimeHost.orchestrator !== undefined) return;
+		this.cancelRunningTurn();
 	}
 
 	/**

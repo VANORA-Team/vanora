@@ -599,6 +599,34 @@ describe("orchestrator panel", () => {
 		expect(openMain).toHaveBeenCalledOnce();
 	});
 
+	test("reports the selected agent id and nothing for non-agent rows", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "task-1" }), agent({ taskId: "task-2" })]);
+
+		// The first agent owns the cursor after setAgents.
+		expect(panel.getSelectedAgentId()).toBe("task-1");
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedAgentId()).toBe("task-2");
+
+		// The main row is not a task, so ESC must not cancel anything from it.
+		panel.handleInput("\x1b[A");
+		panel.handleInput("\x1b[A");
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(panel.getSelectedAgentId()).toBeUndefined();
+	});
+
+	test("reports no agent id while a worktree group header is selected", async () => {
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-a", name: "alpha" })],
+			[agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })],
+		);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha"))));
+		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
+		expect(panel.getSelectedAgentId()).toBeUndefined();
+	});
+
 	test("selects the agent when its todo row is clicked without opening it", () => {
 		const panel = new OrchestratorPanelComponent();
 		const agents = [

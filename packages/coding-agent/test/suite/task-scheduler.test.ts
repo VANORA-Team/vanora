@@ -1594,6 +1594,22 @@ describe("orchestrator task scheduling", () => {
 		expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
 	});
 
+	it("cancels exactly one running agent and leaves its sibling running", async () => {
+		const gate = barrier();
+		const { scheduler, children } = await setup({ response: () => [gate.response] });
+		const first = await scheduler.delegate({ role: "scout", task: "first inspection" });
+		const second = await scheduler.delegate({ role: "scout", task: "second inspection" });
+		await vi.waitFor(() => expect(children).toHaveLength(2));
+		await vi.waitFor(() => expect(children.filter((child) => child.faux.state.callCount === 1)).toHaveLength(2));
+
+		await scheduler.cancel(first.id);
+
+		expect(scheduler.inspect(first.id).status).toBe("cancelled");
+		expect(scheduler.inspect(second.id).status).toBe("running");
+		gate.release();
+		await finished(scheduler, second.id);
+	});
+
 	it("stops running and queued tasks without waking the root with cancellation reports", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
@@ -1753,7 +1769,10 @@ describe("orchestrator task scheduling", () => {
 		expect(recovered.root.faux.state.callCount).toBe(0);
 	});
 
-	it("cancels all workers after the orchestrator is interrupted", async () => {
+	// ESC now cancels the selected agent through scheduler.cancel(id) and never calls session.abort(),
+	// so this test covers the programmatic root abort path only: aborting the root run still stops
+	// every child through the scheduler's root agent_settled{aborted:true} -> stopAll() hook.
+	it("cancels all workers after an explicit root abort", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
 		const task = await scheduler.delegate({ role: "scout", task: "background inspection" });
