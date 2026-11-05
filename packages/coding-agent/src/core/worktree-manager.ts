@@ -179,6 +179,8 @@ export class WorktreeManager {
 	private worktreeRoot = "";
 	private readyPromise?: Promise<void>;
 	private operationTail: Promise<void> = Promise.resolve();
+	private readonly statusCache = new Map<string, boolean>();
+	private statusRefresh?: Promise<void>;
 
 	private constructor(options: WorktreeManagerOptions) {
 		this.requestedRepoPath = options.repoPath;
@@ -193,34 +195,78 @@ export class WorktreeManager {
 	}
 
 	async list(): Promise<WorktreeSnapshot[]> {
-		return this.withLock(async () => {
-			await this.ensureReady();
-			const records = await this.refreshRegistry();
-			const snapshots: WorktreeSnapshot[] = [];
-			for (const record of records) {
-				if (!this.ownsRecord(record)) continue;
-				const gitWorktree = await this.gitWorktreeForPath(record.path);
-				if (!gitWorktree || gitWorktree.prunable) continue;
-				const status = await this.git(gitWorktree.path, [
-					"status",
-					"--porcelain=v1",
-					"-z",
-					"--untracked-files=all",
-				]);
-				if (status.code !== 0) throw new Error(`Could not inspect worktree ${record.id}: ${status.stderr.trim()}`);
-				snapshots.push({
+		const { records, worktreesByPath } = await this.registrySnapshot();
+		const candidates: Array<{ record: StoredWorktree; worktree: GitWorktree }> = [];
+		for (const record of records) {
+			if (!this.ownsRecord(record)) continue;
+			const worktree = worktreesByPath.get(pathKey(record.path));
+			if (!worktree || worktree.prunable) continue;
+			candidates.push({ record, worktree });
+		}
+		return Promise.all(
+			candidates.map(async ({ record, worktree }) => {
+				const status = await this.readWorktreeStatus(worktree.path, record.id);
+				this.statusCache.set(pathKey(record.path), status.dirty);
+				return {
 					id: record.id,
 					name: record.name,
 					path: record.path,
-					...(gitWorktree.branch ? { branch: gitWorktree.branch } : {}),
-					head: gitWorktree.head,
+					...(worktree.branch ? { branch: worktree.branch } : {}),
+					head: worktree.head,
 					primary: record.id === "root",
-					dirty: status.stdout.length > 0,
-					changedFiles: countStatusEntries(status.stdout),
-				});
-			}
-			return snapshots;
+					dirty: status.dirty,
+					changedFiles: status.changedFiles,
+				};
+			}),
+		);
+	}
+
+	async listCached(): Promise<WorktreeSnapshot[]> {
+		const { records, worktreesByPath } = await this.registrySnapshot();
+		const snapshots: WorktreeSnapshot[] = [];
+		for (const record of records) {
+			if (!this.ownsRecord(record)) continue;
+			const worktree = worktreesByPath.get(pathKey(record.path));
+			if (!worktree || worktree.prunable) continue;
+			snapshots.push({
+				id: record.id,
+				name: record.name,
+				path: record.path,
+				...(worktree.branch ? { branch: worktree.branch } : {}),
+				head: worktree.head,
+				primary: record.id === "root",
+				dirty: this.statusCache.get(pathKey(record.path)) ?? false,
+				changedFiles: 0,
+			});
+		}
+		void this.refreshStatuses().catch(() => {
+			// Background cache warming is best-effort; list() surfaces status errors.
 		});
+		return snapshots;
+	}
+
+	async refreshStatuses(): Promise<void> {
+		if (this.statusRefresh) return this.statusRefresh;
+		const run = (async () => {
+			const { records, worktreesByPath } = await this.registrySnapshot();
+			await Promise.all(
+				records.map(async (record) => {
+					if (!this.ownsRecord(record)) return;
+					const worktree = worktreesByPath.get(pathKey(record.path));
+					if (!worktree || worktree.prunable) return;
+					try {
+						const status = await this.readWorktreeStatus(worktree.path, record.id);
+						this.statusCache.set(pathKey(record.path), status.dirty);
+					} catch {
+						// Cache warming is best-effort; list() reports status errors.
+					}
+				}),
+			);
+		})();
+		this.statusRefresh = run.finally(() => {
+			this.statusRefresh = undefined;
+		});
+		return this.statusRefresh;
 	}
 
 	async inspect(id: string): Promise<WorktreeSnapshot> {
@@ -230,17 +276,17 @@ export class WorktreeManager {
 	}
 
 	async resolveWorktree(id: string): Promise<ResolvedWorktree | undefined> {
-		const snapshot = (await this.list()).find((worktree) => worktree.id === id);
-		if (!snapshot) return undefined;
-		const common = await this.git(snapshot.path, ["rev-parse", "--git-common-dir"]);
+		const record = await this.resolveRecord(id);
+		if (!record) return undefined;
+		const common = await this.git(record.path, ["rev-parse", "--git-common-dir"]);
 		if (common.code !== 0 || !common.stdout.trim()) {
 			throw new Error(`Could not resolve the shared Git directory for worktree ${id}`);
 		}
-		const commonDir = await canonicalPath(resolve(snapshot.path, common.stdout.trim()));
+		const commonDir = await canonicalPath(resolve(record.path, common.stdout.trim()));
 		if (pathKey(commonDir) !== pathKey(this.gitCommonDir)) {
 			throw new Error(`Worktree ${id} belongs to a different Git repository`);
 		}
-		return { id: snapshot.id, cwd: snapshot.path };
+		return { id: record.id, cwd: record.path };
 	}
 
 	async create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot> {
@@ -444,7 +490,44 @@ export class WorktreeManager {
 		return (await this.gitWorktrees()).find((worktree) => pathKey(worktree.path) === key);
 	}
 
+	private async registrySnapshot(): Promise<{
+		records: StoredWorktree[];
+		worktreesByPath: Map<string, GitWorktree>;
+	}> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			const { records, worktrees } = await this.refreshRegistryEntries();
+			return {
+				records,
+				worktreesByPath: new Map(worktrees.map((worktree) => [pathKey(worktree.path), worktree])),
+			};
+		});
+	}
+
+	private async resolveRecord(id: string): Promise<StoredWorktree | undefined> {
+		const { records, worktreesByPath } = await this.registrySnapshot();
+		const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
+		if (!record) return undefined;
+		const worktree = worktreesByPath.get(pathKey(record.path));
+		if (!worktree || worktree.prunable) return undefined;
+		return record;
+	}
+
+	private async readWorktreeStatus(cwd: string, label: string): Promise<{ dirty: boolean; changedFiles: number }> {
+		const status = await this.git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+		if (status.code !== 0) throw new Error(`Could not inspect worktree ${label}: ${status.stderr.trim()}`);
+		return { dirty: status.stdout.length > 0, changedFiles: countStatusEntries(status.stdout) };
+	}
+
 	private async refreshRegistry(): Promise<StoredWorktree[]> {
+		const { records } = await this.refreshRegistryEntries();
+		return records;
+	}
+
+	private async refreshRegistryEntries(): Promise<{
+		records: StoredWorktree[];
+		worktrees: GitWorktree[];
+	}> {
 		const disk = await this.readRegistry();
 		const recordsByPath = new Map(disk.map((record) => [pathKey(record.path), record]));
 		const worktrees = await this.gitWorktrees();
@@ -470,7 +553,7 @@ export class WorktreeManager {
 		const oldContent = JSON.stringify({ version: 1, worktrees: disk });
 		const newContent = JSON.stringify({ version: 1, worktrees: records });
 		if (oldContent !== newContent) await this.writeRegistry(records);
-		return records;
+		return { records, worktrees };
 	}
 
 	private ownsRecord(record: StoredWorktree): boolean {
