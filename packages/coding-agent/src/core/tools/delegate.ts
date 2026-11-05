@@ -111,7 +111,11 @@ const taskInspectParameters = Type.Object(
 	{ additionalProperties: false },
 );
 const taskReviewCommonFields = {
-	taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to review." }),
+	taskId: Type.String({
+		minLength: 1,
+		description:
+			"Task id (the assignment id) of the reviewer assignment that reports the verdict, not the reviewed assignment.",
+	}),
 	reviewScope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
@@ -197,7 +201,7 @@ export function createTasksTool(
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Read-only view of tasks (one task per assignment). `list` pages task summaries and optionally filters by status, role, or worktreeId; `inspect` returns one task by taskId. Use `review` with taskId and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Create and operate tasks with subagent.create and subagent.send; subagent.stop cancels execution and subagent.close releases the agent session. Link planner-backed tasks with plannerPath; set skipPlanningReason when a direct worker needs no plan. Do not create a worker task for a blocked planner step. Main-task proposal and submission remain separate from agent completion."
+			"Read-only view of tasks (one task per assignment). `list` pages task summaries and optionally filters by status, role, or worktreeId; `inspect` returns one task by taskId. Use `review` with taskId (the reviewer assignment) and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. The verdict is written to the reviewed assignment named in the reviewer packet; passed requires that assignment to be completed at the same attempt, and reviewScope plus review evidence stay required. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Create and operate tasks with subagent.create and subagent.send; subagent.stop cancels execution and subagent.close releases the agent session. Link planner-backed tasks with plannerPath; set skipPlanningReason when a direct worker needs no plan. Do not create a worker task for a blocked planner step. Main-task proposal and submission remain separate from agent completion. Every worker and planner assignment requires a reviewer assignment and tasks.review with outcome passed before its dependents release or tasks.submit succeeds. After issues_found or incomplete, send the evidence to the same assignment with subagent.send, then create a new reviewer assignment and review again."
 		exposure: "model-only",
 		parameters: taskParameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
@@ -313,7 +317,7 @@ function createSubagentParameters<TTaskFields extends TProperties>(taskFields: T
 			action: Type.Literal("create"),
 			...taskFields,
 			role: AGENT_ROLE_SCHEMAS.reviewer,
-			assignmentPacket: ReviewerAssignmentPacketSchema,
+			assignmentPacket: ReviewerCreatePacketSchema,
 		},
 		{ additionalProperties: false },
 	);
@@ -400,6 +404,19 @@ const subagentCloseParameters = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+/** Reviewer packet with a model-facing description for its required review target. */
+const ReviewerCreatePacketSchema = Type.Object(
+	{
+		...ReviewerAssignmentPacketSchema.properties,
+		reviewedAssignmentId: Type.String({
+			minLength: 1,
+			description:
+				"Task id (the assignment id) of the worker or planner task being reviewed; must be completed before tasks.review records the verdict.",
+		}),
+	},
+	{ additionalProperties: false },
+);
+
 const subagentParameters = createSubagentParameters(optionalWorktreeTaskFields);
 const subagentRequiredWorktreeParameters = createSubagentParameters(requiredWorktreeTaskFields);
 
@@ -423,8 +440,8 @@ export function createTaskSubagentTool(
 		name: "subagent",
 		label: "Subagent",
 		description: requireWorktreeId
-			? "Create and manage tasks, one assignment per task. Every `create` requires task, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks."
-			: "Create and manage tasks, one assignment per task. Use `create` with task and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; reviewers need a target, scope, acceptance, and evidence requirements; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. Optional scope narrows the task. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks.",
+			? "Create and manage tasks, one assignment per task. Every `create` requires task, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree and record the verdict with tasks.review instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks require a passing tasks.review before their dependents run or tasks.submit succeeds; scout and reviewer tasks are not reviewed."
+			: "Create and manage tasks, one assignment per task. Use `create` with task and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree and record the verdict with tasks.review instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. Optional scope narrows the task. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks require a passing tasks.review before their dependents run or tasks.submit succeeds; scout and reviewer tasks are not reviewed.",
 		exposure: "model-only",
 		parameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
