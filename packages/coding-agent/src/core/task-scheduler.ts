@@ -300,6 +300,10 @@ function requireWorkerPacket(packet: unknown): WorkerExecutionPacket {
 	return structuredClone(checked);
 }
 
+function planningGateError(): string {
+	return "A direct worker assignment requires either a planner-backed planStepId or an explicit skipPlanningReason on the task group. Record why planning is unnecessary, or create the task group with plannerPath and pass planStepId.";
+}
+
 function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPacket {
 	if (!Value.Check(AssignmentPacketSchema, packet))
 		throw new Error(`${role} assignments require a complete structured assignment packet`);
@@ -642,6 +646,11 @@ export class TaskScheduler {
 		} else {
 			if (request.planStepId) throw new Error("Only workers may use planStepId");
 			assignmentPacket = requireAssignmentPacket(request.role, request.assignmentPacket);
+			// Creation is the only decision point: legacy direct assignments are grandfathered so resuming a
+			// session mid-run never re-gates work that was already accepted. The gate only checks that a
+			// declaration exists; it never judges whether the declaration is correct.
+			if (assignmentPacket.role === "worker" && !group.request.skipPlanningReason)
+				throw new Error(planningGateError());
 		}
 		const task: Assignment = {
 			id: randomUUID(),

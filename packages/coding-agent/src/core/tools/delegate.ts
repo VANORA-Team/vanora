@@ -123,6 +123,13 @@ const taskCreateParameters = Type.Object(
 		acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 		dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 		plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+		skipPlanningReason: Type.Optional(
+			Type.String({
+				maxLength: 500,
+				description:
+					"Why this task group needs no planner-backed plan. Only when creating the task group; the declaration is persisted for review.",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -261,12 +268,14 @@ export function createTasksTool(
 						"acceptance",
 						"dependsOn",
 						"plannerPath",
+						"skipPlanningReason",
 					]);
 					if (!params.task?.trim()) throw new Error("task is required");
 					const task = scheduler.createTaskGroup({
 						task: params.task,
 						title: params.title,
 						plannerPath: params.plannerPath,
+						skipPlanningReason: params.skipPlanningReason,
 						context: params.context,
 						acceptance: params.acceptance,
 						dependsOn: params.dependsOn,
