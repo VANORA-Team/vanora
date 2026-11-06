@@ -323,6 +323,7 @@
 	"status.copiedSelected": "已将选中的消息复制到剪贴板",
 	"status.noTextToCopy": "所选条目没有可复制的文本",
 	"status.resumedSession": "已恢复 session",
+	"status.resumingSession": "正在恢复 session",
 	"status.resumeCancelled": "恢复已取消",
 	"status.resumedInCwd": "已在当前 cwd 恢复 session",
 	"status.startupInProgress": "启动仍在进行中",

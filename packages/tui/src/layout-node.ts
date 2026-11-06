@@ -30,6 +30,8 @@ interface ScrollLayoutState {
 	readonly viewportHeight: number;
 	getContentWidth(width: number): number;
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
+	/** The document gained rows above every row it reported before. */
+	contentInsertedAbove(rows: number): void;
 }
 
 export interface ScrollLayoutNode {

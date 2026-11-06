@@ -7,6 +7,7 @@ import {
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type VirtualDocument,
+	type VirtualMeasureProgress,
 } from "@vanora/tui";
 
 /**
@@ -57,5 +58,9 @@ export class TranscriptHost extends Container implements VirtualDocument {
 		}
 		const lines = this.renderLines(width, start, end);
 		return lines.map((text) => ({ text, breakAfter: "hard" as const }));
+	}
+
+	takeMeasureProgress(): VirtualMeasureProgress | undefined {
+		return isVirtualDocument(this.active) ? this.active.takeMeasureProgress?.() : undefined;
 	}
 }

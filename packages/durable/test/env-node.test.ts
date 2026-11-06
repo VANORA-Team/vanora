@@ -668,7 +668,7 @@ describe("NodeExecutionEnv shell", () => {
 		getOrThrow(
 			await env.writeFile(
 				shellPath,
-				'#!/bin/sh\nprintf \'args:%s\\n\' "$*" >&2\nexec /bin/bash "$@"\n',
+				'#!/bin/sh\nprintf \'args:%s\\n\' "$*" >&2\nexec bash "$@"\n',
 				BACKGROUND_CONTEXT,
 			),
 		);
@@ -869,7 +869,9 @@ describe("NodeExecutionEnv shell", () => {
 		const root = createTempDir();
 		const pidFile = join(root, "shell.pid");
 		const controller = new AbortController();
-		const env = new NodeExecutionEnv({ cwd: root, shellPath: "/bin/bash" });
+		// Resolve bash from PATH: not every system has /bin/bash, e.g. NixOS.
+		const bashPath = execFileSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).trim();
+		const env = new NodeExecutionEnv({ cwd: root, shellPath: bashPath });
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		const previousSystemRoot = process.env.SystemRoot;
 		process.env.SystemRoot = "/definitely/missing/windows";

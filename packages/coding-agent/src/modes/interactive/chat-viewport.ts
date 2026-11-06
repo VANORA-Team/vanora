@@ -24,6 +24,7 @@ import {
 	type TuiMouseEvent,
 	truncateToWidth,
 	type VirtualDocument,
+	type VirtualMeasureProgress,
 	VStack,
 	visibleWidth,
 } from "@vanora/tui";
@@ -137,6 +138,10 @@ class ChatPaneDocument extends Container implements VirtualDocument {
 		if (version === this.contentVersion) return;
 		this.contentVersion = version;
 		this.search()?.contentChanged();
+	}
+
+	takeMeasureProgress(): VirtualMeasureProgress | undefined {
+		return isVirtualDocument(this.document) ? this.document.takeMeasureProgress?.() : undefined;
 	}
 
 	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
@@ -456,6 +461,12 @@ export class FocusableTranscriptScrollView extends ScrollView implements Focusab
 	/** Let the pane refresh its search after layout and when the content height changes. */
 	setLayoutHooks(hooks: TranscriptLayoutHooks): void {
 		this.layoutHooks = hooks;
+	}
+
+	/** The pane's own selection moves with the rows, like the scroller's position. */
+	override contentInsertedAbove(rows: number): void {
+		super.contentInsertedAbove(rows);
+		this.selection.shiftRows(rows);
 	}
 
 	override updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {

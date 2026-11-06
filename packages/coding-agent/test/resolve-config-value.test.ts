@@ -106,7 +106,7 @@ describe("resolveConfigValue", () => {
 		if (process.platform === "win32") return;
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		vi.spyOn(shellModule, "getShellConfig").mockReturnValue({
-			shell: "/bin/bash",
+			shell: "bash",
 			args: ["-s"],
 			commandTransport: "stdin",
 		});

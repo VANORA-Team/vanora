@@ -82,7 +82,7 @@ export {
 	type StackOptions,
 	VStack,
 } from "./components/v-stack.ts";
-export { VirtualStack } from "./components/virtual-stack.ts";
+export { VirtualStack, type VirtualStackOptions } from "./components/virtual-stack.ts";
 // Editor component interface (for custom editors)
 export type { EditorComponent } from "./editor-component.ts";
 // Fuzzy matching
@@ -228,6 +228,7 @@ export {
 	type TuiStopOptions,
 	type ViewportTUI,
 	type VirtualDocument,
+	type VirtualMeasureProgress,
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";

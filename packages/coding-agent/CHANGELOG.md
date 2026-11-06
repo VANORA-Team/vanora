@@ -106,6 +106,7 @@
 - Fixed mouse drag-selection in the fullscreen chat transcript. The conversation pane captures the pointer press and owns the selection, the highlighting, and the copy, while clicks still focus the pane, including clicks on nested expandable message rows.
 - Fixed startup and resume lag: the serialized worktree lock no longer holds while one `git status` per worktree is spawned, and the sidebar renders the worktree list from the status cache instead of waiting for git before painting.
 - Fixed the orchestrator sidebar CACHE cell always showing 0 by showing the session cache miss count from the same computation as /session.
+- Fixed resuming a long session freezing the interface for about a second before showing it: the fullscreen transcript rendered every message before its first frame. It now renders the latest messages first and the older ones over the following frames while the interface stays responsive, and a "Resuming session" indicator shows while the session loads.
 
 ## [1.4.0] - 2026-10-21
 

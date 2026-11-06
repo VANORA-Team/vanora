@@ -10,6 +10,7 @@
 - Added `SelectList`'s `wrapDescriptions` layout option, with aligned continuation rows and mouse selection across wrapped descriptions.
 - Exported the `TuiMouseDispatchResult` type.
 - Added `Component.focusable` and `Component.focusOrder` to declare focus targets and their traversal position, and `TUI.focusNext()` and `TUI.focusPrevious()` to move keyboard focus through the mounted components the renderer currently shows, wrapping at both ends. Components without `focusOrder` sort last, and tree order breaks ties.
+- Added progressive measurement to `VirtualStack`: a freshly filled stack renders its children from the bottom up and leaves the leading ones for later frames once it has `minMeasuredLines` rows and its `measureBudgetMs` per measure are spent (`VirtualStackOptions`). The optional `VirtualDocument.takeMeasureProgress()` reports rows measured above the reported rows and whether measuring continues; the layout requests another frame and keeps a `ScrollView` on the rows it showed (`ScrollView.contentInsertedAbove()`, `TextSelectionController.shiftRows()`).
 
 ### Changed
 
@@ -37,6 +38,7 @@
 - Fixed fullscreen double-click selection splitting paths and tokens at `~`, `.`, `\`, and `+`. Word characters now match iTerm2's defaults ([#10980](https://github.com/earendil-works/pi/issues/10980))
 - Fixed `fuzzyMatch()` ranking a query scattered over an earlier part of the text above a contiguous match later in it. It now also scores each contiguous occurrence of the query and keeps the best alignment ([#11220](https://github.com/earendil-works/pi/issues/11220), [#11296](https://github.com/earendil-works/pi/pull/11296))
 - Fixed `ProcessTerminal.setTitle()` writing control characters from the title, which could end the title sequence and send the rest to the terminal as escape sequences
+- Fixed a stretched `HStack` with a fixed height rendering each child in full to measure a height it never used, which rendered a whole virtual transcript every frame its document changed
 
 ## [1.4.0] - 2026-10-21
 

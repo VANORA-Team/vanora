@@ -323,7 +323,7 @@ describe("read-only child transcript", () => {
 			viewport.transcript.handleMouse({
 				type: "move",
 				button: "left",
-				x: x + 7,
+				x: x + 6,
 				y: row + 1,
 				screenX: x + 7,
 				screenY: row + 2,

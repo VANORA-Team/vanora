@@ -151,4 +151,24 @@ describe("component text selection controller", () => {
 		await new Promise((resolve) => setTimeout(resolve, 80));
 		assert.equal(getTop(), top);
 	});
+
+	it("keeps selecting the same text after rows are inserted above it", () => {
+		const lines = ["first line", "second line", "third line"];
+		const selection = new TextSelectionController({
+			pointAt: ({ x, y }) => ({ row: y, col: x }),
+			lineAt: (row) => lines[row] ?? "",
+			requestRender: () => {},
+		});
+		selection.press({ x: 2, y: 1 });
+		selection.drag({ x: 4, y: 2 });
+		selection.release({ x: 4, y: 2 });
+		const before = selection.selectedText;
+		assert.equal(before, "cond line\nthird");
+
+		lines.unshift("new zero", "new one");
+		selection.shiftRows(2);
+
+		assert.equal(selection.selectedText, before);
+		assert.deepEqual(selection.range, { start: { row: 3, col: 2 }, end: { row: 4, col: 4 } });
+	});
 });

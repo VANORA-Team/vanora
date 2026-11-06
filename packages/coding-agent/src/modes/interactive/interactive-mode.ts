@@ -7269,12 +7269,18 @@ export class InteractiveMode {
 		sessionPath: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		this.clearStatusIndicator();
 		try {
-			const result = await this.runtimeHost.switchSession(sessionPath, {
-				withSession: options?.withSession,
-				projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-			});
+			this.showStatusIndicator(new WorkingStatusIndicator(this.ui, t("status.resumingSession")));
+			this.ui.requestRender();
+			let result: { cancelled: boolean };
+			try {
+				result = await this.runtimeHost.switchSession(sessionPath, {
+					withSession: options?.withSession,
+					projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+				});
+			} finally {
+				this.clearStatusIndicator();
+			}
 			if (result.cancelled) {
 				return result;
 			}
@@ -7287,11 +7293,18 @@ export class InteractiveMode {
 					this.showStatus(t("status.resumeCancelled"));
 					return { cancelled: true };
 				}
-				const result = await this.runtimeHost.switchSession(sessionPath, {
-					cwdOverride: selectedCwd,
-					withSession: options?.withSession,
-					projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-				});
+				this.showStatusIndicator(new WorkingStatusIndicator(this.ui, t("status.resumingSession")));
+				this.ui.requestRender();
+				let result: { cancelled: boolean };
+				try {
+					result = await this.runtimeHost.switchSession(sessionPath, {
+						cwdOverride: selectedCwd,
+						withSession: options?.withSession,
+						projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+					});
+				} finally {
+					this.clearStatusIndicator();
+				}
 				if (result.cancelled) {
 					return result;
 				}

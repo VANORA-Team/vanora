@@ -323,6 +323,7 @@
 	"status.copiedSelected": "Copied selected message to clipboard",
 	"status.noTextToCopy": "Selected entry has no text to copy",
 	"status.resumedSession": "Resumed session",
+	"status.resumingSession": "Resuming session",
 	"status.resumeCancelled": "Resume cancelled",
 	"status.resumedInCwd": "Resumed session in current cwd",
 	"status.startupInProgress": "Startup is still in progress",

@@ -252,6 +252,14 @@ export interface TextSelectionServices {
 	copyOnSelect(): boolean;
 }
 
+/** Rows a progressively measured document added since the last report. */
+export interface VirtualMeasureProgress {
+	/** Rows added above every row reported before, so a scroll view can keep showing the same rows. */
+	insertedAbove: number;
+	/** Whether part of the document is still unmeasured; the caller should measure again on a later frame. */
+	pending: boolean;
+}
+
 /** A component that can report its height and render a line range without rendering everything. */
 export interface VirtualDocument extends Component {
 	/** Total rendered line count at this width. */
@@ -260,6 +268,11 @@ export interface VirtualDocument extends Component {
 	renderLines(width: number, start: number, end: number): string[];
 	/** Optional logical line metadata for a rendered line range. */
 	renderSelectionLines?(width: number, start: number, end: number): SelectionLine[];
+	/**
+	 * Optional: a document whose `measureLines` may leave part of itself unmeasured reports what
+	 * changed since the last call and resets the count.
+	 */
+	takeMeasureProgress?(): VirtualMeasureProgress | undefined;
 }
 
 export function isVirtualDocument(component: Component): component is VirtualDocument {

@@ -200,6 +200,11 @@ function layoutComponent(
 			// The document reports its height and renders only the painted rows, so a long
 			// transcript costs the same per frame as a short one.
 			const contentHeight = node.component.measureLines(contentWidth);
+			const progress = node.component.takeMeasureProgress?.();
+			// Rows measured above the view keep it on the rows it showed; a document that is still
+			// measuring gets another frame.
+			if (progress && progress.insertedAbove > 0) node.state.contentInsertedAbove(progress.insertedAbove);
+			if (progress?.pending) context.requestRender();
 			const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 			node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 			const rect = { x, y, width: safeWidth, height: viewportHeight };
@@ -290,12 +295,15 @@ function layoutComponent(
 		typeof entry.basis === "number" ? entry.basis : measureWidth(context, entry.component, safeWidth),
 	);
 	const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, node.gap);
-	const intrinsicHeights = entries.map((entry, index) =>
-		measureHeight(context, entry.component, Math.max(1, widths[index]!)),
-	);
+	// A stretched row with a fixed height gives every child that height, so no child is rendered just
+	// to measure it. A rendered transcript would otherwise lose its on-demand painting.
+	const intrinsicHeights =
+		height !== undefined && node.align === "stretch"
+			? undefined
+			: entries.map((entry, index) => measureHeight(context, entry.component, Math.max(1, widths[index]!)));
 	const allocatedHeight =
 		height === undefined
-			? intrinsicHeights.reduce((max, childHeight) => Math.max(max, childHeight), 0)
+			? (intrinsicHeights ?? []).reduce((max, childHeight) => Math.max(max, childHeight), 0)
 			: Math.max(0, height);
 	const rect = { x, y, width: safeWidth, height: allocatedHeight };
 	const box: LayoutBox = {
@@ -307,8 +315,10 @@ function layoutComponent(
 	};
 	let childX = x;
 	for (let index = 0; index < entries.length; index++) {
-		const naturalChildHeight = intrinsicHeights[index]!;
-		const childHeight = node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, naturalChildHeight);
+		const childHeight =
+			intrinsicHeights === undefined || node.align === "stretch"
+				? allocatedHeight
+				: Math.min(allocatedHeight, intrinsicHeights[index]!);
 		let childY = y;
 		if (node.align === "center") childY += Math.floor((allocatedHeight - childHeight) / 2);
 		else if (node.align === "end") childY += allocatedHeight - childHeight;

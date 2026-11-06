@@ -455,6 +455,13 @@ export class ScrollView extends Container {
 		}
 	}
 
+	/** Keep showing the same rows when the document gains rows above everything it reported before. */
+	contentInsertedAbove(rows: number): void {
+		if (rows <= 0) return;
+		this.currentScrollTop += rows;
+		this.selectionController?.shiftRows(rows);
+	}
+
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
 		this.contentHeight = Math.max(0, Math.floor(contentHeight));
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));

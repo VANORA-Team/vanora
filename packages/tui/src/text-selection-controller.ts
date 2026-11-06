@@ -232,6 +232,19 @@ export class TextSelectionController {
 		this.options.requestRender();
 	}
 
+	/** Move the selection with its content when the document gained `rows` rows above it. */
+	shiftRows(rows: number): void {
+		if (rows === 0) return;
+		const shift = (point: TextSelectionPoint): TextSelectionPoint => ({ ...point, row: point.row + rows });
+		const { anchor, focus, initialRange } = this.selection;
+		if (anchor) this.selection.anchor = shift(anchor);
+		if (focus) this.selection.focus = shift(focus);
+		if (initialRange)
+			this.selection.initialRange = { start: shift(initialRange.start), end: shift(initialRange.end) };
+		if (this.pressPoint) this.pressPoint = shift(this.pressPoint);
+		if (this.lastClick) this.lastClick.row += rows;
+	}
+
 	private extend(pointer: SelectionPointer): void {
 		const point = this.options.pointAt(pointer);
 		if (!point) return;
