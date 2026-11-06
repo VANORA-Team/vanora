@@ -12,10 +12,10 @@ import {
 	isFocusable,
 	isImageLine,
 	isVirtualDocument,
-	joinSelectedLines,
 	ScrollView,
 	type ScrollViewOptions,
 	type ScrollViewScrollbar,
+	type SelectionLine,
 	sliceByColumn,
 	stripTerminalSequences,
 	TextSelectionController,
@@ -156,6 +156,17 @@ class ChatPaneDocument extends Container implements VirtualDocument {
 			: this.document.render(width).slice(start, end);
 	}
 
+	sourceSelectionLines(start: number, end: number): SelectionLine[] {
+		const width = Math.max(1, this.lastWidth);
+		if (isVirtualDocument(this.document) && this.document.renderSelectionLines) {
+			return this.document.renderSelectionLines(width, start, end);
+		}
+		const lines = this.document.getSelectionLines?.(width);
+		return lines
+			? lines.slice(start, end)
+			: this.sourceLines(start, end).map((text) => ({ text, breakAfter: "hard" as const }));
+	}
+
 	/** Full rendered content lines, for the pane's search to index. */
 	contentLines(): readonly string[] {
 		const width = Math.max(1, this.lastWidth);
@@ -203,6 +214,11 @@ class ChatPaneDocument extends Container implements VirtualDocument {
 		}
 
 		return result;
+	}
+
+	renderSelectionLines(width: number, start: number, end: number): SelectionLine[] {
+		this.lastWidth = Math.max(1, width);
+		return this.sourceSelectionLines(start, end);
 	}
 }
 
@@ -315,48 +331,70 @@ export class FocusableTranscriptScrollView extends ScrollView implements Focusab
 			extract:
 				component instanceof ChatPaneDocument
 					? (range) => {
-							const selectedRows: Array<{ text: string; source: string }> = [];
+							const selectedRows: Array<{
+								text: string;
+								source: string;
+								breakAfter: SelectionLine["breakAfter"];
+								joinAfter?: string;
+							}> = [];
+							const sourceLines = component.sourceLines(range.start.row, range.end.row + 1);
+							const selectionLines = component.sourceSelectionLines(range.start.row, range.end.row + 1);
 							for (let row = range.start.row; row <= range.end.row; row++) {
-								const sourceLine = component.sourceLines(row, row + 1)[0] ?? "";
 								const localRow = row - range.start.row;
-								const columns = getTextSelectionLineColumns(sourceLine, localRow, {
-									start: { ...range.start, row: 0 },
-									end: { ...range.end, row: range.end.row - range.start.row },
-								});
+								const sourceLine = sourceLines[localRow] ?? "";
+								const selectionLine = selectionLines[localRow];
+								const columns = getTextSelectionLineColumns(
+									sourceLine,
+									localRow,
+									{
+										start: { ...range.start, row: 0 },
+										end: { ...range.end, row: range.end.row - range.start.row },
+									},
+									selectionLine?.contentStart,
+									selectionLine?.contentEnd,
+								);
 								const selected = stripTerminalSequences(
 									sliceByColumn(sourceLine, columns.start, Math.max(0, columns.end - columns.start), true),
 								);
 								selectedRows.push({
-									text: stripMessageSelectionPrefix(selected, sourceLine, columns.start),
+									text:
+										selectionLine?.contentStart === undefined
+											? stripMessageSelectionPrefix(selected, sourceLine, columns.start).trimEnd()
+											: selected,
 									source: sourceLine,
+									breakAfter: selectionLine?.breakAfter ?? "hard",
+									joinAfter: selectionLine?.joinAfter,
 								});
 							}
-							const isEmptyPaintedRow = (row: { text: string; source: string }): boolean => {
-								const sourceText = stripTerminalSequences(row.source).trim();
-								return row.text.trim() === "" && (sourceText === "" || sourceText === MESSAGE_SENDER_BAR);
-							};
-							const isMessageSeparator = (index: number): boolean => {
-								if (!isEmptyPaintedRow(selectedRows[index]!)) return false;
-								let previous = index - 1;
-								while (previous >= 0 && isEmptyPaintedRow(selectedRows[previous]!)) previous--;
-								let next = index + 1;
-								while (next < selectedRows.length && isEmptyPaintedRow(selectedRows[next]!)) next++;
-								return (
-									previous >= 0 &&
-									next < selectedRows.length &&
-									messageSelectionPrefixWidth(selectedRows[previous]!.source) > 0 &&
-									messageSelectionPrefixWidth(selectedRows[next]!.source) > 0
-								);
-							};
-							const lines: string[] = [];
-							for (let index = 0; index < selectedRows.length; index++) {
-								if (isMessageSeparator(index)) {
-									if (lines[lines.length - 1] !== "") lines.push("");
-								} else {
-									lines.push(selectedRows[index]!.text);
+							for (let index = 0; index < selectedRows.length - 1; index++) {
+								const current = selectedRows[index]!;
+								const nextSource = stripTerminalSequences(selectedRows[index + 1]!.source).trim();
+								if (
+									current.breakAfter === "hard" &&
+									messageSelectionPrefixWidth(current.source) > 0 &&
+									(nextSource === "" || nextSource === MESSAGE_SENDER_BAR)
+								) {
+									current.breakAfter = "block";
 								}
 							}
-							return joinSelectedLines(lines);
+							let result = "";
+							let previousBreak: SelectionLine["breakAfter"] = "hard";
+							let previousJoin = "";
+							for (const row of selectedRows) {
+								const text = row.text;
+								const empty = text.trim() === "";
+								if (empty) {
+									if (row.breakAfter === "block") previousBreak = "block";
+									continue;
+								}
+								if (result.length > 0)
+									result +=
+										previousBreak === "soft" ? previousJoin : previousBreak === "block" ? "\n\n" : "\n";
+								result += text;
+								previousBreak = row.breakAfter;
+								previousJoin = row.joinAfter ?? "";
+							}
+							return result.length === 0 ? undefined : result;
 						}
 					: undefined,
 			requestRender: () => this.requestSelectionRender(),

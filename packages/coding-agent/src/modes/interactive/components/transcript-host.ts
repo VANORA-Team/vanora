@@ -3,6 +3,7 @@ import {
 	Container,
 	dispatchMouseEvent,
 	isVirtualDocument,
+	type SelectionLine,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type VirtualDocument,
@@ -48,5 +49,13 @@ export class TranscriptHost extends Container implements VirtualDocument {
 	renderLines(width: number, start: number, end: number): string[] {
 		if (isVirtualDocument(this.active)) return this.active.renderLines(width, start, end);
 		return this.active.render(width).slice(Math.max(0, start), Math.max(0, end));
+	}
+
+	renderSelectionLines(width: number, start: number, end: number): SelectionLine[] {
+		if (isVirtualDocument(this.active) && this.active.renderSelectionLines) {
+			return this.active.renderSelectionLines(width, start, end);
+		}
+		const lines = this.renderLines(width, start, end);
+		return lines.map((text) => ({ text, breakAfter: "hard" as const }));
 	}
 }

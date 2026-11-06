@@ -1,5 +1,11 @@
-import { type Component, markComponentChanged } from "../tui.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { type Component, markComponentChanged, type SelectionLine } from "../tui.ts";
+import {
+	applyBackgroundToLine,
+	flattenLines,
+	visibleWidth,
+	wrapTextWithAnsi,
+	wrapTextWithAnsiDetailed,
+} from "../utils.ts";
 
 /**
  * Text component - displays multi-line text with word wrapping
@@ -110,5 +116,23 @@ export class Text implements Component {
 		this.cachedLines = result;
 
 		return result.length > 0 ? result : [""];
+	}
+
+	getSelectionLines(width: number): SelectionLine[] {
+		const rendered = this.render(width);
+		if (rendered.length === 0) return [];
+		const paddingX = Math.min(this.paddingX, Math.max(0, Math.floor((width - 1) / 2)));
+		const contentWidth = Math.max(1, width - paddingX * 2);
+		const detailed = wrapTextWithAnsiDetailed(this.text.replace(/\t/g, "   "), contentWidth);
+		return rendered.map((text, index) => ({
+			text,
+			contentStart: paddingX,
+			contentEnd: paddingX + visibleWidth(detailed[index - this.paddingY]?.text ?? ""),
+			joinAfter: detailed[index - this.paddingY]?.joinAfter,
+			breakAfter:
+				index < this.paddingY || index >= rendered.length - this.paddingY
+					? "block"
+					: (detailed[index - this.paddingY]?.breakAfter ?? "hard"),
+		}));
 	}
 }

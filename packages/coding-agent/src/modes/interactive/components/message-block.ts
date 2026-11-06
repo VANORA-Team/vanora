@@ -5,6 +5,7 @@ import {
 	indexedColor,
 	isImageLine,
 	rgbColor,
+	type SelectionLine,
 	type TuiMouseEvent,
 	truncateToWidth,
 	visibleWidth,
@@ -99,6 +100,22 @@ export class MessageBlock extends Container {
 		});
 		this.painted = { width: safeWidth, source: lines, lines: result };
 		return result;
+	}
+
+	getSelectionLines(width: number): SelectionLine[] {
+		const lines = this.render(width);
+		const inset = this.enabled() ? 1 : 0;
+		const childLines = super.getSelectionLines(Math.max(1, width - inset));
+		return lines.map((text, index) => {
+			const child = childLines[index];
+			return {
+				...child,
+				text,
+				contentStart: inset + (child?.contentStart ?? 0),
+				contentEnd: inset + (child?.contentEnd ?? visibleWidth(child?.text ?? "")),
+				breakAfter: index === lines.length - 1 ? "block" : (child?.breakAfter ?? "hard"),
+			};
+		});
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {

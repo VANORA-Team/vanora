@@ -212,6 +212,8 @@ export {
 	type OverlayOptions,
 	type OverlayUnfocusOptions,
 	renderFakeCursor,
+	type SelectionLine,
+	type SelectionLineBreak,
 	type SizeValue,
 	type TextSelectionServices,
 	type TUI,

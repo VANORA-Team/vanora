@@ -2,6 +2,7 @@ import {
 	type Component,
 	Container,
 	dispatchMouseEvent,
+	type SelectionLine,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type VirtualDocument,
@@ -71,6 +72,29 @@ export class VirtualStack extends Container implements VirtualDocument {
 				const localStart = Math.max(0, from - offset);
 				const localEnd = Math.min(height, to - offset);
 				for (let index = localStart; index < localEnd; index++) result.push(entry.lines[index]!);
+			}
+			offset += height;
+			if (offset >= to) break;
+		}
+		return result;
+	}
+
+	renderSelectionLines(width: number, start: number, end: number): SelectionLine[] {
+		this.measure(width);
+		const from = Math.max(0, start);
+		const to = Math.min(this.totalLines, end);
+		if (to <= from) return [];
+		const result: SelectionLine[] = [];
+		let offset = 0;
+		for (const entry of this.entries) {
+			const lines =
+				entry.component.getSelectionLines?.(width) ??
+				entry.lines.map((text) => ({ text, breakAfter: "hard" as const }));
+			const height = entry.lines.length;
+			if (offset + height > from && offset < to) {
+				const localStart = Math.max(0, from - offset);
+				const localEnd = Math.min(height, to - offset);
+				result.push(...lines.slice(localStart, localEnd));
 			}
 			offset += height;
 			if (offset >= to) break;

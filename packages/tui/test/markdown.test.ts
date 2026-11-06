@@ -1874,4 +1874,12 @@ bar`,
 			assert.strictEqual(partial.render(80).length, complete.render(80).length);
 		});
 	});
+
+	it("marks width wrapping as soft breaks and source newlines as hard breaks", () => {
+		const markdown = new Markdown("This is a long logical line\nnext line", 0, 0, defaultMarkdownTheme);
+		const lines = markdown.getSelectionLines?.(12) ?? [];
+		assert.ok(lines.length > 2);
+		assert.ok(lines.slice(0, -1).some((line) => line.breakAfter === "soft"));
+		assert.ok(lines.some((line) => line.breakAfter === "hard"));
+	});
 });

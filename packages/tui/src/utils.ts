@@ -908,28 +908,47 @@ export function flattenLines(lines: readonly string[]): void {
 }
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {
+	return wrapTextWithAnsiDetailed(text, width).map((line) => line.text);
+}
+
+/** Wrap text while retaining whether each output row continues the same logical line. */
+export function wrapTextWithAnsiDetailed(
+	text: string,
+	width: number,
+): Array<{ text: string; breakAfter: "soft" | "hard"; joinAfter?: string }> {
 	if (!text) {
-		return [""];
+		return [{ text: "", breakAfter: "hard" }];
 	}
 
 	// Handle newlines by processing each line separately
 	// Track ANSI state across lines so styles carry over after literal newlines
 	const inputLines = text.split(/\r\n|\r|\n/);
-	const result: string[] = [];
+	const result: Array<{ text: string; breakAfter: "soft" | "hard"; joinAfter?: string }> = [];
 	const tracker = new AnsiCodeTracker();
 
 	for (const inputLine of inputLines) {
 		// Prepend active ANSI codes from previous lines (except for first line)
 		const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
 		const wrappedLines = wrapSingleLine(prefix + inputLine, width);
-		for (const wrappedLine of wrappedLines) {
-			result.push(wrappedLine);
+		const source = stripTerminalSequences(inputLine);
+		let sourceOffset = 0;
+		for (let index = 0; index < wrappedLines.length; index++) {
+			const plain = stripTerminalSequences(wrappedLines[index]!);
+			let start = sourceOffset;
+			// Wrapping only omits whitespace between rows; read that exact gap from the source.
+			while (start < source.length && /\s/.test(source[start]!) && !source.startsWith(plain, start)) start++;
+			if (index > 0) result[result.length - 1]!.joinAfter = source.slice(sourceOffset, start);
+			sourceOffset = start + plain.length;
+			result.push({
+				text: wrappedLines[index]!,
+				breakAfter: index === wrappedLines.length - 1 ? "hard" : "soft",
+			});
 		}
 		// Update tracker with codes from this line for next iteration
 		updateTrackerFromText(inputLine, tracker);
 	}
 
-	return result.length > 0 ? result : [""];
+	return result.length > 0 ? result : [{ text: "", breakAfter: "hard" }];
 }
 
 function wrapSingleLine(line: string, width: number): string[] {

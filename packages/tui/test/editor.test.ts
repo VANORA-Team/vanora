@@ -43,6 +43,25 @@ async function flushAutocomplete(): Promise<void> {
 }
 
 describe("Editor component", () => {
+	it("copies editor selections from logical lines instead of visual wraps", () => {
+		const editor = new Editor(createTestTUI(12, 4), defaultEditorTheme);
+		const text = "This input line is wider than the viewport";
+		editor.setText(text);
+		const extractSelection = (
+			editor as unknown as {
+				extractSelection(range: {
+					start: { row: number; col: number };
+					end: { row: number; col: number; boundary?: boolean };
+				}): string | undefined;
+			}
+		).extractSelection.bind(editor);
+
+		assert.strictEqual(
+			extractSelection({ start: { row: 0, col: 0 }, end: { row: 0, col: text.length, boundary: true } }),
+			text,
+		);
+	});
+
 	describe("Prompt history navigation", () => {
 		it("does nothing on Up arrow when history is empty", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);

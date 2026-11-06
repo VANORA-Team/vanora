@@ -2,8 +2,14 @@ import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens } f
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
-import { type Component, markComponentChanged } from "../tui.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { type Component, markComponentChanged, type SelectionLine } from "../tui.ts";
+import {
+	applyBackgroundToLine,
+	flattenLines,
+	visibleWidth,
+	wrapTextWithAnsi,
+	wrapTextWithAnsiDetailed,
+} from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -268,6 +274,7 @@ export class Markdown implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	private cachedSelectionLines?: SelectionLine[];
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
@@ -299,6 +306,7 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.cachedSelectionLines = undefined;
 	}
 
 	render(width: number): string[] {
@@ -318,6 +326,7 @@ export class Markdown implements Component {
 			this.cachedText = this.text;
 			this.cachedWidth = width;
 			this.cachedLines = result;
+			this.cachedSelectionLines = [];
 			return result;
 		}
 
@@ -346,12 +355,13 @@ export class Markdown implements Component {
 		}
 
 		// Wrap lines (NO padding, NO background yet)
-		const wrappedLines: string[] = [];
+		const wrappedLines: Array<{ text: string; breakAfter: "soft" | "hard"; joinAfter?: string }> = [];
 		for (const line of renderedLines) {
 			if (isImageLine(line)) {
-				wrappedLines.push(line);
+				wrappedLines.push({ text: line, breakAfter: "hard" });
 			} else {
-				for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
+				const detailed = wrapTextWithAnsiDetailed(line, contentWidth);
+				for (const wrappedLine of detailed) {
 					wrappedLines.push(wrappedLine);
 				}
 			}
@@ -363,9 +373,12 @@ export class Markdown implements Component {
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const contentLines: string[] = [];
 
-		for (const line of wrappedLines) {
+		const selectionLines: SelectionLine[] = [];
+		for (const wrapped of wrappedLines) {
+			const line = wrapped.text;
 			if (isImageLine(line)) {
 				contentLines.push(line);
+				selectionLines.push({ text: line, breakAfter: wrapped.breakAfter });
 				continue;
 			}
 
@@ -379,6 +392,13 @@ export class Markdown implements Component {
 				const paddingNeeded = Math.max(0, width - visibleLen);
 				contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
 			}
+			selectionLines.push({
+				text: contentLines[contentLines.length - 1]!,
+				breakAfter: wrapped.breakAfter,
+				contentStart: this.paddingX,
+				contentEnd: this.paddingX + visibleWidth(line),
+				joinAfter: wrapped.joinAfter,
+			});
 		}
 
 		// Add top/bottom padding (empty lines)
@@ -391,6 +411,11 @@ export class Markdown implements Component {
 
 		// Combine top padding, content, and bottom padding
 		const result = emptyLines.concat(contentLines, emptyLines);
+		this.cachedSelectionLines = [
+			...emptyLines.map((text) => ({ text, breakAfter: "block" as const })),
+			...selectionLines,
+			...emptyLines.map((text) => ({ text, breakAfter: "block" as const })),
+		];
 		flattenLines(result);
 
 		// Update cache
@@ -399,6 +424,11 @@ export class Markdown implements Component {
 		this.cachedLines = result;
 
 		return result.length > 0 ? result : [""];
+	}
+
+	getSelectionLines(width: number): SelectionLine[] {
+		this.render(width);
+		return this.cachedSelectionLines ?? [];
 	}
 
 	/**

@@ -151,6 +151,9 @@ export interface Component {
 	 */
 	render(width: number): string[];
 
+	/** Optional logical line metadata for component-owned transcript copying. */
+	getSelectionLines?(width: number): SelectionLine[];
+
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
 
@@ -224,6 +227,18 @@ export interface Component {
 	revision?: number;
 }
 
+export type SelectionLineBreak = "soft" | "hard" | "block";
+
+export interface SelectionLine {
+	text: string;
+	breakAfter: SelectionLineBreak;
+	/** First and last content columns, excluding layout padding. The end is exclusive. */
+	contentStart?: number;
+	contentEnd?: number;
+	/** Source whitespace omitted at a soft wrap, restored only when copying its continuation. */
+	joinAfter?: string;
+}
+
 /**
  * Clipboard services a renderer injects into the components that own a text selection, so a pane
  * never has to reach the terminal or the host for its own copy request.
@@ -243,6 +258,8 @@ export interface VirtualDocument extends Component {
 	measureLines(width: number): number;
 	/** Lines [start, end) as a full render at this width would produce them. */
 	renderLines(width: number, start: number, end: number): string[];
+	/** Optional logical line metadata for a rendered line range. */
+	renderSelectionLines?(width: number, start: number, end: number): SelectionLine[];
 }
 
 export function isVirtualDocument(component: Component): component is VirtualDocument {
@@ -607,6 +624,17 @@ export class Container implements Component {
 			}
 		}
 		this.renderCache = { width, childLines, lines };
+		return lines;
+	}
+
+	getSelectionLines(width: number): SelectionLine[] {
+		const lines: SelectionLine[] = [];
+		for (const child of this.children) {
+			const childLines =
+				child.getSelectionLines?.(width) ??
+				child.render(width).map((text) => ({ text, breakAfter: "hard" as const }));
+			lines.push(...childLines);
+		}
 		return lines;
 	}
 }

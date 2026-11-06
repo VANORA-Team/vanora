@@ -2,6 +2,7 @@ import {
 	type Component,
 	dispatchMouseEvent,
 	markComponentChanged,
+	type SelectionLine,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../tui.ts";
@@ -167,6 +168,32 @@ export class Box implements Component {
 		this.cache = { childLines, width, bgSample, lines: result };
 
 		return result;
+	}
+
+	getSelectionLines(width: number): SelectionLine[] {
+		const rendered = this.render(width);
+		if (rendered.length === 0) return [];
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
+		const childLines: SelectionLine[] = [];
+		for (const child of this.children) {
+			childLines.push(
+				...(child.getSelectionLines?.(contentWidth) ??
+					child.render(contentWidth).map((text) => ({ text, breakAfter: "hard" as const }))),
+			);
+		}
+		return rendered.map((text, index) => {
+			const child = childLines[index - this.paddingY];
+			return {
+				...child,
+				text,
+				contentStart: this.paddingX + (child?.contentStart ?? 0),
+				contentEnd: this.paddingX + (child?.contentEnd ?? visibleWidth(child?.text ?? "")),
+				breakAfter:
+					index < this.paddingY || index >= rendered.length - this.paddingY
+						? "block"
+						: (child?.breakAfter ?? "hard"),
+			};
+		});
 	}
 
 	private applyBg(line: string, width: number): string {
