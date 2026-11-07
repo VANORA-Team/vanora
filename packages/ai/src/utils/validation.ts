@@ -268,6 +268,55 @@ function normalizeOptionalNulls(value: unknown, schema: JsonSchemaObject): void 
 	}
 }
 
+function wantsStructuredValue(schema: JsonSchemaObject): boolean {
+	if (getSchemaTypes(schema).some((type) => type === "object" || type === "array")) return true;
+	return schema.properties !== undefined || schema.items !== undefined;
+}
+
+/**
+ * Some models send a nested object or array as a JSON string. Decode it only when the parsed value
+ * validates against that property's own schema, so a value that would otherwise be rejected stays rejected.
+ */
+function decodeStringifiedValues(value: unknown, schema: JsonSchemaObject): unknown {
+	let current = value;
+	for (const branch of [...(schema.allOf ?? []), ...(schema.anyOf ?? []), ...(schema.oneOf ?? [])]) {
+		current = decodeStringifiedValues(current, branch);
+	}
+
+	if (typeof current === "string" && wantsStructuredValue(schema)) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(current);
+		} catch {
+			return current;
+		}
+		if (typeof parsed !== "object" || parsed === null) return current;
+		return getSubSchemaValidator(schema)?.Check(parsed) ? parsed : current;
+	}
+
+	if (typeof current === "object" && current !== null && !Array.isArray(current)) {
+		const object = current as Record<string, unknown>;
+		const properties = schema.properties ?? {};
+		for (const [key, propertySchema] of Object.entries(properties)) {
+			if (key in object) object[key] = decodeStringifiedValues(object[key], propertySchema);
+		}
+		if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+			for (const [key, propertyValue] of Object.entries(object)) {
+				if (key in properties) continue;
+				object[key] = decodeStringifiedValues(propertyValue, schema.additionalProperties);
+			}
+		}
+	}
+
+	if (Array.isArray(current) && schema.items && !Array.isArray(schema.items)) {
+		for (let index = 0; index < current.length; index++) {
+			current[index] = decodeStringifiedValues(current[index], schema.items);
+		}
+	}
+
+	return current;
+}
+
 function getValidator(schema: Tool["parameters"]): ReturnType<typeof Compile> {
 	const key = schema as object;
 	const cached = validatorCache.get(key);
@@ -320,6 +369,8 @@ export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
 	}
 	const args = structuredClone(toolCall.arguments);
 	normalizeOptionalNulls(args, tool.parameters as JsonSchemaObject);
+	// Before Value.Convert: it wraps a non-array into a single-item array, which would hide a stringified array.
+	decodeStringifiedValues(args, tool.parameters as JsonSchemaObject);
 	Value.Convert(tool.parameters, args);
 
 	const validator = getValidator(tool.parameters);

@@ -227,3 +227,83 @@ describe("validateToolArguments", () => {
 		);
 	});
 });
+
+describe("validateToolArguments stringified structured values", () => {
+	const tool = (parameters: Tool["parameters"]): Tool => ({ name: "echo", description: "Echo tool", parameters });
+	const toolCall = (name: string, args: Record<string, unknown>): ToolCall => ({
+		type: "toolCall",
+		id: "call-1",
+		name,
+		arguments: args as ToolCall["arguments"],
+	});
+
+	const packet = Type.Object({
+		role: Type.Literal("scout"),
+		question: Type.String(),
+		targets: Type.Array(Type.String()),
+	});
+	const subagentParameters = Type.Union([
+		Type.Object(
+			{
+				action: Type.Literal("create"),
+				role: Type.Literal("scout"),
+				task: Type.String(),
+				assignmentPacket: packet,
+			},
+			{ additionalProperties: false },
+		),
+		Type.Object({ action: Type.Literal("send"), taskId: Type.String() }, { additionalProperties: false }),
+	]);
+
+	it("decodes a packet sent as a JSON string inside a union branch", () => {
+		const value = { role: "scout", question: "where is it", targets: ["src/index.ts"] };
+		const result = validateToolArguments(
+			tool(subagentParameters),
+			toolCall("subagent", {
+				action: "create",
+				role: "scout",
+				task: "probe",
+				assignmentPacket: JSON.stringify(value),
+			}),
+		);
+		expect(result.assignmentPacket).toEqual(value);
+	});
+
+	it("decodes a stringified array property", () => {
+		const parameters = Type.Object({ targets: Type.Array(Type.String()) });
+		const result = validateToolArguments(
+			tool(parameters),
+			toolCall("echo", { targets: JSON.stringify(["src", "test"]) }),
+		);
+		expect(result).toEqual({ targets: ["src", "test"] });
+	});
+
+	it("keeps a string property that only looks like JSON", () => {
+		const parameters = Type.Object({ note: Type.String() });
+		const result = validateToolArguments(tool(parameters), toolCall("echo", { note: '{"a":1}' }));
+		expect(result).toEqual({ note: '{"a":1}' });
+	});
+
+	it("rejects a packet string that is not JSON", () => {
+		expect(() =>
+			validateToolArguments(
+				tool(subagentParameters),
+				toolCall("subagent", { action: "create", role: "scout", task: "probe", assignmentPacket: "not json" }),
+			),
+		).toThrow("Validation failed");
+	});
+
+	it("rejects a packet string whose parsed value fails the packet schema", () => {
+		expect(() =>
+			validateToolArguments(
+				tool(subagentParameters),
+				toolCall("subagent", {
+					action: "create",
+					role: "scout",
+					task: "probe",
+					assignmentPacket: JSON.stringify({ role: "scout" }),
+				}),
+			),
+		).toThrow("Validation failed");
+	});
+});
