@@ -77,6 +77,7 @@ import {
 	CACHE_TTL_MS,
 	type CacheMiss,
 	collectCacheMisses,
+	computeCacheHitRate,
 	computeCacheWaste,
 	detectCacheMiss,
 } from "../../core/cache-stats.ts";
@@ -760,11 +761,11 @@ export class InteractiveMode {
 	private mainTaskPromptOpen = false;
 	/** The panel is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
-	// Cache-waste memo for the sidebar metrics. `currentSessionMetrics()` runs on every panel render
-	// (setMetricsProvider below), and `computeCacheWaste` is O(entries), so cache the miss count and
-	// recompute only when the branch version changes (any append or leaf switch).
-	private _cacheWasteVersion = "";
-	private _cacheWasteMisses = 0;
+	// Cache hit-rate memo for the sidebar metrics. `currentSessionMetrics()` runs on every panel render
+	// (setMetricsProvider below), and the underlying token totals need a full entry scan, so cache the
+	// rate and recompute only when the branch version changes (any append or leaf switch).
+	private _cacheHitRateVersion = "";
+	private _cacheHitRate: number | undefined;
 
 	// Built-in header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
@@ -4011,18 +4012,15 @@ export class InteractiveMode {
 		const metrics = session.getRequestMetrics();
 		const contextPercent = metrics?.contextPercent ?? session.getContextUsage()?.percent ?? undefined;
 		const version = session.sessionManager.getBranchVersion();
-		if (version !== this._cacheWasteVersion) {
-			this._cacheWasteMisses = computeCacheWaste(
-				session.sessionManager.getEntries(),
-				session.modelRuntime,
-			).missCount;
-			this._cacheWasteVersion = version;
+		if (version !== this._cacheHitRateVersion) {
+			this._cacheHitRate = computeCacheHitRate(session.getSessionStats().tokens);
+			this._cacheHitRateVersion = version;
 		}
 		return {
 			ttftMs: metrics?.ttftMs,
 			contextPercent,
 			tokensPerSecond: metrics?.tokensPerSecond,
-			cacheMisses: this._cacheWasteMisses,
+			cacheHitRate: this._cacheHitRate,
 		};
 	}
 
@@ -8308,9 +8306,10 @@ export class InteractiveMode {
 			// of the uncached portion.
 			const { input, cacheRead, cacheWrite } = stats.tokens;
 			const promptTokens = input + cacheRead + cacheWrite;
+			const hitRatePercent = computeCacheHitRate(stats.tokens);
 			info += `${theme.fg("dim", t("sessionInfo.input"))} ${promptTokens.toLocaleString()}\n`;
-			if (promptTokens > 0 && (cacheRead > 0 || cacheWrite > 0)) {
-				const hitRate = theme.fg("dim", `(${((cacheRead / promptTokens) * 100).toFixed(1)}%)`);
+			if (hitRatePercent !== undefined) {
+				const hitRate = theme.fg("dim", `(${hitRatePercent.toFixed(1)}%)`);
 				info += `  ${theme.fg("dim", t("sessionInfo.cached"))} ${cacheRead.toLocaleString()} ${hitRate}\n`;
 				const written =
 					cacheWrite > 0

@@ -110,8 +110,8 @@ type MetricsSession = {
 		| { ttftMs?: number; contextPercent?: number; tokensPerSecond?: number; outputTokens: number }
 		| undefined;
 	getContextUsage(): { percent: number | null } | undefined;
-	sessionManager: { getBranchVersion(): string; getEntries(): unknown[] };
-	modelRuntime: { getModel(): undefined };
+	getSessionStats(): { tokens: { input: number; cacheRead: number; cacheWrite: number } };
+	sessionManager: { getBranchVersion(): string };
 };
 
 type MetricsContext = {
@@ -405,7 +405,7 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			ttftMs: 120,
 			contextPercent: 8,
 			tokensPerSecond: 30,
-			cacheMisses: 0,
+			cacheHitRate: 90,
 		});
 	});
 
@@ -417,14 +417,14 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			ttftMs: 45,
 			contextPercent: 22,
 			tokensPerSecond: 12,
-			cacheMisses: 2,
+			cacheHitRate: 25,
 		});
 	});
 
 	it("restores the root session metrics after the read-only view closes", () => {
 		const context = createMetricsContext();
 		context.agentView = { taskId: "task-1" };
-		expect(modePrototype.currentSessionMetrics.call(context)).toMatchObject({ ttftMs: 45, cacheMisses: 2 });
+		expect(modePrototype.currentSessionMetrics.call(context)).toMatchObject({ ttftMs: 45, cacheHitRate: 25 });
 
 		context.agentView = undefined;
 
@@ -432,7 +432,7 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			ttftMs: 120,
 			contextPercent: 8,
 			tokensPerSecond: 30,
-			cacheMisses: 0,
+			cacheHitRate: 90,
 		});
 	});
 
@@ -444,7 +444,8 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			ttftMs: undefined,
 			contextPercent: 37,
 			tokensPerSecond: undefined,
-			cacheMisses: 0,
+			// No billed prompt tokens yet, so there is no hit rate to report.
+			cacheHitRate: undefined,
 		});
 	});
 
@@ -563,27 +564,7 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 	});
 });
 
-/** Session entries whose cache scan counts `misses` misses: one cache-reporting turn, then full re-bills. */
-function cacheMissEntries(misses: number): unknown[] {
-	const turn = (input: number, cacheRead: number) => ({
-		type: "message",
-		message: {
-			role: "assistant",
-			provider: "anthropic",
-			model: "test-model",
-			timestamp: 0,
-			usage: {
-				input,
-				output: 0,
-				cacheRead,
-				cacheWrite: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-		},
-	});
-	return [turn(0, 10_000), ...Array.from({ length: misses }, () => turn(10_000, 0))];
-}
-
+/** Stand-in session for the panel metrics; the hit rate comes from the same token totals /session reports. */
 function metricsSession(
 	id: string,
 	values: {
@@ -591,12 +572,13 @@ function metricsSession(
 		contextPercent?: number;
 		tokensPerSecond?: number;
 		percent?: number | null;
-		cacheMisses?: number;
+		/** Billed prompt tokens: the hit rate is cacheRead over input + cacheRead + cacheWrite. */
+		tokens?: { input: number; cacheRead: number; cacheWrite: number };
 	},
 ): MetricsSession {
 	const hasRequestMetrics =
 		values.ttftMs !== undefined || values.contextPercent !== undefined || values.tokensPerSecond !== undefined;
-	const entries = cacheMissEntries(values.cacheMisses ?? 0);
+	const tokens = values.tokens ?? { input: 0, cacheRead: 0, cacheWrite: 0 };
 	return {
 		getRequestMetrics: () =>
 			hasRequestMetrics
@@ -608,14 +590,24 @@ function metricsSession(
 					}
 				: undefined,
 		getContextUsage: () => (values.percent === undefined ? undefined : { percent: values.percent }),
-		sessionManager: { getBranchVersion: () => `${id}:${entries.length}`, getEntries: () => entries },
-		modelRuntime: { getModel: () => undefined },
+		getSessionStats: () => ({ tokens }),
+		sessionManager: { getBranchVersion: () => `${id}:${tokens.input}:${tokens.cacheRead}:${tokens.cacheWrite}` },
 	};
 }
 
 function createMetricsContext(): MetricsContext {
-	const root = metricsSession("root", { ttftMs: 120, contextPercent: 8, tokensPerSecond: 30 });
-	const child = metricsSession("child", { ttftMs: 45, contextPercent: 22, tokensPerSecond: 12, cacheMisses: 2 });
+	const root = metricsSession("root", {
+		ttftMs: 120,
+		contextPercent: 8,
+		tokensPerSecond: 30,
+		tokens: { input: 1000, cacheRead: 9000, cacheWrite: 0 },
+	});
+	const child = metricsSession("child", {
+		ttftMs: 45,
+		contextPercent: 22,
+		tokensPerSecond: 12,
+		tokens: { input: 3000, cacheRead: 1000, cacheWrite: 0 },
+	});
 	const runtimeHost: MetricsContext["runtimeHost"] = {
 		session: root,
 		orchestrator: {

@@ -26,7 +26,8 @@ export interface OrchestratorPanelMetrics {
 	ttftMs?: number;
 	contextPercent?: number;
 	tokensPerSecond?: number;
-	cacheMisses?: number;
+	/** Prompt-cache hit rate in percent, the same figure the session panel reports as Cached. */
+	cacheHitRate?: number;
 }
 
 export interface OrchestratorPanelAgent {
@@ -586,13 +587,22 @@ export function formatContextPercent(value: number | undefined): string {
 	return safe === undefined ? "—" : `${Math.round(safe)}%`;
 }
 
-/** Fixed four-cell footer: TTFT, context usage, output speed, and session cache misses. Missing values stay explicit. */
+/**
+ * Cache hit rate as a whole percentage. Unlike the other cells a measured 0% is a real reading, so
+ * only an unknown history reads as an em dash.
+ */
+export function formatCacheHitRate(value: number | undefined): string {
+	if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+	return `${Math.round(value)}%`;
+}
+
+/** Fixed four-cell footer: TTFT, context usage, output speed, and the session's prompt-cache hit rate. */
 export function buildMetricsCells(metrics: OrchestratorPanelMetrics | undefined): [string, string, string, string] {
 	return [
 		`${t("orchestrator.panel.ttft")} ${formatTtft(metrics?.ttftMs)}`,
 		`${t("orchestrator.panel.context")} ${formatContextPercent(metrics?.contextPercent)}`,
 		`${t("orchestrator.panel.tps")} ${formatTokensPerSecond(metrics?.tokensPerSecond)}`,
-		`${t("orchestrator.panel.cacheMiss")} ${String(metrics?.cacheMisses ?? 0)}`,
+		`${t("orchestrator.panel.cacheHit")} ${formatCacheHitRate(metrics?.cacheHitRate)}`,
 	];
 }
 
@@ -605,7 +615,7 @@ function renderMetricsLine(metrics: OrchestratorPanelMetrics | undefined, width:
 	const cells = buildMetricsCells(metrics);
 	const full = cells.join(" ");
 	if (visibleWidth(full) <= lineWidth) return full;
-	// Cache misses are the newest reading, so they go before the established cells are cut.
+	// The cache cell is the newest reading, so it goes before the established cells are cut.
 	const withoutCache = `${cells[0]} ${cells[1]} ${cells[2]}`;
 	if (visibleWidth(withoutCache) <= lineWidth) return withoutCache;
 	const timings = `${cells[0]} ${cells[2]}`;

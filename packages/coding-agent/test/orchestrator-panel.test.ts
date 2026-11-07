@@ -2,6 +2,7 @@ import type { AgentMessage } from "@vanora/agent";
 import { getKeybindings, setKeybindings, stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@vanora/tui";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
+import { computeCacheHitRate } from "../src/core/cache-stats.ts";
 import { getMessageKeys, setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { MainTaskStatus } from "../src/core/main-task.ts";
@@ -12,6 +13,7 @@ import {
 	buildAgentRows,
 	buildMetricsCells,
 	formatAssignmentStatus,
+	formatCacheHitRate,
 	formatContextPercent,
 	formatTokensPerSecond,
 	formatTtft,
@@ -829,34 +831,38 @@ describe("orchestrator panel", () => {
 	});
 
 	test("shows the missing-metric placeholders and formats present metrics", () => {
-		expect(buildMetricsCells(undefined)).toEqual(["TTFT —", "CTX —", "TPS —", "MISS 0"]);
-		expect(buildMetricsCells({})).toEqual(["TTFT —", "CTX —", "TPS —", "MISS 0"]);
-		expect(buildMetricsCells({ ttftMs: 150, contextPercent: 42.4, tokensPerSecond: 12.34, cacheMisses: 3 })).toEqual([
-			"TTFT 150ms",
-			"CTX 42%",
-			"TPS 12.3",
-			"MISS 3",
-		]);
-		expect(buildMetricsCells({ cacheMisses: 0 })).toContain("MISS 0");
+		expect(buildMetricsCells(undefined)).toEqual(["TTFT —", "CTX —", "TPS —", "CACHE —"]);
+		expect(buildMetricsCells({})).toEqual(["TTFT —", "CTX —", "TPS —", "CACHE —"]);
+		expect(
+			buildMetricsCells({ ttftMs: 150, contextPercent: 42.4, tokensPerSecond: 12.34, cacheHitRate: 90.4 }),
+		).toEqual(["TTFT 150ms", "CTX 42%", "TPS 12.3", "CACHE 90%"]);
 	});
 
-	test("renders the cache miss cell and drops it when the width is too small", () => {
+	// Zero history (no billed prompt tokens yet) has no hit rate, so the cell reads as unknown
+	// instead of dividing by zero.
+	test("renders an unknown cache hit rate for a session without history", () => {
+		expect(computeCacheHitRate({ input: 0, cacheRead: 0, cacheWrite: 0 })).toBeUndefined();
+		const cells = buildMetricsCells({ cacheHitRate: computeCacheHitRate({ input: 0, cacheRead: 0, cacheWrite: 0 }) });
+		expect(cells[3]).toBe("CACHE —");
+	});
+
+	test("keeps a measured zero hit rate and drops the cache cell first when narrow", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" })]);
-		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9, cacheMisses: 3 });
+		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9, cacheHitRate: 0 });
 
 		const footer = stripTerminalSequences(renderPanel(panel, 38, 20).at(-1) ?? "");
-		expect(footer).toContain("MISS 3");
+		expect(footer).toContain("CACHE 0%");
 
-		// 30 columns fit TTFT, CTX, and TPS, so MISS is the first cell dropped.
+		// 30 columns fit TTFT, CTX, and TPS, so the cache cell is the first one dropped.
 		const narrow = stripTerminalSequences(renderPanel(panel, 30, 20).at(-1) ?? "");
-		expect(narrow).not.toContain("MISS");
+		expect(narrow).not.toContain("CACHE");
 		expect(narrow).toContain("CTX 12%");
 		expect(narrow).not.toContain("…");
 
-		// 14 columns only fit the bare values, so the MISS cell is dropped entirely.
+		// 14 columns only fit the bare values, so the cache cell is dropped entirely.
 		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14, 20).at(-1) ?? "");
-		expect(valuesOnly).not.toContain("MISS");
+		expect(valuesOnly).not.toContain("CACHE");
 	});
 
 	test("reports time to first token in ms and switches to seconds past one second", () => {
@@ -877,6 +883,14 @@ describe("orchestrator panel", () => {
 		expect(formatTokensPerSecond(12.34)).toBe("12.3");
 		expect(formatTokensPerSecond(0.04)).toBe("0.0");
 		expect(formatContextPercent(42.6)).toBe("43%");
+	});
+
+	test("formats the cache hit rate as a whole percentage, with a real 0% kept", () => {
+		for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined]) {
+			expect(formatCacheHitRate(value)).toBe("—");
+		}
+		expect(formatCacheHitRate(0)).toBe("0%");
+		expect(formatCacheHitRate(90.4)).toBe("90%");
 	});
 
 	test("keeps a real footer reading intact at the sidebar width", () => {

@@ -374,7 +374,7 @@ describe("AgentSession cache misses", () => {
 		};
 	}
 
-	/** The exact expression `currentSessionMetrics()` uses to fill the sidebar cell. */
+	/** Miss accounting from the same scan the transcript notices use; the sidebar cell shows the hit rate instead. */
 	function cacheMisses(harness: Harness): number {
 		return computeCacheWaste(harness.session.sessionManager.getEntries(), harness.session.modelRuntime).missCount;
 	}

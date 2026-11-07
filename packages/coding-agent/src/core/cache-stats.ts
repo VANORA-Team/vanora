@@ -29,6 +29,24 @@ export interface CacheWasteTotals {
 	missCount: number;
 }
 
+/** Prompt token totals of a request or a session, as billed by the provider. */
+export interface PromptTokenTotals {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+/**
+ * Prompt-cache hit rate: the share of prompt tokens served from cache, in percent.
+ * Undefined when no prompt tokens were billed yet or the provider never reported
+ * cache activity, since a 0% rate there says nothing about cache behaviour.
+ */
+export function computeCacheHitRate(tokens: PromptTokenTotals): number | undefined {
+	const promptTokens = tokens.input + tokens.cacheRead + tokens.cacheWrite;
+	if (promptTokens <= 0 || (tokens.cacheRead <= 0 && tokens.cacheWrite <= 0)) return undefined;
+	return (tokens.cacheRead / promptTokens) * 100;
+}
+
 /** Minimal pricing lookup, satisfied by ModelRuntime. Cost is $/million tokens. */
 export interface ModelPriceSource {
 	getModel(provider: string, modelId: string): { cost: { cacheRead: number } } | undefined;
