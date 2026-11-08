@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildStatus } from "../src/core/status.ts";
+import { buildStatus, formatStatus } from "../src/core/status.ts";
 
 describe("buildStatus", () => {
 	it("exits 0 when every part is ready or paused", () => {
@@ -32,5 +32,25 @@ describe("buildStatus", () => {
 			{ subtaskId: "s2", silentMs: 9_000, attempt: 2 },
 			{ subtaskId: "s1", silentMs: 2_000, attempt: 1 },
 		]);
+	});
+});
+
+describe("formatStatus", () => {
+	const report = buildStatus({
+		health: { scheduler: "ready", jobs: "error" },
+		progress: [
+			{ subtaskId: "s1", silentMs: 2_000, alive: true, attempt: 1 },
+			{ subtaskId: "s2", silentMs: 0, alive: false, attempt: 3 },
+		],
+	});
+
+	it("renders the exit code, health, dead and silent subtasks", () => {
+		expect(formatStatus(report)).toBe(
+			"exit 2\nhealth: jobs=error scheduler=ready\ndead: s2 (silent 0s)\nsilent: s1 2s (attempt 1)\n",
+		);
+	});
+
+	it("renders JSON for scripts", () => {
+		expect(JSON.parse(formatStatus(report, "json"))).toMatchObject({ exitCode: 2 });
 	});
 });

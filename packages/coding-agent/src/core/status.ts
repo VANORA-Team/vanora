@@ -46,3 +46,18 @@ export function buildStatus(input: StatusInput): StatusReport {
 			.map((facts) => ({ subtaskId: facts.subtaskId, silentMs: facts.silentMs, attempt: facts.attempt })),
 	};
 }
+
+/** One-line-per-fact rendering for the operator; JSON stays available for scripts. */
+export function formatStatus(report: StatusReport, format: "text" | "json" = "text"): string {
+	if (format === "json") return JSON.stringify(report, null, 2);
+	const lines = [`exit ${report.exitCode}`];
+	const health = Object.entries(report.health).sort(([a], [b]) => a.localeCompare(b));
+	lines.push(
+		health.length ? `health: ${health.map(([name, state]) => `${name}=${state}`).join(" ")}` : "health: (none)",
+	);
+	for (const dead of report.dead) lines.push(`dead: ${dead.subtaskId} (silent ${Math.round(dead.silentMs / 1000)}s)`);
+	for (const silent of report.silent) {
+		lines.push(`silent: ${silent.subtaskId} ${Math.round(silent.silentMs / 1000)}s (attempt ${silent.attempt})`);
+	}
+	return `${lines.join("\n")}\n`;
+}
