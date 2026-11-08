@@ -239,6 +239,16 @@ export const AssignmentSchema = Type.Object({
 	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
 	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+	delivered: Type.Optional(
+		Type.Array(
+			Type.Object({
+				message: Type.String({ maxLength: 4000 }),
+				mode: StringEnum(["steer", "queue"] as const),
+				at: Type.String(),
+			}),
+			{ maxItems: 50 },
+		),
+	),
 	validations: Type.Optional(
 		Type.Array(
 			Type.Object({
@@ -884,7 +894,12 @@ export class TaskScheduler {
 	}
 
 	/** Start an assignment, or continue the same agent when feedback follows a completed run. */
-	async sendAssignment(id: string, message?: string, signal?: AbortSignal): Promise<Assignment> {
+	async sendAssignment(
+		id: string,
+		message?: string,
+		signal?: AbortSignal,
+		mode: "steer" | "queue" = "steer",
+	): Promise<Assignment> {
 		const task = this.inspect(id);
 		const additional = message?.trim();
 		const instruction =
@@ -894,6 +909,15 @@ export class TaskScheduler {
 					: task.message
 				: (additional ?? "");
 		if (!instruction || instruction.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
+		// A running attempt takes the message between its tool calls; anything else becomes a
+		// new attempt, so a steer never silently starts a second run.
+		if (task.status === "running" && mode === "steer" && task.agentId) {
+			await this.host.send(task.agentId, instruction, { behavior: "steer" });
+			const at = new Date().toISOString();
+			const delivered = [...(task.delivered ?? []), { message: instruction, mode, at }].slice(-50);
+			this.save({ ...task, delivered });
+			return this.inspect(id);
+		}
 		if (task.status !== "created") return this.continue(id, instruction, signal);
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();

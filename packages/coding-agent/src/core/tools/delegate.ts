@@ -391,6 +391,12 @@ const subagentSendParameters = Type.Object(
 		action: Type.Literal("send"),
 		taskId: Type.String({ minLength: 1, description: "Task id (the assignment id) to start or continue." }),
 		message: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
+		mode: Type.Optional(
+			StringEnum(["steer", "queue"] as const, {
+				description:
+					"How a running assignment receives the message: steer injects it between tool calls (default), queue starts a new attempt after the current one ends.",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -497,7 +503,12 @@ export function createTaskSubagentTool(
 				case "send": {
 					rejectUnexpectedFields(params.action, params, ["taskId", "message"]);
 					if (!params.taskId) throw new Error("taskId is required");
-					const task = await scheduler.sendAssignment(params.taskId, params.message, signal);
+					const task = await scheduler.sendAssignment(
+						params.taskId,
+						params.message,
+						signal,
+						"mode" in params ? params.mode : undefined,
+					);
 					return result(assignmentSummary(task));
 				}
 				case "stop": {
