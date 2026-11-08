@@ -977,5 +977,8 @@
 	"llama.accessRequiredTerms": "需要 Hugging Face 访问权限\n{id}\n\n请在以下 URL 接受访问条款:\nhttps://huggingface.co/{id}\n\nllama.cpp server 需要具有访问权限的 HF_TOKEN.",
 	"sessionSelector.messageMeta": "{count} 条消息 · {age}",
 	"orchestrator.panel.pending": "待决定 {count} 项 ▶",
-	"orchestrator.panel.taskProgress": "✓{done}/{total}"
+	"orchestrator.panel.taskProgress": "✓{done}/{total}",
+	"orchestrator.pending.none": "没有待决定事项",
+	"orchestrator.pending.done": "待决定事项已答复",
+	"orchestrator.pending.sameAsPrevious": "与上一条相同"
 }

@@ -1203,6 +1203,7 @@ export class InteractiveMode {
 			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
 		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
 		this.orchestratorPanel.onOpenMain = () => this.handleMainRowAction();
+		this.orchestratorPanel.onOpenPending = () => void this.openPendingDecisions();
 		this.orchestratorPanel.onCancelAgent = (taskId) => this.cancelOrchestratorAgent(taskId);
 		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
 		this.orchestratorPanel.onWorktreeBlocked = (message) => this.showStatus(message);
@@ -3958,6 +3959,32 @@ export class InteractiveMode {
 	}
 
 	/** Both prompts use the `ask` question UI; the runtime applies the transition the answer picks. */
+	/** Ask the open decisions one at a time and hand each answer back to the lead that asked. */
+	private async openPendingDecisions(): Promise<void> {
+		const orchestrator = this.runtimeHost.orchestrator;
+		const items = orchestrator?.pendingItems?.() ?? [];
+		if (!items.length || !orchestrator?.answerPending) {
+			this.showStatus(t("orchestrator.pending.none"));
+			return;
+		}
+		const sameAsPrevious = t("orchestrator.pending.sameAsPrevious");
+		let previous: string | undefined;
+		for (const { item } of items) {
+			const options = [
+				...item.options.map((option) => ({ label: option.label })),
+				...(previous ? [{ label: sameAsPrevious }] : []),
+			];
+			const answers = await this.showExtensionAsk([{ question: item.question, options }]);
+			if (!answers) return;
+			const picked = answers[0]?.[0]?.trim();
+			const answer = picked === sameAsPrevious && previous ? previous : picked;
+			if (!answer) continue;
+			previous = answer;
+			await orchestrator.answerPending(item.id, answer);
+		}
+		this.showStatus(t("orchestrator.pending.done"));
+	}
+
 	private async promptMainTask(task: MainTask): Promise<void> {
 		if (task.status === "pending_approval") {
 			const question = buildPlanApprovalQuestion(task);

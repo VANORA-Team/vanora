@@ -741,6 +741,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	onCancelAgent?: (taskId: string) => void;
 	/** Leave the read-only child view and show the main conversation again. */
 	onOpenMain?: () => void;
+	/** Open the pending-decision window for the row that counts them. */
+	onOpenPending?: () => void;
 	onClose?: () => void;
 	/** Cancel the running turn, if there is one, without leaving the panel. */
 	onCancelTurn?: () => void;
@@ -1227,6 +1229,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		// focus back after the click dispatched the action.
 		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "main") this.onOpenMain?.();
+		if (row?.kind === "pending") this.onOpenPending?.();
 		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
 		return { handled: true, ...(navigates ? {} : { focus: true }), render: changed || row?.kind === "worktreeGroup" };
 	}
