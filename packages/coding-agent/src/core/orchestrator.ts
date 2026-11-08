@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { getAgentDir } from "../config.ts";
 import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
@@ -273,6 +274,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	try {
 		scheduler = new TaskScheduler({
 			...options.limits,
+			statusDir: getAgentDir(),
 			resolveWorktree,
 			resolvePlannerStep,
 			host,

@@ -3,10 +3,9 @@ import { isAbsolute, resolve } from "node:path";
 import { StringEnum } from "@vanora/ai";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import { getAgentDir } from "../config.ts";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
-import { processHealth } from "./health.ts";
+import { HealthBoard } from "./health.ts";
 import {
 	abandonResult,
 	acceptResult,
@@ -291,6 +290,8 @@ export interface TaskSchedulerOptions {
 	settingsManager: SettingsManager;
 	maxDispatches?: number;
 	maxMessages?: number;
+	/** Directory the status report is written to; omitted means no report is persisted. */
+	statusDir?: string;
 	/** Called for newly created and restored children, before any work is scheduled. */
 	configureAgent?: (agent: AgentSession, task: Assignment) => void;
 	getWorkerTools: () => string[];
@@ -443,7 +444,7 @@ export class TaskScheduler {
 	readonly host: SessionHost;
 	readonly root: AgentSession;
 	/** Health entries this scheduler owns; read by the status command and the panel. */
-	readonly health = processHealth;
+	readonly health = new HealthBoard();
 	/** Observable progress per subtask, fed by every persisted change. */
 	readonly progress = new ProgressTracker();
 	readonly settingsManager: SettingsManager;
@@ -1801,7 +1802,12 @@ export class TaskScheduler {
 		this.progress.setAttempt(task.id, snapshot.attempt);
 		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
 		this.progress.record(task.id);
-		writeStatusFile(getAgentDir(), buildStatus({ health: this.health.snapshot(), progress: this.progress.all() }));
+		if (this.options.statusDir) {
+			writeStatusFile(
+				this.options.statusDir,
+				buildStatus({ health: this.health.snapshot(), progress: this.progress.all() }),
+			);
+		}
 		this.emit({ type: "task", task: structuredClone(snapshot) });
 	}
 
