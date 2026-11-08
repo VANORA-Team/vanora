@@ -1,0 +1,46 @@
+import { describe, expect, it } from "vitest";
+import { type AssignmentGateway, TaskDispatcher } from "../src/core/task-bridge.ts";
+import { TaskStore } from "../src/core/task-store.ts";
+
+function setup() {
+	const store = new TaskStore();
+	const task = store.addTask({ requestId: store.addRequest("把按钮文案改成 Save").id, title: "保存按钮文案" });
+	const created: { role: string; task: string }[] = [];
+	const cancelled: string[] = [];
+	const gateway: AssignmentGateway = {
+		createAssignment: async (input) => {
+			created.push({ role: input.role, task: input.task });
+			return { id: "a1", agentId: "agent-1" };
+		},
+		cancel: async (id) => {
+			cancelled.push(id);
+			return {};
+		},
+	};
+	return { store, task, gateway, created, cancelled, dispatcher: new TaskDispatcher(store, gateway) };
+}
+
+describe("TaskDispatcher", () => {
+	it("creates a subtask and its assignment together", async () => {
+		const { task, dispatcher, created } = setup();
+		const { subtask, assignmentId } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(created).toEqual([{ role: "scout", task: "查引用点" }]);
+		expect(assignmentId).toBe("a1");
+		expect(subtask.state).toBe("running");
+	});
+
+	it("maps the assignment back to its subtask", async () => {
+		const { task, dispatcher } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(dispatcher.subtaskFor("a1")).toBe(subtask.id);
+	});
+
+	it("stops through the scheduler before marking the subtask cancelled", async () => {
+		const { task, dispatcher, cancelled, store } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		const stopped = await dispatcher.stop(subtask.id);
+		expect(cancelled).toEqual(["a1"]);
+		expect(stopped.state).toBe("cancelled");
+		expect(store.requireSubtask(subtask.id).state).toBe("cancelled");
+	});
+});
