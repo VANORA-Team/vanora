@@ -1202,9 +1202,18 @@ export class InteractiveMode {
 		// The panel's clipboard services come from the renderer, like every other pane's.
 		this.orchestratorPanel.onCopy = () =>
 			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
-		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
-		this.orchestratorPanel.onOpenMain = () => this.handleMainRowAction();
-		this.orchestratorPanel.onOpenPending = () => void this.openPendingDecisions();
+		this.orchestratorPanel.onOpenAgent = (taskId) => {
+			if (this.focusOpenDialog()) return;
+			this.openAgentView(taskId);
+		};
+		this.orchestratorPanel.onOpenMain = () => {
+			if (this.focusOpenDialog()) return;
+			this.handleMainRowAction();
+		};
+		this.orchestratorPanel.onOpenPending = () => {
+			if (this.focusOpenDialog()) return;
+			void this.openPendingDecisions();
+		};
 		this.orchestratorPanel.onCancelAgent = (taskId) => this.cancelOrchestratorAgent(taskId);
 		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
 		this.orchestratorPanel.onWorktreeBlocked = (message) => this.showStatus(message);
@@ -3690,6 +3699,14 @@ export class InteractiveMode {
 		}
 		const panel = this.orchestratorPanel;
 		if (!panel) return;
+		// A dialog owns the keyboard until it is answered or dismissed; the toggle only changes the
+		// layout, so the answer field keeps focus and its text.
+		if (this.extensionDialogs.length > 0) {
+			this.sidebarEnabled = !this.sidebarEnabled;
+			panel.refresh();
+			this.ui.requestRender();
+			return;
+		}
 		if (panel.focused) {
 			this.sidebarEnabled = false;
 		} else {
@@ -4062,9 +4079,26 @@ export class InteractiveMode {
 	 * agent view is open the editable editor stays out of the slot and the view keeps focus, so no
 	 * path can put a submittable editor behind the transcript.
 	 */
+	/** Put the keyboard back on the dialog that is waiting for an answer, if there is one. */
+	private focusOpenDialog(): boolean {
+		const top = this.extensionDialogs.at(-1);
+		if (!top) return false;
+		this.ui.setFocus(top.component);
+		this.ui.requestRender();
+		return true;
+	}
+
 	private restoreEditorSlot(editor: Component = this.editor as Component): void {
 		if (this.agentView) {
 			this.showAgentViewSlot();
+			return;
+		}
+		// A dialog owns the editor slot; restoring the editor here would hide it while its promise
+		// stays pending, which leaves the UI waiting for an answer it can no longer show.
+		const top = this.extensionDialogs.at(-1);
+		if (top) {
+			this.setEditorSlot(top.component);
+			this.programStatus.setBlocked("extension-dialog", top.blocked);
 			return;
 		}
 		this.setEditorSlot(editor);

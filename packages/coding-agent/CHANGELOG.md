@@ -23,6 +23,7 @@
 - Added `validation.fullCheck`: commands the delivery pipeline runs over the whole change, each as an argument list without a shell.
 - Added the delivery pipeline: rebase, run the full checks on the rebased tree, then fast-forward the mainline; a conflict or a failing check stops it before the mainline moves.
 - `orchestrator_merges` now runs the configured full checks on the rebased mainline and keeps a failed pull request from landing.
+- Fixed an open dialog being hidden by a view switch: restoring the editor slot now keeps the dialog on top and focused, and sidebar navigation no longer takes the keyboard from it.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.
 - Added interface i18n with English and Simplified Chinese catalogs for interactive-mode UI: startup help, selectors, settings, dialogs, prompts, and status messages. Choose a language with the `language` setting, `/settings`, or `--lang`; `auto` follows the terminal locale. See [Interface Language](docs/i18n.md).
 

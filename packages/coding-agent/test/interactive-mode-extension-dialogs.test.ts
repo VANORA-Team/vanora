@@ -20,6 +20,7 @@ type DialogMethods = {
 		factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: T) => void) => Component,
 		options?: { blocked?: { kind: "permission" | "question" | "auth"; message: string } },
 	): Promise<T>;
+	restoreEditorSlot(editor?: Component): void;
 	setCustomEditorComponent(
 		factory: ((tui: unknown, theme: unknown, keybindings: unknown) => Component) | undefined,
 	): void;
@@ -209,5 +210,19 @@ describe("InteractiveMode extension dialogs", () => {
 		await expect(confirmed).resolves.toBe(true);
 		expect(context.focused).toBe(customEditor);
 		expect(context.editorContainer.children).toEqual([customEditor]);
+	});
+
+	it("keeps an open dialog visible when the editor slot is restored", async () => {
+		const context = createContext();
+		const pending = context.showExtensionConfirm("Decision", "answer me");
+
+		// Leaving and returning to a view restores the slot; the dialog must stay on top of it.
+		context.restoreEditorSlot();
+
+		expect(visible(context)).toContain("Decision");
+		expect(context.focused).not.toBe(context.editor);
+		context.focused?.handleInput?.("\x1b");
+		await expect(pending).resolves.toBe(false);
+		expect(context.focused).toBe(context.editor);
 	});
 });
