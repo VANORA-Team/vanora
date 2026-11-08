@@ -989,5 +989,8 @@
 	"orchestrator.pending.hint": "Tab switches list and input, ↑↓ changes task, digits pick an option",
 	"orchestrator.panel.title": "Orchestration",
 	"orchestrator.panel.orchestratorRunning": "Orchestrator, running",
-	"orchestrator.panel.orchestratorIdle": "Orchestrator, idle"
+	"orchestrator.panel.orchestratorIdle": "Orchestrator, idle",
+	"orchestrator.pending.focusTasks": "Task list",
+	"orchestrator.pending.focusConversation": "Conversation",
+	"orchestrator.pending.focusInput": "Answer"
 }

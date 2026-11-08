@@ -71,8 +71,8 @@ describe("pending window", () => {
 
 	test("answers one decision, advances to the next task and finishes", () => {
 		const p = window(tasks);
-		p.input(tab, "n", "o", "w", enter);
-		p.input(tab, "2", enter);
+		p.input(tab, tab, "n", "o", "w", enter);
+		p.input("2", enter);
 		expect(p.done).toHaveBeenCalledWith([
 			{ id: "p-1", answer: "now" },
 			{ id: "p-2", answer: "JSON" },
@@ -83,5 +83,25 @@ describe("pending window", () => {
 		const p = window(tasks);
 		p.input(esc);
 		expect(p.done).toHaveBeenCalledWith(undefined);
+	});
+
+	test("keeps the answered conversation readable above the open question", () => {
+		const p = window(tasks);
+		p.input(tab, tab, "n", "o", "w", enter);
+		// The first task is fully answered; the list still reaches it so its exchange stays visible.
+		p.input(tab, tab, "\x1b[A");
+		const text = p.text();
+		expect(text).toContain("Q: 用哪个接口？");
+		expect(text).toContain("A: now");
+	});
+
+	test("cycles the task list, the conversation and the answer field", () => {
+		const p = window(tasks);
+		p.input(tab);
+		expect(p.text()).toContain("Conversation");
+		p.input(tab);
+		expect(p.text()).toContain("Answer");
+		p.input(tab);
+		expect(p.text()).toContain("Task list");
 	});
 });

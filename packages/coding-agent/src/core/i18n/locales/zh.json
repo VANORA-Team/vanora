@@ -989,5 +989,8 @@
 	"orchestrator.pending.hint": "Tab 切换列表与输入，↑↓ 换任务，数字键选择选项",
 	"orchestrator.panel.title": "编排",
 	"orchestrator.panel.orchestratorRunning": "编排者，进行中",
-	"orchestrator.panel.orchestratorIdle": "编排者，空闲"
+	"orchestrator.panel.orchestratorIdle": "编排者，空闲",
+	"orchestrator.pending.focusTasks": "任务列表",
+	"orchestrator.pending.focusConversation": "对话",
+	"orchestrator.pending.focusInput": "输入"
 }

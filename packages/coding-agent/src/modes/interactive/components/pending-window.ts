@@ -80,7 +80,9 @@ export function createPendingWindow(
 	const answers: PendingWindowAnswer[] = [];
 	const remaining = tasks.map((task) => task.decisions.length);
 	let taskIndex = firstTaskWithDecisions(0);
-	let focus: "tasks" | "input" = "tasks";
+	let focus: "tasks" | "conversation" | "input" = "tasks";
+	/** Question and answer pairs already settled in this window, per task. */
+	const history = new Map<string, { question: string; answer: string }[]>();
 	let optionIndex = -1;
 	let focused = false;
 	let finished = false;
@@ -121,6 +123,8 @@ export function createPendingWindow(
 	function advance(): void {
 		optionIndex = -1;
 		input.setValue("");
+		// The next question takes the answer field straight away; the list stays one Tab behind.
+		focus = "input";
 		const next = firstTaskWithDecisions(taskIndex);
 		if (next !== -1) {
 			taskIndex = next;
@@ -149,6 +153,10 @@ export function createPendingWindow(
 					? previousAnswer()!
 					: text;
 		answers.push({ id: decision.id, answer: picked });
+		const task = tasks[taskIndex];
+		if (task) {
+			history.set(task.key, [...(history.get(task.key) ?? []), { question: decision.question, answer: picked }]);
+		}
 		remaining[taskIndex] = (remaining[taskIndex] ?? 1) - 1;
 		advance();
 	}
@@ -158,16 +166,10 @@ export function createPendingWindow(
 
 	function moveTask(delta: number): void {
 		if (tasks.length === 0) return;
-		let index = taskIndex;
-		for (let step = 0; step < tasks.length; step += 1) {
-			index = (index + delta + tasks.length) % tasks.length;
-			if ((remaining[index] ?? 0) > 0) {
-				taskIndex = index;
-				optionIndex = -1;
-				refresh();
-				return;
-			}
-		}
+		// Every task is reachable, including answered ones: their conversation stays readable.
+		taskIndex = (taskIndex + delta + tasks.length) % tasks.length;
+		optionIndex = -1;
+		refresh();
 	}
 
 	function leftWidth(width: number): number {
@@ -187,9 +189,18 @@ export function createPendingWindow(
 	}
 
 	function renderRight(width: number): string[] {
+		const task = tasks[taskIndex];
+		const lines: string[] = [];
+		for (const entry of task ? (history.get(task.key) ?? []) : []) {
+			lines.push(theme.fg("muted", `Q: ${entry.question}`));
+			lines.push(theme.fg("accent", `A: ${entry.answer}`));
+		}
 		const decision = currentDecision();
-		if (!decision) return [theme.fg("muted", t("orchestrator.pending.noneForTask"))];
-		const lines = wrapTextWithAnsi(decision.question, Math.max(1, width));
+		if (!decision) {
+			if (lines.length === 0) lines.push(theme.fg("muted", t("orchestrator.pending.noneForTask")));
+			return lines;
+		}
+		lines.push(...wrapTextWithAnsi(decision.question, Math.max(1, width)));
 		for (const [index, option] of decision.options.entries()) {
 			const selected = focus === "tasks" && optionIndex === index;
 			const label = `${selected ? "›" : " "} ${index + 1}) ${option}`;
@@ -219,8 +230,10 @@ export function createPendingWindow(
 		lines.push(theme.fg("border", "─".repeat(Math.max(1, width))));
 		const hint =
 			focus === "tasks"
-				? keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))
-				: keyHint("tui.select.cancel", t("orchestrator.pending.toTasks"));
+				? `${t("orchestrator.pending.focusTasks")} · ${keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))}`
+				: focus === "conversation"
+					? t("orchestrator.pending.focusConversation")
+					: t("orchestrator.pending.focusInput");
 		lines.push(theme.fg("muted", `${hint} · ${t("orchestrator.pending.hint")}`));
 		return lines;
 	}
@@ -248,12 +261,17 @@ export function createPendingWindow(
 				return;
 			}
 			if (matchesKey(data, "tab")) {
-				focus = focus === "tasks" ? "input" : "tasks";
+				// Three states: the task list, the conversation it belongs to, then the answer field.
+				focus = focus === "tasks" ? "conversation" : focus === "conversation" ? "input" : "tasks";
 				refresh();
 				return;
 			}
 			if (focus === "input") {
 				input.handleInput(data);
+				return;
+			}
+			if (focus === "conversation" && !matchesKey(data, "up") && !matchesKey(data, "down")) {
+				// The conversation pane reads; up and down still switch tasks.
 				return;
 			}
 			if (matchesKey(data, "up")) {
