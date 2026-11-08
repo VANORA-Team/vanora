@@ -10,6 +10,10 @@ export interface AssignmentGateway {
 		task: string;
 		ref?: string;
 		worktreeId?: string;
+		/** Role-matched contract the lead derived for this subtask. */
+		packet?: unknown;
+		/** Plan file a planner-backed worker executes a step from. */
+		plannerPath?: string;
 	}): Promise<{ id: string; agentId?: string }>;
 	cancel(id: string): Promise<unknown>;
 }
@@ -36,6 +40,8 @@ export class TaskDispatcher {
 		task: string;
 		ref?: string;
 		worktreeId?: string;
+		packet?: unknown;
+		plannerPath?: string;
 	}): Promise<{
 		subtask: Subtask;
 		assignmentId: string;
@@ -51,6 +57,8 @@ export class TaskDispatcher {
 			task: input.task,
 			...(input.ref ? { ref: input.ref } : {}),
 			...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+			...(input.packet !== undefined ? { packet: input.packet } : {}),
+			...(input.plannerPath ? { plannerPath: input.plannerPath } : {}),
 		});
 		this.assignmentOf.set(subtask.id, assignment.id);
 		this.subtaskOf.set(assignment.id, subtask.id);

@@ -6,9 +6,11 @@ import type { AgentSession } from "./agent-session.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
+import { createSchedulerGateway } from "./scheduler-gateway.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
+import { TaskDispatcher } from "./task-bridge.ts";
 import {
 	childRoleTools,
 	isOrchestratorTool,
@@ -359,8 +361,21 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 				if (task.request.role === "lead") {
 					const leadStore = new TaskStore();
+					const leadTask = leadStore.addTask({ requestId: task.id, title: task.request.task.slice(0, 120) });
+					const dispatcher = new TaskDispatcher(
+						leadStore,
+						createSchedulerGateway(() => {
+							if (!scheduler) throw new Error("a lead needs a scheduler to dispatch a subtask");
+							return scheduler;
+						}),
+					);
 					ensureTool("orchestrator_read", () => createOrchestratorReadTool({ store: leadStore }));
-					ensureTool("orchestrator_command", () => createOrchestratorCommandTool({ store: leadStore }));
+					ensureTool("orchestrator_command", () =>
+						createOrchestratorCommandTool({
+							store: leadStore,
+							dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTask.id }),
+						}),
+					);
 					ensureTool("orchestrator_expectation", () => createOrchestratorExpectationTool({ store: leadStore }));
 					ensureTool("orchestrator_note", () => createOrchestratorNoteTool({ store: leadStore }));
 				}

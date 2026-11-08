@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import { createSchedulerGateway } from "../src/core/scheduler-gateway.ts";
+import type { TaskRequest } from "../src/core/task-scheduler.ts";
+
+function recorder() {
+	const requests: TaskRequest[] = [];
+	const cancelled: string[] = [];
+	const gateway = createSchedulerGateway(() => ({
+		async createAssignment(request: TaskRequest) {
+			requests.push(request);
+			return { id: `assignment-${requests.length}`, agentId: "agent-1" };
+		},
+		async cancel(id: string) {
+			cancelled.push(id);
+		},
+	}));
+	return { gateway, requests, cancelled };
+}
+
+describe("scheduler gateway", () => {
+	it("passes the packet of a derived contract", async () => {
+		const { gateway, requests } = recorder();
+		const packet = { role: "scout", question: "where", targets: ["src"] };
+		await gateway.createAssignment({ role: "scout", task: "look around", packet });
+
+		expect(requests[0]).toMatchObject({ role: "scout", task: "look around", assignmentPacket: packet });
+	});
+
+	it("turns a worker step into a plan-backed request", async () => {
+		const { gateway, requests } = recorder();
+		await gateway.createAssignment({
+			role: "worker",
+			task: "step two",
+			ref: "step-2",
+			plannerPath: "plan.json",
+		});
+
+		expect(requests[0]).toMatchObject({ planStepId: "step-2", plannerPath: "plan.json" });
+		expect(requests[0].assignmentPacket).toBeUndefined();
+	});
+
+	it("refuses a worker without a planner path", async () => {
+		const { gateway } = recorder();
+		await expect(gateway.createAssignment({ role: "worker", task: "step two", ref: "step-2" })).rejects.toThrow(
+			/planner path/,
+		);
+	});
+
+	it("cancels through the scheduler", async () => {
+		const { gateway, cancelled } = recorder();
+		await gateway.cancel("assignment-1");
+		expect(cancelled).toEqual(["assignment-1"]);
+	});
+});

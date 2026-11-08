@@ -7,6 +7,16 @@ import type { TaskStore } from "../task-store.ts";
 
 export interface OrchestratorToolHost {
 	store: TaskStore;
+	/** Starts the agent that runs a subtask; omitted in tests that only exercise the store. */
+	dispatch?: (input: {
+		taskId: string;
+		role: "scout" | "planner" | "worker" | "reviewer";
+		task: string;
+		ref?: string;
+		worktreeId?: string;
+		packet?: unknown;
+		plannerPath?: string;
+	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
 	/** Directory a planner writes plans to; used to check that a step reference exists. */
 	stepExists?: (taskId: string, ref: string) => boolean;
 }
@@ -36,6 +46,17 @@ const commandItem = Type.Object(
 		taskId: Type.Optional(Type.String({ minLength: 1 })),
 		subtaskId: Type.Optional(Type.String({ minLength: 1 })),
 		prId: Type.Optional(Type.String({ minLength: 1 })),
+		question: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
+		targets: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		findingsTopic: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+		goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
+		scopeItems: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		inputs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		requiredOutputs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		acceptanceItems: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		evidenceRequirements: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		target: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+		plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 		reason: Type.Optional(Type.String({ maxLength: 1000 })),
 		dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 50 })),
 		worktreeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
@@ -44,6 +65,65 @@ const commandItem = Type.Object(
 );
 
 const RESOURCES = ["tasks", "subtasks", "pending", "merges"];
+
+type CommandItem = {
+	role?: "scout" | "planner" | "worker" | "reviewer";
+	task?: string;
+	ref?: string;
+	question?: string;
+	targets?: string[];
+	findingsTopic?: string;
+	goal?: string;
+	scopeItems?: string[];
+	inputs?: string[];
+	requiredOutputs?: string[];
+	acceptanceItems?: string[];
+	evidenceRequirements?: string[];
+	target?: string;
+};
+
+/** The role-matched contract a lead derives; a worker's contract comes from its plan step. */
+export function buildPacket(item: CommandItem): unknown {
+	const task = item.task ?? "";
+	switch (item.role) {
+		case "scout":
+			return {
+				role: "scout",
+				question: item.question?.trim() || task,
+				targets: item.targets?.length ? item.targets : [task],
+				evidenceRequirements: item.evidenceRequirements?.length
+					? item.evidenceRequirements
+					: ["cite concrete paths and what they show"],
+				findingsTopic: item.findingsTopic?.trim() || task.slice(0, 80),
+				deliverable: "persistent_findings_with_concrete_evidence",
+			};
+		case "planner":
+			return {
+				role: "planner",
+				goal: item.goal?.trim() || task,
+				scope: item.scopeItems?.length ? item.scopeItems : [task],
+				inputs: item.inputs?.length ? item.inputs : ["the task text"],
+				requiredOutputs: item.requiredOutputs?.length ? item.requiredOutputs : ["decision-closed plan steps"],
+			};
+		case "reviewer":
+			if (!item.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
+			return {
+				role: "reviewer",
+				reviewedAssignmentId: item.ref,
+				target: item.target?.trim() || task,
+				scope: item.scopeItems?.length ? item.scopeItems : [task],
+				acceptance: item.acceptanceItems?.length ? item.acceptanceItems : ["the attempt matches its packet"],
+				evidenceRequirements: item.evidenceRequirements?.length
+					? item.evidenceRequirements
+					: ["cite the concrete result or validation evidence"],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			};
+		case "worker":
+			return undefined;
+		default:
+			throw new Error("subtask needs a known role");
+	}
+}
 
 export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 	return defineTool({
@@ -89,52 +169,73 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			const results = params.items.map((item, index) => {
-				try {
-					switch (item.kind) {
-						case "subtask": {
-							if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
-							if (item.role === "worker" || item.role === "reviewer") {
-								if (!item.ref) throw new Error(`${item.role} needs ref`);
-								if (item.role === "worker") {
-									const plan = host.store.planFor(item.taskId ?? "");
-									if (plan) {
-										const readiness = stepReady(plan, item.ref);
-										if (!readiness.ready) throw new Error(readiness.reason);
+			const results = await Promise.all(
+				params.items.map(async (item, index) => {
+					try {
+						switch (item.kind) {
+							case "subtask": {
+								if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
+								const packet = buildPacket(item);
+								if (item.role === "worker" || item.role === "reviewer") {
+									if (!item.ref) throw new Error(`${item.role} needs ref`);
+									if (item.role === "worker") {
+										const plan = host.store.planFor(item.taskId ?? "");
+										if (plan) {
+											const readiness = stepReady(plan, item.ref);
+											if (!readiness.ready) throw new Error(readiness.reason);
+										}
 									}
 								}
+								if (host.dispatch) {
+									const dispatched = await host.dispatch({
+										taskId: item.taskId ?? "",
+										role: item.role,
+										task: item.task,
+										...(item.ref ? { ref: item.ref } : {}),
+										...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
+										...(packet !== undefined ? { packet } : {}),
+										...(item.plannerPath ? { plannerPath: item.plannerPath } : {}),
+									});
+									return {
+										index,
+										kind: item.kind,
+										subtaskId: dispatched.subtask.id,
+										assignmentId: dispatched.assignmentId,
+										state: dispatched.subtask.state,
+									};
+								}
+								const subtask = host.store.addSubtask({
+									taskId: item.taskId ?? "",
+									role: item.role,
+									...(item.ref ? { ref: item.ref } : {}),
+									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
+								});
+								return { index, kind: item.kind, subtaskId: subtask.id, state: subtask.state };
 							}
-							const subtask = host.store.addSubtask({
-								taskId: item.taskId ?? "",
-								role: item.role,
-								...(item.ref ? { ref: item.ref } : {}),
-								...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
-							});
-							return { index, kind: item.kind, subtaskId: subtask.id, state: subtask.state };
+							case "stop": {
+								if (!item.subtaskId) throw new Error("stop needs subtaskId");
+								return {
+									index,
+									kind: item.kind,
+									state: host.store.moveSubtask(item.subtaskId, "cancelled").state,
+								};
+							}
+							case "cancel": {
+								if (!item.taskId) throw new Error("cancel needs taskId");
+								return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
+							}
+							case "approve": {
+								if (!item.prId) throw new Error("approve needs prId");
+								return { index, kind: item.kind, approved: item.prId };
+							}
+							default:
+								throw new Error(`Unknown command kind: ${String(item.kind)}`);
 						}
-						case "stop": {
-							if (!item.subtaskId) throw new Error("stop needs subtaskId");
-							return {
-								index,
-								kind: item.kind,
-								state: host.store.moveSubtask(item.subtaskId, "cancelled").state,
-							};
-						}
-						case "cancel": {
-							if (!item.taskId) throw new Error("cancel needs taskId");
-							return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
-						}
-						case "approve": {
-							if (!item.prId) throw new Error("approve needs prId");
-							return { index, kind: item.kind, approved: item.prId };
-						}
-						default:
-							throw new Error(`Unknown command kind: ${String(item.kind)}`);
+					} catch (error) {
+						return { index, kind: item.kind, refused: error instanceof Error ? error.message : String(error) };
 					}
-				} catch (error) {
-					return { index, kind: item.kind, refused: error instanceof Error ? error.message : String(error) };
-				}
-			});
+				}),
+			);
 			return result({ results });
 		},
 	});
