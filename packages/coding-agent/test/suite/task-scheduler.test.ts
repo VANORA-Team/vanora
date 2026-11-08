@@ -39,7 +39,12 @@ const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
 const temporaryDirs: string[] = [];
 
-function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
+function testAssignmentPacket(
+	role: AgentRole,
+	task: string,
+	reviewedAssignmentId?: string,
+	files?: string[],
+): AssignmentPacket {
 	switch (role) {
 		case "lead":
 			return { role: "lead", objective: task };
@@ -64,7 +69,7 @@ function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentI
 			return {
 				role,
 				goal: task,
-				files: ["packages/coding-agent/src/example.ts"],
+				files: files ?? [`packages/coding-agent/src/${task.replace(/\W+/g, "-")}.ts`],
 				symbols: [],
 				instructions: task,
 				scope: [task],
@@ -2524,5 +2529,59 @@ describe("legacy task group restore migration", () => {
 		} finally {
 			await first.dispose();
 		}
+	});
+
+	it("refuses a second worker that claims a file a live assignment already holds", async () => {
+		const { scheduler } = await setup();
+		await scheduler.createAssignment({
+			role: "worker",
+			task: "first worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "first worker", undefined, ["src/leased.ts"]),
+		});
+		await expect(
+			scheduler.createAssignment({
+				role: "worker",
+				task: "second worker",
+				skipPlanningReason: "lease check",
+				assignmentPacket: testAssignmentPacket("worker", "second worker", undefined, ["src/leased.ts"]),
+			}),
+		).rejects.toThrow(/already claimed/);
+	});
+
+	it("lets a directory claim cover the files under it", async () => {
+		const { scheduler } = await setup();
+		await scheduler.createAssignment({
+			role: "worker",
+			task: "directory worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "directory worker", undefined, ["src/leased/"]),
+		});
+		await expect(
+			scheduler.createAssignment({
+				role: "worker",
+				task: "nested worker",
+				skipPlanningReason: "lease check",
+				assignmentPacket: testAssignmentPacket("worker", "nested worker", undefined, ["src/leased/file.ts"]),
+			}),
+		).rejects.toThrow(/already claimed/);
+	});
+
+	it("frees the claim when the holding assignment ends", async () => {
+		const { scheduler } = await setup();
+		const first = await scheduler.createAssignment({
+			role: "worker",
+			task: "cancelled worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "cancelled worker", undefined, ["src/freed.ts"]),
+		});
+		await scheduler.cancel(first.id);
+		const second = await scheduler.createAssignment({
+			role: "worker",
+			task: "handover worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "handover worker", undefined, ["src/freed.ts"]),
+		});
+		expect(second.id).toBeTruthy();
 	});
 });

@@ -436,6 +436,25 @@ function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPa
 	return structuredClone(checked);
 }
 
+/** A file or directory a worker packet claims; directories end with a slash. */
+function normalizeClaim(path: string): string {
+	const trimmed = path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+	return trimmed.endsWith("/") ? trimmed : trimmed.replace(/\/+$/, "");
+}
+
+function claimsOf(packet: AssignmentPacket | undefined): string[] {
+	if (!packet || packet.role !== "worker") return [];
+	return [...new Set((packet.files ?? []).map(normalizeClaim).filter(Boolean))];
+}
+
+/** The first claim of `next` that an existing claim covers, directly or as a parent directory. */
+function claimConflict(existing: readonly string[], next: readonly string[]): string | undefined {
+	const covers = (claim: string, file: string) =>
+		claim.endsWith("/") ? file.startsWith(claim) || file === claim.slice(0, -1) : claim === file;
+	for (const file of next) for (const claim of existing) if (covers(claim, file) || covers(file, claim)) return file;
+	return undefined;
+}
+
 function plannerExecutionPacket(step: ResolvedPlannerStep["step"]): WorkerExecutionPacket {
 	return requireWorkerPacket({
 		role: "worker",
@@ -494,6 +513,8 @@ export class TaskScheduler {
 		}
 	>();
 	private readonly listeners = new Set<(event: TaskSchedulerEvent) => void>();
+	/** Files each live assignment claims; empty for roles that do not write. */
+	private readonly claims = new Map<string, string[]>();
 	private readonly unsubscribe: () => void;
 	private suspended = true;
 	private storageFailed = false;
@@ -861,6 +882,13 @@ export class TaskScheduler {
 				reviewTargetAttempt = target.attempt;
 			}
 		}
+		const claimedFiles = claimsOf(assignmentPacket);
+		if (claimedFiles.length)
+			this.requireFreeClaims(claimedFiles, {
+				task: request.task,
+				...(request.planStepId ? { planStepId: request.planStepId } : {}),
+				...(request.plannerPath ? { plannerPath: request.plannerPath } : {}),
+			});
 		const normalized: TaskRequest = {
 			...structuredClone(request),
 			title: request.title?.trim().slice(0, 160) || request.task.trim().slice(0, 160),
@@ -895,6 +923,7 @@ export class TaskScheduler {
 		// Persist the created assignment before child creation, mirroring the old group snapshot: an
 		// interrupted or rejected creation leaves a readable created assignment rather than a gap, and
 		// the isCurrent guard below can observe it on the active branch.
+		if (claimedFiles.length) this.claims.set(task.id, claimedFiles);
 		this.save(task);
 		const roleConfig = this.settingsManager.getRoleConfig(request.role);
 		const child = await this.host.create({
@@ -1815,6 +1844,30 @@ export class TaskScheduler {
 			.catch((error: unknown) => this.reportError(error));
 	}
 
+	/**
+	 * Rejects a worker whose files another live assignment already claims. Repeating the same unit
+	 * of work is not a conflict: a step can be reworked, and an identical request deliberately runs
+	 * a second agent.
+	 */
+	private requireFreeClaims(
+		next: readonly string[],
+		work: { task: string; planStepId?: string; plannerPath?: string },
+	): void {
+		const live = new Set(["created", "queued", "running", "reported"]);
+		for (const [id, claims] of this.claims) {
+			const other = this.tasks.get(id);
+			if (!other || !live.has(other.status)) continue;
+			const sameStep =
+				work.planStepId !== undefined &&
+				other.planStepId === work.planStepId &&
+				other.plannerPath === work.plannerPath;
+			const sameRequest = other.request.task.trim() === work.task.trim();
+			if (sameStep || sameRequest) continue;
+			const conflict = claimConflict(claims, next);
+			if (conflict) throw new Error(`File ${conflict} is already claimed by ${other.request.role} assignment ${id}`);
+		}
+	}
+
 	private save(task: Assignment): void {
 		const snapshot = structuredClone(task);
 		if (!snapshot.anchorId || this.root.sessionManager.getBranch().some((entry) => entry.id === snapshot.anchorId)) {
@@ -1822,6 +1875,9 @@ export class TaskScheduler {
 			if (!snapshot.anchorId) snapshot.anchorId = entryId;
 		}
 		this.tasks.set(task.id, snapshot);
+		if (["completed", "failed", "cancelled", "interrupted", "stalled"].includes(snapshot.status)) {
+			this.claims.delete(task.id);
+		}
 		this.progress.setAttempt(task.id, snapshot.attempt);
 		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
 		this.childrenHealth.set(["cancelled", "interrupted"].includes(snapshot.status) ? "paused" : "ready");
