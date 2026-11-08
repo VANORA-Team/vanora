@@ -27,6 +27,7 @@ import { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from 
 import {
 	createOrchestratorCommandTool,
 	createOrchestratorExpectationTool,
+	createOrchestratorNoteTool,
 	createOrchestratorReadTool,
 } from "./tools/orchestrator.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
@@ -355,6 +356,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (task.request.role === "scout" || task.request.role === "reviewer") {
 					const workspace = agent.sessionManager.getCwd();
 					ensureTool("child_exec", () => createChildExecTool(workspace));
+				}
+				if (task.request.role === "lead") {
+					const leadStore = new TaskStore();
+					ensureTool("orchestrator_read", () => createOrchestratorReadTool({ store: leadStore }));
+					ensureTool("orchestrator_command", () => createOrchestratorCommandTool({ store: leadStore }));
+					ensureTool("orchestrator_expectation", () => createOrchestratorExpectationTool({ store: leadStore }));
+					ensureTool("orchestrator_note", () => createOrchestratorNoteTool({ store: leadStore }));
 				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
