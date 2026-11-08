@@ -986,5 +986,8 @@
 	"orchestrator.pending.noneForTask": "该任务没有待决定事项",
 	"orchestrator.pending.toInput": "回答",
 	"orchestrator.pending.toTasks": "任务列表",
-	"orchestrator.pending.hint": "Tab 切换列表与输入，↑↓ 换任务，数字键选择选项"
+	"orchestrator.pending.hint": "Tab 切换列表与输入，↑↓ 换任务，数字键选择选项",
+	"orchestrator.panel.title": "编排",
+	"orchestrator.panel.orchestratorRunning": "编排者，进行中",
+	"orchestrator.panel.orchestratorIdle": "编排者，空闲"
 }

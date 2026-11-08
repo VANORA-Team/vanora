@@ -59,7 +59,8 @@ describe("catalogs", () => {
 	test("never exposes the internal orchestrator name in user-facing text", () => {
 		for (const key of getMessageKeys()) {
 			// The panel root row names the orchestrator on purpose, so it is the one exception.
-			if (key === "orchestrator.panel.root") continue;
+			// The panel names the orchestrator role on purpose, like its root row.
+			if (key === "orchestrator.panel.root" || key.startsWith("orchestrator.panel.orchestrator")) continue;
 			expect(en[key], `English text for ${key}`).not.toMatch(/orchestrator/i);
 			expect(zh[key], `Chinese text for ${key}`).not.toMatch(/orchestrator|编排者/i);
 		}

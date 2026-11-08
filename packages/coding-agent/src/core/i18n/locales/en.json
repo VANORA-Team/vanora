@@ -986,5 +986,8 @@
 	"orchestrator.pending.noneForTask": "This task has no pending decision",
 	"orchestrator.pending.toInput": "answer",
 	"orchestrator.pending.toTasks": "task list",
-	"orchestrator.pending.hint": "Tab switches list and input, ↑↓ changes task, digits pick an option"
+	"orchestrator.pending.hint": "Tab switches list and input, ↑↓ changes task, digits pick an option",
+	"orchestrator.panel.title": "Orchestration",
+	"orchestrator.panel.orchestratorRunning": "Orchestrator, running",
+	"orchestrator.panel.orchestratorIdle": "Orchestrator, idle"
 }
