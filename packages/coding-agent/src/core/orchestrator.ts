@@ -16,6 +16,7 @@ import {
 	TaskScheduler,
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
+import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
 	type ChildRolePolicy,
@@ -345,6 +346,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				ensureTool("planner_plan", () =>
 					createPlannerPlanTool(planStore, identity, plannerPlanActions(task.request.role)),
 				);
+				if (task.request.role === "scout" || task.request.role === "reviewer") {
+					const workspace = agent.sessionManager.getCwd();
+					ensureTool("child_exec", () => createChildExecTool(workspace));
+				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
 				const tools = new Set(policy.allowedToolNames);

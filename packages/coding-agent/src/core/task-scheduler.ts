@@ -320,9 +320,9 @@ const ROOT_TOOLS = new Set([
 	"worktree",
 ]);
 const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
-	scout: ["read", "grep", "find", "ls", "todo"],
+	scout: ["read", "grep", "find", "ls", "todo", "child_exec"],
 	planner: ["todo"],
-	reviewer: ["read", "grep", "find", "ls", "todo"],
+	reviewer: ["read", "grep", "find", "ls", "todo", "child_exec"],
 	worker: [],
 };
 /** Root-only orchestration, inspection, and worktree controls are never available to child agents. */
