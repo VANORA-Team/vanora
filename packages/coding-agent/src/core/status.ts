@@ -61,3 +61,25 @@ export function formatStatus(report: StatusReport, format: "text" | "json" = "te
 	}
 	return `${lines.join("\n")}\n`;
 }
+
+import { readFileSync, writeFileSync } from "node:fs";
+
+/** File name a running process writes its status to, under the agent directory. */
+export const STATUS_FILE = "status.json";
+
+/** Persist a report so another process (the status command, a watchdog) can read it. */
+export function writeStatusFile(directory: string, report: StatusReport): string {
+	const path = `${directory.replace(/\/$/, "")}/${STATUS_FILE}`;
+	writeFileSync(path, formatStatus(report, "json"), "utf8");
+	return path;
+}
+
+/** Read a persisted report; undefined when the file is missing or unreadable. */
+export function readStatusFile(directory: string): StatusReport | undefined {
+	try {
+		const parsed = JSON.parse(readFileSync(`${directory.replace(/\/$/, "")}/${STATUS_FILE}`, "utf8")) as StatusReport;
+		return typeof parsed?.exitCode === "number" && typeof parsed.health === "object" ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}

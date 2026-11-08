@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildStatus, formatStatus } from "../src/core/status.ts";
+import { buildStatus, formatStatus, readStatusFile, writeStatusFile } from "../src/core/status.ts";
 
 describe("buildStatus", () => {
 	it("exits 0 when every part is ready or paused", () => {
@@ -52,5 +55,28 @@ describe("formatStatus", () => {
 
 	it("renders JSON for scripts", () => {
 		expect(JSON.parse(formatStatus(report, "json"))).toMatchObject({ exitCode: 2 });
+	});
+});
+
+describe("status file", () => {
+	it("writes and reads a report under the given directory", () => {
+		const dir = mkdtempSync(join(tmpdir(), "vanora-status-"));
+		try {
+			const report = buildStatus({ health: { scheduler: "ready" } });
+			const path = writeStatusFile(dir, report);
+			expect(path.endsWith("status.json")).toBe(true);
+			expect(readStatusFile(dir)).toMatchObject({ exitCode: 0, health: { scheduler: "ready" } });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("returns undefined when no report exists", () => {
+		const dir = mkdtempSync(join(tmpdir(), "vanora-status-empty-"));
+		try {
+			expect(readStatusFile(dir)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
