@@ -445,6 +445,7 @@ export class TaskScheduler {
 	readonly root: AgentSession;
 	/** Health entries this scheduler owns; read by the status command and the panel. */
 	readonly health = new HealthBoard();
+	private readonly childrenHealth = this.health.claim("children");
 	/** Observable progress per subtask, fed by every persisted change. */
 	readonly progress = new ProgressTracker();
 	readonly settingsManager: SettingsManager;
@@ -492,6 +493,7 @@ export class TaskScheduler {
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
 		this.health.claim("scheduler").set("ready");
+		this.childrenHealth.set("paused");
 		for (const limit of [this.maxDispatches, this.maxMessages]) {
 			if (!Number.isSafeInteger(limit) || limit < 1)
 				throw new Error("Scheduler safety limits must be positive integers");
@@ -1801,6 +1803,7 @@ export class TaskScheduler {
 		this.tasks.set(task.id, snapshot);
 		this.progress.setAttempt(task.id, snapshot.attempt);
 		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
+		this.childrenHealth.set(["cancelled", "interrupted"].includes(snapshot.status) ? "paused" : "ready");
 		this.progress.record(task.id);
 		if (this.options.statusDir) {
 			writeStatusFile(
