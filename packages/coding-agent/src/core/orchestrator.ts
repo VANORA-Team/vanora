@@ -127,8 +127,22 @@ export interface OrchestratorOptions {
 	resolvePlannerStep?: TaskSchedulerOptions["resolvePlannerStep"];
 }
 
+/** One task of the three-layer model as the sidebar needs it. */
+export interface TaskTreeSnapshot {
+	taskId: string;
+	/** The request this task serves; for a lead-owned task this is the lead assignment id. */
+	requestId: string;
+	title: string;
+	phase: string;
+	done: number;
+	total: number;
+	worktrees: { worktreeId: string; subtasks: { role: string; state: string }[] }[];
+}
+
 export interface Orchestrator {
 	scheduler: TaskScheduler;
+	/** Every task tree the orchestrator owns, root and lead alike. */
+	taskTrees?(): TaskTreeSnapshot[];
 	/** Read and manage registered worktrees through scheduler-aware lifecycle guards. */
 	worktrees?: WorktreeControlSurface;
 	/** Capture newly registered worker tools, then keep the root on its orchestration loadout. */
@@ -175,6 +189,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	let recordedTools = JSON.stringify([...workerTools].sort());
 	root.sessionManager.appendCustomEntry(WORKER_TOOLS_ENTRY, { tools: [...workerTools] });
 	let scheduler: TaskScheduler | undefined;
+	/** Tasks a lead owns; the root task store holds whatever the root created itself. */
+	const leadStores = new Map<string, TaskStore>();
 	const currentBranchId = () => root.sessionManager.getLeafId() ?? root.sessionId;
 	const findingsStore = new ScoutFindingsStore({
 		sessionManager: root.sessionManager,
@@ -370,6 +386,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 				if (task.request.role === "lead") {
 					const leadStore = new TaskStore();
+					leadStores.set(task.id, leadStore);
 					const leadTask = leadStore.addTask({ requestId: task.id, title: task.request.task.slice(0, 120) });
 					const dispatcher = new TaskDispatcher(
 						leadStore,
@@ -462,6 +479,26 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		await scheduler.restore();
 		return {
 			scheduler,
+			taskTrees: () =>
+				[taskStore, ...leadStores.values()].flatMap((store) =>
+					store.allTasks().map((task) => {
+						const subtasks = store.subtasksOf(task.id);
+						const worktrees = new Map<string, { role: string; state: string }[]>();
+						for (const subtask of subtasks) {
+							const id = subtask.worktreeId ?? "root";
+							worktrees.set(id, [...(worktrees.get(id) ?? []), { role: subtask.role, state: subtask.state }]);
+						}
+						return {
+							taskId: task.id,
+							requestId: task.requestId,
+							title: task.title,
+							phase: task.phase,
+							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
+							total: subtasks.length,
+							worktrees: [...worktrees].map(([worktreeId, items]) => ({ worktreeId, subtasks: items })),
+						};
+					}),
+				),
 			...(worktrees ? { worktrees } : {}),
 			refreshTools,
 			async dispose() {

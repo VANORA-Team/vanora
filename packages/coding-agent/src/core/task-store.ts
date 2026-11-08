@@ -61,6 +61,14 @@ export class TaskStore {
 		return task;
 	}
 
+	allTasks(): Task[] {
+		return [...this.tasks.values()];
+	}
+
+	subtasksOf(taskId: string): Subtask[] {
+		return [...this.subtasks.values()].filter((subtask) => subtask.taskId === taskId);
+	}
+
 	addPullRequest(input: { taskId: string; worktreeId: string }): PullRequest {
 		this.requireTask(input.taskId);
 		const pullRequest: PullRequest = {
