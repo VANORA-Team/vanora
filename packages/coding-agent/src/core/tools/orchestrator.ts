@@ -66,6 +66,11 @@ const commandItem = Type.Object(
 
 const RESOURCES = ["tasks", "subtasks", "pending", "merges"];
 
+/** `task/<id>` reads one task with its expectation, subtasks and open decisions. */
+function resourceTaskId(resource: string): string | undefined {
+	return resource.startsWith("task/") ? resource.slice("task/".length) || undefined : undefined;
+}
+
 type CommandItem = {
 	role?: "scout" | "planner" | "worker" | "reviewer";
 	task?: string;
@@ -141,15 +146,24 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			const [kind, id] = params.resource.split("/");
-			if (kind === "task" && id) return result(host.store.requireTask(id));
+			const taskId = resourceTaskId(params.resource);
+			if (taskId) {
+				const task = host.store.requireTask(taskId);
+				return result({
+					task,
+					subtasks: host.store.subtasksOf(task.id),
+					pending: host.store.openPending().filter((item) => item.taskId === task.id),
+				});
+			}
 			if (!RESOURCES.includes(params.resource)) throw new Error(`Unknown resource: ${params.resource}`);
 			const items =
 				params.resource === "tasks"
 					? host.store.unfinishedTasks()
 					: params.resource === "pending"
 						? host.store.openPending()
-						: [];
+						: params.resource === "subtasks"
+							? host.store.allTasks().flatMap((task) => host.store.subtasksOf(task.id))
+							: [];
 			const offset = params.offset ?? 0;
 			const limit = params.limit ?? 20;
 			return result({ items: items.slice(offset, offset + limit), total: items.length });
@@ -368,15 +382,16 @@ export function createOrchestratorNoteTool(host: OrchestratorToolHost) {
 			"Give one running subtask a fact from other work, at most 100 words. A note is context: it grants no permission and is not an instruction to widen scope.",
 		exposure: "model-only",
 		parameters: Type.Object(
-			{ subtaskId: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1, maxLength: 2000 }) },
+			{ agentId: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1, maxLength: 2000 }) },
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const words = params.text.trim().split(/\s+/);
 			if (words.length > 100) throw new Error(`A note is at most 100 words; this one has ${words.length}`);
-			if (host.store.requireSubtask(params.subtaskId).state === "queued")
-				host.store.moveSubtask(params.subtaskId, "running");
-			return result({ subtaskId: params.subtaskId, noted: true });
+			const subtask = host.store.subtaskByAgent(params.agentId);
+			if (!subtask) throw new Error(`Unknown agent: ${params.agentId}`);
+			if (subtask.state === "queued") host.store.moveSubtask(subtask.id, "running");
+			return result({ agentId: params.agentId, subtaskId: subtask.id, noted: true });
 		},
 	});
 }

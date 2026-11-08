@@ -65,6 +65,17 @@ export class TaskStore {
 		return [...this.tasks.values()];
 	}
 
+	setSubtaskAgent(id: string, agentId: string): Subtask {
+		const current = this.requireSubtask(id);
+		const updated = { ...current, agentId };
+		this.subtasks.set(id, updated);
+		return updated;
+	}
+
+	subtaskByAgent(agentId: string): Subtask | undefined {
+		return [...this.subtasks.values()].find((subtask) => subtask.agentId === agentId);
+	}
+
 	subtasksOf(taskId: string): Subtask[] {
 		return [...this.subtasks.values()].filter((subtask) => subtask.taskId === taskId);
 	}

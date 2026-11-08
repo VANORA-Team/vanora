@@ -992,5 +992,6 @@
 	"orchestrator.panel.orchestratorIdle": "Orchestrator, idle",
 	"orchestrator.pending.focusTasks": "Task list",
 	"orchestrator.pending.focusConversation": "Conversation",
-	"orchestrator.pending.focusInput": "Answer"
+	"orchestrator.pending.focusInput": "Answer",
+	"orchestrator.pending.crossTask": "Cross-task"
 }

@@ -72,6 +72,7 @@ export class TaskDispatcher {
 		this.assignmentOf.set(subtask.id, assignment.id);
 		this.subtaskOf.set(assignment.id, subtask.id);
 		this.store.moveSubtask(subtask.id, "running");
+		if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
 		return { subtask: this.store.requireSubtask(subtask.id), assignmentId: assignment.id };
 	}
 
@@ -80,6 +81,11 @@ export class TaskDispatcher {
 		const assignmentId = this.assignmentOf.get(subtaskId);
 		if (assignmentId) await this.gateway.cancel(assignmentId);
 		return this.store.moveSubtask(subtaskId, "cancelled");
+	}
+
+	/** The scheduler assignment a subtask runs, if it was dispatched. */
+	assignmentFor(subtaskId: string): string | undefined {
+		return this.assignmentOf.get(subtaskId);
 	}
 
 	/** The subtask a scheduler assignment belongs to, if any. */

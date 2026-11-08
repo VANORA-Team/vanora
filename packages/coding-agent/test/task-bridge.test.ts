@@ -62,4 +62,10 @@ describe("TaskDispatcher", () => {
 		const { dispatcher } = setup();
 		expect(dispatcher.finish({ id: "elsewhere", status: "completed" })).toBeUndefined();
 	});
+
+	it("records the session that runs the subtask", async () => {
+		const { task, dispatcher } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(dispatcher.assignmentFor(subtask.id)).toBe("a1");
+	});
 });

@@ -26,6 +26,8 @@ export interface PendingWindowTask {
 	/** Stable identity of the task; two leads can own tasks with the same local id. */
 	key: string;
 	title: string;
+	/** Highest blocking level among this task's decisions. */
+	blocking?: "global" | "task" | "none";
 	decisions: PendingWindowDecision[];
 }
 
@@ -45,26 +47,48 @@ const SAME_AS_PREVIOUS = t("orchestrator.pending.sameAsPrevious");
 export function groupPendingDecisions(
 	items: readonly {
 		ownerId: string;
-		item: { id: string; taskId?: string; question: string; options: { label: string }[] };
+		item: {
+			id: string;
+			taskId?: string;
+			question: string;
+			blocking?: "global" | "task" | "none";
+			createdAt?: number;
+			options: { label: string }[];
+		};
 	}[],
 	titles: ReadonlyMap<string, string>,
 ): PendingWindowTask[] {
+	const rank = { global: 0, task: 1, none: 2 } as const;
 	const tasks = new Map<string, PendingWindowTask>();
+	const oldest = new Map<string, number>();
 	for (const { ownerId, item } of items) {
-		const key = `${ownerId}/${item.taskId ?? ""}`;
+		// Decisions that belong to no single task wait at the top, outside every task group.
+		const key = item.taskId === undefined ? "__cross__" : `${ownerId}/${item.taskId}`;
 		const task = tasks.get(key) ?? {
 			key,
-			title: titles.get(item.taskId ?? "") ?? t("orchestrator.pending.untitled"),
+			title:
+				item.taskId === undefined
+					? t("orchestrator.pending.crossTask")
+					: (titles.get(item.taskId) ?? t("orchestrator.pending.untitled")),
+			blocking: "none" as const,
 			decisions: [],
 		};
+		const blocking = item.blocking ?? "task";
+		if (rank[blocking] < rank[task.blocking ?? "none"]) task.blocking = blocking;
 		task.decisions.push({
 			id: item.id,
 			question: item.question,
 			options: item.options.map((option) => option.label),
 		});
 		tasks.set(key, task);
+		oldest.set(key, Math.min(oldest.get(key) ?? Number.POSITIVE_INFINITY, item.createdAt ?? 0));
 	}
-	return [...tasks.values()];
+	return [...tasks.values()].sort((left, right) => {
+		if (left.key === "__cross__" || right.key === "__cross__") return left.key === "__cross__" ? -1 : 1;
+		const byRank = rank[left.blocking ?? "none"] - rank[right.blocking ?? "none"];
+		if (byRank !== 0) return byRank;
+		return (oldest.get(left.key) ?? 0) - (oldest.get(right.key) ?? 0);
+	});
 }
 
 /**
@@ -181,7 +205,8 @@ export function createPendingWindow(
 			const marker = index === taskIndex && focus === "tasks" ? "▌" : " ";
 			const count = remaining[index] ?? 0;
 			const blocked = count > 0 ? ` (${count})` : "";
-			const label = `${marker} ${task.title}${blocked}`;
+			const blocking = task.blocking === "global" ? " ●" : task.blocking === "task" ? " ◐" : "";
+			const label = `${marker} ${task.title}${blocked}${blocking}`;
 			const clipped = visibleWidth(label) > width ? label.slice(0, Math.max(0, width - 1)) : label;
 			if (index === taskIndex) return theme.fg("accent", clipped);
 			return count > 0 ? clipped : theme.fg("muted", clipped);

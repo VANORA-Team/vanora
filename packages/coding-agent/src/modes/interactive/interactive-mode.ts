@@ -188,6 +188,7 @@ import {
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
 	type OrchestratorPanelMetrics,
+	type OrchestratorPanelTask,
 	type OrchestratorPanelWorktreeControls,
 } from "./components/orchestrator-panel.ts";
 import { createPendingWindow, groupPendingDecisions, type PendingWindowResult } from "./components/pending-window.ts";
@@ -1189,7 +1190,7 @@ export class InteractiveMode {
 		this.orchestratorPanel.setMetricsProvider(() => this.currentSessionMetrics());
 		this.orchestratorPanel.setMainTaskProvider(() => this.runtimeHost.orchestrator?.scheduler.getMainTask()?.status);
 		this.orchestratorPanel.setTaskProvider(
-			() => this.runtimeHost.orchestrator?.taskTrees?.() ?? [],
+			() => this.orchestratorTaskRows(),
 			() => this.runtimeHost.orchestrator?.pendingDecisions?.() ?? 0,
 		);
 		this.orchestratorPanel.onUpdate = () => this.ui.requestRender();
@@ -3918,6 +3919,28 @@ export class InteractiveMode {
 				reviewOutcome: task.reviewOutcome,
 				todos: session ? latestTodos(session.sessionManager.getBranch()) : [],
 			};
+		});
+	}
+
+	/** Task trees with the token spend and attempt count each task row shows. */
+	private orchestratorTaskRows(): OrchestratorPanelTask[] {
+		const orchestrator = this.runtimeHost.orchestrator;
+		const trees = orchestrator?.taskTrees?.() ?? [];
+		if (!orchestrator) return trees;
+		const assignments = orchestrator.scheduler.list();
+		return trees.map((tree) => {
+			let tokens = 0;
+			let attempts = 0;
+			for (const worktree of tree.worktrees) {
+				for (const subtask of worktree.subtasks) {
+					attempts += subtask.attempt ?? 1;
+					if (!subtask.assignmentId) continue;
+					const assignment = assignments.find((item) => item.id === subtask.assignmentId);
+					const session = findTaskSession(orchestrator, subtask.assignmentId, assignment?.agentId);
+					if (session) tokens += session.getSessionStats().tokens.total;
+				}
+			}
+			return { ...tree, cost: { tokens, attempts } };
 		});
 	}
 

@@ -138,7 +138,10 @@ export interface TaskTreeSnapshot {
 	phase: string;
 	done: number;
 	total: number;
-	worktrees: { worktreeId: string; subtasks: { role: string; state: string }[] }[];
+	worktrees: {
+		worktreeId: string;
+		subtasks: { id: string; role: string; state: string; assignmentId?: string; attempt: number }[];
+	}[];
 }
 
 export interface Orchestrator {
@@ -199,6 +202,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	let scheduler: TaskScheduler | undefined;
 	/** Tasks a lead owns; the root task store holds whatever the root created itself. */
 	const leadStores = new Map<string, TaskStore>();
+	const leadDispatchers = new Map<string, TaskDispatcher>();
 	const currentBranchId = () => root.sessionManager.getLeafId() ?? root.sessionId;
 	const findingsStore = new ScoutFindingsStore({
 		sessionManager: root.sessionManager,
@@ -403,6 +407,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							return scheduler;
 						}),
 					);
+					leadDispatchers.set(task.id, dispatcher);
 					let stopListening: (() => void) | undefined;
 					stopListening = scheduler?.subscribe((event) => {
 						if (event.type !== "task") return;
@@ -515,16 +520,31 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 				throw new Error(`Unknown pending decision: ${pendingId}`);
 			},
-			taskTrees: () =>
-				[taskStore, ...leadStores.values()].flatMap((store) =>
-					store.allTasks().map((task) => {
+			taskTrees: () => {
+				const trees: TaskTreeSnapshot[] = [];
+				for (const [ownerId, store] of [["", taskStore] as const, ...leadStores]) {
+					const dispatcher = leadDispatchers.get(ownerId);
+					for (const task of store.allTasks()) {
 						const subtasks = store.subtasksOf(task.id);
-						const worktrees = new Map<string, { role: string; state: string }[]>();
+						const worktrees = new Map<
+							string,
+							{ id: string; role: string; state: string; assignmentId?: string; attempt: number }[]
+						>();
 						for (const subtask of subtasks) {
 							const id = subtask.worktreeId ?? "root";
-							worktrees.set(id, [...(worktrees.get(id) ?? []), { role: subtask.role, state: subtask.state }]);
+							const assignmentId = dispatcher?.assignmentFor(subtask.id);
+							worktrees.set(id, [
+								...(worktrees.get(id) ?? []),
+								{
+									id: subtask.id,
+									role: subtask.role,
+									state: subtask.state,
+									...(assignmentId ? { assignmentId } : {}),
+									attempt: subtask.attempt,
+								},
+							]);
 						}
-						return {
+						trees.push({
 							taskId: task.id,
 							requestId: task.requestId,
 							title: task.title,
@@ -532,9 +552,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
 							total: subtasks.length,
 							worktrees: [...worktrees].map(([worktreeId, items]) => ({ worktreeId, subtasks: items })),
-						};
-					}),
-				),
+						});
+					}
+				}
+				return trees;
+			},
 			...(worktrees ? { worktrees } : {}),
 			refreshTools,
 			async dispose() {

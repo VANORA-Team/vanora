@@ -104,4 +104,20 @@ describe("pending window", () => {
 		p.input(tab);
 		expect(p.text()).toContain("Task list");
 	});
+
+	test("puts cross-task decisions first and marks blocking ones", () => {
+		const grouped = groupPendingDecisions(
+			[
+				{ ownerId: "lead-1", item: { id: "p-1", taskId: "t-1", question: "Q1", blocking: "none", options: [] } },
+				{ ownerId: "lead-2", item: { id: "p-2", question: "Q2", blocking: "global", options: [] } },
+			],
+			new Map([["t-1", "保存按钮"]]),
+		);
+		expect(grouped[0]?.key).toBe("__cross__");
+		expect(grouped[0]?.blocking).toBe("global");
+
+		const p = window(grouped);
+		expect(p.text()).toContain("Cross-task");
+		expect(p.text()).toContain("●");
+	});
 });

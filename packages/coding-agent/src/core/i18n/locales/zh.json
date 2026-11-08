@@ -992,5 +992,6 @@
 	"orchestrator.panel.orchestratorIdle": "编排者，空闲",
 	"orchestrator.pending.focusTasks": "任务列表",
 	"orchestrator.pending.focusConversation": "对话",
-	"orchestrator.pending.focusInput": "输入"
+	"orchestrator.pending.focusInput": "输入",
+	"orchestrator.pending.crossTask": "跨任务"
 }

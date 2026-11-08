@@ -96,4 +96,25 @@ describe("orchestrator_read", () => {
 		expect(details.total).toBe(1);
 		await expect(run(read, { resource: "nonsense" })).rejects.toThrow("Unknown resource");
 	});
+
+	it("reads one task with its expectation, subtasks and open decisions", async () => {
+		const { store, task, host } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "scout" });
+		store.addPending({
+			taskId: task.id,
+			category: "acceptance",
+			question: "接受吗？",
+			options: [],
+			blocking: "task",
+		});
+		const read = createOrchestratorReadTool(host);
+		const details = (await run(read, { resource: `task/${task.id}` })) as {
+			task: { id: string };
+			subtasks: { id: string }[];
+			pending: { question: string }[];
+		};
+		expect(details.task.id).toBe(task.id);
+		expect(details.subtasks.map((item) => item.id)).toEqual([subtask.id]);
+		expect(details.pending[0]?.question).toBe("接受吗？");
+	});
 });

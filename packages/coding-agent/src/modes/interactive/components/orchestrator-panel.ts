@@ -95,9 +95,11 @@ export interface OrchestratorPanelTask {
 	title: string;
 	done: number;
 	total: number;
+	/** Token spend and attempt count of the task; shown on the task row only. */
+	cost?: { tokens: number; attempts: number };
 	worktrees: readonly {
 		worktreeId: string;
-		subtasks: readonly { role: string; state: string }[];
+		subtasks: readonly { id?: string; role: string; state: string; assignmentId?: string; attempt?: number }[];
 	}[];
 }
 
@@ -423,7 +425,6 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	const mainStatus = input.mainTaskStatus ? formatMainTaskStatus(input.mainTaskStatus) : undefined;
 	const running = input.agents.some((agent) => agent.status === "running" || agent.status === "queued");
 	const rows: OrchestratorPanelRow[] = [
-		{ kind: "title", prefix: "", text: ` ${t("orchestrator.panel.title")}` },
 		{
 			kind: "main",
 			selected: input.mainSelected === true,
@@ -436,16 +437,29 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		rows.push({ kind: "pending", prefix: "  ", text: `  ${t("orchestrator.panel.pending", { count: pending })}` });
 	}
 	const expandedTasks = new Set(input.expandedTaskIds ?? []);
+	const agentIndexById = new Map(input.agents.map((agent, index) => [agent.taskId, index]));
 	for (const task of input.tasks ?? []) {
 		const expanded = expandedTasks.has(task.taskId);
 		const selected = input.mainSelected !== true && input.selectedTaskTreeId === task.taskId;
+		// The row counts the agents' todos, which is what the user checks against the task.
+		const taskAgents = task.worktrees
+			.flatMap((worktree) => worktree.subtasks.map((subtask) => subtask.assignmentId))
+			.map((id) => (id === undefined ? undefined : agentIndexById.get(id)))
+			.filter((index): index is number => index !== undefined)
+			.map((index) => input.agents[index]!);
+		const todos = taskAgents.flatMap((agent) => agent.todos);
+		const done = todos.length ? todos.filter((todo) => todo.status === "completed").length : task.done;
+		const total = todos.length ? todos.length : task.total;
+		const cost = task.cost
+			? `${task.cost.tokens > 0 ? ` · ${task.cost.tokens}tok` : ""}${task.cost.attempts > 1 ? ` · ×${task.cost.attempts}` : ""}`
+			: "";
 		rows.push({
 			kind: "task",
 			taskId: task.taskId,
 			...(task.requestId ? { requestId: task.requestId } : {}),
 			selected,
 			prefix: "  ",
-			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done: task.done, total: task.total })}`,
+			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done, total })}${cost}`,
 		});
 		if (!expanded) continue;
 		for (const worktree of task.worktrees) {
@@ -457,15 +471,24 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 				text: `    ${LAST_BRANCH} ${worktree.worktreeId}`,
 			});
 			for (const subtask of worktree.subtasks) {
-				rows.push({
-					kind: "taskDetail",
-					taskId: task.taskId,
-					worktreeId: worktree.worktreeId,
-					prefix: "      ",
-					text: `      ${subtask.role} ${subtask.state}`,
-				});
+				const agentIndex = subtask.assignmentId ? agentIndexById.get(subtask.assignmentId) : undefined;
+				if (agentIndex === undefined) {
+					rows.push({
+						kind: "taskDetail",
+						taskId: task.taskId,
+						worktreeId: worktree.worktreeId,
+						prefix: "      ",
+						text: `      ${subtask.role} ${subtask.state}`,
+					});
+					continue;
+				}
+				emitAgent(input.agents[agentIndex]!, agentIndex, subtask === worktree.subtasks.at(-1), "      ");
 			}
 		}
+	}
+	if ((input.tasks?.length ?? 0) > 0) {
+		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
+		return rows;
 	}
 	if (input.agents.length === 0) {
 		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
@@ -481,13 +504,10 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		input.mainSelected === true || input.selectedWorktreeId !== undefined ? undefined : input.agents[selectedIndex];
 	const ordered = orderAgentsByStatus(input.agents);
 	const worktrees = input.worktrees ?? [];
-	const emitAgent = (agent: OrchestratorPanelAgent, index: number, last: boolean, grouped = false): void => {
+	function emitAgent(agent: OrchestratorPanelAgent, index: number, last: boolean, indent = ""): void {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = selectedAgent !== undefined && agent === selectedAgent;
 		const cursor = selected ? "›" : CURSOR_COLUMN;
-		// Grouped agents sit one level below their worktree header, so the indent joins both the
-		// prefix and the leading cells of the text that wrapRowText slices off.
-		const indent = grouped ? GROUP_INDENT : "";
 		// The state stays a single colored character: the word would eat the width the task needs.
 		const agentPrefix = `${indent}${CURSOR_COLUMN}${last ? " " : TRUNK} `;
 		// The selected agent's row carries its full task; the renderer wraps it to the panel width.
@@ -524,7 +544,7 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 				text: `${childPrefix}${t("orchestrator.panel.moreTodos", { count: agent.todos.length - visibleTodos.length })}`,
 			});
 		}
-	};
+	}
 	if (input.worktreeGrouping === true) {
 		const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
 		for (const group of groupAgentsByWorktree(input.agents, worktrees, true)) {
@@ -555,7 +575,7 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			if (!expanded) continue;
 			const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
 			for (const [index, agent] of groupAgents.entries()) {
-				emitAgent(agent, index, index === groupAgents.length - 1, true);
+				emitAgent(agent, index, index === groupAgents.length - 1, GROUP_INDENT);
 			}
 		}
 		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint(input.selectedWorktreeId)}` });
