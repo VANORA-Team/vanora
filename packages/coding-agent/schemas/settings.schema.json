@@ -32,12 +32,25 @@
     "roles": {
       "type": "object",
       "required": [
+        "lead",
         "scout",
         "planner",
         "worker",
         "reviewer"
       ],
       "properties": {
+        "lead": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "$ref": "#/$defs/ModelThinkingLevel"
+            }
+          },
+          "additionalProperties": false
+        },
         "scout": {
           "type": "object",
           "properties": {

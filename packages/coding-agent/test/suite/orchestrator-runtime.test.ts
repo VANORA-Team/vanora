@@ -73,6 +73,8 @@ function runFindingsTool(root: Harness, params: Record<string, unknown>) {
 
 function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
+		case "lead":
+			return { role: "lead", objective: task };
 		case "scout":
 			return {
 				role,

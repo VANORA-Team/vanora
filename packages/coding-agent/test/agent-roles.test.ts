@@ -8,8 +8,8 @@ import {
 } from "../src/core/agent-roles.ts";
 
 describe("shared agent roles", () => {
-	it("defines exactly scout, planner, worker, reviewer in order", () => {
-		expect([...AGENT_ROLES]).toEqual(["scout", "planner", "worker", "reviewer"]);
+	it("defines exactly scout, planner, worker, reviewer and lead in order", () => {
+		expect([...AGENT_ROLES]).toEqual(["scout", "planner", "worker", "reviewer", "lead"]);
 	});
 
 	it("accepts every role and rejects the orchestrator", () => {

@@ -111,7 +111,7 @@ describe("roles slash command", () => {
 			expect(formatRoleRow("scout", undefined, "low")).toBe("scout: model=inherit, thinkingLevel=low");
 		});
 
-		it("orders table rows scout, planner, worker, reviewer", () => {
+		it("orders table rows scout, planner, worker, reviewer, lead", () => {
 			const table = formatRolesTable([
 				{ role: "reviewer", model: "reviewer/model" },
 				{ role: "worker", thinkingLevel: "high" },
@@ -125,6 +125,7 @@ describe("roles slash command", () => {
 				"planner: model=planner/model, thinkingLevel=xhigh",
 				"worker: model=inherit, thinkingLevel=high",
 				"reviewer: model=reviewer/model, thinkingLevel=inherit",
+				"lead: model=inherit, thinkingLevel=inherit",
 			]);
 			expect(lines[AGENT_ROLES.length]).toBe("Usage: /roles [role] [model|thinking] [value|inherit|reset]");
 		});

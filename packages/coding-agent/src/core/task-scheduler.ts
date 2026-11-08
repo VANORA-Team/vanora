@@ -108,7 +108,14 @@ export const ReviewerAssignmentPacketSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+/** A lead runs one task: it drafts the expectation and dispatches the work under it. */
+export const LeadAssignmentPacketSchema = Type.Object(
+	{ role: AGENT_ROLE_SCHEMAS.lead, objective: Type.String({ minLength: 1, maxLength: 4000 }) },
+	{ additionalProperties: false },
+);
+
 export const AssignmentPacketSchema = Type.Union([
+	LeadAssignmentPacketSchema,
 	ScoutAssignmentPacketSchema,
 	PlannerAssignmentPacketSchema,
 	WorkerExecutionPacketSchema,
@@ -323,6 +330,16 @@ const ROOT_TOOLS = new Set([
 	"worktree",
 ]);
 const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
+	lead: [
+		"orchestrator_read",
+		"orchestrator_command",
+		"orchestrator_expectation",
+		"orchestrator_note",
+		"agent_message",
+		"findings",
+		"planner_plan",
+		"todo",
+	],
 	scout: ["read", "grep", "find", "ls", "todo", "child_exec"],
 	planner: ["todo"],
 	reviewer: ["read", "grep", "find", "ls", "todo", "child_exec"],
@@ -1473,6 +1490,7 @@ export class TaskScheduler {
 
 	private childSystemPrompt(role: AgentRole): string {
 		const roleInstructions: Record<AgentRole, string> = {
+			lead: "You run one task. Draft the expectation with orchestrator_expectation before any work starts, keep its plan in the task, and dispatch subtasks with orchestrator_command. Do not edit files yourself; report blocked with the concrete missing prerequisite instead of a bare failure.",
 			scout: "Investigate the packet's question and named targets read-only. Do not edit files. Record concrete paths, symbols, and evidence, then persist findings with findings under the requested topic. Report missing evidence or unresolved questions to the orchestrator.",
 			planner:
 				"You have no file-reading tools. Work from the root request, the assignment packet, and findings. Do not edit code. Produce a decision-closed plan with concrete targets, outputs, allowed files or symbols, behavior, scope boundaries, dependencies, acceptance, and verification. Record every unresolved choice as a root decision with the evidence and required root action; do not present blocked steps as executable.",

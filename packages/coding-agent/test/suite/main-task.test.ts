@@ -231,6 +231,8 @@ async function runAssignment(
 
 function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
+		case "lead":
+			return { role: "lead", objective: task };
 		case "scout":
 			return {
 				role,

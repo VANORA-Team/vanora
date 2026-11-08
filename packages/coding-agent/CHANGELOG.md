@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added the `lead` role: one lead runs one task, drafts its expectation with `orchestrator_expectation`, and dispatches the work under it with `orchestrator_command`.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.
 - Added interface i18n with English and Simplified Chinese catalogs for interactive-mode UI: startup help, selectors, settings, dialogs, prompts, and status messages. Choose a language with the `language` setting, `/settings`, or `--lang`; `auto` follows the terminal locale. See [Interface Language](docs/i18n.md).
 

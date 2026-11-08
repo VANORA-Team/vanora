@@ -41,6 +41,8 @@ const temporaryDirs: string[] = [];
 
 function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
+		case "lead":
+			return { role: "lead", objective: task };
 		case "scout":
 			return {
 				role,
@@ -2155,6 +2157,7 @@ describe("orchestrator task scheduling", () => {
 		});
 		root.settingsManager.applyOverrides({
 			roles: {
+				lead: {},
 				planner: {},
 				worker: {},
 				reviewer: {},
@@ -2202,6 +2205,7 @@ describe("orchestrator task scheduling", () => {
 		});
 		recovered.root.settingsManager.applyOverrides({
 			roles: {
+				lead: {},
 				planner: {},
 				worker: {},
 				reviewer: {},
@@ -2229,7 +2233,7 @@ describe("orchestrator task scheduling", () => {
 			models: [{ id: "faux-small", reasoning: true }],
 		});
 		root.settingsManager.applyOverrides({
-			roles: { planner: {}, worker: {}, reviewer: {}, scout: { model: "missing/model" } },
+			roles: { lead: {}, planner: {}, worker: {}, reviewer: {}, scout: { model: "missing/model" } },
 		});
 		await expect(scheduler.delegate({ role: "scout", task: "inspect unknown role model" })).rejects.toThrow(
 			/Invalid model "missing\/model" configured for agent role "scout"/,
@@ -2244,7 +2248,7 @@ describe("orchestrator task scheduling", () => {
 			models: [{ id: "faux-flat", reasoning: false }],
 		});
 		root.settingsManager.applyOverrides({
-			roles: { planner: {}, worker: {}, reviewer: {}, scout: { thinkingLevel: "high" } },
+			roles: { lead: {}, planner: {}, worker: {}, reviewer: {}, scout: { thinkingLevel: "high" } },
 		});
 		const task = await scheduler.delegate({ role: "scout", task: "inspect clamped thinking" });
 		await finished(scheduler, task.id);
@@ -2263,7 +2267,7 @@ describe("orchestrator task scheduling", () => {
 		});
 		root.session.setThinkingLevel("low");
 		root.settingsManager.applyOverrides({
-			roles: { planner: {}, worker: {}, reviewer: {}, scout: { model: "faux/faux-b" } },
+			roles: { lead: {}, planner: {}, worker: {}, reviewer: {}, scout: { model: "faux/faux-b" } },
 		});
 		const task = await scheduler.delegate({ role: "scout", task: "inspect model-only role config" });
 		await finished(scheduler, task.id);
