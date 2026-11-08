@@ -1,4 +1,6 @@
 /** In-memory holder of requests, tasks, subtasks and pending items, with the rules applied. */
+
+import type { Plan } from "./plan.ts";
 import {
 	admitsTask,
 	type Expectation,
@@ -24,6 +26,7 @@ export class TaskStore {
 	private readonly tasks = new Map<string, Task>();
 	private readonly subtasks = new Map<string, Subtask>();
 	private readonly pending = new Map<string, PendingItem>();
+	private readonly plans = new Map<string, Plan>();
 	private sequence = 0;
 
 	private nextId(prefix: string): string {
@@ -123,6 +126,17 @@ export class TaskStore {
 
 	unfinishedTasks(): Task[] {
 		return [...this.tasks.values()].filter((task) => task.phase !== "done" && task.phase !== "abandoned");
+	}
+
+	/** Attach the plan a planner produced for this task. */
+	setPlan(taskId: string, plan: Plan): Plan {
+		this.requireTask(taskId);
+		this.plans.set(taskId, plan);
+		return plan;
+	}
+
+	planFor(taskId: string): Plan | undefined {
+		return this.plans.get(taskId);
 	}
 
 	requireSubtask(id: string): Subtask {

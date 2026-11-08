@@ -2,6 +2,7 @@
 import { Type } from "typebox";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
+import { stepReady } from "../plan.ts";
 import type { TaskStore } from "../task-store.ts";
 
 export interface OrchestratorToolHost {
@@ -95,8 +96,13 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
 							if (item.role === "worker" || item.role === "reviewer") {
 								if (!item.ref) throw new Error(`${item.role} needs ref`);
-								if (host.stepExists && !host.stepExists(item.taskId ?? "", item.ref))
-									throw new Error(`Unknown ref: ${item.ref}`);
+								if (item.role === "worker") {
+									const plan = host.store.planFor(item.taskId ?? "");
+									if (plan) {
+										const readiness = stepReady(plan, item.ref);
+										if (!readiness.ready) throw new Error(readiness.reason);
+									}
+								}
 							}
 							const subtask = host.store.addSubtask({
 								taskId: item.taskId ?? "",
