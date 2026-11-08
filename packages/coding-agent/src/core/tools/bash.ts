@@ -14,6 +14,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { FOREGROUND_LIMIT_MS, startJob } from "../jobs.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -268,7 +269,7 @@ export function createShellToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
 			_toolCallId,
-			{ command, timeout }: { command: string; timeout?: number },
+			{ command, timeout, background }: { command: string; timeout?: number; background?: boolean },
 			signal?: AbortSignal,
 			onUpdate?,
 			ctx?: ExtensionContext,
@@ -368,14 +369,67 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				// Every command is registered as a job: a command still running after the
+				// foreground limit hands its id back and finishes in the background, so a steer
+				// message is never stuck behind a long command.
+				const controller = new AbortController();
+				const abortForeground = () => controller.abort();
+				signal?.addEventListener("abort", abortForeground, { once: true });
+				const job = startJob({
+					command: resolvedCommand,
+					cwd: spawnContext.cwd,
+					...(ctx?.sessionManager ? { sessionId: ctx.sessionManager.getSessionId() } : {}),
+					kill: () => controller.abort(),
+					background: background === true,
+				});
+				const jobText = (limit: string) =>
+					`job ${job.id} started (${limit}): ${resolvedCommand.split("\n")[0]?.slice(0, 200) ?? ""}`;
+				const running = ops.exec(spawnContext.command, spawnContext.cwd, {
+					onData: (data: Buffer) => {
+						job.update(data.toString("utf8"));
+						handleData(data);
+					},
+					signal: controller.signal,
+					timeout,
+					env: spawnContext.env,
+				});
+				let backgroundTimer: NodeJS.Timeout | undefined;
+				const foreground = new Promise<
+					{ kind: "done"; result: Awaited<typeof running> } | { kind: "error"; error: unknown } | { kind: "limit" }
+				>((resolve) => {
+					running.then(
+						(result) => resolve({ kind: "done", result }),
+						(error: unknown) => resolve({ kind: "error", error }),
+					);
+					if (background !== true) {
+						backgroundTimer = setTimeout(() => resolve({ kind: "limit" }), FOREGROUND_LIMIT_MS);
+						backgroundTimer.unref?.();
+					}
+				});
+				const settleJob = running.then(
+					(result) => job.finish("exited", result.exitCode),
+					(error: unknown) =>
+						job.finish(error instanceof Error && error.message === "aborted" ? "killed" : "exited", null),
+				);
 				try {
-					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
-						onData: handleData,
-						signal,
-						timeout,
-						env: spawnContext.env,
-					});
-					exitCode = result.exitCode;
+					const outcome = await foreground;
+					if (backgroundTimer) clearTimeout(backgroundTimer);
+					if (background === true || outcome.kind === "limit") {
+						void settleJob;
+						signal?.removeEventListener("abort", abortForeground);
+						return {
+							content: [
+								{
+									type: "text" as const,
+									text: outcome.kind === "limit" ? jobText("still running") : jobText("background"),
+								},
+							],
+							details: undefined,
+						};
+					}
+					signal?.removeEventListener("abort", abortForeground);
+					if (outcome.kind === "error") throw outcome.error;
+					exitCode = outcome.result.exitCode;
 				} catch (err) {
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");

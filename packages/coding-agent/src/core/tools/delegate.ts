@@ -2,6 +2,7 @@ import { StringEnum } from "@vanora/ai";
 import { type TProperties, Type } from "typebox";
 import { AGENT_ROLE_SCHEMAS, AgentRoleSchema } from "../agent-roles.ts";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
+import { unreadFinishedJobs } from "../jobs.ts";
 import type { MainTask } from "../main-task.ts";
 import {
 	type Assignment,
@@ -285,12 +286,19 @@ export function createTasksTool(
 					rejectUnexpectedFields(params.action, params, ["summary", "evidence", "open"]);
 					if (!params.summary?.trim() || !params.evidence?.length || params.evidence.some((item) => !item.trim()))
 						throw new Error("submit requires a non-empty summary and at least one non-empty evidence item");
+					const unreadJobs = unreadFinishedJobs().map((job) => ({
+						jobId: job.id,
+						command: job.command.slice(0, 200),
+						status: job.status,
+						exitCode: job.exitCode,
+						finishedAt: job.finishedAt,
+					}));
 					const task = scheduler.submitResult({
 						summary: params.summary ?? "",
 						evidence: params.evidence ?? [],
 						open: params.open,
 					});
-					return result(mainTaskSummary(task));
+					return result({ ...mainTaskSummary(task), ...(unreadJobs.length ? { unreadJobs } : {}) });
 				}
 			}
 		},

@@ -76,6 +76,7 @@
 
 ### Fixed
 
+- Shell commands now run as background jobs: a command still running after five seconds returns its job id and keeps going, `job_output` reads it, `job_kill` stops it, a finished background job is delivered back into its session, and `tasks.submit` lists finished jobs nobody read. Jobs are killed after thirty minutes.
 - `subagent.send` steers feedback into a running attempt between its tool calls by default, and `mode: "queue"` starts a new attempt instead; each delivered message is recorded on the assignment.
 - A passed review now requires a validation run recorded on its attempt with exit code 0 and an unchanged worktree; review evidence names the claim it supports and cites that recorded call, so a review can no longer pass without an executed check.
 - Kept the orchestrator task table out of the system prompt head so a task state change no longer invalidates the provider's prefix cache for the whole conversation. It travels as its own section when the model accepts mid-conversation system messages, and as an appended message otherwise.
