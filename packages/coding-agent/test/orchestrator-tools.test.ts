@@ -63,6 +63,18 @@ describe("orchestrator_report", () => {
 		};
 		expect(details.state).toBe("ready");
 	});
+
+	it("turns a blocked report into one pending decision per question", async () => {
+		const { store, task, host } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "scout" });
+		const report = createOrchestratorReportTool(host);
+		await run(report, { subtaskId: subtask.id, state: "blocked", summary: "卡住", question: "用哪个接口？" });
+		await run(report, { subtaskId: subtask.id, state: "blocked", summary: "还卡着", question: "用哪个接口？" });
+
+		const pending = store.openPending();
+		expect(pending).toHaveLength(1);
+		expect(pending[0]).toMatchObject({ question: "用哪个接口？", blocking: "task", taskId: task.id });
+	});
 });
 
 describe("orchestrator_note", () => {

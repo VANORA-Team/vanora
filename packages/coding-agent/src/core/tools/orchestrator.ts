@@ -332,11 +332,29 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			if (params.state === "blocked" && !params.question?.trim())
 				throw new Error("blocked needs the concrete question or missing prerequisite");
-			// A report can arrive before the run was marked as started; take that step first.
+			// A report can arrive before the run was marked as started; take that step first, and a
+			// repeated progress or blocked report leaves the running subtask alone.
 			if (host.store.requireSubtask(params.subtaskId).state === "queued")
 				host.store.moveSubtask(params.subtaskId, "running");
 			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
-			const subtask = host.store.moveSubtask(params.subtaskId, reportState);
+			const current = host.store.requireSubtask(params.subtaskId);
+			const subtask =
+				current.state === reportState ? current : host.store.moveSubtask(params.subtaskId, reportState);
+			if (params.state === "blocked") {
+				const question = params.question!.trim();
+				const known = host.store
+					.openPending()
+					.some((item) => item.taskId === subtask.taskId && item.question === question);
+				if (!known) {
+					host.store.addPending({
+						...(subtask.taskId ? { taskId: subtask.taskId } : {}),
+						category: "acceptance",
+						question,
+						options: [],
+						blocking: "task",
+					});
+				}
+			}
 			return result({ subtaskId: subtask.id, state: params.state });
 		},
 	});

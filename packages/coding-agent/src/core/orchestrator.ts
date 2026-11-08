@@ -28,6 +28,7 @@ import {
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
+import type { PendingItem } from "./task-tree.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
@@ -143,8 +144,12 @@ export interface Orchestrator {
 	scheduler: TaskScheduler;
 	/** Every task tree the orchestrator owns, root and lead alike. */
 	taskTrees?(): TaskTreeSnapshot[];
+	/** Decisions waiting on the user across those trees, each with the lead assignment that asked. */
+	pendingItems?(): { ownerId: string; item: PendingItem }[];
 	/** Decisions waiting on the user across those trees. */
 	pendingDecisions?(): number;
+	/** Answer a decision and hand it to the lead that asked. */
+	answerPending?(pendingId: string, answer: string): Promise<void>;
 	/** Read and manage registered worktrees through scheduler-aware lifecycle guards. */
 	worktrees?: WorktreeControlSurface;
 	/** Capture newly registered worker tools, then keep the root on its orchestration loadout. */
@@ -481,8 +486,22 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		await scheduler.restore();
 		return {
 			scheduler,
+			pendingItems: () =>
+				[["", taskStore] as const, ...leadStores].flatMap(([ownerId, store]) =>
+					store.openPending().map((item) => ({ ownerId, item })),
+				),
 			pendingDecisions: () =>
 				[taskStore, ...leadStores.values()].reduce((sum, store) => sum + store.openPending().length, 0),
+			answerPending: async (pendingId, answer) => {
+				for (const [ownerId, store] of leadStores) {
+					const item = store.openPending().find((candidate) => candidate.id === pendingId);
+					if (!item) continue;
+					store.answerPending(pendingId, answer);
+					await getScheduler().sendAssignment(ownerId, `Decision on "${item.question}": ${answer}`);
+					return;
+				}
+				throw new Error(`Unknown pending decision: ${pendingId}`);
+			},
 			taskTrees: () =>
 				[taskStore, ...leadStores.values()].flatMap((store) =>
 					store.allTasks().map((task) => {
