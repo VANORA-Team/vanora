@@ -5,6 +5,7 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
+import { HealthBoard } from "./health.ts";
 import {
 	abandonResult,
 	acceptResult,
@@ -18,6 +19,7 @@ import {
 	rejectResult,
 	submitResult,
 } from "./main-task.ts";
+import { ProgressTracker } from "./progress.ts";
 import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 import type { SessionEntry } from "./session-manager.ts";
@@ -438,6 +440,10 @@ export function isOrchestratorTool(name: string): boolean {
 export class TaskScheduler {
 	readonly host: SessionHost;
 	readonly root: AgentSession;
+	/** Health entries this scheduler owns; read by the status command and the panel. */
+	readonly health = new HealthBoard();
+	/** Observable progress per subtask, fed by every persisted change. */
+	readonly progress = new ProgressTracker();
 	readonly settingsManager: SettingsManager;
 	private readonly options: TaskSchedulerOptions;
 	private readonly tasks = new Map<string, Assignment>();
@@ -482,6 +488,7 @@ export class TaskScheduler {
 		this.settingsManager = options.settingsManager;
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
+		this.health.claim("scheduler").set("ready");
 		for (const limit of [this.maxDispatches, this.maxMessages]) {
 			if (!Number.isSafeInteger(limit) || limit < 1)
 				throw new Error("Scheduler safety limits must be positive integers");
@@ -1789,6 +1796,9 @@ export class TaskScheduler {
 			if (!snapshot.anchorId) snapshot.anchorId = entryId;
 		}
 		this.tasks.set(task.id, snapshot);
+		this.progress.setAttempt(task.id, snapshot.attempt);
+		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
+		this.progress.record(task.id);
 		this.emit({ type: "task", task: structuredClone(snapshot) });
 	}
 
