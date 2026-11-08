@@ -71,6 +71,19 @@ describe("status file", () => {
 		}
 	});
 
+	it("creates the directory and never throws when the path is unusable", () => {
+		const dir = mkdtempSync(join(tmpdir(), "vanora-status-new-"));
+		try {
+			const nested = join(dir, "missing", "agent");
+			expect(writeStatusFile(nested, buildStatus({ health: { scheduler: "ready" } }))).toContain("status.json");
+			expect(readStatusFile(nested)).toMatchObject({ exitCode: 0 });
+			// A path that cannot be created is ignored instead of breaking scheduling.
+			expect(() => writeStatusFile("/dev/null/agent", buildStatus({ health: {} }))).not.toThrow();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("returns undefined when no report exists", () => {
 		const dir = mkdtempSync(join(tmpdir(), "vanora-status-empty-"));
 		try {

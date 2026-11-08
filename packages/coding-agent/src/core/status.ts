@@ -62,7 +62,7 @@ export function formatStatus(report: StatusReport, format: "text" | "json" = "te
 	return `${lines.join("\n")}\n`;
 }
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 /** File name a running process writes its status to, under the agent directory. */
 export const STATUS_FILE = "status.json";
@@ -70,7 +70,12 @@ export const STATUS_FILE = "status.json";
 /** Persist a report so another process (the status command, a watchdog) can read it. */
 export function writeStatusFile(directory: string, report: StatusReport): string {
 	const path = `${directory.replace(/\/$/, "")}/${STATUS_FILE}`;
-	writeFileSync(path, formatStatus(report, "json"), "utf8");
+	// A status report is diagnostics: failing to write it must never break scheduling, and the
+	// directory may not exist yet in a fresh agent home.
+	try {
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(path, formatStatus(report, "json"), "utf8");
+	} catch {}
 	return path;
 }
 
