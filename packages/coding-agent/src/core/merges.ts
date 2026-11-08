@@ -14,7 +14,7 @@ export interface MergeCandidate {
 /** Landing order: task priority first, then whoever finished checking earlier. */
 export function mergeOrder(candidates: readonly MergeCandidate[]): MergeCandidate[] {
 	return [...candidates]
-		.filter((candidate) => candidate.state === "checked")
+		.filter((candidate) => candidate.state === "checked" && candidate.checkedAt > 0)
 		.sort(
 			(a, b) =>
 				b.priority - a.priority || a.checkedAt - b.checkedAt || a.pullRequestId.localeCompare(b.pullRequestId),
