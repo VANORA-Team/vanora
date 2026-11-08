@@ -10,8 +10,6 @@ const EXPECTED_CURRENT_ADAPTIVE_THINKING_MODELS = [
 	"anthropic/claude-sonnet-5",
 	"cloudflare-ai-gateway/claude-fable-5",
 	"fireworks/accounts/fireworks/models/deepseek-v4p1-flash",
-	"fireworks/accounts/fireworks/models/gpt-oss-120b",
-	"fireworks/accounts/fireworks/models/qwen3p8-max",
 	"minimax-cn/MiniMax-M3.1-Flash",
 	"minimax/MiniMax-M3.1-Flash",
 	"opencode/claude-opus-4-8",
