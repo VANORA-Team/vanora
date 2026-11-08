@@ -419,6 +419,17 @@ export class WorktreeManager {
 		});
 	}
 
+	/** The commit a worktree's branch currently points at. */
+	async headCommit(id: string): Promise<string> {
+		await this.ensureReady();
+		const records = await this.refreshRegistry();
+		const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
+		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+		const head = await this.git(record.path, ["rev-parse", "HEAD"]);
+		if (head.code !== 0) throw new Error(`Could not read HEAD of ${record.path}: ${head.stderr.trim()}`);
+		return head.stdout.trim();
+	}
+
 	async remove(id: string): Promise<void> {
 		await this.withLock(async () => {
 			await this.ensureReady();

@@ -14,6 +14,7 @@
 - A lead's `orchestrator_command` subtasks now start real scheduler assignments: the role-matched packet is derived from the command item, and a worker step runs from its plan file.
 - A lead's subtask now follows the assignment it started: a completed assignment marks it succeeded, a failed or cancelled one ends it accordingly.
 - A worker now holds a file lease: creating one whose files another live assignment claims is refused, and the claim is released when that assignment ends.
+- `orchestrator_merges` now lands through real worktrees: it rebases the mainline onto the branch, fast-forwards, reports the new commit, and clears every other check because the mainline moved.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.
 - Added interface i18n with English and Simplified Chinese catalogs for interactive-mode UI: startup help, selectors, settings, dialogs, prompts, and status messages. Choose a language with the `language` setting, `/settings`, or `--lang`; `auto` follows the terminal locale. See [Interface Language](docs/i18n.md).
 

@@ -8,6 +8,7 @@ import {
 	moveSubtask,
 	moveTask,
 	type PendingItem,
+	type PullRequest,
 	pendingOrder,
 	type Request,
 	type Subtask,
@@ -27,6 +28,7 @@ export class TaskStore {
 	private readonly subtasks = new Map<string, Subtask>();
 	private readonly pending = new Map<string, PendingItem>();
 	private readonly plans = new Map<string, Plan>();
+	private readonly pullRequests = new Map<string, PullRequest>();
 	private sequence = 0;
 
 	private nextId(prefix: string): string {
@@ -57,6 +59,36 @@ export class TaskStore {
 		};
 		this.tasks.set(task.id, task);
 		return task;
+	}
+
+	addPullRequest(input: { taskId: string; worktreeId: string }): PullRequest {
+		this.requireTask(input.taskId);
+		const pullRequest: PullRequest = {
+			id: this.nextId("pr"),
+			taskId: input.taskId,
+			worktreeId: input.worktreeId,
+			state: "checked",
+			checkedAt: 0,
+		};
+		this.pullRequests.set(pullRequest.id, pullRequest);
+		this.tasks.get(input.taskId)!.pullRequests.push(pullRequest.id);
+		return pullRequest;
+	}
+
+	requirePullRequest(id: string): PullRequest {
+		const pullRequest = this.pullRequests.get(id);
+		if (!pullRequest) throw new Error(`Unknown pull request: ${id}`);
+		return pullRequest;
+	}
+
+	listPullRequests(): PullRequest[] {
+		return [...this.pullRequests.values()];
+	}
+
+	updatePullRequest(id: string, patch: Partial<Omit<PullRequest, "id" | "taskId">>): PullRequest {
+		const updated = { ...this.requirePullRequest(id), ...patch };
+		this.pullRequests.set(id, updated);
+		return updated;
 	}
 
 	moveTask(id: string, to: TaskPhase, now = Date.now()): Task {

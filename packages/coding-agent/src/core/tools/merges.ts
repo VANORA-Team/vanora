@@ -6,7 +6,7 @@ import { canLand, type MergeCandidate, mergeOrder } from "../merges.ts";
 export interface MergeQueue {
 	candidates(): MergeCandidate[];
 	/** Land a checked pull request; returns the new mainline commit or throws. */
-	land(pullRequestId: string): { commit: string };
+	land(pullRequestId: string): Promise<{ commit: string }>;
 }
 
 export function createOrchestratorMergesTool(queue: MergeQueue) {
@@ -32,7 +32,7 @@ export function createOrchestratorMergesTool(queue: MergeQueue) {
 			const candidate = queue.candidates().find((item) => item.pullRequestId === params.pullRequestId);
 			const admission = canLand(candidate);
 			if (!admission.admitted) throw new Error(admission.reason);
-			const landed = queue.land(params.pullRequestId);
+			const landed = await queue.land(params.pullRequestId);
 			return {
 				content: [
 					{ type: "text", text: JSON.stringify({ pullRequestId: params.pullRequestId, commit: landed.commit }) },

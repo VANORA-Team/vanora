@@ -55,6 +55,17 @@ export interface Task {
 
 export type SubtaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
+/** A branch waiting to land: checked on the current mainline, landing, or landed. */
+export interface PullRequest {
+	id: string;
+	taskId: string;
+	/** The worktree whose branch lands. */
+	worktreeId: string;
+	state: "checked" | "merging" | "merged";
+	/** When its check on the current mainline finished; 0 while unchecked. */
+	checkedAt: number;
+}
+
 /** One execution of a task's work by a single agent session. */
 export interface Subtask {
 	id: string;

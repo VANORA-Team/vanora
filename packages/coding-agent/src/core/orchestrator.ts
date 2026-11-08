@@ -5,8 +5,10 @@ import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
+import { createMergeQueue } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
+import { createOrchestratorMergesTool } from "./tools/merges.ts";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "stalled"]);
 
@@ -450,6 +452,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id),
 			});
 			root.registerCustomTool(createWorktreeTool(worktrees));
+			root.registerCustomTool(
+				createOrchestratorMergesTool(
+					createMergeQueue({ store: taskStore, worktrees: worktreeManager, mainlineId: "root" }),
+				),
+			);
 		}
 		refreshTools();
 		await scheduler.restore();

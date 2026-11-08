@@ -6,7 +6,7 @@ function queue(candidates: MergeCandidate[]) {
 	const landed: string[] = [];
 	const value: MergeQueue = {
 		candidates: () => candidates,
-		land: (pullRequestId) => {
+		land: async (pullRequestId) => {
 			landed.push(pullRequestId);
 			return { commit: `commit-${pullRequestId}` };
 		},
