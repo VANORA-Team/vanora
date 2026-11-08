@@ -43,4 +43,23 @@ describe("TaskDispatcher", () => {
 		expect(stopped.state).toBe("cancelled");
 		expect(store.requireSubtask(subtask.id).state).toBe("cancelled");
 	});
+
+	it("marks the subtask from the scheduler status", async () => {
+		const { task, dispatcher, store } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(dispatcher.finish({ id: "a1", status: "completed", agentId: "agent-1" })?.state).toBe("succeeded");
+		expect(store.requireSubtask(subtask.id).state).toBe("succeeded");
+	});
+
+	it("ignores statuses that do not end an assignment", async () => {
+		const { task, dispatcher, store } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(dispatcher.finish({ id: "a1", status: "reported" })).toBeUndefined();
+		expect(store.requireSubtask(subtask.id).state).toBe("running");
+	});
+
+	it("ignores an assignment it did not create", async () => {
+		const { dispatcher } = setup();
+		expect(dispatcher.finish({ id: "elsewhere", status: "completed" })).toBeUndefined();
+	});
 });

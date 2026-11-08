@@ -18,6 +18,15 @@ export interface AssignmentGateway {
 	cancel(id: string): Promise<unknown>;
 }
 
+/** Scheduler statuses that end a subtask, and the state each one leaves it in. */
+const TERMINAL: Readonly<Record<string, Subtask["state"] | undefined>> = {
+	completed: "succeeded",
+	failed: "failed",
+	interrupted: "failed",
+	stalled: "failed",
+	cancelled: "cancelled",
+};
+
 /**
  * Creates a subtask and the agent that runs it, keeping both ids aligned. The subtask id is the
  * orchestration handle; the assignment id is what the scheduler owns.
@@ -76,5 +85,19 @@ export class TaskDispatcher {
 	/** The subtask a scheduler assignment belongs to, if any. */
 	subtaskFor(assignmentId: string): string | undefined {
 		return this.subtaskOf.get(assignmentId);
+	}
+
+	/**
+	 * Applies a scheduler status to the subtask that assignment runs. Non-terminal statuses are
+	 * ignored: a reported child is still working until it stops.
+	 */
+	finish(assignment: { id: string; status: string; agentId?: string }): Subtask | undefined {
+		const subtaskId = this.subtaskOf.get(assignment.id);
+		if (!subtaskId) return undefined;
+		const state = TERMINAL[assignment.status];
+		if (!state) return undefined;
+		const current = this.store.requireSubtask(subtaskId);
+		if (current.state === "succeeded" || current.state === "failed" || current.state === "cancelled") return current;
+		return this.store.moveSubtask(subtaskId, state);
 	}
 }

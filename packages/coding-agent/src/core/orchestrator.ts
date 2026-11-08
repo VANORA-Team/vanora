@@ -7,6 +7,13 @@ import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
+
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "stalled"]);
+
+function isTerminalStatus(status: string): boolean {
+	return TERMINAL_STATUSES.has(status);
+}
+
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
@@ -369,6 +376,15 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							return scheduler;
 						}),
 					);
+					let stopListening: (() => void) | undefined;
+					stopListening = scheduler?.subscribe((event) => {
+						if (event.type !== "task") return;
+						if (event.task.id === task.id && isTerminalStatus(event.task.status)) {
+							stopListening?.();
+							return;
+						}
+						dispatcher.finish(event.task);
+					});
 					ensureTool("orchestrator_read", () => createOrchestratorReadTool({ store: leadStore }));
 					ensureTool("orchestrator_command", () =>
 						createOrchestratorCommandTool({
