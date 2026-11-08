@@ -1,0 +1,87 @@
+import { describe, expect, it } from "vitest";
+import { TaskStore } from "../src/core/task-store.ts";
+import {
+	createOrchestratorCommandTool,
+	createOrchestratorNoteTool,
+	createOrchestratorReadTool,
+	createOrchestratorReportTool,
+} from "../src/core/tools/orchestrator.ts";
+
+function setup() {
+	const store = new TaskStore();
+	const request = store.addRequest("把按钮文案改成 Save");
+	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+	const host = { store };
+	return { store, task, host, command: createOrchestratorCommandTool(host) };
+}
+
+async function run(tool: { execute: (...args: never[]) => unknown }, params: unknown) {
+	return (
+		await (tool.execute as unknown as (id: string, params: unknown) => Promise<{ details: unknown }>)("call", params)
+	).details;
+}
+
+describe("orchestrator_command", () => {
+	it("starts a scout subtask", async () => {
+		const { host, task, command } = setup();
+		const details = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查 footer 引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string; refused?: string }[] };
+		expect(details.results[0]?.subtaskId).toBeDefined();
+		expect(host.store.unfinishedTasks()).toHaveLength(1);
+	});
+
+	it("refuses a worker subtask without a step reference and keeps the other items", async () => {
+		const { task, command } = setup();
+		const details = (await run(command, {
+			items: [
+				{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id },
+				{ kind: "subtask", role: "worker", task: "改文案", taskId: task.id },
+			],
+		})) as { results: { subtaskId?: string; refused?: string }[] };
+		expect(details.results[0]?.subtaskId).toBeDefined();
+		expect(details.results[1]?.refused).toContain("worker needs ref");
+	});
+
+	it("cancels a task", async () => {
+		const { task, command, store } = setup();
+		await run(command, { items: [{ kind: "cancel", taskId: task.id }] });
+		expect(store.requireTask(task.id).phase).toBe("abandoned");
+	});
+});
+
+describe("orchestrator_report", () => {
+	it("requires the missing prerequisite for a blocked report", async () => {
+		const { host, task } = setup();
+		const subtask = host.store.addSubtask({ taskId: task.id, role: "scout" });
+		const report = createOrchestratorReportTool(host);
+		await expect(run(report, { subtaskId: subtask.id, state: "blocked", summary: "卡住" })).rejects.toThrow(
+			"blocked needs the concrete question",
+		);
+		const details = (await run(report, { subtaskId: subtask.id, state: "ready", summary: "查完了" })) as {
+			state: string;
+		};
+		expect(details.state).toBe("ready");
+	});
+});
+
+describe("orchestrator_note", () => {
+	it("refuses a note over 100 words", async () => {
+		const { host, task } = setup();
+		const subtask = host.store.addSubtask({ taskId: task.id, role: "worker", ref: "step-1" });
+		const note = createOrchestratorNoteTool(host);
+		await expect(run(note, { subtaskId: subtask.id, text: "word ".repeat(101) })).rejects.toThrow(
+			"at most 100 words",
+		);
+	});
+});
+
+describe("orchestrator_read", () => {
+	it("pages tasks and refuses an unknown resource", async () => {
+		const { host } = setup();
+		const read = createOrchestratorReadTool(host);
+		const details = (await run(read, { resource: "tasks" })) as { total: number };
+		expect(details.total).toBe(1);
+		await expect(run(read, { resource: "nonsense" })).rejects.toThrow("Unknown resource");
+	});
+});

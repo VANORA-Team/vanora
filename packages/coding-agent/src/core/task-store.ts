@@ -125,6 +125,12 @@ export class TaskStore {
 		return [...this.tasks.values()].filter((task) => task.phase !== "done" && task.phase !== "abandoned");
 	}
 
+	requireSubtask(id: string): Subtask {
+		const subtask = this.subtasks.get(id);
+		if (!subtask) throw new Error(`Unknown subtask: ${id}`);
+		return subtask;
+	}
+
 	requireTask(id: string): Task {
 		const task = this.tasks.get(id);
 		if (!task) throw new Error(`Unknown task: ${id}`);
