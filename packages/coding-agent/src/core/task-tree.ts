@@ -1,0 +1,165 @@
+/** The three layers of orchestration: request → task → subtask, with their rules. */
+
+/** How many tasks may be unfinished at once; a sixth waits. */
+export const TASK_LIMIT = 5;
+
+export type RequestStatus = "open" | "done" | "abandoned";
+
+/** A user message, split into one or more tasks. */
+export interface Request {
+	id: string;
+	/** The user's own words. */
+	text: string;
+	createdAt: number;
+	status: RequestStatus;
+}
+
+export type TaskPhase = "drafting" | "awaiting_user" | "ready" | "active" | "integrating" | "done" | "abandoned";
+
+/** What counts as done, fixed before work starts. */
+export interface DoneItem {
+	claim: string;
+	check: "test" | "check" | "diff" | "manual";
+	target?: string;
+}
+
+export interface Visual {
+	claim: string;
+	form: "ascii" | "wireframe" | "reference" | "text" | "sequence";
+	sourceQuote: string;
+}
+
+export interface Expectation {
+	outcome: string;
+	done: DoneItem[];
+	/** Premises the agent filled in for the user; disclosed at delivery. */
+	assumptions: string[];
+	visuals?: Visual[];
+}
+
+/** One piece of work with its own expectation, lease and pull requests. */
+export interface Task {
+	id: string;
+	requestId: string;
+	title: string;
+	phase: TaskPhase;
+	priority: number;
+	/** When its expectation was confirmed; 0 while unconfirmed. */
+	frozenAt: number;
+	expectation?: Expectation;
+	/** Files this task may write, one writer per file at a time. */
+	lease: string[];
+	pullRequests: string[];
+	createdAt: number;
+}
+
+export type SubtaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+/** One execution of a task's work by a single agent session. */
+export interface Subtask {
+	id: string;
+	taskId: string;
+	role: "scout" | "planner" | "worker" | "reviewer";
+	/** The plan step (worker) or reviewed subtask (reviewer) it acts on. */
+	ref?: string;
+	agentId?: string;
+	worktreeId?: string;
+	pullRequestId?: string;
+	state: SubtaskState;
+	attempt: number;
+}
+
+const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
+	drafting: ["awaiting_user", "abandoned"],
+	awaiting_user: ["drafting", "ready", "abandoned"],
+	ready: ["active", "abandoned"],
+	active: ["integrating", "abandoned"],
+	integrating: ["done", "active", "abandoned"],
+	done: [],
+	abandoned: [],
+};
+
+const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly SubtaskState[]>> = {
+	queued: ["running", "cancelled"],
+	running: ["succeeded", "failed", "cancelled"],
+	succeeded: [],
+	failed: [],
+	cancelled: [],
+};
+
+/** Whether a task may move from one phase to another. */
+export function canMoveTask(from: TaskPhase, to: TaskPhase): boolean {
+	return TASK_TRANSITIONS[from].includes(to);
+}
+
+/** Move a task, refusing a transition its phase does not allow. */
+export function moveTask(task: Task, to: TaskPhase, now = Date.now()): Task {
+	if (!canMoveTask(task.phase, to)) throw new Error(`A task cannot move from ${task.phase} to ${to}`);
+	const frozenAt = to === "ready" && task.frozenAt === 0 ? now : task.frozenAt;
+	return { ...task, phase: to, frozenAt };
+}
+
+/** Whether a subtask may move from one state to another. */
+export function canMoveSubtask(from: SubtaskState, to: SubtaskState): boolean {
+	return SUBTASK_TRANSITIONS[from].includes(to);
+}
+
+export function moveSubtask(subtask: Subtask, to: SubtaskState): Subtask {
+	if (!canMoveSubtask(subtask.state, to)) throw new Error(`A subtask cannot move from ${subtask.state} to ${to}`);
+	return { ...subtask, state: to, attempt: to === "running" ? subtask.attempt + 1 : subtask.attempt };
+}
+
+const CHECK_KINDS: ReadonlySet<string> = new Set(["test", "check", "diff", "manual"]);
+
+/** Everything wrong with an expectation, as human-readable problems. */
+export function expectationProblems(expectation: Expectation): string[] {
+	const problems: string[] = [];
+	if (!expectation.outcome.trim()) problems.push("outcome is empty");
+	if (expectation.done.length === 0) problems.push("done is empty");
+	expectation.done.forEach((item, index) => {
+		if (!item.claim.trim()) problems.push(`done[${index}] has no claim`);
+		if (!CHECK_KINDS.has(item.check)) problems.push(`done[${index}] has an unknown check: ${String(item.check)}`);
+	});
+	if (expectation.assumptions.length === 0) problems.push("assumptions is empty; write the premises you filled in");
+	return problems;
+}
+
+/** Tasks that have not finished: what the limit counts. */
+export function unfinished(tasks: readonly Task[]): Task[] {
+	return tasks.filter((task) => task.phase !== "done" && task.phase !== "abandoned");
+}
+
+/** Whether one more task may start, and why not when it may not. */
+export function admitsTask(tasks: readonly Task[]): { admitted: boolean; reason?: string } {
+	const open = unfinished(tasks);
+	return open.length < TASK_LIMIT
+		? { admitted: true }
+		: { admitted: false, reason: `${TASK_LIMIT} tasks are already unfinished` };
+}
+
+/** Waiting order: higher priority first, then the task whose expectation froze earlier. */
+export function queueOrder(tasks: readonly Task[]): Task[] {
+	return [...tasks].sort((a, b) => b.priority - a.priority || a.frozenAt - b.frozenAt || a.createdAt - b.createdAt);
+}
+
+export type PendingCategory = "acceptance" | "plan";
+
+/** A question that waits for the user; the orchestrator never blocks on it. */
+export interface PendingItem {
+	id: string;
+	taskId?: string;
+	category: PendingCategory;
+	question: string;
+	options: { id: string; label: string }[];
+	blocking: "global" | "task" | "none";
+	createdAt: number;
+	answer?: string;
+}
+
+/** Pending items in display order: cross-task first, then by waiting time. */
+export function pendingOrder(items: readonly PendingItem[]): PendingItem[] {
+	const rank = { global: 0, task: 1, none: 2 } as const;
+	return [...items]
+		.filter((item) => item.answer === undefined)
+		.sort((a, b) => rank[a.blocking] - rank[b.blocking] || a.createdAt - b.createdAt);
+}
