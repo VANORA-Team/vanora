@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type DeliverySummary, deliveryBlockers, formatDelivery } from "../src/core/delivery.ts";
+import { type DeliverySummary, deliveryBlockers, formatDelivery, uncoveredChanges } from "../src/core/delivery.ts";
 
 const summary: DeliverySummary = {
 	checks: [
@@ -37,5 +37,13 @@ describe("delivery", () => {
 
 	it("does not block when every check passed", () => {
 		expect(deliveryBlockers({ checks: [{ claim: "ok", passed: true }], uncoveredFiles: [] })).toEqual([]);
+	});
+});
+
+describe("uncoveredChanges", () => {
+	it("lists changed files the lease never claimed", () => {
+		expect(uncoveredChanges(["src/ui/footer.ts"], ["src/ui/footer.ts", "src/shared/format.ts"])).toEqual([
+			"src/shared/format.ts",
+		]);
 	});
 });

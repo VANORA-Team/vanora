@@ -48,3 +48,8 @@ export function deliveryBlockers(summary: DeliverySummary): string[] {
 		.map((check) => `unmet: ${check.claim}${check.detail ? ` (${check.detail})` : ""}`);
 	return blockers;
 }
+
+/** Files a delivery changed that the task's lease never claimed. */
+export function uncoveredChanges(lease: readonly string[], changed: readonly string[]): string[] {
+	return changed.filter((file) => !lease.includes(file));
+}

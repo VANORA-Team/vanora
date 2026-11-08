@@ -70,7 +70,8 @@ export interface Subtask {
 }
 
 const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
-	drafting: ["awaiting_user", "abandoned"],
+	// Confirming the expectation can freeze a task straight from drafting.
+	drafting: ["awaiting_user", "ready", "abandoned"],
 	awaiting_user: ["drafting", "ready", "abandoned"],
 	ready: ["active", "abandoned"],
 	active: ["integrating", "abandoned"],

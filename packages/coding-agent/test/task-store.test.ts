@@ -26,7 +26,8 @@ describe("TaskStore", () => {
 		const { ready } = storeWithTask();
 		expect(ready.expectation?.outcome).toBe("按钮文案改为 Save");
 		expect(ready.lease).toEqual(["src/ui/footer.ts"]);
-		expect(ready.phase).toBe("drafting");
+		expect(ready.phase).toBe("ready");
+		expect(ready.frozenAt).toBeGreaterThan(0);
 	});
 
 	it("refuses a lease another unfinished task already holds", () => {

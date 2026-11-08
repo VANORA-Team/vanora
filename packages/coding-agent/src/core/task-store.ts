@@ -79,7 +79,12 @@ export class TaskStore {
 		);
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
 		const updated: Task = { ...task, expectation, lease };
-		this.tasks.set(id, updated.phase === "ready" ? { ...updated, frozenAt: now } : updated);
+		if (updated.phase === "drafting" || updated.phase === "awaiting_user") {
+			const ready = moveTask(updated, "ready", now);
+			this.tasks.set(id, ready);
+			return ready;
+		}
+		this.tasks.set(id, updated);
 		return this.tasks.get(id)!;
 	}
 
