@@ -3,6 +3,7 @@ import { Value } from "typebox/value";
 import { getAgentDir } from "../config.ts";
 import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
+import { runChildExec } from "./child-exec.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { createMergeQueue } from "./merge-queue.ts";
@@ -478,7 +479,19 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			root.registerCustomTool(createWorktreeTool(worktrees));
 			root.registerCustomTool(
 				createOrchestratorMergesTool(
-					createMergeQueue({ store: taskStore, worktrees: worktreeManager, mainlineId: "root" }),
+					createMergeQueue({
+						store: taskStore,
+						worktrees: worktreeManager,
+						mainlineId: "root",
+						...(root.settingsManager.getSettings().validation?.fullCheck?.length
+							? { fullCheck: root.settingsManager.getSettings().validation!.fullCheck }
+							: {}),
+						run: async (argv, cwd) => {
+							const result = runChildExec({ argv, cwd });
+							return { exitCode: result.exitCode, output: result.refused ?? result.output };
+						},
+						cwdOf: async (id) => (await worktreeManager.resolveWorktree(id))?.cwd ?? root.sessionManager.getCwd(),
+					}),
 				),
 			);
 		}

@@ -102,6 +102,26 @@
       },
       "description": "Per-role model and thinking level overrides."
     },
+    "validation": {
+      "type": "object",
+      "properties": {
+        "fullCheck": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "maxItems": 20,
+          "description": "Commands the delivery pipeline runs over the whole change, each as an argument list without a shell."
+        }
+      },
+      "additionalProperties": false
+    },
     "transport": {
       "anyOf": [
         {

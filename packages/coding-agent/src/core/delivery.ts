@@ -53,3 +53,58 @@ export function deliveryBlockers(summary: DeliverySummary): string[] {
 export function uncoveredChanges(lease: readonly string[], changed: readonly string[]): string[] {
 	return changed.filter((file) => !lease.includes(file));
 }
+
+/** One configured full-check command and how it ended. */
+export interface DeliveryCheck {
+	argv: readonly string[];
+	passed: boolean;
+	/** Tail of the command output, trimmed to the last 2000 characters. */
+	detail?: string;
+}
+
+export type DeliveryOutcome =
+	| { state: "passed"; commit: string; checks: DeliveryCheck[] }
+	| { state: "conflict"; message: string; checks: DeliveryCheck[] }
+	| { state: "blocked"; checks: DeliveryCheck[] }
+	| { state: "pending" };
+
+export interface DeliveryInput {
+	/** Full-check commands, each an argument list; the pipeline runs them in order. */
+	fullCheck: readonly (readonly string[])[];
+	cwd: string;
+	run(argv: readonly string[], cwd: string): Promise<{ exitCode: number | null; output: string }>;
+	/** Rebase the change onto the current mainline before the checks describe that tree. */
+	rebase(): Promise<{ state: "rebased" | "already_integrated" | "conflict"; message: string }>;
+	/** Give a conflicting rebase to a worker; the delivery stops here and resumes on its report. */
+	dispatchConflictWorker?(message: string): Promise<void>;
+	/** Whether the user still has to decide something; the delivery waits for it. */
+	pending(): boolean;
+	/** Fast-forward the mainline onto the rebased branch. */
+	merge(): Promise<{ commit: string }>;
+}
+
+/**
+ * The delivery pipeline: rebase, run the full checks on the rebased tree, then fast-forward the
+ * mainline. A conflict or a failing check stops it, and no merge happens until both pass.
+ */
+export async function runDelivery(input: DeliveryInput): Promise<DeliveryOutcome> {
+	if (input.pending()) return { state: "pending" };
+	const rebased = await input.rebase();
+	if (rebased.state === "conflict") {
+		await input.dispatchConflictWorker?.(rebased.message);
+		return { state: "conflict", message: rebased.message, checks: [] };
+	}
+	const checks: DeliveryCheck[] = [];
+	for (const argv of input.fullCheck) {
+		const result = await input.run(argv, input.cwd);
+		const passed = result.exitCode === 0;
+		checks.push({
+			argv,
+			passed,
+			...(passed ? {} : { detail: result.output.trim().slice(-2000) }),
+		});
+		if (!passed) return { state: "blocked", checks };
+	}
+	const merged = await input.merge();
+	return { state: "passed", commit: merged.commit, checks };
+}

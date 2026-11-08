@@ -68,4 +68,51 @@ describe("merge queue", () => {
 		await expect(queue.land(first.id)).rejects.toThrow(/Rebase conflict/);
 		expect(store.requirePullRequest(first.id).state).toBe("checked");
 	});
+
+	it("runs the configured full checks on the rebased mainline", async () => {
+		const { store, first } = setup();
+		const ran: string[] = [];
+		const queue = createMergeQueue({
+			store,
+			mainlineId: "root",
+			fullCheck: [["npm", "run", "check"]],
+			run: async (argv) => {
+				ran.push(argv.join(" "));
+				return { exitCode: 0, output: "" };
+			},
+			cwdOf: async () => "/repo",
+			worktrees: {
+				async integrate() {
+					return { state: "rebased", message: "rebased" };
+				},
+				async headCommit() {
+					return "abc123";
+				},
+			},
+		});
+		expect(await queue.land(first.id)).toEqual({ commit: "abc123" });
+		expect(ran).toEqual(["npm run check"]);
+	});
+
+	it("blocks the merge when a full check fails", async () => {
+		const { store, first } = setup();
+		const queue = createMergeQueue({
+			store,
+			mainlineId: "root",
+			fullCheck: [["npm", "run", "check"]],
+			run: async () => ({ exitCode: 1, output: "1 failing test" }),
+			cwdOf: async () => "/repo",
+			worktrees: {
+				async integrate() {
+					return { state: "rebased", message: "rebased" };
+				},
+				async headCommit() {
+					return "abc123";
+				},
+			},
+		});
+		await expect(queue.land(first.id)).rejects.toThrow(/Full check failed/);
+		expect(store.requirePullRequest(first.id).state).toBe("checked");
+		expect(store.requirePullRequest(first.id).checkedAt).toBe(0);
+	});
 });

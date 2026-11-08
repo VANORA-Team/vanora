@@ -239,6 +239,20 @@ export const SettingsSchema = Type.Object(
 				description: "Per-role model and thinking level overrides.",
 			}),
 		),
+		validation: Type.Optional(
+			Type.Object(
+				{
+					fullCheck: Type.Optional(
+						Type.Array(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 20 }), {
+							maxItems: 20,
+							description:
+								"Commands the delivery pipeline runs over the whole change, each as an argument list without a shell.",
+						}),
+					),
+				},
+				{ additionalProperties: false },
+			),
+		),
 		transport: Type.Optional(
 			Type.Union(
 				[Type.Literal("auto"), Type.Literal("sse"), Type.Literal("websocket"), Type.Literal("websocket-cached")],
