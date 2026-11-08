@@ -190,6 +190,7 @@ import {
 	type OrchestratorPanelMetrics,
 	type OrchestratorPanelWorktreeControls,
 } from "./components/orchestrator-panel.ts";
+import { createPendingWindow, groupPendingDecisions, type PendingWindowResult } from "./components/pending-window.ts";
 import { PromptInput } from "./components/prompt-input.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -3959,7 +3960,7 @@ export class InteractiveMode {
 	}
 
 	/** Both prompts use the `ask` question UI; the runtime applies the transition the answer picks. */
-	/** Ask the open decisions one at a time and hand each answer back to the lead that asked. */
+	/** Open the pending-decision window and hand every answer back to the lead that asked. */
 	private async openPendingDecisions(): Promise<void> {
 		const orchestrator = this.runtimeHost.orchestrator;
 		const items = orchestrator?.pendingItems?.() ?? [];
@@ -3967,21 +3968,14 @@ export class InteractiveMode {
 			this.showStatus(t("orchestrator.pending.none"));
 			return;
 		}
-		const sameAsPrevious = t("orchestrator.pending.sameAsPrevious");
-		let previous: string | undefined;
-		for (const { item } of items) {
-			const options = [
-				...item.options.map((option) => ({ label: option.label })),
-				...(previous ? [{ label: sameAsPrevious }] : []),
-			];
-			const answers = await this.showExtensionAsk([{ question: item.question, options }]);
-			if (!answers) return;
-			const picked = answers[0]?.[0]?.trim();
-			const answer = picked === sameAsPrevious && previous ? previous : picked;
-			if (!answer) continue;
-			previous = answer;
-			await orchestrator.answerPending(item.id, answer);
-		}
+		const titles = new Map((orchestrator.taskTrees?.() ?? []).map((task) => [task.taskId, task.title]));
+		const tasks = groupPendingDecisions(items, titles);
+		const answers = await this.showExtensionCustom<PendingWindowResult>(
+			(tui, theme, _keybindings, done) => createPendingWindow(tui, theme, tasks, done),
+			{ blocked: { kind: "question", message: t("orchestrator.panel.pending", { count: items.length }) } },
+		);
+		if (!answers) return;
+		for (const answer of answers) await orchestrator.answerPending(answer.id, answer.answer);
 		this.showStatus(t("orchestrator.pending.done"));
 	}
 

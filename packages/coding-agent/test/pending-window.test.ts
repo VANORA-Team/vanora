@@ -1,0 +1,87 @@
+import { setKeybindings, stripTerminalSequences, type TUI } from "@vanora/tui";
+import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { setLocale } from "../src/core/i18n/index.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import {
+	createPendingWindow,
+	groupPendingDecisions,
+	type PendingWindowResult,
+	type PendingWindowTask,
+} from "../src/modes/interactive/components/pending-window.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
+
+const tab = "\t";
+const enter = "\r";
+const esc = "\x1b";
+
+function window(tasks: PendingWindowTask[]) {
+	const done = vi.fn<(result: PendingWindowResult) => void>();
+	const tui = { requestRender: vi.fn() } as unknown as TUI;
+	const component = createPendingWindow(tui, theme, tasks, done);
+	component.focused = true;
+	return {
+		component,
+		done,
+		text: (width = 80) => stripTerminalSequences(component.render(width).join("\n")),
+		input: (...keys: string[]) => {
+			for (const key of keys) component.handleInput?.(key);
+		},
+	};
+}
+
+const tasks: PendingWindowTask[] = [
+	{
+		key: "lead-1/t-1",
+		title: "保存按钮",
+		decisions: [{ id: "p-1", question: "用哪个接口？", options: [] }],
+	},
+	{
+		key: "lead-2/t-1",
+		title: "导出格式",
+		decisions: [{ id: "p-2", question: "CSV 还是 JSON？", options: ["CSV", "JSON"] }],
+	},
+];
+
+beforeAll(() => initTheme("dark"));
+beforeEach(() => {
+	setLocale("en");
+	setKeybindings(new KeybindingsManager());
+});
+
+describe("pending window", () => {
+	test("groups decisions by task and titles them", () => {
+		const grouped = groupPendingDecisions(
+			[
+				{ ownerId: "lead-1", item: { id: "p-1", taskId: "t-1", question: "用哪个接口？", options: [] } },
+				{ ownerId: "lead-2", item: { id: "p-2", taskId: "t-1", question: "CSV？", options: [] } },
+			],
+			new Map([["t-1", "保存按钮"]]),
+		);
+		expect(grouped.map((task) => task.key)).toEqual(["lead-1/t-1", "lead-2/t-1"]);
+		expect(grouped[0]?.decisions).toHaveLength(1);
+	});
+
+	test("shows the task list, the open question and the answer field", () => {
+		const p = window(tasks);
+		const text = p.text();
+		expect(text).toContain("保存按钮");
+		expect(text).toContain("导出格式");
+		expect(text).toContain("用哪个接口？");
+	});
+
+	test("answers one decision, advances to the next task and finishes", () => {
+		const p = window(tasks);
+		p.input(tab, "n", "o", "w", enter);
+		p.input(tab, "2", enter);
+		expect(p.done).toHaveBeenCalledWith([
+			{ id: "p-1", answer: "now" },
+			{ id: "p-2", answer: "JSON" },
+		]);
+	});
+
+	test("dismissing resolves with undefined", () => {
+		const p = window(tasks);
+		p.input(esc);
+		expect(p.done).toHaveBeenCalledWith(undefined);
+	});
+});

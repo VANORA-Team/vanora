@@ -980,5 +980,11 @@
 	"orchestrator.panel.taskProgress": "✓{done}/{total}",
 	"orchestrator.pending.none": "No pending decisions",
 	"orchestrator.pending.done": "Pending decisions answered",
-	"orchestrator.pending.sameAsPrevious": "Same as previous"
+	"orchestrator.pending.sameAsPrevious": "Same as previous",
+	"orchestrator.pending.untitled": "Untitled task",
+	"orchestrator.pending.placeholder": "Type an answer and press enter",
+	"orchestrator.pending.noneForTask": "This task has no pending decision",
+	"orchestrator.pending.toInput": "answer",
+	"orchestrator.pending.toTasks": "task list",
+	"orchestrator.pending.hint": "Tab switches list and input, ↑↓ changes task, digits pick an option"
 }

@@ -1,0 +1,289 @@
+/**
+ * Pending-decision window: tasks on the left, the open question on the right, one answer field under
+ * both. Decisions wait for the user instead of blocking the agents that asked them.
+ */
+
+import {
+	type Component,
+	type Focusable,
+	Input,
+	matchesKey,
+	type TUI,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@vanora/tui";
+import { t } from "../../../core/i18n/index.ts";
+import type { Theme } from "../theme/theme.ts";
+import { keyHint } from "./keybinding-hints.ts";
+
+export interface PendingWindowDecision {
+	id: string;
+	question: string;
+	options: string[];
+}
+
+export interface PendingWindowTask {
+	/** Stable identity of the task; two leads can own tasks with the same local id. */
+	key: string;
+	title: string;
+	decisions: PendingWindowDecision[];
+}
+
+export interface PendingWindowAnswer {
+	id: string;
+	answer: string;
+}
+
+export type PendingWindowResult = PendingWindowAnswer[] | undefined;
+
+const LEFT_MIN_WIDTH = 16;
+const LEFT_MAX_WIDTH = 28;
+const GUTTER = " │ ";
+const SAME_AS_PREVIOUS = t("orchestrator.pending.sameAsPrevious");
+
+/** Build the window's data from the decisions the orchestrator reports. */
+export function groupPendingDecisions(
+	items: readonly {
+		ownerId: string;
+		item: { id: string; taskId?: string; question: string; options: { label: string }[] };
+	}[],
+	titles: ReadonlyMap<string, string>,
+): PendingWindowTask[] {
+	const tasks = new Map<string, PendingWindowTask>();
+	for (const { ownerId, item } of items) {
+		const key = `${ownerId}/${item.taskId ?? ""}`;
+		const task = tasks.get(key) ?? {
+			key,
+			title: titles.get(item.taskId ?? "") ?? t("orchestrator.pending.untitled"),
+			decisions: [],
+		};
+		task.decisions.push({
+			id: item.id,
+			question: item.question,
+			options: item.options.map((option) => option.label),
+		});
+		tasks.set(key, task);
+	}
+	return [...tasks.values()];
+}
+
+/**
+ * Renders the window in the editor slot and resolves with one answer per decision, or `undefined`
+ * when the user closes it before answering everything.
+ */
+export function createPendingWindow(
+	tui: TUI,
+	theme: Theme,
+	tasks: PendingWindowTask[],
+	done: (answers: PendingWindowResult) => void,
+): Component & Focusable & { dispose(): void } {
+	const answers: PendingWindowAnswer[] = [];
+	const remaining = tasks.map((task) => task.decisions.length);
+	let taskIndex = firstTaskWithDecisions(0);
+	let focus: "tasks" | "input" = "tasks";
+	let optionIndex = -1;
+	let focused = false;
+	let finished = false;
+	let cachedLines: string[] | undefined;
+	let cachedWidth: number | undefined;
+	const input = new Input({ placeholder: t("orchestrator.pending.placeholder") });
+
+	function firstTaskWithDecisions(from: number): number {
+		for (let index = from; index < tasks.length; index += 1) {
+			if ((remaining[index] ?? 0) > 0) return index;
+		}
+		return -1;
+	}
+
+	function currentDecision(): PendingWindowDecision | undefined {
+		const task = tasks[taskIndex];
+		if (!task) return undefined;
+		const answered = task.decisions.length - (remaining[taskIndex] ?? 0);
+		return task.decisions[answered];
+	}
+
+	function previousAnswer(): string | undefined {
+		return answers.at(-1)?.answer;
+	}
+
+	function finish(result: PendingWindowResult): void {
+		if (finished) return;
+		finished = true;
+		done(result);
+	}
+
+	function refresh(): void {
+		input.focused = focused && focus === "input";
+		cachedLines = undefined;
+		tui.requestRender();
+	}
+
+	function advance(): void {
+		optionIndex = -1;
+		input.setValue("");
+		const next = firstTaskWithDecisions(taskIndex);
+		if (next !== -1) {
+			taskIndex = next;
+			refresh();
+			return;
+		}
+		const earlier = firstTaskWithDecisions(0);
+		if (earlier !== -1) {
+			taskIndex = earlier;
+			refresh();
+			return;
+		}
+		finish([...answers]);
+	}
+
+	function submit(value: string): void {
+		const decision = currentDecision();
+		if (!decision) return;
+		const text = value.trim();
+		if (!text) return;
+		const numeric = Number(text);
+		const picked =
+			Number.isInteger(numeric) && numeric >= 1 && numeric <= decision.options.length
+				? (decision.options[numeric - 1] ?? text)
+				: text === SAME_AS_PREVIOUS && previousAnswer()
+					? previousAnswer()!
+					: text;
+		answers.push({ id: decision.id, answer: picked });
+		remaining[taskIndex] = (remaining[taskIndex] ?? 1) - 1;
+		advance();
+	}
+
+	input.onSubmit = (value) => submit(value);
+	input.onEscape = () => finish(undefined);
+
+	function moveTask(delta: number): void {
+		if (tasks.length === 0) return;
+		let index = taskIndex;
+		for (let step = 0; step < tasks.length; step += 1) {
+			index = (index + delta + tasks.length) % tasks.length;
+			if ((remaining[index] ?? 0) > 0) {
+				taskIndex = index;
+				optionIndex = -1;
+				refresh();
+				return;
+			}
+		}
+	}
+
+	function leftWidth(width: number): number {
+		return Math.max(LEFT_MIN_WIDTH, Math.min(LEFT_MAX_WIDTH, Math.floor(width / 3)));
+	}
+
+	function renderLeft(width: number): string[] {
+		return tasks.map((task, index) => {
+			const marker = index === taskIndex && focus === "tasks" ? "▌" : " ";
+			const count = remaining[index] ?? 0;
+			const blocked = count > 0 ? ` (${count})` : "";
+			const label = `${marker} ${task.title}${blocked}`;
+			const clipped = visibleWidth(label) > width ? label.slice(0, Math.max(0, width - 1)) : label;
+			if (index === taskIndex) return theme.fg("accent", clipped);
+			return count > 0 ? clipped : theme.fg("muted", clipped);
+		});
+	}
+
+	function renderRight(width: number): string[] {
+		const decision = currentDecision();
+		if (!decision) return [theme.fg("muted", t("orchestrator.pending.noneForTask"))];
+		const lines = wrapTextWithAnsi(decision.question, Math.max(1, width));
+		for (const [index, option] of decision.options.entries()) {
+			const selected = focus === "tasks" && optionIndex === index;
+			const label = `${selected ? "›" : " "} ${index + 1}) ${option}`;
+			lines.push(selected ? theme.fg("accent", label) : label);
+		}
+		if (answers.length > 0) {
+			const index = decision.options.length;
+			const selected = focus === "tasks" && optionIndex === index;
+			const label = `${selected ? "›" : " "} ${SAME_AS_PREVIOUS}`;
+			lines.push(selected ? theme.fg("accent", label) : theme.fg("muted", label));
+		}
+		return lines;
+	}
+
+	function renderBody(width: number): string[] {
+		const left = leftWidth(width);
+		const right = Math.max(1, width - left - visibleWidth(GUTTER));
+		const leftRows = renderLeft(left);
+		const rightRows = renderRight(right);
+		const lines: string[] = [];
+		const rows = Math.max(leftRows.length, rightRows.length);
+		for (let index = 0; index < rows; index += 1) {
+			const leftText = leftRows[index] ?? "";
+			const pad = " ".repeat(Math.max(0, left - visibleWidth(leftText)));
+			lines.push(`${leftText}${pad}${theme.fg("border", GUTTER)}${rightRows[index] ?? ""}`);
+		}
+		lines.push(theme.fg("border", "─".repeat(Math.max(1, width))));
+		const hint =
+			focus === "tasks"
+				? keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))
+				: keyHint("tui.select.cancel", t("orchestrator.pending.toTasks"));
+		lines.push(theme.fg("muted", `${hint} · ${t("orchestrator.pending.hint")}`));
+		return lines;
+	}
+
+	return {
+		get focused(): boolean {
+			return focused;
+		},
+		set focused(value: boolean) {
+			focused = value;
+			refresh();
+		},
+		render(width: number): string[] {
+			if (cachedLines && cachedWidth === width) return cachedLines;
+			cachedWidth = width;
+			const lines = renderBody(Math.max(1, width));
+			lines.push(...input.render(width));
+			cachedLines = lines;
+			return lines;
+		},
+		handleInput(data: string): void {
+			if (finished) return;
+			if (matchesKey(data, "escape")) {
+				finish(undefined);
+				return;
+			}
+			if (matchesKey(data, "tab")) {
+				focus = focus === "tasks" ? "input" : "tasks";
+				refresh();
+				return;
+			}
+			if (focus === "input") {
+				input.handleInput(data);
+				return;
+			}
+			if (matchesKey(data, "up")) {
+				moveTask(-1);
+				return;
+			}
+			if (matchesKey(data, "down")) {
+				moveTask(1);
+				return;
+			}
+			const decision = currentDecision();
+			const optionCount = (decision?.options.length ?? 0) + (answers.length > 0 ? 1 : 0);
+			if (optionCount > 0 && (matchesKey(data, "return") || matchesKey(data, "enter"))) {
+				if (optionIndex >= 0) {
+					submit(`${optionIndex + 1}`);
+				}
+				return;
+			}
+			if (data.length === 1 && data >= "1" && data <= "9") {
+				const index = Number(data) - 1;
+				if (index < optionCount) optionIndex = index;
+				refresh();
+			}
+		},
+		invalidate(): void {
+			cachedLines = undefined;
+			input.invalidate();
+		},
+		dispose(): void {
+			finished = true;
+		},
+	};
+}

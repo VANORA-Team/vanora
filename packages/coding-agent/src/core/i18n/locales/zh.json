@@ -980,5 +980,11 @@
 	"orchestrator.panel.taskProgress": "✓{done}/{total}",
 	"orchestrator.pending.none": "没有待决定事项",
 	"orchestrator.pending.done": "待决定事项已答复",
-	"orchestrator.pending.sameAsPrevious": "与上一条相同"
+	"orchestrator.pending.sameAsPrevious": "与上一条相同",
+	"orchestrator.pending.untitled": "未命名任务",
+	"orchestrator.pending.placeholder": "输入回答，回车提交",
+	"orchestrator.pending.noneForTask": "该任务没有待决定事项",
+	"orchestrator.pending.toInput": "回答",
+	"orchestrator.pending.toTasks": "任务列表",
+	"orchestrator.pending.hint": "Tab 切换列表与输入，↑↓ 换任务，数字键选择选项"
 }

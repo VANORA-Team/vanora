@@ -19,6 +19,7 @@
 - The sidebar now shows the decisions waiting on the user and the task tree, each task with its todo progress and per-worktree subtasks.
 - A blocked subtask report now becomes one pending decision, and answering it forwards the answer to the lead that asked.
 - Clicking the sidebar's pending row asks the open decisions one at a time and sends each answer back to its lead; a repeated answer can reuse the previous one.
+- Pending decisions open in a two-pane window: tasks on the left, the open question and its options on the right, and one answer field under both.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.
 - Added interface i18n with English and Simplified Chinese catalogs for interactive-mode UI: startup help, selectors, settings, dialogs, prompts, and status messages. Choose a language with the `language` setting, `/settings`, or `--lang`; `auto` follows the terminal locale. See [Interface Language](docs/i18n.md).
 
