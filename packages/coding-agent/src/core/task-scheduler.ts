@@ -310,6 +310,9 @@ export type TaskSchedulerEvent =
 
 const ROOT_TOOLS = new Set([
 	"ask",
+	"orchestrator_read",
+	"orchestrator_command",
+	"orchestrator_expectation",
 	"create_goal",
 	"tasks",
 	"subagent",

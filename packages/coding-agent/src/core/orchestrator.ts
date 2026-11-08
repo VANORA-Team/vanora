@@ -16,6 +16,7 @@ import {
 	TaskScheduler,
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
+import { TaskStore } from "./task-store.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
@@ -23,6 +24,11 @@ import {
 	createChildObserveTool,
 } from "./tools/child-observe.ts";
 import { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
+import {
+	createOrchestratorCommandTool,
+	createOrchestratorExpectationTool,
+	createOrchestratorReadTool,
+} from "./tools/orchestrator.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
 import { createValidationTool } from "./tools/validation.ts";
@@ -370,6 +376,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
+		const taskStore = new TaskStore();
+		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
+		root.registerCustomTool(createOrchestratorCommandTool({ store: taskStore }));
+		root.registerCustomTool(createOrchestratorExpectationTool({ store: taskStore }));
 		root.registerCustomTool(
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
 		);
