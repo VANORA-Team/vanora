@@ -44,3 +44,30 @@ export function revertFiles(cwd: string, files: readonly string[]): void {
 	if (files.length === 0) return;
 	spawnSync("git", ["checkout", "--", ...files], { cwd });
 }
+
+export interface ChildExecResult {
+	refused?: string;
+	exitCode: number | null;
+	output: string;
+	/** Files the command changed; they are reverted before the result is returned. */
+	changed: string[];
+}
+
+/** Run one command for a read-only subtask and undo anything it wrote. */
+export function runChildExec(input: { argv: readonly string[]; cwd: string; timeoutMs?: number }): ChildExecResult {
+	const reason = deniedReason(input.argv);
+	if (reason) return { refused: reason, exitCode: null, output: "", changed: [] };
+	const [executable, ...args] = input.argv;
+	const before = changedFiles(input.cwd);
+	const result = spawnSync(executable!, args, {
+		cwd: input.cwd,
+		encoding: "utf8",
+		timeout: input.timeoutMs ?? 5 * 60_000,
+		shell: false,
+	});
+	const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+	const after = changedFiles(input.cwd);
+	const changed = after.filter((file) => !before.includes(file));
+	if (changed.length > 0) revertFiles(input.cwd, changed);
+	return { exitCode: result.status, output, changed };
+}
