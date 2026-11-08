@@ -6,7 +6,7 @@ import { Value } from "typebox/value";
 import { getAgentDir } from "../config.ts";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
-import { HealthBoard } from "./health.ts";
+import { processHealth } from "./health.ts";
 import {
 	abandonResult,
 	acceptResult,
@@ -443,7 +443,7 @@ export class TaskScheduler {
 	readonly host: SessionHost;
 	readonly root: AgentSession;
 	/** Health entries this scheduler owns; read by the status command and the panel. */
-	readonly health = new HealthBoard();
+	readonly health = processHealth;
 	/** Observable progress per subtask, fed by every persisted change. */
 	readonly progress = new ProgressTracker();
 	readonly settingsManager: SettingsManager;

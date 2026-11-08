@@ -1,5 +1,6 @@
 /** Background shell jobs owned by this process, addressed by id across tool calls. */
 import { randomUUID } from "node:crypto";
+import { processHealth } from "./health.ts";
 
 /** A running job is killed after this long, keeping what it printed. */
 export const JOB_LIMIT_MS = 30 * 60_000;
@@ -35,6 +36,7 @@ interface Job extends JobSnapshot {
 }
 
 const jobs = new Map<string, Job>();
+const jobsHealth = processHealth.claim("jobs");
 const sessionDeliveries = new Map<string, (job: JobSnapshot) => void>();
 
 /** Register how a session receives the results of its finished background jobs. */
@@ -92,6 +94,7 @@ export function startJob(start: JobStart): {
 	}, JOB_LIMIT_MS);
 	job.timer.unref?.();
 	jobs.set(job.id, job);
+	jobsHealth.set("ready");
 	trim();
 
 	const finish = (status: JobSnapshot["status"], exitCode: number | null): void => {

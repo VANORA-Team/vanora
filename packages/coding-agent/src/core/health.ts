@@ -42,3 +42,6 @@ export class HealthBoard {
 		return Object.fromEntries(this.entries);
 	}
 }
+
+/** The process-wide board: every part claims its own name here. */
+export const processHealth = new HealthBoard();

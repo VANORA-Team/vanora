@@ -8,6 +8,7 @@ import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { killProcessTree } from "../../utils/shell.ts";
 import { defineTool } from "../extensions/types.ts";
+import { processHealth } from "../health.ts";
 import type { ResolvedWorktree } from "../worktree-manager.ts";
 
 export const VALIDATION_PROFILES = ["check", "diff-check", "test"] as const;
@@ -348,6 +349,8 @@ const parameters = Type.Object(
 );
 
 /** Create a model-only tool exposing fixed validation profiles, not a general command runner. */
+const validationHealth = processHealth.claim("validation");
+
 export function createValidationTool(repoPath: string, options: ValidationToolOptions = {}) {
 	return defineTool<typeof parameters, unknown>({
 		name: "validation",
@@ -433,6 +436,8 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 				startedAt,
 				finishedAt: facts.finishedAt,
 			});
+			const failed = result.termination !== "exited" || result.exitCode !== 0 || !snapshotStable;
+			validationHealth.set(failed ? "error" : "ready");
 			const details = { ...facts, output: result.output };
 			return {
 				content: [
