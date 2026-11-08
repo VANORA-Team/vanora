@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import { StringEnum } from "@vanora/ai";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { getAgentDir } from "../config.ts";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { HealthBoard } from "./health.ts";
@@ -24,6 +25,7 @@ import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
+import { buildStatus, writeStatusFile } from "./status.ts";
 
 export const TASK_ENTRY = "vanora.orchestrator.task";
 /**
@@ -1799,6 +1801,7 @@ export class TaskScheduler {
 		this.progress.setAttempt(task.id, snapshot.attempt);
 		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
 		this.progress.record(task.id);
+		writeStatusFile(getAgentDir(), buildStatus({ health: this.health.snapshot(), progress: this.progress.all() }));
 		this.emit({ type: "task", task: structuredClone(snapshot) });
 	}
 
