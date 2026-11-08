@@ -1187,6 +1187,10 @@ export class InteractiveMode {
 		this.orchestratorPanel.setDataProvider(() => this.collectOrchestratorAgents());
 		this.orchestratorPanel.setMetricsProvider(() => this.currentSessionMetrics());
 		this.orchestratorPanel.setMainTaskProvider(() => this.runtimeHost.orchestrator?.scheduler.getMainTask()?.status);
+		this.orchestratorPanel.setTaskProvider(
+			() => this.runtimeHost.orchestrator?.taskTrees?.() ?? [],
+			() => this.runtimeHost.orchestrator?.pendingDecisions?.() ?? 0,
+		);
 		this.orchestratorPanel.onUpdate = () => this.ui.requestRender();
 		this.orchestratorPanel.onClose = () => {
 			this.sidebarEnabled = false;

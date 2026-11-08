@@ -77,10 +77,26 @@ export interface OrchestratorPanelInput {
 	selectedWorktreeId?: string;
 	/** Worktree groups whose agents are expanded; absent collapses every group. */
 	expandedWorktreeIds?: readonly string[];
+	/** Three-layer task trees; absent when the host has no task store to read. */
+	tasks?: readonly OrchestratorPanelTask[];
+	/** Decisions waiting on the user, shown above the task tree. */
+	pendingCount?: number;
+}
+
+/** A task as the sidebar shows it: its todo progress and its per-worktree subtasks. */
+export interface OrchestratorPanelTask {
+	taskId: string;
+	title: string;
+	done: number;
+	total: number;
+	worktrees: readonly {
+		worktreeId: string;
+		subtasks: readonly { role: string; state: string }[];
+	}[];
 }
 
 export interface OrchestratorPanelRow {
-	kind: "main" | "agent" | "worktreeGroup" | "todo" | "empty";
+	kind: "main" | "agent" | "worktreeGroup" | "todo" | "empty" | "pending" | "task" | "taskDetail";
 	text: string;
 	/**
 	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
@@ -406,6 +422,28 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			text: `${input.mainSelected === true ? "›" : " "} ${t("orchestrator.panel.root")}${mainStatus ? ` · ${mainStatus}` : ""}`,
 		},
 	];
+	const pending = input.pendingCount ?? 0;
+	if (pending > 0) {
+		rows.push({ kind: "pending", prefix: "  ", text: `  ${t("orchestrator.panel.pending", { count: pending })}` });
+	}
+	for (const task of input.tasks ?? []) {
+		rows.push({
+			kind: "task",
+			taskId: task.taskId,
+			prefix: "  ",
+			text: `  ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done: task.done, total: task.total })}`,
+		});
+		for (const worktree of task.worktrees) {
+			const summary = worktree.subtasks.map((subtask) => `${subtask.role} ${subtask.state}`).join(", ");
+			rows.push({
+				kind: "taskDetail",
+				taskId: task.taskId,
+				worktreeId: worktree.worktreeId,
+				prefix: "    ",
+				text: `    ${LAST_BRANCH} ${worktree.worktreeId}: ${truncateText(summary, MAX_TASK_LENGTH)}`,
+			});
+		}
+	}
 	if (input.agents.length === 0) {
 		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
 		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
@@ -677,11 +715,15 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private _focused = false;
 	private metrics: OrchestratorPanelMetrics | undefined;
 	private mainTaskStatus: MainTaskStatus | undefined;
+	private tasks: OrchestratorPanelTask[] = [];
+	private pendingCount = 0;
 	private dataProvider?: () => OrchestratorPanelAgent[];
 	private worktreeProvider?: () => Promise<WorktreeSnapshot[]>;
 	private worktreeInUseProvider?: (id: string) => boolean;
 	private metricsProvider?: () => OrchestratorPanelMetrics | undefined;
 	private mainTaskProvider?: () => MainTaskStatus | undefined;
+	private taskProvider?: () => OrchestratorPanelTask[];
+	private pendingProvider?: () => number;
 	private worktreeRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private worktreeRefreshGeneration = 0;
 	private readonly rowsView: ScrollView;
@@ -797,6 +839,12 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.dataProvider = provider;
 	}
 
+	/** Three-layer task trees and the count of decisions waiting on the user. */
+	setTaskProvider(provider: (() => OrchestratorPanelTask[]) | undefined, pending?: () => number): void {
+		this.taskProvider = provider;
+		this.pendingProvider = pending;
+	}
+
 	/** Worktree snapshots and usage checks are owned by the orchestrator, not the renderer. */
 	setWorktreeProvider(
 		provider: (() => Promise<WorktreeSnapshot[]>) | undefined,
@@ -849,6 +897,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	refresh(): void {
 		if (this.dataProvider) this.applyAgents(this.dataProvider());
+		this.tasks = this.taskProvider?.() ?? [];
+		this.pendingCount = this.pendingProvider?.() ?? 0;
 		if (this.metricsProvider) {
 			const metrics = this.metricsProvider();
 			if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
@@ -988,6 +1038,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
 				selectedWorktreeId: this.selectedWorktreeId,
 				expandedWorktreeIds: [...this.expandedWorktreeIds],
+				tasks: this.tasks,
+				pendingCount: this.pendingCount,
 			},
 			this.getSelectedTaskId(),
 		);

@@ -1964,4 +1964,34 @@ describe("read-only agent transcript", () => {
 		view.handleInput("\x03");
 		expect(back).toHaveBeenCalledTimes(2);
 	});
+
+	test("shows the decisions waiting and the task tree above the agents", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [agent({ taskId: "task-1" })],
+				selectedIndex: 0,
+				pendingCount: 2,
+				tasks: [
+					{
+						taskId: "t-1",
+						title: "保存按钮",
+						done: 1,
+						total: 3,
+						worktrees: [{ worktreeId: "root", subtasks: [{ role: "scout", state: "succeeded" }] }],
+					},
+				],
+			},
+			undefined,
+		);
+		const texts = rows.map((row) => row.text);
+		expect(texts[1]).toContain(t("orchestrator.panel.pending", { count: 2 }));
+		expect(texts[2]).toContain("保存按钮");
+		expect(texts[2]).toContain(t("orchestrator.panel.taskProgress", { done: 1, total: 3 }));
+		expect(texts[3]).toContain("root: scout succeeded");
+	});
+
+	test("leaves the tree out when the host has no task store", () => {
+		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
+		expect(rows.some((row) => row.kind === "pending" || row.kind === "task")).toBe(false);
+	});
 });

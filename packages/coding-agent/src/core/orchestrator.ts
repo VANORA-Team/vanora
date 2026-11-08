@@ -143,6 +143,8 @@ export interface Orchestrator {
 	scheduler: TaskScheduler;
 	/** Every task tree the orchestrator owns, root and lead alike. */
 	taskTrees?(): TaskTreeSnapshot[];
+	/** Decisions waiting on the user across those trees. */
+	pendingDecisions?(): number;
 	/** Read and manage registered worktrees through scheduler-aware lifecycle guards. */
 	worktrees?: WorktreeControlSurface;
 	/** Capture newly registered worker tools, then keep the root on its orchestration loadout. */
@@ -479,6 +481,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		await scheduler.restore();
 		return {
 			scheduler,
+			pendingDecisions: () =>
+				[taskStore, ...leadStores.values()].reduce((sum, store) => sum + store.openPending().length, 0),
 			taskTrees: () =>
 				[taskStore, ...leadStores.values()].flatMap((store) =>
 					store.allTasks().map((task) => {

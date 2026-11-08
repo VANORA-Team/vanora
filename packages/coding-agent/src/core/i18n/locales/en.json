@@ -32,7 +32,6 @@
 	"orchestrator.panel.hint.select": "Select",
 	"orchestrator.panel.hint.open": "Open",
 	"orchestrator.panel.hint.toggle": "Expand/collapse",
-
 	"orchestrator.panel.hint.cancel": "Cancel",
 	"orchestrator.panel.hint.cancelTurn": "Cancel turn",
 	"orchestrator.worktree.empty": "No worktrees found",
@@ -976,5 +975,7 @@
 	"mermaid.more": " (+{count} more)",
 	"llama.accessRequiredManual": "Hugging Face access required\\n{id}\\n\\nManual approval is required at:\\nhttps://huggingface.co/{id}\\n\\nThe llama.cpp server needs HF_TOKEN with access.",
 	"llama.accessRequiredTerms": "Hugging Face access required\\n{id}\\n\\nAccept the access terms at:\\nhttps://huggingface.co/{id}\\n\\nThe llama.cpp server needs HF_TOKEN with access.",
-	"sessionSelector.messageMeta": "{count} messages · {age} ago"
+	"sessionSelector.messageMeta": "{count} messages · {age} ago",
+	"orchestrator.panel.pending": "Pending {count} ▶",
+	"orchestrator.panel.taskProgress": "✓{done}/{total}"
 }

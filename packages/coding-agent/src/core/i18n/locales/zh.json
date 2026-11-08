@@ -32,7 +32,6 @@
 	"orchestrator.panel.hint.select": "选择",
 	"orchestrator.panel.hint.open": "打开",
 	"orchestrator.panel.hint.toggle": "展开/收起",
-
 	"orchestrator.panel.hint.cancel": "结束",
 	"orchestrator.panel.hint.cancelTurn": "取消当前轮次",
 	"orchestrator.worktree.empty": "没有 worktree",
@@ -976,5 +975,7 @@
 	"mermaid.more": " (+{count} 项)",
 	"llama.accessRequiredManual": "需要 Hugging Face 访问权限\n{id}\n\n需要在以下 URL 手动批准:\nhttps://huggingface.co/{id}\n\nllama.cpp server 需要具有访问权限的 HF_TOKEN.",
 	"llama.accessRequiredTerms": "需要 Hugging Face 访问权限\n{id}\n\n请在以下 URL 接受访问条款:\nhttps://huggingface.co/{id}\n\nllama.cpp server 需要具有访问权限的 HF_TOKEN.",
-	"sessionSelector.messageMeta": "{count} 条消息 · {age}"
+	"sessionSelector.messageMeta": "{count} 条消息 · {age}",
+	"orchestrator.panel.pending": "待决定 {count} 项 ▶",
+	"orchestrator.panel.taskProgress": "✓{done}/{total}"
 }
