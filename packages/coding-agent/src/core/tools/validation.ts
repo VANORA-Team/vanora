@@ -52,6 +52,16 @@ interface ProcessResult {
 	error?: string;
 }
 
+/** One executed validation run, recorded outside the session so it survives compaction and navigation. */
+export interface ValidationFact {
+	callId: string;
+	profile: ValidationProfile;
+	termination: string;
+	exitCode: number | null;
+	snapshotStable: boolean;
+	startedAt: string;
+	finishedAt: string;
+}
 export interface ValidationIdentity {
 	ownerId: string;
 	assignmentId: string;
@@ -67,6 +77,8 @@ interface ValidationToolOptions {
 	killTree?: (pid: number) => undefined | boolean;
 	getIdentity?: () => ValidationIdentity | undefined;
 	resolveWorktree?: (worktreeId: string) => Promise<ResolvedWorktree | undefined>;
+	/** Called once per run with the facts to record outside the session. */
+	onResult?: (fact: ValidationFact) => void;
 }
 
 interface WorkingTreeSnapshot {
@@ -412,6 +424,15 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 				truncated: result.truncated,
 				...(result.error ? { error: result.error } : {}),
 			};
+			options.onResult?.({
+				callId: toolCallId,
+				profile: params.profile,
+				termination: result.termination,
+				exitCode: result.exitCode,
+				snapshotStable,
+				startedAt,
+				finishedAt: facts.finishedAt,
+			});
 			const details = { ...facts, output: result.output };
 			return {
 				content: [

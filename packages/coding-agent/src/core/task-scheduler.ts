@@ -145,13 +145,21 @@ export const TaskRequestSchema = Type.Object({
 });
 export type TaskRequest = Static<typeof TaskRequestSchema>;
 
+export const ReviewEvidenceSchema = Type.Object(
+	{
+		claim: Type.String({ minLength: 1, maxLength: 4000 }),
+		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+	},
+	{ additionalProperties: false },
+);
+
 export const ReviewRecordSchema = Type.Object(
 	{
 		reviewerAssignmentId: Type.String({ minLength: 1 }),
 		reviewedAttempt: Type.Integer({ minimum: 1 }),
 		outcome: StringEnum(["passed", "issues_found", "incomplete"] as const),
 		scope: Type.Array(Type.String()),
-		evidence: Type.Array(Type.String()),
+		evidence: Type.Array(ReviewEvidenceSchema),
 		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
 		recordedAt: Type.String({ minLength: 1 }),
 	},
@@ -221,12 +229,30 @@ export const AssignmentSchema = Type.Object({
 	error: Type.Optional(Type.String()),
 	reviewOutcome: Type.Optional(StringEnum(["passed", "issues_found", "incomplete"] as const)),
 	reviewScope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-	reviewEvidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+	reviewEvidence: Type.Optional(
+		Type.Array(Type.Union([ReviewEvidenceSchema, Type.String({ minLength: 1, maxLength: 4000 })]), {
+			maxItems: 100,
+		}),
+	),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	review: Type.Optional(ReviewRecordSchema),
 	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
 	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+	validations: Type.Optional(
+		Type.Array(
+			Type.Object({
+				callId: Type.String({ minLength: 1 }),
+				profile: StringEnum(["check", "diff-check", "test"] as const),
+				termination: Type.String(),
+				exitCode: Type.Union([Type.Integer(), Type.Null()]),
+				snapshotStable: Type.Boolean(),
+				startedAt: Type.String(),
+				finishedAt: Type.String(),
+			}),
+			{ maxItems: 100 },
+		),
+	),
 	scoutArchiveStatus: Type.Optional(StringEnum(["pending", "complete", "failed"] as const)),
 	scoutArchiveError: Type.Optional(Type.String()),
 });
@@ -1034,11 +1060,30 @@ export class TaskScheduler {
 		}
 	}
 
+	/** Record one executed validation run on an assignment; the facts outlive the child session. */
+	recordValidation(
+		assignmentId: string,
+		fact: {
+			callId: string;
+			profile: "check" | "diff-check" | "test";
+			termination: string;
+			exitCode: number | null;
+			snapshotStable: boolean;
+			startedAt: string;
+			finishedAt: string;
+		},
+	): void {
+		const task = this.list().find((item) => item.id === assignmentId);
+		if (!task) return;
+		const validations = [...(task.validations ?? []).filter((item) => item.callId !== fact.callId), fact].slice(-100);
+		this.save({ ...task, validations });
+	}
+
 	recordReviewOutcome(
 		id: string,
 		outcome: "passed" | "issues_found" | "incomplete",
 		scope: string[],
-		evidence: string[],
+		evidence: readonly (string | { claim: string; validationCallId?: string })[],
 		notRun: string[] = [],
 		validationCallId?: string,
 	): Assignment {
@@ -1061,14 +1106,52 @@ export class TaskScheduler {
 				throw new Error(`${label} must contain at most 100 items of at most 4000 characters`);
 			return values;
 		};
-		const normalizedEvidence = normalize(evidence, "Review evidence");
+
+		// A bare claim cites the validation call passed alongside it, else the latest successful
+		// run recorded on this attempt; an item may also name its own call explicitly.
+		const successful = [...(task.validations ?? [])]
+			.reverse()
+			.find((fact) => fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable);
+		const normalizedEvidence = evidence.map((item) => {
+			const claim = (typeof item === "string" ? item : item.claim).trim();
+			const callId = (
+				typeof item === "string" ? (validationCallId ?? successful?.callId) : item.validationCallId
+			)?.trim();
+			if (!claim || claim.length > 4000)
+				throw new Error("Review evidence requires a claim of at most 4000 characters");
+			// A passed review must cite a run for every claim; other outcomes may describe a
+			// failure that has no successful run to point at.
+			if (!callId) {
+				if (outcome === "passed")
+					throw new Error(
+						`Review evidence ${JSON.stringify(claim)} must cite a validation call recorded on this attempt`,
+					);
+				return { claim };
+			}
+			if (!(task.validations ?? []).some((fact) => fact.callId === callId))
+				throw new Error(
+					`Review evidence ${JSON.stringify(claim)} must cite a validation call recorded on this attempt`,
+				);
+			return { claim, validationCallId: callId };
+		});
+		if (normalizedEvidence.length > 100) throw new Error("Review evidence must contain at most 100 items");
 		const normalizedScope = normalize(scope, "Review scope");
 		const normalizedNotRun = normalize(notRun, "Review notRun");
 		if (normalizedScope.length === 0) throw new Error("A review outcome requires its scope");
 		if (outcome !== "incomplete" && normalizedEvidence.length === 0)
 			throw new Error("A conclusive review outcome requires evidence");
-		if (validationCallId && !this.findValidationResult(task, validationCallId))
+		const recorded = validationCallId
+			? task.validations?.find((item) => item.callId === validationCallId)
+			: undefined;
+		if (validationCallId && !recorded && !this.findValidationResult(task, validationCallId))
 			throw new Error("validationCallId must identify an actual validation call in this task attempt");
+		if (outcome === "passed") {
+			if (!recorded) throw new Error("A passed review requires a validation call recorded on the reviewer attempt");
+			if (recorded.termination !== "exited" || recorded.exitCode !== 0 || !recorded.snapshotStable)
+				throw new Error(
+					`Validation ${recorded.callId} did not pass: ${recorded.termination}, exit ${recorded.exitCode ?? "unknown"}`,
+				);
+		}
 		// Save the reviewed assignment first so a partially applied write can only leave the stricter state.
 		this.save({
 			...target,

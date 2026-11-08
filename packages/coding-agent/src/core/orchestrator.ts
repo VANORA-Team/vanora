@@ -226,6 +226,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				};
 			},
 			resolveWorktree,
+			onResult: (fact) => {
+				const active = activeAssignment(agentId);
+				if (active) getScheduler().recordValidation(active.id, fact);
+			},
 		});
 	const childToolDefinitions = new Map<string, Map<string, ToolDefinition>>();
 	const getWorkerTools = () =>

@@ -76,6 +76,7 @@
 
 ### Fixed
 
+- A passed review now requires a validation run recorded on its attempt with exit code 0 and an unchanged worktree; review evidence names the claim it supports and cites that recorded call, so a review can no longer pass without an executed check.
 - Kept the orchestrator task table out of the system prompt head so a task state change no longer invalidates the provider's prefix cache for the whole conversation. It travels as its own section when the model accepts mid-conversation system messages, and as an appended message otherwise.
 - Kept pre-compaction messages visible in the interactive transcript, with the compaction summary at the point where retained history resumes.
 - Fixed the read-only child transcript never taking keyboard focus. A click that a control inside the transcript handled focused that control or the document instead of the pane, so the frame never tinted and the pane's key routing was bypassed. A click on the conversation frame's own border now focuses the pane too.

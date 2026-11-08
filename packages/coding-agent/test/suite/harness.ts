@@ -107,7 +107,20 @@ export async function completeAssignmentWithReview(
 	});
 	await scheduler.sendAssignment(reviewer.id);
 	await waitForSettledAssignment(scheduler, reviewer.id);
-	return scheduler.recordReviewOutcome(reviewer.id, outcome, reviewScope, evidence);
+	// The review ledger must hold a real, successful validation run; tests inject the fact
+	// instead of fabricating a child-session transcript.
+	const at = new Date().toISOString();
+	const validationCallId = `test-validation-${reviewer.id}`;
+	scheduler.recordValidation(reviewer.id, {
+		callId: validationCallId,
+		profile: "check",
+		termination: "exited",
+		exitCode: 0,
+		snapshotStable: true,
+		startedAt: at,
+		finishedAt: at,
+	});
+	return scheduler.recordReviewOutcome(reviewer.id, outcome, reviewScope, evidence, [], validationCallId);
 }
 
 /** The latest result of `toolName` in the session transcript. */

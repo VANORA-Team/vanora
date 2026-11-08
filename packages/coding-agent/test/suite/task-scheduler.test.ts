@@ -561,11 +561,28 @@ describe("orchestrator task scheduling", () => {
 						entry.message.content.some((part) => part.type === "toolCall" && part.name === "validation"),
 				),
 		).toBe(false);
+		// A passed review needs a recorded successful validation run, so the source-only
+		// review cannot be recorded as passed on its own.
+		expect(() =>
+			scheduler.recordReviewOutcome(task.id, "passed", ["patch scope"], ["Reviewed the parser path."]),
+		).toThrow("must cite a validation call recorded on this attempt");
+		const at = new Date().toISOString();
+		scheduler.recordValidation(task.id, {
+			callId: "review-check",
+			profile: "check",
+			termination: "exited",
+			exitCode: 0,
+			snapshotStable: true,
+			startedAt: at,
+			finishedAt: at,
+		});
 		scheduler.recordReviewOutcome(
 			task.id,
 			"passed",
 			["patch scope"],
-			["Reviewed the changed parser path and its callers."],
+			["Reviewed the parser path."],
+			[],
+			"review-check",
 		);
 		expect(scheduler.inspect(task.id)).toMatchObject({
 			status: "completed",
@@ -605,7 +622,7 @@ describe("orchestrator task scheduling", () => {
 				[],
 				"fake-call",
 			),
-		).toThrow("actual validation call");
+		).toThrow("validation call recorded on this attempt");
 		scheduler.recordReviewOutcome(
 			noValidationTask.id,
 			"incomplete",
@@ -671,7 +688,7 @@ describe("orchestrator task scheduling", () => {
 		expect(result).toBeDefined();
 		expect(() =>
 			scheduler.recordReviewOutcome(task.id, "passed", ["diff-check"], ["fabricated"], [], "fake-call"),
-		).toThrow("actual validation call");
+		).toThrow("validation call recorded on this attempt");
 		scheduler.recordReviewOutcome(
 			task.id,
 			"passed",

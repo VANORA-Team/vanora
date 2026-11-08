@@ -6,6 +6,7 @@ import type { MainTask } from "../main-task.ts";
 import {
 	type Assignment,
 	PlannerAssignmentPacketSchema,
+	ReviewEvidenceSchema,
 	ReviewerAssignmentPacketSchema,
 	ScoutAssignmentPacketSchema,
 	type TaskScheduler,
@@ -124,7 +125,7 @@ const taskReviewDefaultParameters = Type.Object(
 	{
 		action: Type.Literal("review"),
 		...taskReviewCommonFields,
-		reviewEvidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		reviewEvidence: Type.Optional(Type.Array(ReviewEvidenceSchema, { maxItems: 100 })),
 	},
 	{ additionalProperties: false },
 );
@@ -133,7 +134,7 @@ const taskReviewIncompleteParameters = Type.Object(
 		action: Type.Literal("review"),
 		...taskReviewCommonFields,
 		reviewOutcome: Type.Literal("incomplete"),
-		reviewEvidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		reviewEvidence: Type.Optional(Type.Array(ReviewEvidenceSchema, { maxItems: 100 })),
 	},
 	{ additionalProperties: false },
 );
@@ -142,7 +143,7 @@ const taskReviewPassedParameters = Type.Object(
 		action: Type.Literal("review"),
 		...taskReviewCommonFields,
 		reviewOutcome: Type.Literal("passed"),
-		reviewEvidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
+		reviewEvidence: Type.Array(ReviewEvidenceSchema, { minItems: 1, maxItems: 100 }),
 	},
 	{ additionalProperties: false },
 );
@@ -151,7 +152,7 @@ const taskReviewIssuesParameters = Type.Object(
 		action: Type.Literal("review"),
 		...taskReviewCommonFields,
 		reviewOutcome: Type.Literal("issues_found"),
-		reviewEvidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
+		reviewEvidence: Type.Array(ReviewEvidenceSchema, { minItems: 1, maxItems: 100 }),
 	},
 	{ additionalProperties: false },
 );
@@ -248,7 +249,10 @@ export function createTasksTool(
 					if (
 						reviewOutcome !== undefined &&
 						reviewOutcome !== "incomplete" &&
-						(!reviewEvidence?.length || reviewEvidence.some((item) => !item.trim()))
+						(!reviewEvidence?.length ||
+							reviewEvidence.some(
+								(item) => !item.claim.trim() || (reviewOutcome === "passed" && !item.validationCallId?.trim()),
+							))
 					)
 						throw new Error("Conclusive review outcomes require non-empty reviewEvidence");
 					const review = scheduler.recordReviewOutcome(
