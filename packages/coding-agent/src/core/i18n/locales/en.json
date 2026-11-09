@@ -993,5 +993,6 @@
 	"orchestrator.pending.focusTasks": "Task list",
 	"orchestrator.pending.focusConversation": "Conversation",
 	"orchestrator.pending.focusInput": "Answer",
-	"orchestrator.pending.crossTask": "Cross-task"
+	"orchestrator.pending.crossTask": "Cross-task",
+	"orchestrator.delete.unknownAgent": "This sub agent has no subtask to delete"
 }

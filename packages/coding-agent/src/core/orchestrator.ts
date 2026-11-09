@@ -17,6 +17,7 @@ function isTerminalStatus(status: string): boolean {
 	return TERMINAL_STATUSES.has(status);
 }
 
+import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
@@ -148,6 +149,10 @@ export interface TaskTreeSnapshot {
 
 export interface Orchestrator {
 	scheduler: TaskScheduler;
+	/** Delete a task, a worktree or a sub agent; the same rules the command tool enforces. */
+	deleteNode(target: DeleteTarget): Promise<DeleteResult>;
+	/** The sub agent an assignment runs, so a sidebar row can be deleted. */
+	subtaskForAssignment(assignmentId: string): string | undefined;
 	/** Every task tree the orchestrator owns, root and lead alike. */
 	taskTrees?(): TaskTreeSnapshot[];
 	/** Decisions waiting on the user across those trees, each with the lead assignment that asked. */
@@ -526,50 +531,47 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		};
 		const taskStore = new TaskStore();
 		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
-		root.registerCustomTool(
-			createOrchestratorCommandTool({
-				store: taskStore,
-				// A lead owns its task tree in its own store; deletion has to look across all of them.
-				lookupTask: (taskId) => {
-					for (const store of leadStores.values()) {
-						if (store.allTasks().some((task) => task.id === taskId)) return { store, taskId };
+		const deleteHost: DeleteNodeHost = {
+			store: taskStore,
+			// A lead owns its task tree in its own store; deletion has to look across all of them.
+			lookupTask: (taskId) => {
+				for (const store of leadStores.values()) {
+					if (store.allTasks().some((task) => task.id === taskId)) return { store, taskId };
+				}
+				return undefined;
+			},
+			lookupSubtask: (subtaskId) => {
+				for (const store of leadStores.values()) {
+					const task = store
+						.allTasks()
+						.find((candidate) => store.subtasksOf(candidate.id).some((subtask) => subtask.id === subtaskId));
+					if (task) return { store, subtaskId };
+				}
+				return undefined;
+			},
+			stopSubtask: async (subtaskId) => {
+				for (const dispatcher of leadDispatchers.values()) {
+					await dispatcher.stop(subtaskId).catch(() => undefined);
+				}
+			},
+			removeWorktree: worktreeManager
+				? async (worktreeId) => {
+						if (getScheduler().isWorktreeInUse(worktreeId))
+							throw new Error(`Worktree ${worktreeId} is still used by a running assignment`);
+						await worktreeManager.remove(worktreeId);
 					}
-					return undefined;
-				},
-				lookupSubtask: (subtaskId) => {
-					for (const store of leadStores.values()) {
-						const task = store
-							.allTasks()
-							.find((candidate) => store.subtasksOf(candidate.id).some((subtask) => subtask.id === subtaskId));
-						if (task) return { store, subtaskId };
-					}
-					return undefined;
-				},
-				stopSubtask: async (subtaskId) => {
-					for (const dispatcher of leadDispatchers.values()) {
-						if (!dispatcher.subtaskByAgent("") && !dispatcher.assignmentFor(subtaskId)) continue;
-						await dispatcher.stop(subtaskId);
-						return;
-					}
-				},
-				removeWorktree: worktreeManager
-					? async (worktreeId) => {
-							if (getScheduler().isWorktreeInUse(worktreeId))
-								throw new Error(`Worktree ${worktreeId} is still used by a running assignment`);
-							await worktreeManager.remove(worktreeId);
-						}
-					: undefined,
-				cancelTask: async (requestId) => {
-					if (
-						getScheduler()
-							.list()
-							.some((assignment) => assignment.id === requestId)
-					) {
-						await getScheduler().cancel(requestId);
-					}
-				},
-			}),
-		);
+				: undefined,
+			cancelTask: async (requestId) => {
+				if (
+					getScheduler()
+						.list()
+						.some((assignment) => assignment.id === requestId)
+				) {
+					await getScheduler().cancel(requestId);
+				}
+			},
+		};
+		root.registerCustomTool(createOrchestratorCommandTool(deleteHost));
 		root.registerCustomTool(createOrchestratorExpectationTool({ store: taskStore }));
 		root.registerCustomTool(
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
@@ -624,6 +626,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		await scheduler.restore();
 		return {
 			scheduler,
+			deleteNode: (target) => deleteNode(deleteHost, target),
+			subtaskForAssignment: (assignmentId) => {
+				for (const dispatcher of leadDispatchers.values()) {
+					const subtaskId = dispatcher.subtaskFor(assignmentId);
+					if (subtaskId) return subtaskId;
+				}
+				return undefined;
+			},
 			pendingItems: () =>
 				[["", taskStore] as const, ...leadStores].flatMap(([ownerId, store]) =>
 					store.openPending().map((item) => ({ ownerId, item })),

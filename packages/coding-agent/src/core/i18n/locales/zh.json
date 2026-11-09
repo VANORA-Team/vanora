@@ -993,5 +993,6 @@
 	"orchestrator.pending.focusTasks": "任务列表",
 	"orchestrator.pending.focusConversation": "对话",
 	"orchestrator.pending.focusInput": "输入",
-	"orchestrator.pending.crossTask": "跨任务"
+	"orchestrator.pending.crossTask": "跨任务",
+	"orchestrator.delete.unknownAgent": "该子 agent 没有对应的子任务，无法删除"
 }

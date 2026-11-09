@@ -1,11 +1,12 @@
 /** The six model-facing orchestration tools; each one is flat and validated at runtime. */
 import { Type } from "typebox";
+import { type DeleteNodeHost, deleteNode } from "../delete-node.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import { stepReady } from "../plan.ts";
 import type { TaskStore } from "../task-store.ts";
 
-export interface OrchestratorToolHost {
+export interface OrchestratorToolHost extends DeleteNodeHost {
 	store: TaskStore;
 	/** A child session resolves the lead store that owns it at call time. */
 	resolveStore?: () => TaskStore | undefined;
@@ -343,44 +344,16 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								return { index, kind: item.kind, taskId: task.id, requested: true };
 							}
 							case "delete": {
-								if (item.taskId) {
-									const target = host.lookupTask?.(item.taskId) ?? { store: host.store, taskId: item.taskId };
-									const task = target.store.requireTask(target.taskId);
-									if (task.phase !== "done" && !target.store.taskComplete(task.id))
-										throw new Error(`Task ${task.id} is not complete; finish it before deleting it`);
-									const worktrees = new Set<string>();
-									for (const pullRequest of target.store.listPullRequests()) {
-										if (pullRequest.taskId === task.id) worktrees.add(pullRequest.worktreeId);
-									}
-									for (const subtask of target.store.subtasksOf(task.id)) {
-										if (subtask.worktreeId) worktrees.add(subtask.worktreeId);
-										await host.stopSubtask?.(subtask.id);
-									}
-									for (const worktreeId of worktrees) {
-										if (worktreeId === "root") continue;
-										await host.removeWorktree?.(worktreeId);
-									}
-									await host.cancelTask?.(task.requestId);
-									target.store.removeTask(task.id);
-									return { index, kind: item.kind, taskId: task.id, deleted: true };
-								}
-								if (item.subtaskId) {
-									const target = host.lookupSubtask?.(item.subtaskId) ?? {
-										store: host.store,
-										subtaskId: item.subtaskId,
-									};
-									const subtask = target.store.requireSubtask(target.subtaskId);
-									if (subtask.state === "running" || subtask.state === "queued")
-										await host.stopSubtask?.(subtask.id);
-									target.store.removeSubtask(subtask.id);
-									return { index, kind: item.kind, subtaskId: subtask.id, deleted: true };
-								}
-								if (item.worktreeId) {
-									if (!host.removeWorktree) throw new Error("This session cannot remove worktrees");
-									await host.removeWorktree(item.worktreeId);
-									return { index, kind: item.kind, worktreeId: item.worktreeId, deleted: true };
-								}
-								throw new Error("delete needs taskId, subtaskId or worktreeId");
+								const target = item.taskId
+									? { taskId: item.taskId }
+									: item.subtaskId
+										? { subtaskId: item.subtaskId }
+										: item.worktreeId
+											? { worktreeId: item.worktreeId }
+											: undefined;
+								if (!target) throw new Error("delete needs taskId, subtaskId or worktreeId");
+								const deleted = await deleteNode(host, target);
+								return { index, kind: item.kind, ...deleted };
 							}
 							case "cancel": {
 								if (!item.taskId) throw new Error("cancel needs taskId");

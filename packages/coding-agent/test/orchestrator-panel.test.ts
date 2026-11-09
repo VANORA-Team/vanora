@@ -2049,4 +2049,41 @@ describe("read-only agent transcript", () => {
 		expect(task?.text).toContain("1234tok");
 		expect(task?.text).toContain("×3");
 	});
+
+	test("deletes the selected task, worktree and sub agent with the delete key", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "assignment-1", task: "worker work" })]);
+		panel.setTaskProvider(() => [
+			{
+				taskId: "t-1",
+				title: "保存按钮",
+				done: 0,
+				total: 1,
+				worktrees: [
+					{
+						worktreeId: "root",
+						subtasks: [{ id: "s-1", role: "worker", state: "running", assignmentId: "assignment-1", attempt: 1 }],
+					},
+				],
+			},
+		]);
+		const deleted = vi.fn();
+		panel.onDeleteSelection = deleted;
+		panel.refresh();
+		renderPanel(panel);
+		const deleteKey = "D"; // shift+d, as the terminal delivers it
+
+		// Row 0 is the orchestrator line, row 1 the task node.
+		panel.handleMouse(mouseEvent(1));
+		panel.handleInput(deleteKey);
+		expect(deleted).toHaveBeenLastCalledWith({ taskId: "t-1" });
+
+		// The click above already expanded the task, so the worktree row sits at row 2.
+
+		const rows = stripTerminalSequences(renderPanel(panel).join("\n"));
+		expect(rows).toContain("root");
+		panel.handleMouse(mouseEvent(2));
+		panel.handleInput(deleteKey);
+		expect(deleted).toHaveBeenLastCalledWith({ worktreeId: "root" });
+	});
 });

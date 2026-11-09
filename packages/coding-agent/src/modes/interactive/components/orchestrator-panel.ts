@@ -436,6 +436,20 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	if (pending > 0) {
 		rows.push({ kind: "pending", prefix: "  ", text: `  ${t("orchestrator.panel.pending", { count: pending })}` });
 	}
+	if (input.agents.length === 0 && (input.tasks?.length ?? 0) === 0) {
+		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
+		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
+		return rows;
+	}
+
+	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
+	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
+	// The selection names an input agent, while the rows are emitted in status-tier order. A selected
+	// group header owns the cursor, so no agent row is marked in that case.
+	const selectedAgent =
+		input.mainSelected === true || input.selectedWorktreeId !== undefined ? undefined : input.agents[selectedIndex];
+	const ordered = orderAgentsByStatus(input.agents);
+
 	const expandedTasks = new Set(input.expandedTaskIds ?? []);
 	const agentIndexById = new Map(input.agents.map((agent, index) => [agent.taskId, index]));
 	for (const task of input.tasks ?? []) {
@@ -463,12 +477,14 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		});
 		if (!expanded) continue;
 		for (const worktree of task.worktrees) {
+			// The worktree row is selectable so the delete action and the worktree keys reach it.
 			rows.push({
-				kind: "taskDetail",
+				kind: "worktreeGroup",
 				taskId: task.taskId,
 				worktreeId: worktree.worktreeId,
+				selected: input.selectedWorktreeId === worktree.worktreeId,
 				prefix: "    ",
-				text: `    ${LAST_BRANCH} ${worktree.worktreeId}`,
+				text: `${input.selectedWorktreeId === worktree.worktreeId ? "›" : " "}   ${LAST_BRANCH} ${worktree.worktreeId}`,
 			});
 			for (const subtask of worktree.subtasks) {
 				const agentIndex = subtask.assignmentId ? agentIndexById.get(subtask.assignmentId) : undefined;
@@ -490,19 +506,6 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 		return rows;
 	}
-	if (input.agents.length === 0) {
-		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
-		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
-		return rows;
-	}
-
-	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
-	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
-	// The selection names an input agent, while the rows are emitted in status-tier order. A selected
-	// group header owns the cursor, so no agent row is marked in that case.
-	const selectedAgent =
-		input.mainSelected === true || input.selectedWorktreeId !== undefined ? undefined : input.agents[selectedIndex];
-	const ordered = orderAgentsByStatus(input.agents);
 	const worktrees = input.worktrees ?? [];
 	function emitAgent(agent: OrchestratorPanelAgent, index: number, last: boolean, indent = ""): void {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
@@ -789,6 +792,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	onOpenMain?: () => void;
 	/** Open the pending-decision window for the row that counts them. */
 	onOpenPending?: () => void;
+	/** Delete the selected task node, worktree or sub agent. */
+	onDeleteSelection?: (target: { taskId?: string; worktreeId?: string; assignmentId?: string }) => void;
 	onClose?: () => void;
 	/** Cancel the running turn, if there is one, without leaving the panel. */
 	onCancelTurn?: () => void;
@@ -1229,6 +1234,15 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			}
 			const taskId = this.getSelectedTaskId();
 			if (taskId) this.onOpenAgent?.(taskId);
+		} else if (kb.matches(data, "app.orchestrator.delete")) {
+			if (this.selectedTaskTreeId !== undefined) {
+				this.onDeleteSelection?.({ taskId: this.selectedTaskTreeId });
+			} else if (this.selectedTaskId !== undefined) {
+				// An agent row names the assignment; the orchestrator maps it to its sub agent.
+				this.onDeleteSelection?.({ assignmentId: this.selectedTaskId });
+			} else if (this.selectedWorktreeId !== undefined) {
+				this.onDeleteSelection?.({ worktreeId: this.selectedWorktreeId });
+			}
 		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.create")) {
 			this.onCreateWorktree?.();
 		} else if (this.selectedWorktreeId !== undefined && kb.matches(data, "app.orchestrator.worktree.integrate")) {
@@ -1319,6 +1333,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.mainSelected = true;
 		this.selectedTaskId = undefined;
 		this.selectedWorktreeId = undefined;
+		this.selectedTaskTreeId = undefined;
 		this.selectionChanged();
 	}
 
@@ -1360,6 +1375,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			}
 			this.selectedWorktreeId = row.worktreeId;
 			this.selectedTaskId = undefined;
+			this.selectedTaskTreeId = undefined;
 			this.mainSelected = false;
 			this.selectionChanged();
 			return true;
@@ -1371,6 +1387,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		this.selectedTaskId = row.taskId;
 		this.selectedWorktreeId = undefined;
+		this.selectedTaskTreeId = undefined;
 		this.mainSelected = false;
 		this.selectionChanged();
 		return true;

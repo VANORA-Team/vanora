@@ -96,6 +96,10 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "x",
 		description: "Cancel the selected orchestration agent",
 	},
+	"app.orchestrator.delete": {
+		defaultKeys: "shift+d",
+		description: "Delete the selected task, worktree or sub agent",
+	},
 	"app.orchestrator.worktree.create": {
 		defaultKeys: "c",
 		description: "Create a worktree from the orchestration panel",

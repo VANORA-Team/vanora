@@ -1211,6 +1211,7 @@ export class InteractiveMode {
 			if (this.focusOpenDialog()) return;
 			this.handleMainRowAction();
 		};
+		this.orchestratorPanel.onDeleteSelection = (target) => void this.deleteOrchestrationNode(target);
 		this.orchestratorPanel.onOpenPending = () => {
 			if (this.focusOpenDialog()) return;
 			void this.openPendingDecisions();
@@ -3920,6 +3921,31 @@ export class InteractiveMode {
 				todos: session ? latestTodos(session.sessionManager.getBranch()) : [],
 			};
 		});
+	}
+
+	/** Delete the selected node; the orchestrator enforces the completion and worktree guards. */
+	private async deleteOrchestrationNode(target: {
+		taskId?: string;
+		worktreeId?: string;
+		assignmentId?: string;
+	}): Promise<void> {
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (!orchestrator) return;
+		try {
+			if (target.taskId) await orchestrator.deleteNode({ taskId: target.taskId });
+			else if (target.worktreeId) await orchestrator.deleteNode({ worktreeId: target.worktreeId });
+			else if (target.assignmentId) {
+				const subtaskId = orchestrator.subtaskForAssignment(target.assignmentId);
+				if (!subtaskId) {
+					this.showError(t("orchestrator.delete.unknownAgent"));
+					return;
+				}
+				await orchestrator.deleteNode({ subtaskId });
+			}
+			this.orchestratorPanel?.refresh();
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
 	}
 
 	/** Task trees with the token spend and attempt count each task row shows. */

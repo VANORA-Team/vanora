@@ -295,6 +295,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Cancel the selected orchestration agent"
     },
+    "app.orchestrator.delete": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Delete the selected task, worktree or sub agent"
+    },
     "app.orchestrator.worktree.create": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Create a worktree from the orchestration panel"
