@@ -87,11 +87,21 @@ describe("TaskStore", () => {
 		);
 	});
 
-	it("refuses a sixth unfinished task", () => {
+	it("queues a sixth task and its head waits for a slot", () => {
 		const store = new TaskStore();
 		const request = store.addRequest("批量");
 		for (let index = 0; index < 5; index += 1) store.addTask({ requestId: request.id, title: `t${index}` });
-		expect(() => store.addTask({ requestId: request.id, title: "t6" })).toThrow("5 tasks are already unfinished");
+		const queued = store.addTask({ requestId: request.id, title: "t6", priority: 2 }, 42);
+		expect(queued.phase).toBe("queued");
+		expect(queued.queuedAt).toBe(42);
+		expect(store.addTask({ requestId: request.id, title: "t7" }, 43).phase).toBe("queued");
+		// The queue head is the highest priority, then the one that queued earlier.
+		expect(store.nextQueued()?.title).toBe("t6");
+		// Closing a task releases a slot; the queued head is next.
+		store.moveTask(store.allTasks()[0].id, "abandoned");
+		expect(store.nextQueued()?.title).toBe("t6");
+		store.moveTask(queued.id, "abandoned");
+		expect(store.nextQueued()?.title).toBe("t7");
 	});
 
 	it("counts a new attempt when a subtask starts", () => {

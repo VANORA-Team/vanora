@@ -42,6 +42,7 @@ export const TaskSchema = Type.Object({
 	requestId: Type.String({ minLength: 1 }),
 	title: Type.String(),
 	phase: Type.Union([
+		Type.Literal("queued"),
 		Type.Literal("drafting"),
 		Type.Literal("awaiting_user"),
 		Type.Literal("ready"),
@@ -70,6 +71,8 @@ export const TaskSchema = Type.Object({
 	leadAssignmentId: Type.Optional(Type.String()),
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
 	plannerPath: Type.Optional(Type.String()),
+	/** When the task entered the queue waiting for a slot; absent once it starts. */
+	queuedAt: Type.Optional(Type.Integer()),
 	createdAt: Type.Integer(),
 });
 

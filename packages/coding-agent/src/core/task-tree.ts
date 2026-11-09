@@ -14,7 +14,16 @@ export interface Request {
 	status: RequestStatus;
 }
 
-export type TaskPhase = "drafting" | "awaiting_user" | "ready" | "active" | "integrating" | "done" | "abandoned";
+/** Task phases from wait to rest: queued tasks hold their place until a slot frees. */
+export type TaskPhase =
+	| "queued"
+	| "drafting"
+	| "awaiting_user"
+	| "ready"
+	| "active"
+	| "integrating"
+	| "done"
+	| "abandoned";
 
 /** What counts as done, fixed before work starts. */
 export interface DoneItem {
@@ -58,6 +67,8 @@ export interface Task {
 	leadAssignmentId?: string;
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
 	plannerPath?: string;
+	/** When the task entered the queue waiting for a slot; absent once it starts. */
+	queuedAt?: number;
 	createdAt: number;
 }
 
@@ -91,6 +102,8 @@ export interface Subtask {
 }
 
 const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
+	// A queued task starts when a slot frees, or falls out of the queue on cancel.
+	queued: ["drafting", "abandoned"],
 	// Confirming the expectation can freeze a task straight from drafting.
 	drafting: ["awaiting_user", "ready", "abandoned"],
 	awaiting_user: ["drafting", "ready", "abandoned"],
@@ -153,17 +166,27 @@ export function unfinished(tasks: readonly Task[]): Task[] {
 	return tasks.filter((task) => task.phase !== "done" && task.phase !== "abandoned");
 }
 
-/** Whether one more task may start, and why not when it may not. */
-export function admitsTask(tasks: readonly Task[]): { admitted: boolean; reason?: string } {
-	const open = unfinished(tasks);
-	return open.length < TASK_LIMIT
-		? { admitted: true }
-		: { admitted: false, reason: `${TASK_LIMIT} tasks are already unfinished` };
+/** Tasks occupying a slot: everything unfinished except the ones queueing for one. */
+export function inFlight(tasks: readonly Task[]): Task[] {
+	return unfinished(tasks).filter((task) => task.phase !== "queued");
 }
 
-/** Waiting order: higher priority first, then the task whose expectation froze earlier. */
+/** Whether one more task may run now; a sixth waits in the queue. */
+export function admitsTask(tasks: readonly Task[]): { admitted: boolean; reason?: string } {
+	const running = inFlight(tasks);
+	return running.length < TASK_LIMIT
+		? { admitted: true }
+		: { admitted: false, reason: `${TASK_LIMIT} tasks are already in flight` };
+}
+
+/** Waiting order: higher priority first, then the task that queued earlier. */
 export function queueOrder(tasks: readonly Task[]): Task[] {
-	return [...tasks].sort((a, b) => b.priority - a.priority || a.frozenAt - b.frozenAt || a.createdAt - b.createdAt);
+	return [...tasks].sort(
+		(a, b) =>
+			b.priority - a.priority ||
+			(a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt) ||
+			a.createdAt - b.createdAt,
+	);
 }
 
 export type PendingCategory = "acceptance" | "plan";

@@ -25,6 +25,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
+	/** A task is done or abandoned: stop its lead and start the next queued one. */
+	onTaskClosed?: (taskId: string) => Promise<void>;
 	/** The two landing gates and the rebase between them. */
 	requestLanding?: (landingId: string) => Promise<void>;
 	rebaseLanding?: (landingId: string) => Promise<{ state: string }>;
@@ -32,7 +34,7 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
 	createTask?: (input: { title: string; request?: string; worktreeId?: string }) => Promise<{
 		taskId: string;
-		worktreeId: string;
+		worktreeId?: string;
 		assignmentId?: string;
 	}>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
@@ -335,7 +337,8 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								for (const doneItem of item.done ?? []) {
 									store.recordDoneResult(task.id, doneItem.index, doneItem.passed, doneItem.detail);
 								}
-								store.completeIfReady(task.id);
+								const completed = store.completeIfReady(task.id);
+								if (completed) await host.onTaskClosed?.(completed.id);
 								store.addPending({
 									taskId: task.id,
 									category: "acceptance",
@@ -372,7 +375,9 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							case "cancel": {
 								if (!item.taskId) throw new Error("cancel needs taskId");
 								requireTaskInScope(host, item.taskId);
-								return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
+								const phase = host.store.moveTask(item.taskId, "abandoned").phase;
+								await host.onTaskClosed?.(item.taskId);
+								return { index, kind: item.kind, phase };
 							}
 							case "approve": {
 								// The second human gate: land the branch the queue already checked.

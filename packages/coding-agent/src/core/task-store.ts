@@ -12,6 +12,7 @@ import {
 	moveTask,
 	type PendingItem,
 	pendingOrder,
+	queueOrder,
 	type Request,
 	type Subtask,
 	type SubtaskState,
@@ -231,20 +232,20 @@ export class TaskStore {
 		return existing ?? this.addRequest(text, now);
 	}
 
-	/** Create a task for a confirmed split; refuses when five tasks are already unfinished. */
+	/** Create a task for a confirmed split; a task beyond the five in flight queues for a slot. */
 	addTask(input: { requestId: string; title: string; priority?: number }, now = Date.now()): Task {
 		const admission = admitsTask([...this.tasks.values()]);
-		if (!admission.admitted) throw new Error(admission.reason);
 		const task: Task = {
 			id: this.nextId("t"),
 			requestId: input.requestId,
 			title: input.title,
-			phase: "drafting",
+			phase: admission.admitted ? "drafting" : "queued",
 			priority: input.priority ?? 0,
 			frozenAt: 0,
 			lease: [],
 			landings: [],
 			doneResults: [],
+			...(admission.admitted ? {} : { queuedAt: now }),
 			createdAt: now,
 		};
 		this.apply([{ op: "put", kind: "task", record: task }]);
@@ -462,6 +463,11 @@ export class TaskStore {
 
 	unfinishedTasks(): Task[] {
 		return [...this.tasks.values()].filter((task) => task.phase !== "done" && task.phase !== "abandoned");
+	}
+
+	/** The head of the queue: highest priority, then the one that queued earlier. */
+	nextQueued(): Task | undefined {
+		return queueOrder([...this.tasks.values()].filter((task) => task.phase === "queued"))[0];
 	}
 
 	allTasks(): Task[] {

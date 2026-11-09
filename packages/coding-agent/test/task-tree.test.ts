@@ -87,20 +87,37 @@ describe("task limit and order", () => {
 		expect(admitsTask(tasks)).toEqual({ admitted: true });
 	});
 
-	it("refuses a sixth unfinished task and ignores finished ones", () => {
+	it("counts at most five in flight: queued tasks wait, finished ones are ignored", () => {
 		const full = Array.from({ length: 5 }, (_, index) => task({ id: `t${index}` }));
-		expect(admitsTask(full)).toEqual({ admitted: false, reason: "5 tasks are already unfinished" });
+		expect(admitsTask(full)).toEqual({ admitted: false, reason: "5 tasks are already in flight" });
 		expect(admitsTask([...full, task({ id: "done", phase: "done" })])).toEqual(admitsTask(full));
-		expect(unfinished(full)).toHaveLength(5);
+		const queued = [...full, task({ id: "waiting", phase: "queued" })];
+		expect(admitsTask(queued)).toEqual({ admitted: false, reason: "5 tasks are already in flight" });
+		expect(unfinished(queued)).toHaveLength(6);
 	});
 
-	it("orders by priority, then by when the expectation froze", () => {
+	it("orders by priority, then by when the task queued", () => {
 		const tasks = [
-			task({ id: "low", priority: 0, frozenAt: 1 }),
-			task({ id: "high", priority: 5, frozenAt: 9 }),
-			task({ id: "early", priority: 0, frozenAt: 0 }),
+			task({ id: "low", priority: 0, queuedAt: 1 }),
+			task({ id: "high", priority: 5, queuedAt: 9 }),
+			task({ id: "early", priority: 0, queuedAt: 0 }),
 		];
 		expect(queueOrder(tasks).map((item) => item.id)).toEqual(["high", "early", "low"]);
+	});
+
+	it("falls back to creation time when a task never recorded queuedAt", () => {
+		const tasks = [
+			task({ id: "created-later", priority: 0, createdAt: 5 }),
+			task({ id: "queued-later", priority: 0, queuedAt: 4 }),
+			task({ id: "queued-earlier", priority: 0, queuedAt: 3 }),
+			task({ id: "created-first", priority: 0, createdAt: 1 }),
+		];
+		expect(queueOrder(tasks).map((item) => item.id)).toEqual([
+			"created-first",
+			"queued-earlier",
+			"queued-later",
+			"created-later",
+		]);
 	});
 });
 

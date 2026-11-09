@@ -533,12 +533,52 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
 		/** Set once the worktree branch runs; landing needs a worktree manager. */
 		let mergeQueue: MergeQueue | undefined;
+		/** Start a task: give it its worktree and lead, dispatch the lead, and move it to drafting. */
+		const startTask = async (taskId: string) => {
+			const task = taskStore.requireTask(taskId);
+			const worktreeId = worktreeManager ? (await worktreeManager.create({ name: task.title })).id : "root";
+			if (worktreeManager) await worktreeManager.refreshNames();
+			taskStore.setTaskWorktree(task.id, worktreeId);
+			const assignment = await getScheduler().createAssignment({
+				role: "lead",
+				task: task.title,
+				title: task.title,
+				worktreeId,
+				assignmentPacket: { role: "lead", objective: task.title },
+			});
+			taskStore.setTaskLeadAssignment(task.id, assignment.id);
+			await getScheduler().sendAssignment(assignment.id);
+			if (taskStore.requireTask(task.id).phase === "queued") taskStore.moveTask(task.id, "drafting");
+			return { taskId: task.id, worktreeId, assignmentId: assignment.id };
+		};
+
+		/** One slot is free: the queue's head starts, whether a task just closed or the session restarted. */
+		const startNextQueued = async () => {
+			const head = taskStore.nextQueued();
+			if (!head) return undefined;
+			return startTask(head.id);
+		};
+
 		const deleteHost: DeleteNodeHost & {
+			onTaskClosed?: (taskId: string) => Promise<void>;
 			requestLanding: (landingId: string) => Promise<void>;
 			rebaseLanding: (landingId: string) => Promise<{ state: string }>;
 			approveLanding: (landingId: string) => Promise<{ commit: string }>;
 		} = {
 			store: taskStore,
+			// Only the lead's session stops; its worktree survives for review and landing.
+			onTaskClosed: async (taskId) => {
+				const assignmentId = taskStore.requireTask(taskId).leadAssignmentId;
+				if (
+					assignmentId &&
+					getScheduler()
+						.list()
+						.some((assignment) => assignment.id === assignmentId)
+				) {
+					await getScheduler().cancel(assignmentId);
+				}
+				await startNextQueued();
+			},
 			stopSubtask: async (subtaskId) => {
 				await dispatcher.stop(subtaskId).catch(() => undefined);
 			},
@@ -581,20 +621,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					const title = input.title.slice(0, 120);
 					const request = taskStore.requestByText(input.request?.trim() || input.title);
 					const task = taskStore.addTask({ requestId: request.id, title });
-					const worktreeId =
-						input.worktreeId ?? (worktreeManager ? (await worktreeManager.create({ name: title })).id : "root");
-					if (worktreeManager) await worktreeManager.refreshNames();
-					taskStore.setTaskWorktree(task.id, worktreeId);
-					const assignment = await getScheduler().createAssignment({
-						role: "lead",
-						task: title,
-						title,
-						worktreeId,
-						assignmentPacket: { role: "lead", objective: title },
-					});
-					taskStore.setTaskLeadAssignment(task.id, assignment.id);
-					await getScheduler().sendAssignment(assignment.id);
-					return { taskId: task.id, worktreeId, assignmentId: assignment.id };
+					// Over the in-flight limit the task keeps its queue place; it starts when a slot frees.
+					if (task.phase === "queued") return { taskId: task.id };
+					return startTask(task.id);
 				},
 			}),
 		);
@@ -647,6 +676,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		}
 		refreshTools();
 		await scheduler.restore();
+		// A restart leaves the queue running: while slots are free the head starts again.
+		await startNextQueued();
 		return {
 			scheduler,
 			deleteNode: (target) => deleteNode(deleteHost, target),

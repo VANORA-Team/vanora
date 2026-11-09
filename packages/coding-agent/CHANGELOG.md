@@ -11,6 +11,7 @@
 ### Added
 
 - The orchestration store is now one persistent store per session: every committed change is a session entry, a restart replays it, leads rebind through their assignments instead of being re-created, and a store write failure rolls back and refuses further changes.
+- With five tasks in flight, a new one queues instead of being refused; when a task is done or abandoned the queue's head starts automatically, and a restart drains the queue the same way.
 - `orchestrator_command` can create a task: it makes the task's one worktree and starts the lead that runs it there.
 - The expectation is written in rounds: a draft stays amendable until `confirm` freezes it, so a second round can add what a scout found.
 - `orchestrator_expectation` turns grill questions into pending decisions instead of blocking, and refuses to confirm while any of them is unanswered.
