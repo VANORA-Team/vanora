@@ -22,6 +22,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		packet?: unknown;
 		plannerPath?: string;
 	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
+	/** Start a standalone scout for the root: no task, no slot, findings archived on completion. */
+	scout?: (input: { task: string; packet?: unknown }) => Promise<{ assignmentId: string; state: string }>;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	/** Send a note to the agent running an assignment, between its tool calls. */
 	steer?: (assignmentId: string, text: string) => Promise<void>;
@@ -34,7 +36,13 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	rebaseLanding?: (landingId: string) => Promise<{ state: string }>;
 	approveLanding?: (landingId: string) => Promise<{ commit: string }>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
-	createTask?: (input: { title: string; request?: string; worktreeId?: string }) => Promise<{
+	createTask?: (input: {
+		title: string;
+		request?: string;
+		worktreeId?: string;
+		context?: string[];
+		scoutFindings?: string[];
+	}) => Promise<{
 		taskId: string;
 		worktreeId?: string;
 		assignmentId?: string;
@@ -80,6 +88,7 @@ const commandItem = Type.Object(
 	{
 		kind: Type.Union([
 			Type.Literal("subtask"),
+			Type.Literal("scout"),
 			Type.Literal("stop"),
 			Type.Literal("cancel"),
 			Type.Literal("approve"),
@@ -158,6 +167,8 @@ const commandItem = Type.Object(
 		reason: Type.Optional(Type.String({ maxLength: 1000 })),
 		dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 50 })),
 		worktreeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+		context: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 50 })),
+		scoutFindings: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 16000 }), { maxItems: 50 })),
 	},
 	{ additionalProperties: false },
 );
@@ -194,6 +205,8 @@ type CommandItem = {
 	evidence?: { claim: string; validationCallId?: string }[];
 	notRun?: string[];
 	done?: { index: number; passed: boolean; detail?: string }[];
+	context?: string[];
+	scoutFindings?: string[];
 };
 
 /** The role-matched contract a lead derives; a worker's contract comes from its plan step. */
@@ -287,7 +300,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 		name: "orchestrator_command",
 		label: "Orchestrator command",
 		description:
-			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `stop` ends a subtask, `cancel` ends a task, `approve` lands a reviewed branch.",
+			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `approve` lands a reviewed branch.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ items: Type.Array(commandItem, { minItems: 1, maxItems: 20 }) },
@@ -331,6 +344,18 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 									subtaskId: dispatched.subtask.id,
 									assignmentId: dispatched.assignmentId,
 									state: dispatched.subtask.state,
+								};
+							}
+							case "scout": {
+								if (!item.task?.trim()) throw new Error("scout needs the question to investigate");
+								if (!host.scout) throw new Error("This session cannot start scouts");
+								const packet = buildPacket({ ...item, role: "scout" });
+								const started = await host.scout({ task: item.task, packet });
+								return {
+									index,
+									kind: item.kind,
+									assignmentId: started.assignmentId,
+									state: started.state,
 								};
 							}
 							case "stop": {
@@ -429,6 +454,8 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 									title: item.task.slice(0, 120),
 									request: item.task,
 									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
+									...(item.context?.length ? { context: item.context } : {}),
+									...(item.scoutFindings?.length ? { scoutFindings: item.scoutFindings } : {}),
 								});
 								return { index, kind: item.kind, ...created };
 							}

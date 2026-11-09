@@ -19,6 +19,7 @@ import {
 	childRoleTools,
 	isOrchestratorTool,
 	type ResolvedPlannerStep,
+	type TaskRequest,
 	TaskScheduler,
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
@@ -580,6 +581,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				task: task.title,
 				title: task.title,
 				worktreeId,
+				...(task.context ? { context: task.context } : {}),
+				...(task.scoutFindings ? { scoutFindings: task.scoutFindings } : {}),
 				assignmentPacket: { role: "lead", objective: task.title },
 			});
 			taskStore.setTaskLeadAssignment(task.id, assignment.id);
@@ -670,14 +673,30 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				createTask: async (input) => {
 					const title = input.title.slice(0, 120);
 					const request = taskStore.requestByText(input.request?.trim() || input.title);
-					const task = taskStore.addTask({ requestId: request.id, title });
+					const task = taskStore.addTask({
+						requestId: request.id,
+						title,
+						...(input.context?.length ? { context: input.context } : {}),
+						...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
+					});
 					// Over the in-flight limit the task keeps its queue place; it starts when a slot frees.
 					if (task.phase === "queued") return { taskId: task.id };
 					return startTask(task.id);
 				},
+				// Root-only: a standalone scout is not attached to a task and does not take a slot.
+				scout: async (input) => {
+					const assignment = await getScheduler().createAssignment({
+						role: "scout",
+						task: input.task,
+						...(input.packet !== undefined
+							? { assignmentPacket: input.packet as TaskRequest["assignmentPacket"] }
+							: {}),
+					});
+					const sent = await getScheduler().sendAssignment(assignment.id);
+					return { assignmentId: sent.id, state: sent.status };
+				},
 			}),
 		);
-		root.registerCustomTool(createOrchestratorExpectationTool({ store: taskStore }));
 		root.registerCustomTool(
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
 		);

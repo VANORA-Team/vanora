@@ -73,6 +73,8 @@
 - Added an incremental `TaskScheduler.list()` projection keyed on the branch version. Appends only index the new entries, and a repeated call with no branch change returns the cached list without re-validating or cloning history.
 - Added cache-first worktree listing: `WorktreeManager.listCached()` builds snapshots from the registry without spawning `git status`, and `refreshStatuses()` warms the dirty cache in the background behind an in-flight guard.
 - Added a review record on the reviewed assignment (`ReviewRecord` with the reviewer assignment id, reviewed attempt, outcome, scope, evidence, and optional validation call) and a `reviewGate` field on the task report, so the root sees whether an assignment is `pending`, `stale`, `failed`, or `passed`.
+- Added the root-only `scout` command to `orchestrator_command`. It starts a standalone scout that is not attached to a task and does not take one of the five task slots; its report is archived to findings like any other scout report.
+- Added optional `context` and `scoutFindings` to task creation. They are persisted with the task and seed the lead's startup packet, so a lead starts from what the user confirmed and what the root already found instead of scouting again.
 
 ### Changed
 
@@ -81,6 +83,7 @@
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.
 - Worker and planner assignments now require a passing reviewer verdict before their dependents release. Reviewer packets require `reviewedAssignmentId` naming the reviewed assignment and must use its worktree; the reviewer's report records the verdict against the reviewed attempt. A passing review is invalidated by any new attempt, and `issues_found` or `incomplete` requires rework and a new review. Scout and reviewer assignments are not gated. The gate also covers assignments completed before this change, with no backfill.
 - Root orchestrators no longer expose direct repository inspection or `todo` tools; they can inspect planner snapshots but only planner agents can write them.
+- The root no longer has `orchestrator_expectation`, `tasks`, or `create_goal`. A lead owns its task's expectation through `orchestrator_expectation`; the root's tools are `ask`, `orchestrator_read`, `orchestrator_command`, `subagents`, `child_observe`, `findings`, `planner_plan`, and `worktree`. Root scouts go through `orchestrator_command` kind `scout`.
 - The orchestration sidebar owns text selection and copy, including selection between the visible tree and fixed metrics, word and line clicks, and edge scrolling; single clicks and its scrollbar keep their existing actions. Generic scrollable sidebars use component-owned selection.
 - Input-pane selection covers status, footer, frame, and custom-editor rows without using fullscreen global selection; built-in editor drags auto-scroll at the edges.
 - The built-in input editor owns its text selection and clipboard copy. The copy shortcut uses the focused pane's selection or falls back to the last assistant message instead of copying another pane's old selection.

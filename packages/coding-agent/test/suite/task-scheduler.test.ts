@@ -2042,7 +2042,7 @@ describe("orchestrator task scheduling", () => {
 		await root.session.waitForIdle();
 		expect(getToolResult(root, "subagents").isError).toBe(false);
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
-		expect(root.session.getActiveToolNames()).toContain("tasks");
+		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).toContain("subagents");
 		expect(
 			root.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === TASK_ENTRY),

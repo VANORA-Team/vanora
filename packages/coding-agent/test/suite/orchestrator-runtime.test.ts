@@ -333,6 +333,78 @@ describe("interactive orchestration bindings", () => {
 		).toBeDefined();
 	});
 
+	it("starts a standalone root scout and archives its findings without a task", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root, "scout evidence");
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const details = await command.execute(
+			"scout",
+			{ items: [{ kind: "scout", task: "inspect the parser" }] } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const result = (details.details as { results: Array<{ assignmentId: string; state: string }> }).results[0]!;
+		// A root scout is not attached to a task, so no task tree appears and no slot is taken.
+		expect(orchestrator.taskTrees?.() ?? []).toHaveLength(0);
+		expect(orchestrator.scheduler.inspect(result.assignmentId).request.role).toBe("scout");
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(result.assignmentId).status).toBe("completed"));
+		const findings = root.session.getToolDefinition("findings");
+		if (!findings) throw new Error("Root findings tool is missing");
+		const listed = await findings.execute(
+			"list-findings",
+			{ action: "list" } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const items = (listed.details as { items: Array<{ title: string }> }).items;
+		expect(items.some((item) => item.title.includes("Scout report: inspect the parser"))).toBe(true);
+	});
+
+	it("seeds a new task's lead with context and scout findings", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-seed-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const created = await command.execute(
+			"seed",
+			{
+				items: [
+					{
+						kind: "task",
+						task: "wire the parser",
+						context: ["the user wants CSV input"],
+						scoutFindings: ["parser.ts:12 holds the entry point"],
+					},
+				],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const assignmentId = (created.details as { results: Array<{ assignmentId?: string }> }).results[0]?.assignmentId;
+		if (!assignmentId) throw new Error("Task did not start a lead");
+		const lead = orchestrator.scheduler.inspect(assignmentId);
+		expect(JSON.parse(lead.message)).toMatchObject({
+			context: ["the user wants CSV input"],
+			scoutFindings: ["parser.ts:12 holds the entry point"],
+		});
+	});
+
 	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
 		projectDirs.push(testRoot);
@@ -432,7 +504,11 @@ describe("interactive orchestration bindings", () => {
 		expect(sections).toContain("use a separate integration worktree");
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
-		expect(root.session.getActiveToolNames()).toContain("tasks");
+		expect(root.session.getActiveToolNames()).toContain("orchestrator_read");
+		expect(root.session.getActiveToolNames()).toContain("orchestrator_command");
+		expect(root.session.getActiveToolNames()).not.toContain("orchestrator_expectation");
+		expect(root.session.getActiveToolNames()).not.toContain("tasks");
+		expect(root.session.getActiveToolNames()).not.toContain("create_goal");
 		expect(root.session.getActiveToolNames()).toContain("subagents");
 		expect(root.session.getActiveToolNames()).toContain("findings");
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
@@ -1012,7 +1088,8 @@ describe("interactive orchestration bindings", () => {
 		expect(root.session.getActiveToolNames()).not.toContain("write");
 		expect(root.session.getActiveToolNames()).not.toContain("bash");
 		expect(root.session.getActiveToolNames()).not.toContain("delegate");
-		expect(root.session.getActiveToolNames()).toContain("tasks");
+		expect(root.session.getActiveToolNames()).not.toContain("tasks");
+		expect(root.session.getActiveToolNames()).not.toContain("orchestrator_expectation");
 		expect(root.session.getActiveToolNames()).toContain("subagents");
 	});
 

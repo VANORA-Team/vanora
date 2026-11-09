@@ -67,6 +67,10 @@ export interface Task {
 	leadAssignmentId?: string;
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
 	plannerPath?: string;
+	/** User-confirmed context that seeds the lead's startup packet. */
+	context?: string[];
+	/** Findings the root already gathered before creating the task, so the lead need not repeat them. */
+	scoutFindings?: string[];
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt?: number;
 	createdAt: number;

@@ -232,7 +232,16 @@ export class TaskStore {
 	}
 
 	/** Create a task for a confirmed split; a task beyond the five in flight queues for a slot. */
-	addTask(input: { requestId: string; title: string; priority?: number }, now = Date.now()): Task {
+	addTask(
+		input: {
+			requestId: string;
+			title: string;
+			priority?: number;
+			context?: string[];
+			scoutFindings?: string[];
+		},
+		now = Date.now(),
+	): Task {
 		const admission = admitsTask([...this.tasks.values()]);
 		const task: Task = {
 			id: this.nextId("t"),
@@ -244,6 +253,8 @@ export class TaskStore {
 			lease: [],
 			landings: [],
 			doneResults: [],
+			...(input.context?.length ? { context: input.context } : {}),
+			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 			...(admission.admitted ? {} : { queuedAt: now }),
 			createdAt: now,
 		};

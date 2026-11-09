@@ -21,6 +21,7 @@ function setup() {
 	}> = [];
 	const stopped: string[] = [];
 	const steered: Array<{ assignmentId: string; text: string }> = [];
+	const scouts: Array<{ task: string; packet?: unknown }> = [];
 	const host = {
 		store,
 		dispatch: async (input: {
@@ -49,8 +50,21 @@ function setup() {
 		steer: async (assignmentId: string, text: string) => {
 			steered.push({ assignmentId, text });
 		},
+		scout: async (input: { task: string; packet?: unknown }) => {
+			scouts.push(input);
+			return { assignmentId: `as-scout-${scouts.length}`, state: "queued" };
+		},
 	};
-	return { store, task, host, dispatched, stopped, steered, command: createOrchestratorCommandTool(host) };
+	return {
+		store,
+		task,
+		host,
+		dispatched,
+		stopped,
+		steered,
+		scouts,
+		command: createOrchestratorCommandTool(host),
+	};
 }
 
 async function run(tool: { execute: (...args: never[]) => unknown }, params: unknown) {
@@ -79,6 +93,29 @@ describe("orchestrator_command", () => {
 		})) as { results: { subtaskId?: string; refused?: string }[] };
 		expect(details.results[0]?.subtaskId).toBeDefined();
 		expect(details.results[1]?.refused).toContain("worker needs ref");
+	});
+
+	it("starts a standalone root scout without a task or subtask", async () => {
+		const { command, store, scouts, task } = setup();
+		const details = (await run(command, {
+			items: [{ kind: "scout", task: "查 footer 引用点" }],
+		})) as { results: { assignmentId?: string; state?: string }[] };
+		expect(scouts).toHaveLength(1);
+		expect(scouts[0]?.task).toBe("查 footer 引用点");
+		expect(scouts[0]?.packet).toMatchObject({ role: "scout", question: "查 footer 引用点" });
+		expect(details.results[0]).toMatchObject({ assignmentId: "as-scout-1", state: "queued" });
+		// The scout is standalone: no task or subtask is attached to it.
+		expect(store.allTasks()).toHaveLength(1);
+		expect(store.subtasksOf(task.id)).toEqual([]);
+	});
+
+	it("refuses a root scout when the host has no scout path", async () => {
+		const { host } = setup();
+		const command = createOrchestratorCommandTool({ ...host, scout: undefined });
+		const details = (await run(command, {
+			items: [{ kind: "scout", task: "查引用点" }],
+		})) as { results: { refused?: string }[] };
+		expect(details.results[0]?.refused).toContain("cannot start scouts");
 	});
 
 	it("cancels a task", async () => {
