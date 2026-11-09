@@ -47,7 +47,9 @@ export function createMergeQueue(options: {
 			const owner = ownerOf(landingId);
 			if (!owner) throw new Error(`Unknown branch: ${landingId}`);
 			const landing = owner.requireLanding(landingId);
-			const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
+			// Bring the mainline's new commits into the branch. The mainline itself does not move, so a
+			// slow review never blocks it.
+			const integrated = await worktrees.integrate(mainlineId, landing.worktreeId);
 			if (integrated.state === "conflict") throw new Error(integrated.message);
 			// The tree moved, so the previous review no longer describes it.
 			owner.updateLanding(landingId, {
@@ -80,9 +82,11 @@ export function createMergeQueue(options: {
 			});
 			if (!admission.admitted) throw new Error(admission.reason);
 			owner.updateLanding(landingId, { state: "merging" });
+			// The branch already carries the mainline, so this move is a fast-forward.
 			const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
 			if (integrated.state === "conflict") {
-				owner.updateLanding(landingId, { state: "checked" });
+				// The branch no longer matches what was reviewed, so it goes back for another pass.
+				owner.updateLanding(landingId, { state: "rebased", checkedAt: 0 });
 				throw new Error(integrated.message);
 			}
 			if ((options.fullCheck?.length ?? 0) > 0 && options.run && options.cwdOf) {

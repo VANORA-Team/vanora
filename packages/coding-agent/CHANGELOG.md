@@ -14,7 +14,7 @@
 - The expectation is written in rounds: a draft stays amendable until `confirm` freezes it, so a second round can add what a scout found.
 - `orchestrator_expectation` turns grill questions into pending decisions instead of blocking, and refuses to confirm while any of them is unanswered.
 - `orchestrator_read` now reads the tasks and decisions the leads own, so the root and the sidebar see the same orchestration.
-- Landing a branch now has both human gates: `gate: request` admits a reviewed branch, `gate: rebase` moves it onto the current mainline and clears the old check, and `gate: land` only lands a branch reviewed on that mainline.
+- Landing a branch keeps the mainline free: `gate: request` admits a reviewed branch, `gate: rebase` brings the mainline's new commits into the branch (the mainline does not move), a passing review of that branch marks it checked, and `gate: land` fast-forwards the mainline. A conflict during landing sends the branch back for another review.
 - The sidebar shows worktree names instead of ids.
 - A task now owns exactly one worktree, and its subtasks default to it.
 - `orchestrator_command` can delete a task with its worktree and sub agents once it is complete, delete one sub agent, or remove one worktree; deletion is never automatic.

@@ -220,6 +220,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		string,
 		{
 			ownerId: string;
+			subtaskId: string;
 			verdict: "passed" | "issues_found" | "incomplete";
 			scope: string[];
 			evidence: { claim: string; validationCallId?: string }[];
@@ -508,6 +509,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					pending.evidence,
 					pending.notRun,
 				);
+				// A passing review of a rebased branch is exactly what the landing gate waits for.
+				if (pending.verdict === "passed") {
+					const owner = leadStores.get(pending.ownerId);
+					// Only this subtask's own task can be released; other landings keep their state.
+					const reviewed = owner?.requireSubtask(pending.subtaskId);
+					if (owner && reviewed) {
+						for (const landing of owner.listLandings()) {
+							if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
+							owner.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
+						}
+					}
+				}
 			} catch (error) {
 				// A verdict that cannot be recorded is a decision for the user, not a silent drop.
 				leadDispatchers

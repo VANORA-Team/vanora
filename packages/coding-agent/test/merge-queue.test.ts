@@ -51,7 +51,7 @@ describe("merge queue", () => {
 		await expect(queue.land(second.id)).rejects.toThrow(/Not checked/);
 	});
 
-	it("keeps the pull request checked when the rebase conflicts", async () => {
+	it("keeps the branch rebased when landing conflicts", async () => {
 		const { store, first } = setup();
 		const queue = createMergeQueue({
 			store,
@@ -66,7 +66,9 @@ describe("merge queue", () => {
 			},
 		});
 		await expect(queue.land(first.id)).rejects.toThrow(/Rebase conflict/);
-		expect(store.requireLanding(first.id).state).toBe("checked");
+		// The branch no longer matches what was reviewed, so it needs another pass.
+		expect(store.requireLanding(first.id).state).toBe("rebased");
+		expect(store.requireLanding(first.id).checkedAt).toBe(0);
 	});
 
 	it("runs the configured full checks on the rebased mainline", async () => {
