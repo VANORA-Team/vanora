@@ -182,19 +182,19 @@ describe("orchestration tool selection", () => {
 	it("turns interactive orchestration off when task tools are filtered out", () => {
 		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", { excludeTools: ["tasks"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagent"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks", "subagent"] })).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks", "subagents"] })).toBe(true);
 		expect(shouldEnableOrchestration("print", {})).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
 		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(false);
-		expect(isOrchestrationEnabled({ excludeTools: ["subagent"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["subagents"] })).toBe(false);
 	});
 
-	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["tasks"] }, { excludedToolNames: ["subagent"] }])(
+	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["tasks"] }, { excludedToolNames: ["subagents"] }])(
 		"refuses to install orchestration when the session filters tasks: %o",
 		async (selection) => {
 			const root = await createHarness(selection);
@@ -203,7 +203,7 @@ describe("orchestration tool selection", () => {
 				"requires the tasks and subagent tools",
 			);
 			expect(root.session.getActiveToolNames()).not.toContain("tasks");
-			expect(root.session.getActiveToolNames()).not.toContain("subagent");
+			expect(root.session.getActiveToolNames()).not.toContain("subagents");
 			expect(root.session.getAllTools().map((tool) => tool.name)).not.toContain("delegate");
 		},
 	);
@@ -279,7 +279,7 @@ describe("interactive orchestration bindings", () => {
 		root.setResponses([
 			fauxAssistantMessage(
 				[
-					fauxToolCall("subagent", {
+					fauxToolCall("subagents", {
 						action: "create",
 						task: "fix the parser",
 						role: "worker",
@@ -292,7 +292,7 @@ describe("interactive orchestration bindings", () => {
 			async () => {
 				const assignment = orchestrator!.scheduler.list()[0];
 				if (!assignment) throw new Error("Task assignment was not created");
-				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", taskId: assignment.id })], {
+				return fauxAssistantMessage([fauxToolCall("subagents", { action: "send", taskId: assignment.id })], {
 					stopReason: "toolUse",
 				});
 			},
@@ -302,7 +302,7 @@ describe("interactive orchestration bindings", () => {
 		await root.session.prompt("fix the parser");
 		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("completed"));
 		await root.session.waitForIdle();
-		expect(getToolResult(root, "subagent").isError).toBe(false);
+		expect(getToolResult(root, "subagents").isError).toBe(false);
 		expect(ui.setWidget).not.toHaveBeenCalled();
 		expect(ui.setStatus).not.toHaveBeenCalled();
 		expect(ui.confirm).not.toHaveBeenCalled();
@@ -312,8 +312,8 @@ describe("interactive orchestration bindings", () => {
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
 		expect(sections).toContain("tasks.list");
-		expect(sections).toContain("subagent.create");
-		expect(sections).toContain("subagent.send");
+		expect(sections).toContain("subagents.create");
+		expect(sections).toContain("subagents.send");
 		expect(sections).toContain("Do not ask children to self-report completion");
 		expect(sections).toContain("Worker packets must state goal, allowed files or symbols, concrete instructions");
 		expect(sections).toContain("keep the affected worker unassigned");
@@ -324,7 +324,7 @@ describe("interactive orchestration bindings", () => {
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("tasks");
-		expect(root.session.getActiveToolNames()).toContain("subagent");
+		expect(root.session.getActiveToolNames()).toContain("subagents");
 		expect(root.session.getActiveToolNames()).toContain("findings");
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
 	});
@@ -904,7 +904,7 @@ describe("interactive orchestration bindings", () => {
 		expect(root.session.getActiveToolNames()).not.toContain("bash");
 		expect(root.session.getActiveToolNames()).not.toContain("delegate");
 		expect(root.session.getActiveToolNames()).toContain("tasks");
-		expect(root.session.getActiveToolNames()).toContain("subagent");
+		expect(root.session.getActiveToolNames()).toContain("subagents");
 	});
 
 	it("blocks nested write and edit calls from the root", async () => {

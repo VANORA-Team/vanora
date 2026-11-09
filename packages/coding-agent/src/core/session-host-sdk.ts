@@ -101,7 +101,7 @@ export async function createSessionHost(
 						?.getAllTools()
 						.filter(
 							(tool) =>
-								tool.name !== "subagent" &&
+								tool.name !== "subagents" &&
 								(activeTools.has(tool.name) || tool.exposure === "codemode" || tool.exposure === "deferred"),
 						)
 						.map((tool) => tool.name) ??

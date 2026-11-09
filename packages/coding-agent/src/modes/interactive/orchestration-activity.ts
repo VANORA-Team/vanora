@@ -40,7 +40,7 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 	if (!action) return `${toolName} · preparing`;
 
 	switch (toolName) {
-		case "subagent": {
+		case "subagents": {
 			switch (action) {
 				case "create": {
 					const packet = asRecord(params.assignmentPacket);
@@ -187,7 +187,7 @@ export function formatOrchestrationActivityOutcome(
 	if (!result) return undefined;
 
 	switch (toolName) {
-		case "subagent": {
+		case "subagents": {
 			if (action === "list") {
 				const total = asRecord(result.pagination)?.total;
 				return typeof total === "number" ? `${total} assignments` : undefined;

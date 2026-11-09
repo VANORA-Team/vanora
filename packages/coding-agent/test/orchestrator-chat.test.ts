@@ -10,10 +10,10 @@ import {
 
 describe("orchestration chat filtering", () => {
 	test("keeps orchestration calls visible as compact activity and hides todo rows", () => {
-		expect(isHiddenOrchestrationTool("subagent")).toBe(false);
+		expect(isHiddenOrchestrationTool("subagents")).toBe(false);
 		expect(isHiddenOrchestrationTool("tasks")).toBe(false);
 		expect(isHiddenOrchestrationTool("todo")).toBe(true);
-		expect(isCompactOrchestrationTool("subagent")).toBe(true);
+		expect(isCompactOrchestrationTool("subagents")).toBe(true);
 		expect(isCompactOrchestrationTool("tasks")).toBe(true);
 		expect(isCompactOrchestrationTool("child_observe")).toBe(true);
 		expect(isCompactOrchestrationTool("planner_plan")).toBe(true);

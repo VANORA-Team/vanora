@@ -322,7 +322,7 @@ const ROOT_TOOLS = new Set([
 	"orchestrator_expectation",
 	"create_goal",
 	"tasks",
-	"subagent",
+	"subagents",
 	"child_observe",
 	"findings",
 	"planner_plan",
@@ -346,7 +346,7 @@ const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
 };
 /** Root-only orchestration, inspection, and worktree controls are never available to child agents. */
 export const CHILD_EXCLUDED_TOOLS = [
-	"subagent",
+	"subagents",
 	"delegate",
 	"tasks",
 	"ask",

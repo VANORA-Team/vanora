@@ -42,7 +42,7 @@ async function runProjectAgent(options: RunOptions): Promise<{ confirmCalls: num
 
 		harness.setResponses([
 			fauxAssistantMessage(
-				fauxToolCall("subagent", {
+				fauxToolCall("subagents", {
 					agent: "project-agent",
 					task: "Test project trust",
 					agentScope: "project",

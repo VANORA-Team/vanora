@@ -467,7 +467,7 @@ const SubagentParams = Type.Object({
 
 export default function (pi: ExtensionAPI) {
 	pi.registerTool({
-		name: "subagent",
+		name: "subagents",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",

@@ -656,7 +656,7 @@ export class SessionHost {
 							? item.details
 							: item.type === "message" &&
 									item.message.role === "toolResult" &&
-									item.message.toolName === "subagent"
+									item.message.toolName === "subagents"
 								? item.message.details
 								: undefined;
 					return (

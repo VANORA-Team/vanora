@@ -108,7 +108,7 @@ export function isOrchestrationEnabled(options: {
 	excludeTools?: string[];
 	noTools?: "all" | "builtin";
 }): boolean {
-	const requiredTools = ["tasks", "subagent"];
+	const requiredTools = ["tasks", "subagents"];
 	if (options.excludeTools && requiredTools.some(createToolNameMatcher(options.excludeTools))) return false;
 	const modifiers = options.tools?.some(isToolModifier) ? options.tools : undefined;
 	if (modifiers) {
@@ -166,7 +166,7 @@ export interface Orchestrator {
 /** Adopt an existing conversation without sharing its history or extension runtime with children. */
 export async function createOrchestrator(options: OrchestratorOptions): Promise<Orchestrator> {
 	const root = options.session;
-	if (!root.isToolAllowed("tasks") || !root.isToolAllowed("subagent")) {
+	if (!root.isToolAllowed("tasks") || !root.isToolAllowed("subagents")) {
 		throw new Error(
 			"createOrchestrator requires the tasks and subagent tools; --tools, --exclude-tools, or --no-tools filtered one out",
 		);
@@ -193,7 +193,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		savedTools?.type === "custom" && Value.Check(WorkerToolsSchema, savedTools.data) ? savedTools.data.tools : [];
 	const workerTools = new Set(
 		[...recorded, ...root.getActiveToolNames()].filter(
-			(name) => registered.has(name) && !["delegate", "tasks", "subagent"].includes(name),
+			(name) => registered.has(name) && !["delegate", "tasks", "subagents"].includes(name),
 		),
 	);
 	if (workerTools.has("read")) {
@@ -302,7 +302,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					.filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred")
 					.map((tool) => tool.name),
 			]),
-		].filter((name) => !["subagent", "delegate", "tasks", "ask", "create_goal"].includes(name));
+		].filter((name) => !["subagents", "delegate", "tasks", "ask", "create_goal"].includes(name));
 	const { host } = await createSessionHost({
 		session: root,
 		agentDir: options.agentDir,

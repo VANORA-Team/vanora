@@ -6,7 +6,7 @@ import { StageSchema } from "../session-host-state.ts";
 /** The model-facing adapter uses the same host API as SDK and RPC callers. */
 export function createSubagentTool(host: SessionHost, parentId: string) {
 	return defineTool({
-		name: "subagent",
+		name: "subagents",
 		label: "Subagent",
 		description:
 			"Create or continue a persistent child agent. Reuse sessionId for review feedback; do not create a replacement agent. Background work returns immediately and reports completion automatically. Do not poll. Only delegate when the user or applicable instructions request it.",

@@ -439,7 +439,7 @@ describe("RPC prompt response semantics", () => {
 			if (!rebind) throw new Error("RPC rebind callback missing");
 			await rebind(replacement);
 			expect(replacement.sessionId).toBe(previous.sessionId);
-			expect(replacement.getActiveToolNames()).toContain("subagent");
+			expect(replacement.getActiveToolNames()).toContain("subagents");
 			lineHandler(JSON.stringify({ id: "rebound-create", type: "subagent_create", tools: [] }));
 			await vi.waitFor(() =>
 				expect(parseOutputLines(rpcIo.outputLines).some((line) => line.id === "rebound-create")).toBe(true),

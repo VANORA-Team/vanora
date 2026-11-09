@@ -5,7 +5,7 @@ import { AGENT_MESSAGE, TASK_REPORT } from "../../core/task-scheduler.ts";
 /** Todo remains a transcript implementation detail; other orchestration calls have compact rows. */
 const HIDDEN_ORCHESTRATION_TOOLS = new Set(["todo"]);
 const COMPACT_ORCHESTRATION_TOOLS = new Set([
-	"subagent",
+	"subagents",
 	"tasks",
 	"child_observe",
 	"findings",

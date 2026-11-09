@@ -41,7 +41,7 @@ describe("native subagent adapters", () => {
 	it("lets a model create a child and continue that same session after review", async () => {
 		const { parent, children, host } = await setup();
 		parent.setResponses([
-			fauxAssistantMessage([fauxToolCall("subagent", { action: "create", message: "implement parser" })], {
+			fauxAssistantMessage([fauxToolCall("subagents", { action: "create", message: "implement parser" })], {
 				stopReason: "toolUse",
 			}),
 			fauxAssistantMessage("ready for review"),
@@ -49,11 +49,11 @@ describe("native subagent adapters", () => {
 		await parent.session.prompt("delegate the implementation");
 		const child = host.list(parent.session.sessionId)[0];
 		expect(child.result?.output).toBe("child result");
-		expect(getToolResult(parent, "subagent").isError).toBe(false);
+		expect(getToolResult(parent, "subagents").isError).toBe(false);
 		children[0].appendResponses([fauxAssistantMessage("findings fixed")]);
 		parent.appendResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagent", { action: "send", sessionId: child.id, message: "review feedback" })],
+				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "review feedback" })],
 				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage("ready for acceptance"),
@@ -74,12 +74,12 @@ describe("native subagent adapters", () => {
 		parent.settingsManager.setRetryEnabled(false);
 		parent.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagent", { action: "create", message: "delegated work", background: true })],
+				[fauxToolCall("subagents", { action: "create", message: "delegated work", background: true })],
 				{ stopReason: "toolUse" },
 			),
 			() =>
 				fauxAssistantMessage(
-					[fauxToolCall("subagent", { action: "wait", sessionId: host.list(parent.session.sessionId)[0].id })],
+					[fauxToolCall("subagents", { action: "wait", sessionId: host.list(parent.session.sessionId)[0].id })],
 					{ stopReason: "toolUse" },
 				),
 			fauxAssistantMessage("report received synchronously"),
@@ -89,7 +89,7 @@ describe("native subagent adapters", () => {
 		const child = host.list(parent.session.sessionId)[0];
 		await host.deliver(child.id);
 		await parent.session.waitForIdle();
-		expect(getToolResult(parent, "subagent")).toMatchObject({
+		expect(getToolResult(parent, "subagents")).toMatchObject({
 			details: { status: "completed", output: "child result" },
 		});
 		expect(
@@ -312,24 +312,24 @@ describe("native subagent adapters", () => {
 	it("marks an unsuccessful child result as a tool error", async () => {
 		const { parent, children } = await setup();
 		parent.setResponses([
-			fauxAssistantMessage([fauxToolCall("subagent", { action: "create" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("subagents", { action: "create" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("child ready"),
 		]);
 		await parent.session.prompt("create a child");
-		const tool = getToolResult(parent, "subagent");
+		const tool = getToolResult(parent, "subagents");
 		const child = JSON.parse(getMessageText(tool)) as { id: string };
 		children[0].settingsManager.setRetryEnabled(false);
 		children[0].setResponses([
 			fauxAssistantMessage("partial result", { stopReason: "error", errorMessage: "request failed" }),
 		]);
 		parent.appendResponses([
-			fauxAssistantMessage([fauxToolCall("subagent", { action: "send", sessionId: child.id, message: "task" })], {
+			fauxAssistantMessage([fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "task" })], {
 				stopReason: "toolUse",
 			}),
 			fauxAssistantMessage("failure acknowledged"),
 		]);
 		await parent.session.prompt("start child work");
-		expect(getToolResult(parent, "subagent")).toMatchObject({
+		expect(getToolResult(parent, "subagents")).toMatchObject({
 			isError: true,
 			details: { status: "stalled", output: "partial result", error: "request failed" },
 		});
@@ -354,7 +354,7 @@ describe("native subagent adapters", () => {
 		]);
 		parent.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagent", { action: "send", sessionId: child.id, message: "work until cancelled" })],
+				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "work until cancelled" })],
 				{ stopReason: "toolUse" },
 			),
 		]);
@@ -375,13 +375,13 @@ describe("native subagent adapters", () => {
 		const child = await host.create({ parentId: other.session.sessionId });
 		parent.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagent", { action: "send", sessionId: child.id, message: "take over" })],
+				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "take over" })],
 				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage("refused"),
 		]);
 		await parent.session.prompt("continue a child");
-		expect(getToolResult(parent, "subagent").isError).toBe(true);
+		expect(getToolResult(parent, "subagents").isError).toBe(true);
 		expect(host.inspect(child.id).execution).toBe("idle");
 	});
 });

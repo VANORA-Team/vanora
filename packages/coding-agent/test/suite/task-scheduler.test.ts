@@ -1729,7 +1729,7 @@ describe("orchestrator task scheduling", () => {
 		expect(root.session.getActiveToolNames()).not.toEqual(expect.arrayContaining(["edit", "write", "bash"]));
 		for (const child of children) {
 			expect(child.session.getActiveToolNames()).toContain("orchestrator_report");
-			for (const name of ["delegate", "subagent", "tasks", "ask", "edit", "write", "bash"])
+			for (const name of ["delegate", "subagents", "tasks", "ask", "edit", "write", "bash"])
 				expect(child.session.getActiveToolNames()).not.toContain(name);
 		}
 	});
@@ -1752,7 +1752,7 @@ describe("orchestrator task scheduling", () => {
 			expect(readTools).toEqual(
 				expect.arrayContaining(["read", "grep", "find", "ls", "todo", "orchestrator_report"]),
 			);
-			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
+			for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal", "edit", "write", "bash"])
 				expect(readTools).not.toContain(name);
 
 			const workerTask = await scheduler.delegate({ role: "worker", task: "implement the change" });
@@ -1761,7 +1761,7 @@ describe("orchestrator task scheduling", () => {
 			expect(workerTools).toEqual(
 				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "orchestrator_report"]),
 			);
-			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal"])
+			for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal"])
 				expect(workerTools).not.toContain(name);
 		},
 	);
@@ -1776,7 +1776,7 @@ describe("orchestrator task scheduling", () => {
 		const plannerTools = scheduler.host.session(planner.agentId!).getActiveToolNames();
 		expect(plannerTools).toEqual(expect.arrayContaining(["todo", "orchestrator_report"]));
 		for (const name of ["read", "grep", "find", "ls"]) expect(plannerTools).not.toContain(name);
-		for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
+		for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal", "edit", "write", "bash"])
 			expect(plannerTools).not.toContain(name);
 	});
 
@@ -1968,11 +1968,11 @@ describe("orchestrator task scheduling", () => {
 		await root.session.waitForIdle();
 		expect(readFileSync(file, "utf8")).toBe("worker wrote this");
 		for (const name of ["write", "edit", "bash"]) expect(root.session.getActiveToolNames()).not.toContain(name);
-		expect(root.session.getActiveToolNames()).toContain("subagent");
+		expect(root.session.getActiveToolNames()).toContain("subagents");
 		const child = scheduler.host.session(done.agentId!);
 		expect(child.getActiveToolNames()).toContain("write");
 		expect(child.getActiveToolNames()).toContain("orchestrator_report");
-		for (const name of ["delegate", "tasks", "subagent", "ask"])
+		for (const name of ["delegate", "tasks", "subagents", "ask"])
 			expect(child.getActiveToolNames()).not.toContain(name);
 		root.setResponses([
 			fauxAssistantMessage([fauxToolCall("write", { path: `${file}.forbidden`, content: "root bypass" })], {
@@ -2034,7 +2034,7 @@ describe("orchestrator task scheduling", () => {
 		root.setResponses([
 			fauxAssistantMessage(
 				[
-					fauxToolCall("subagent", {
+					fauxToolCall("subagents", {
 						action: "create",
 						task: "inspect entry",
 						context: ["only inspect"],
@@ -2047,7 +2047,7 @@ describe("orchestrator task scheduling", () => {
 			async () => {
 				const task = scheduler.list()[0];
 				if (!task) throw new Error("Task was not created");
-				return fauxAssistantMessage([fauxToolCall("subagent", { action: "send", taskId: task.id })], {
+				return fauxAssistantMessage([fauxToolCall("subagents", { action: "send", taskId: task.id })], {
 					stopReason: "toolUse",
 				});
 			},
@@ -2062,10 +2062,10 @@ describe("orchestrator task scheduling", () => {
 			).toBe(true),
 		);
 		await root.session.waitForIdle();
-		expect(getToolResult(root, "subagent").isError).toBe(false);
+		expect(getToolResult(root, "subagents").isError).toBe(false);
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("tasks");
-		expect(root.session.getActiveToolNames()).toContain("subagent");
+		expect(root.session.getActiveToolNames()).toContain("subagents");
 		expect(
 			root.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === TASK_ENTRY),
 		).toBe(true);
@@ -2076,7 +2076,7 @@ describe("orchestrator task scheduling", () => {
 		const { root, scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("first run"), fauxAssistantMessage("feedback handled")],
 		});
-		const subagent = root.session.getToolDefinition("subagent");
+		const subagent = root.session.getToolDefinition("subagents");
 		if (!subagent) throw new Error("subagent tool is missing");
 		const created = await subagent.execute(
 			"create",

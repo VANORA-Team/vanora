@@ -484,7 +484,7 @@ describe("main task acceptance", () => {
 		root.setResponses([
 			fauxAssistantMessage(
 				[
-					fauxToolCall("subagent", {
+					fauxToolCall("subagents", {
 						action: "create",
 						task: "Implement parser",
 						role: "worker",
@@ -497,8 +497,8 @@ describe("main task acceptance", () => {
 			fauxAssistantMessage("assignment created"),
 		]);
 		await root.session.prompt("create a task");
-		expect(getToolResult(root, "subagent").details).toMatchObject({ status: "created" });
-		const createdAssignment = getToolResult(root, "subagent").details as { taskId: string };
+		expect(getToolResult(root, "subagents").details).toMatchObject({ status: "created" });
+		const createdAssignment = getToolResult(root, "subagents").details as { taskId: string };
 		const taskId = createdAssignment.taskId;
 		expect(createdAssignment).not.toHaveProperty("assignmentId");
 		root.setResponses([
