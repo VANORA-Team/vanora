@@ -4,7 +4,7 @@ import { type DeleteNodeHost, type DeleteTarget, deleteNode } from "../delete-no
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import type { TaskStore } from "../task-store.ts";
-import type { Subtask, Task } from "../task-tree.ts";
+import type { Expectation, Subtask, Task } from "../task-tree.ts";
 
 export interface OrchestratorToolHost extends DeleteNodeHost {
 	store: TaskStore;
@@ -174,6 +174,24 @@ const commandItem = Type.Object(
 );
 
 const RESOURCES = ["tasks", "subtasks", "pending", "merges"];
+
+/** The human-readable draft the user sees in the pending window; answering 确认 freezes it. */
+function renderExpectation(expectation: Expectation, lease: readonly string[]): string {
+	const lines = [
+		"预期草稿（回答「确认」冻结；其他回答转给 lead 修改）",
+		`结果：${expectation.outcome}`,
+		"完成标准：",
+		...expectation.done.map((item) => `- ${item.claim}（${item.check}${item.target ? `：${item.target}` : ""}）`),
+		"前提假设：",
+		...expectation.assumptions.map((item) => `- ${item}`),
+	];
+	if (expectation.visuals?.length) {
+		lines.push("界面草稿：");
+		lines.push(...expectation.visuals.map((item) => `- ${item.claim}（${item.form}）：${item.sourceQuote}`));
+	}
+	if (lease.length) lines.push(`拟写入：${lease.join(", ")}`);
+	return lines.join("\n");
+}
 
 /** `task/<id>` reads one task with its expectation, subtasks and open decisions. */
 function resourceTaskId(resource: string): string | undefined {
@@ -477,7 +495,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Record one round of a task's expectation. Call it before any code evidence exists from the user's words, then again with what a scout found; a draft stays amendable until `confirm` freezes it. Each round carries one outcome, the done items that decide completion, the premises you filled in, and optionally the visual drafts the user confirmed. Pass `questions` for anything only the user can settle: each becomes a pending decision in the window, never a blocking wait, and `confirm` is refused until they are answered.",
+			"Draft one round of the task's expectation; the model never freezes it — the user does, by answering the decision this raises. Call it before any code evidence exists from the user's words, then again with what a scout found; each draft stays amendable by another round. Each round carries one outcome, the done items that decide completion, and the premises you filled in. Pass `question` for anything only the user can settle; one question waits at a time, and a second one is refused until the first is answered.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -520,65 +538,74 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					),
 				),
 				lease: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
-				/** Freeze this round. Without it the expectation stays a draft another round can amend. */
-				confirm: Type.Optional(Type.Boolean()),
-				/** Grill questions for the user; each becomes a pending decision and never blocks the caller. */
-				questions: Type.Optional(
-					Type.Array(
-						Type.Object(
-							{
-								question: Type.String({ minLength: 1, maxLength: 1000 }),
-								options: Type.Optional(
-									Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 10 }),
-								),
-							},
-							{ additionalProperties: false },
-						),
-						{ maxItems: 20 },
-					),
-				),
+				/** One question at a time for the user; it becomes a pending decision and never blocks. */
+				question: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+				options: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 10 })),
 			},
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			for (const question of params.questions ?? []) {
-				const text = question.question.trim();
-				const known = host.store
+			if (params.question?.trim()) {
+				const openQuestion = host.store
 					.openPending()
-					.some((item) => item.taskId === params.taskId && item.question === text);
-				if (known) continue;
+					.some((item) => item.taskId === params.taskId && (item.kind === "question" || item.kind === "blocked"));
+				if (openQuestion) throw new Error("Wait for the user to answer the current question before asking another");
 				host.store.addPending({
 					taskId: params.taskId,
 					category: "acceptance",
-					question: text,
-					options: (question.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
+					kind: "question",
+					question: params.question.trim(),
+					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
 					blocking: "task",
 				});
 			}
-			if (params.confirm === true) {
-				const open = host.store.openPending().filter((item) => item.taskId === params.taskId);
-				if (open.length > 0)
-					throw new Error(
-						`The expectation cannot be confirmed while ${open.length} question(s) wait for the user: ${open.map((item) => item.question).join("; ")}`,
-					);
+			try {
+				host.store.setExpectation(
+					params.taskId,
+					{
+						outcome: params.outcome,
+						done: params.done,
+						assumptions: params.assumptions,
+						...(params.visuals ? { visuals: params.visuals } : {}),
+					},
+					params.lease ?? [],
+				);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				// Who keeps the file is the root's call: raise a cross-task decision instead of failing.
+				if (!message.startsWith("Lease conflicts with task")) throw error;
+				const pending = host.store.addPending({
+					category: "plan",
+					kind: "blocked",
+					question: message,
+					options: [],
+					blocking: "global",
+				});
+				return result({ taskId: params.taskId, conflict: true, conflictPendingId: pending.id });
 			}
-			const expected = host.store.setExpectation(
-				params.taskId,
-				{
-					outcome: params.outcome,
-					done: params.done,
-					assumptions: params.assumptions,
-					...(params.visuals ? { visuals: params.visuals } : {}),
-				},
-				params.lease ?? [],
-				Date.now(),
-				params.confirm === true,
-			);
+			// A newer draft supersedes the older decision waiting for the user.
+			for (const item of host.store.openPending()) {
+				if (item.taskId === params.taskId && item.kind === "expectation")
+					host.store.answerPending(item.id, "superseded");
+			}
+			const task = host.store.requireTask(params.taskId);
+			const expectationPending = host.store.addPending({
+				taskId: params.taskId,
+				category: "acceptance",
+				kind: "expectation",
+				question: renderExpectation(task.expectation!, task.lease),
+				options: [
+					{ id: "o1", label: "确认" },
+					{ id: "o2", label: "修改" },
+				],
+				blocking: "task",
+			});
+			if (task.phase === "drafting") host.store.moveTask(params.taskId, "awaiting_user");
 			return result({
-				taskId: expected.id,
-				phase: expected.phase,
-				frozenAt: expected.frozenAt,
-				confirmed: expected.frozenAt > 0,
+				taskId: params.taskId,
+				phase: host.store.requireTask(params.taskId).phase,
+				frozenAt: task.frozenAt,
+				expectationPendingId: expectationPending.id,
 			});
 		},
 	});
@@ -655,6 +682,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 					store.addPending({
 						...(subtask.taskId ? { taskId: subtask.taskId } : {}),
 						category: "acceptance",
+						kind: "blocked",
 						question,
 						options: [],
 						blocking: "task",

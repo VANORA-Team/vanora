@@ -102,9 +102,40 @@ describe("TaskDispatcher", () => {
 
 	it("carries the task's planner path to a worker without the lead repeating it", async () => {
 		const { store, task, dispatcher, created } = setup();
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "按钮显示 Save",
+				done: [{ claim: "按钮显示 Save", check: "manual" }],
+				assumptions: ["文案就是按钮文字"],
+			},
+			["src/button.ts"],
+		);
+		store.freezeExpectation(task.id);
 		store.setTaskPlannerPath(task.id, ".vanora/plans/save.md");
 		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
 		expect(created[0]?.plannerPath).toBe(".vanora/plans/save.md");
+	});
+
+	it("refuses a worker before the user freezes the expectation", async () => {
+		const { store, task, dispatcher, created } = setup();
+		await expect(
+			dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" }),
+		).rejects.toThrow(/no confirmed expectation/);
+		expect(created).toEqual([]);
+		store.setTaskPlannerPath(task.id, ".vanora/plans/save.md");
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "按钮显示 Save",
+				done: [{ claim: "按钮显示 Save", check: "manual" }],
+				assumptions: ["文案就是按钮文字"],
+			},
+			["src/button.ts"],
+		);
+		store.freezeExpectation(task.id);
+		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
+		expect(created[0]?.role).toBe("worker");
 	});
 
 	it("turns a ready task active when its first worker starts", async () => {
@@ -117,9 +148,8 @@ describe("TaskDispatcher", () => {
 				assumptions: ["文案就是按钮文字"],
 			},
 			["src/button.ts"],
-			Date.now(),
-			true,
 		);
+		store.freezeExpectation(task.id);
 		expect(store.requireTask(task.id).phase).toBe("ready");
 		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
 		expect(store.requireTask(task.id).phase).toBe("active");

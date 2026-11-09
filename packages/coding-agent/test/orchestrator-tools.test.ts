@@ -353,9 +353,9 @@ describe("orchestrator_read", () => {
 		expect(store.openPending()[0]?.question).toContain("交付导出");
 	});
 
-	it("turns grill questions into pending decisions and refuses to confirm while they are open", async () => {
+	it("raises the expectation decision and never freezes it itself", async () => {
 		const { store, task, host } = setup();
-		const expectation = {
+		const expected = {
 			taskId: task.id,
 			outcome: "按钮文案改成 Save",
 			done: [{ claim: "e2e 通过", check: "test" as const }],
@@ -363,19 +363,75 @@ describe("orchestrator_read", () => {
 			lease: ["src/ui/footer.ts"],
 		};
 		const tool = createOrchestratorExpectationTool(host);
-		await run(tool, {
-			...expectation,
-			questions: [{ question: "旧文案的截图要不要一起更新？", options: ["要", "不要"] }],
-		});
-		expect(store.openPending().map((item) => item.question)).toEqual(["旧文案的截图要不要一起更新？"]);
-		expect(store.openPending()[0]?.options).toHaveLength(2);
+		const details = (await run(tool, {
+			...expected,
+			question: "旧文案的截图要不要一起更新？",
+			options: ["要", "不要"],
+		})) as { phase: string; frozenAt: number };
+		const pending = store.openPending();
+		expect(pending.map((item) => ({ kind: item.kind, question: item.question }))).toEqual([
+			{ kind: "question", question: "旧文案的截图要不要一起更新？" },
+			{ kind: "expectation", question: expect.stringContaining("结果：按钮文案改成 Save") },
+		]);
+		expect(pending.find((item) => item.kind === "expectation")?.options).toEqual([
+			{ id: "o1", label: "确认" },
+			{ id: "o2", label: "修改" },
+		]);
 		expect(store.requireTask(task.id).frozenAt).toBe(0);
+		expect(details.phase).toBe("awaiting_user");
+	});
 
-		await expect(run(tool, { ...expectation, confirm: true })).rejects.toThrow(/cannot be confirmed/);
+	it("waits for the open answer before accepting another question", async () => {
+		const { task, host } = setup();
+		const expected = {
+			taskId: task.id,
+			outcome: "按钮文案改成 Save",
+			done: [{ claim: "e2e 通过", check: "test" as const }],
+			assumptions: ["旧文案测试一并改"],
+		};
+		const tool = createOrchestratorExpectationTool(host);
+		await run(tool, { ...expected, question: "旧文案要不要一起改？" });
+		await expect(run(tool, { ...expected, question: "界面要不要跟着改？" })).rejects.toThrow(/current question/);
+	});
 
-		store.answerPending(store.openPending()[0]!.id, "要");
-		await run(tool, { ...expectation, confirm: true });
-		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
+	it("supersedes the older expectation decision when a newer round is drafted", async () => {
+		const { store, task, host } = setup();
+		const expected = {
+			taskId: task.id,
+			outcome: "按钮文案改成 Save",
+			done: [{ claim: "e2e 通过", check: "test" as const }],
+			assumptions: ["旧文案测试一并改"],
+		};
+		const tool = createOrchestratorExpectationTool(host);
+		await run(tool, expected);
+		await run(tool, { ...expected, outcome: "按钮文案改成 Save 且可重放" });
+		const open = store.openPending().filter((item) => item.kind === "expectation");
+		expect(open).toHaveLength(1);
+		expect(open[0]?.question).toContain("可重放");
+	});
+
+	it("asks the root to arbitrate a lease conflict instead of failing the draft", async () => {
+		const { store, task, host } = setup();
+		const tool = createOrchestratorExpectationTool(host);
+		const expected = {
+			taskId: task.id,
+			outcome: "改共享开关",
+			done: [{ claim: "e2e 通过", check: "test" as const }],
+			assumptions: ["共享开关归此任务"],
+		};
+		await run(tool, { ...expected, lease: ["src/shared.ts"] });
+		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
+		const details = (await run(tool, {
+			taskId: second.id,
+			outcome: "另一处也要改共享开关",
+			done: [{ claim: "e2e 通过", check: "test" as const }],
+			assumptions: ["另一处的前提"],
+			lease: ["src/shared.ts"],
+		})) as { conflict: boolean; conflictPendingId: string };
+		expect(details.conflict).toBe(true);
+		const arbitration = store.openPending().find((item) => item.id === details.conflictPendingId);
+		expect(arbitration).toMatchObject({ kind: "blocked", blocking: "global" });
+		expect(arbitration?.taskId).toBeUndefined();
 	});
 
 	it("reads the tasks and decisions the store holds", async () => {

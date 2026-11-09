@@ -405,6 +405,100 @@ describe("interactive orchestration bindings", () => {
 		});
 	});
 
+	it("freezes a task's expectation only through the user's pending answer", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-freeze-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const created = await command.execute(
+			"freeze",
+			{ items: [{ kind: "task", task: "wire the parser" }] } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the parser");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		// The lead turns twice more while the user amends and then confirms the draft.
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+		leadHarness.appendResponses([fauxAssistantMessage("redrafting"), fauxAssistantMessage("dispatching")]);
+		const drafted = await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "the parser wires CSV input",
+				done: [{ claim: "the parser accepts CSV", check: "test" }],
+				assumptions: ["CSV comes from stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		// The tool raises the decision and waits; it never freezes on the model's word.
+		expect((drafted.details as { frozenAt: number }).frozenAt).toBe(0);
+		expect(tree()?.phase).toBe("awaiting_user");
+		const pending = orchestrator.pendingItems!()[0]?.item;
+		expect(pending).toMatchObject({ kind: "expectation", blocking: "task" });
+
+		// A non-answer goes back to the lead as an amendment request, not a freeze.
+		await orchestrator.answerPending!(pending!.id, "改成支持 TSV");
+		const amending = () => orchestrator.scheduler.inspect(leadAssignment.id);
+		await vi.waitFor(() =>
+			expect(amending().delivered?.some((item) => item.message.includes("改成支持 TSV"))).toBe(true),
+		);
+		// The lead is still running its first attempt, so the answer arrives as a steer.
+		expect(amending().attempt).toBe(1);
+		expect(tree()?.phase).toBe("awaiting_user");
+
+		// Re-raising the decision and answering 确认 freezes the task and wakes the lead.
+		const reRaised = await expectationTool.execute(
+			"redraft",
+			{
+				taskId,
+				outcome: "the parser wires CSV or TSV input",
+				done: [{ claim: "the parser accepts CSV and TSV", check: "test" }],
+				assumptions: ["input comes from stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((reRaised.details as { frozenAt: number }).frozenAt).toBe(0);
+		const decision = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!decision) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(decision.id, "确认");
+		expect(tree()?.phase).toBe("ready");
+		expect(orchestrator.pendingItems!()).toHaveLength(0);
+		await vi.waitFor(() =>
+			expect(
+				orchestrator.scheduler
+					.inspect(leadAssignment.id)
+					.delivered?.some((item) => item.message.includes("确认了预期并已冻结")),
+			).toBe(true),
+		);
+	});
+
 	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
 		projectDirs.push(testRoot);

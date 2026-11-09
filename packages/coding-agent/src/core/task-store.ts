@@ -421,10 +421,10 @@ export class TaskStore {
 	}
 
 	/**
-	 * Write an expectation round. Drafts stay writable so a second round can add what the code
-	 * evidence changed; only `confirm` freezes them.
+	 * Write an expectation round as a draft. Drafts stay writable so a second round can add what
+	 * the code evidence changed; only the user's answer freezes them (freezeExpectation).
 	 */
-	setExpectation(id: string, expectation: Expectation, lease: string[], now = Date.now(), confirm = false): Task {
+	setExpectation(id: string, expectation: Expectation, lease: string[]): Task {
 		const problems = expectationProblems(expectation);
 		if (problems.length) throw new Error(`Invalid expectation: ${problems.join("; ")}`);
 		const task = this.requireTask(id);
@@ -438,12 +438,20 @@ export class TaskStore {
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
 		if (task.frozenAt > 0) throw new Error(`The expectation of task ${id} is confirmed and frozen`);
 		const updated: Task = { ...task, expectation, lease };
-		const ready =
-			confirm && (updated.phase === "drafting" || updated.phase === "awaiting_user")
-				? moveTask(updated, "ready", now)
-				: updated;
-		this.apply([{ op: "put", kind: "task", record: ready }]);
-		return ready;
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
+	}
+
+	/** Freeze the draft expectation because the user confirmed it; the model has no tool for this. */
+	freezeExpectation(id: string, now = Date.now()): Task {
+		const task = this.requireTask(id);
+		if (task.frozenAt > 0) return task;
+		if (!task.expectation) throw new Error(`Task ${id} has no expectation to freeze`);
+		let updated = task;
+		if (updated.phase === "drafting" || updated.phase === "awaiting_user") updated = moveTask(updated, "ready", now);
+		if (updated.frozenAt === 0) updated = { ...updated, frozenAt: now };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
 	}
 
 	addSubtask(input: { taskId: string; role: Subtask["role"]; ref?: string; worktreeId?: string }): Subtask {

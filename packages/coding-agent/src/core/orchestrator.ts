@@ -48,6 +48,8 @@ import { createWorktreeControlSurface, createWorktreeTool, type WorktreeControlS
 import { WorktreeManager } from "./worktree-manager.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
+/** Answers that mean “the user confirmed the expectation”; only these freeze a task. */
+const CONFIRM_ANSWERS = new Set(["确认", "confirm", "confirmed", "yes", "y", "是", "ok", "同意", "批准"]);
 const WorkerToolsSchema = Type.Object({ tools: Type.Array(Type.String()) });
 
 interface PlannerArtifactSnapshot {
@@ -761,11 +763,40 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				const item = taskStore.openPending().find((candidate) => candidate.id === pendingId);
 				if (!item) throw new Error(`Unknown pending decision: ${pendingId}`);
 				taskStore.answerPending(pendingId, answer);
-				if (item.taskId) {
+				// The expectations' answer is the freezing gate: a confirmation freezes the task, and
+				// anything else goes back to the lead as an amendment request.
+				if (item.kind === "expectation" && item.taskId) {
 					const task = taskStore.requireTask(item.taskId);
 					if (!task.leadAssignmentId) return;
-					await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`);
+					if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+						await taskStore.freezeExpectation(item.taskId);
+						await getScheduler().sendAssignment(
+							task.leadAssignmentId,
+							"用户确认了预期并已冻结。用 orchestrator_command 派 planner 或 worker 开始执行。",
+						);
+						return;
+					}
+					await getScheduler().sendAssignment(
+						task.leadAssignmentId,
+						`用户没有确认预期，回答是：「${answer}」。请据此修改预期并再次提交。`,
+					);
+					return;
 				}
+				// No task scopes it: the arbitration happens in the root conversation itself.
+				if (!item.taskId) {
+					await root.sendCustomMessage(
+						{
+							customType: "vanora.orchestrator.pending-decision",
+							content: `用户裁决「${item.question}」：${answer}`,
+							display: true,
+						},
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
+					return;
+				}
+				const task = taskStore.requireTask(item.taskId);
+				if (!task.leadAssignmentId) return;
+				await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`);
 			},
 			taskTrees: () => {
 				return taskStore.allTasks().map((task) => {

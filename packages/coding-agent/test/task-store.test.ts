@@ -27,10 +27,12 @@ function storeWithTask(lease: string[] = ["src/ui/footer.ts"]) {
 	const store = new TaskStore();
 	const request = store.addRequest("把按钮文案改成 Save");
 	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+	store.setExpectation(task.id, expectation(), lease);
+	store.freezeExpectation(task.id);
 	return {
 		store,
 		task,
-		ready: store.setExpectation(task.id, expectation(), lease, Date.now(), true),
+		ready: store.requireTask(task.id),
 	};
 }
 
@@ -48,6 +50,17 @@ describe("TaskStore", () => {
 		expect(ready.lease).toEqual(["src/ui/footer.ts"]);
 		expect(ready.phase).toBe("ready");
 		expect(ready.frozenAt).toBeGreaterThan(0);
+	});
+
+	it("refuses to freeze a task without a draft expectation", () => {
+		const store = new TaskStore();
+		const task = store.addTask({ requestId: store.addRequest("x").id, title: "x" });
+		expect(() => store.freezeExpectation(task.id)).toThrow(/no expectation to freeze/);
+	});
+
+	it("freezing is idempotent", () => {
+		const { store, task, ready } = storeWithTask();
+		expect(store.freezeExpectation(task.id, 999)).toBe(ready);
 	});
 
 	it("keeps a draft writable until it is confirmed", () => {
@@ -152,7 +165,8 @@ describe("TaskStore persistence", () => {
 		const store = new TaskStore(saved.persist);
 		const request = store.addRequest("把按钮文案改成 Save");
 		const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
-		store.setExpectation(task.id, expectation(), ["src/ui/footer.ts"], Date.now(), true);
+		store.setExpectation(task.id, expectation(), ["src/ui/footer.ts"]);
+		store.freezeExpectation(task.id);
 		store.addSubtask({ taskId: task.id, role: "scout" });
 		store.addPending({ taskId: task.id, category: "plan", question: "拆分吗", options: [], blocking: "none" });
 
