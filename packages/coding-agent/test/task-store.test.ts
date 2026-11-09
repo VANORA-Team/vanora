@@ -110,6 +110,23 @@ describe("TaskStore", () => {
 		expect(store.moveSubtask(subtask.id, "running").attempt).toBe(1);
 	});
 
+	it("moves an active task to integration when its landing registers", () => {
+		const { store, task } = storeWithTask();
+		store.moveTask(task.id, "active");
+		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
+		expect(store.requireTask(task.id).phase).toBe("integrating");
+		expect(store.requireTask(task.id).landings).toEqual([landing.id]);
+	});
+
+	it("completes a ready task once every done item passes and its branch lands", () => {
+		const { store, task } = storeWithTask();
+		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
+		expect(store.requireTask(task.id).phase).toBe("ready");
+		store.updateLanding(landing.id, { state: "merged" });
+		store.recordDoneResult(task.id, 0, true);
+		expect(store.completeIfReady(task.id)?.phase).toBe("done");
+	});
+
 	it("orders open pending items across tasks", () => {
 		const { store, task } = storeWithTask();
 		store.addPending(

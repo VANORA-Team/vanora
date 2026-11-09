@@ -333,6 +333,51 @@ describe("interactive orchestration bindings", () => {
 		).toBeDefined();
 	});
 
+	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const execute = (params: unknown) =>
+			command.execute("queue-race", params as never, undefined, undefined, undefined as never);
+		const created = await execute({
+			items: Array.from({ length: 7 }, (_, index) => ({ kind: "task", task: `race task ${index}` })),
+		});
+		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
+		expect(results).toHaveLength(7);
+		expect(results.slice(0, 5).every((started) => started.assignmentId)).toBe(true);
+		expect(results[5]?.assignmentId).toBeUndefined();
+		expect(results[6]?.assignmentId).toBeUndefined();
+		const trees = () => orchestrator.taskTrees?.() ?? [];
+		// Two closes run concurrently under the command's Promise.all; each must start its own head.
+		await execute({
+			items: [
+				{ kind: "cancel", taskId: results[0]!.taskId },
+				{ kind: "cancel", taskId: results[1]!.taskId },
+			],
+		});
+		await vi.waitFor(() => {
+			expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("drafting");
+			expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("drafting");
+		});
+		const leads = orchestrator.scheduler
+			.list()
+			.filter((item) => item.request.role === "lead" && ["race task 5", "race task 6"].includes(item.request.task));
+		expect(leads).toHaveLength(2);
+		expect(new Set(leads.map((lead) => lead.worktreeId)).size).toBe(2);
+	});
+
 	it("creates and sends a worker assignment without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });

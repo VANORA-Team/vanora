@@ -24,7 +24,7 @@ import {
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
-import type { PendingItem } from "./task-tree.ts";
+import { inFlight, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
@@ -333,13 +333,22 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				scopeTaskId: leadTaskId,
 				dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTaskId }),
 				stopSubtask: (subtaskId) => dispatcher.stop(subtaskId).then(() => undefined),
+				steer: async (assignmentId, text) => {
+					await getScheduler().sendAssignment(assignmentId, text, undefined, "steer");
+				},
 			}),
 		);
 		ensureChildTool(agent, "orchestrator_expectation", () =>
 			createOrchestratorExpectationTool({ store: taskStore, scopeTaskId: leadTaskId }),
 		);
 		ensureChildTool(agent, "orchestrator_note", () =>
-			createOrchestratorNoteTool({ store: taskStore, scopeTaskId: leadTaskId }),
+			createOrchestratorNoteTool({
+				store: taskStore,
+				scopeTaskId: leadTaskId,
+				steer: async (assignmentId, text) => {
+					await getScheduler().sendAssignment(assignmentId, text, undefined, "steer");
+				},
+			}),
 		);
 		// Creation configures the child before these exist, so activate them explicitly.
 		agent.setActiveToolsByName([
@@ -472,7 +481,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						: (["list", "search", "inspect"] as const);
 				ensureTool("findings", () => createFindingsTool(findingsStore, identity, findingActions));
 				ensureTool("planner_plan", () =>
-					createPlannerPlanTool(planStore, identity, plannerPlanActions(task.request.role)),
+					createPlannerPlanTool(
+						planStore,
+						identity,
+						plannerPlanActions(task.request.role),
+						task.request.role === "planner"
+							? (plan) => {
+									// Workers execute this task's steps; the path belongs on the task, not the lead.
+									const subtask = taskStore.subtaskByAgent(agent.sessionId);
+									if (subtask) taskStore.setTaskPlannerPath(subtask.taskId, plan.path);
+								}
+							: undefined,
+					),
 				);
 				if (task.request.role === "scout" || task.request.role === "reviewer") {
 					const workspace = agent.sessionManager.getCwd();
@@ -570,11 +590,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return { taskId: task.id, worktreeId, assignmentId: assignment.id };
 		};
 
-		/** One slot is free: the queue's head starts, whether a task just closed or the session restarted. */
-		const startNextQueued = async () => {
-			const head = taskStore.nextQueued();
-			if (!head) return undefined;
-			return startTask(head.id);
+		/**
+		 * One slot is free: the queue's head starts, whether a task just closed or the session restarted.
+		 * Dequeues are serialized so two closes in one batch start two distinct heads, never the same one.
+		 */
+		let dequeue: Promise<unknown> = Promise.resolve();
+		const startNextQueued = () => {
+			const run = dequeue.then(async () => {
+				if (inFlight(taskStore.allTasks()).length >= TASK_LIMIT) return undefined;
+				const head = taskStore.nextQueued();
+				if (!head) return undefined;
+				return startTask(head.id);
+			});
+			dequeue = run.then(
+				() => undefined,
+				() => undefined,
+			);
+			return run;
 		};
 
 		const deleteHost: DeleteNodeHost & {
@@ -694,8 +726,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		}
 		refreshTools();
 		await scheduler.restore();
-		// A restart leaves the queue running: while slots are free the head starts again.
-		await startNextQueued();
+		// A restart leaves the queue running: keep starting heads while slots are free.
+		while (await startNextQueued()) {}
 		return {
 			scheduler,
 			deleteNode: (target) => deleteNode(deleteHost, target),

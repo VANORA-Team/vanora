@@ -1,7 +1,7 @@
 import { StringEnum } from "@vanora/ai";
 import { Type } from "typebox";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
-import type { PlannerPlanAction, PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
+import type { PlannerPlanAction, PlannerPlanArtifact, PlannerPlanIdentity, PlannerPlanStore } from "../planner-plan.ts";
 
 const ALL_ACTIONS = ["write", "list", "inspect"] as const;
 
@@ -88,6 +88,7 @@ export function createPlannerPlanTool(
 	store: PlannerPlanStore,
 	identity: PlannerPlanIdentity | (() => PlannerPlanIdentity),
 	actions: readonly PlannerPlanAction[] = ALL_ACTIONS,
+	onWrite?: (plan: PlannerPlanArtifact) => void,
 ) {
 	const actionSchemas = [];
 	if (actions.includes("write")) actionSchemas.push(writeParameters);
@@ -132,6 +133,7 @@ export function createPlannerPlanTool(
 						risks: params.risks,
 						evidence: params.evidence,
 					});
+					onWrite?.(plan);
 					const summary = {
 						title: plan.title,
 						path: plan.path,

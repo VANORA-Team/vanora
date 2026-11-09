@@ -12,6 +12,12 @@
 
 - The orchestration store is now one persistent store per session: every committed change is a session entry, a restart replays it, leads rebind through their assignments instead of being re-created, and a store write failure rolls back and refuses further changes.
 - With five tasks in flight, a new one queues instead of being refused; when a task is done or abandoned the queue's head starts automatically, and a restart drains the queue the same way.
+- A lead's `stop` now stops the agent that runs the subtask, and `cancel` stops every live subtask and the lead before abandoning the task and starting the queue's next head.
+- `orchestrator_note` now reaches the agent that runs the subtask and steers it between tool calls instead of only checking the note's length.
+- A reviewer may name the subtask it reviews; the command converts that subtask id to its assignment before dispatch and refuses a subtask that has no assignment yet.
+- A planner's plan path is stored on its task, and a worker dispatch carries it automatically instead of making the lead repeat it.
+- Dispatch advances the task's phase: the first worker moves a ready task active, a registered landing moves it integrating, and a conflicting rebase returns it active.
+- Dispatch refuses a worktree id that differs from the task's own worktree.
 - `orchestrator_command` can create a task: it makes the task's one worktree and starts the lead that runs it there.
 - The expectation is written in rounds: a draft stays amendable until `confirm` freezes it, so a second round can add what a scout found.
 - `orchestrator_expectation` turns grill questions into pending decisions instead of blocking, and refuses to confirm while any of them is unanswered.
@@ -111,6 +117,8 @@
 
 ### Fixed
 
+- Two tasks cancelled in one `orchestrator_command` batch now start two distinct queue heads; before, both closes dequeued the same head and started its lead and worktree twice.
+- Delivery now completes a task from whichever phase it reached; before, a task whose first worker had moved it active never progressed to done.
 - A task's lead now gets its orchestration tools: the child is configured before its assignment id can be bound to the task, so the creator installs the lead tools once the binding exists. Restoring a session no longer fails on an unbound lead assignment.
 - Escape now stops the orchestrator's own running turn in orchestration mode instead of being ignored.
 - Shell commands now run as background jobs: a command still running after five seconds returns its job id and keeps going, `job_output` reads it, `job_kill` stops it, a finished background job is delivered back into its session, and `tasks.submit` lists finished jobs nobody read. Jobs are killed after thirty minutes.

@@ -55,7 +55,13 @@ export class TaskDispatcher {
 		assignmentId: string;
 	}> {
 		const task = this.store.requireTask(input.taskId);
+		if (input.worktreeId && task.worktreeId && input.worktreeId !== task.worktreeId)
+			throw new Error(
+				`Subtask worktree ${input.worktreeId} does not match task ${task.id}'s worktree ${task.worktreeId}`,
+			);
 		const worktreeId = input.worktreeId ?? task.worktreeId;
+		// A worker runs a step of the plan its planner wrote; the lead does not repeat the path.
+		const plannerPath = input.plannerPath ?? (input.role === "worker" && input.ref ? task.plannerPath : undefined);
 		const subtask = this.store.addSubtask({
 			taskId: input.taskId,
 			role: input.role,
@@ -68,12 +74,15 @@ export class TaskDispatcher {
 			...(input.ref ? { ref: input.ref } : {}),
 			...(worktreeId ? { worktreeId } : {}),
 			...(input.packet !== undefined ? { packet: input.packet } : {}),
-			...(input.plannerPath ? { plannerPath: input.plannerPath } : {}),
+			...(plannerPath ? { plannerPath } : {}),
 		});
 		this.store.setSubtaskAssignment(subtask.id, assignment.id);
 		await this.gateway.sendAssignment(assignment.id);
 		this.store.moveSubtask(subtask.id, "running");
 		if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
+		// The first worker turns a ready task active; delivery and landing carry it further.
+		if (input.role === "worker" && this.store.requireTask(input.taskId).phase === "ready")
+			this.store.moveTask(input.taskId, "active");
 		return { subtask: this.store.requireSubtask(subtask.id), assignmentId: assignment.id };
 	}
 

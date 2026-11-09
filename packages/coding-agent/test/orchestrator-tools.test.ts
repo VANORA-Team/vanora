@@ -12,19 +12,45 @@ function setup() {
 	const store = new TaskStore();
 	const request = store.addRequest("把按钮文案改成 Save");
 	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+	const dispatched: Array<{
+		role: string;
+		ref?: string;
+		worktreeId?: string;
+		packet?: unknown;
+		plannerPath?: string;
+	}> = [];
+	const stopped: string[] = [];
+	const steered: Array<{ assignmentId: string; text: string }> = [];
 	const host = {
 		store,
-		dispatch: async (input: { taskId: string; role: "scout" | "planner" | "worker" | "reviewer"; ref?: string }) => {
+		dispatch: async (input: {
+			taskId: string;
+			role: "scout" | "planner" | "worker" | "reviewer";
+			ref?: string;
+			worktreeId?: string;
+			packet?: unknown;
+			plannerPath?: string;
+		}) => {
+			dispatched.push(input);
 			const subtask = store.addSubtask({
 				taskId: input.taskId,
 				role: input.role,
 				...(input.ref ? { ref: input.ref } : {}),
 			});
+			store.setSubtaskAssignment(subtask.id, `as-${subtask.id}`);
+			store.setSubtaskAgent(subtask.id, `agent-${subtask.id}`);
 			store.moveSubtask(subtask.id, "running");
 			return { subtask: store.requireSubtask(subtask.id), assignmentId: `as-${subtask.id}` };
 		},
+		stopSubtask: async (subtaskId: string) => {
+			stopped.push(subtaskId);
+			store.moveSubtask(subtaskId, "cancelled");
+		},
+		steer: async (assignmentId: string, text: string) => {
+			steered.push({ assignmentId, text });
+		},
 	};
-	return { store, task, host, command: createOrchestratorCommandTool(host) };
+	return { store, task, host, dispatched, stopped, steered, command: createOrchestratorCommandTool(host) };
 }
 
 async function run(tool: { execute: (...args: never[]) => unknown }, params: unknown) {
@@ -59,6 +85,57 @@ describe("orchestrator_command", () => {
 		const { task, command, store } = setup();
 		await run(command, { items: [{ kind: "cancel", taskId: task.id }] });
 		expect(store.requireTask(task.id).phase).toBe("abandoned");
+	});
+
+	it("stops a subtask through the host instead of only changing its state", async () => {
+		const { task, command, host, stopped } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		const details = (await run(command, { items: [{ kind: "stop", subtaskId }] })) as {
+			results: { state: string }[];
+		};
+		expect(stopped).toEqual([subtaskId]);
+		expect(details.results[0]?.state).toBe("cancelled");
+		expect(host.store.requireSubtask(subtaskId).state).toBe("cancelled");
+	});
+
+	it("stops every live subtask of a cancelled task before releasing its slot", async () => {
+		const { task, command, store, stopped } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		await run(command, { items: [{ kind: "cancel", taskId: task.id }] });
+		expect(stopped).toEqual([subtaskId]);
+		expect(store.requireSubtask(subtaskId).state).toBe("cancelled");
+		expect(store.requireTask(task.id).phase).toBe("abandoned");
+	});
+
+	it("converts a reviewer's subtask ref into the reviewed assignment id", async () => {
+		const { task, command, dispatched } = setup();
+		const first = (await run(command, {
+			items: [{ kind: "subtask", role: "worker", task: "改文案", taskId: task.id, ref: "step-1" }],
+		})) as { results: { subtaskId?: string }[] };
+		const workerSubtaskId = first.results[0]!.subtaskId!;
+		const second = (await run(command, {
+			items: [{ kind: "subtask", role: "reviewer", task: "评审改动", taskId: task.id, ref: workerSubtaskId }],
+		})) as { results: { subtaskId?: string; refused?: string }[] };
+		expect(second.results[0]?.refused).toBeUndefined();
+		expect(second.results[0]?.subtaskId).toBeDefined();
+		const reviewer = dispatched[1]!;
+		expect(reviewer.ref).toBe(workerSubtaskId);
+		expect((reviewer.packet as { reviewedAssignmentId: string }).reviewedAssignmentId).toBe(`as-${workerSubtaskId}`);
+	});
+
+	it("refuses a reviewer whose ref names a subtask with no assignment", async () => {
+		const { task, command, store } = setup();
+		const queued = store.addSubtask({ taskId: task.id, role: "worker", ref: "step-1" });
+		const details = (await run(command, {
+			items: [{ kind: "subtask", role: "reviewer", task: "评审改动", taskId: task.id, ref: queued.id }],
+		})) as { results: { refused?: string }[] };
+		expect(details.results[0]?.refused).toContain("names no dispatched subtask");
 	});
 });
 
@@ -97,6 +174,19 @@ describe("orchestrator_note", () => {
 		await expect(run(note, { subtaskId: subtask.id, text: "word ".repeat(101) })).rejects.toThrow(
 			"at most 100 words",
 		);
+	});
+
+	it("steers the agent that runs the subtask", async () => {
+		const { task, command, host, steered } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		const agentId = host.store.requireSubtask(subtaskId).agentId!;
+		const note = createOrchestratorNoteTool(host);
+		const details = (await run(note, { agentId, text: "先把按钮找出来" })) as { noted: boolean };
+		expect(details.noted).toBe(true);
+		expect(steered).toEqual([{ assignmentId: `as-${subtaskId}`, text: "先把按钮找出来" }]);
 	});
 });
 

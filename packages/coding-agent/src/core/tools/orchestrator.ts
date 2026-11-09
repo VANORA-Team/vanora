@@ -23,6 +23,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		plannerPath?: string;
 	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
+	/** Send a note to the agent running an assignment, between its tool calls. */
+	steer?: (assignmentId: string, text: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
 	/** A task is done or abandoned: stop its lead and start the next queued one. */
@@ -300,9 +302,19 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
 								if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
 								requireTaskInScope(host, item.taskId ?? "");
-								const packet = buildPacket(item);
 								if (item.role === "worker" || item.role === "reviewer") {
 									if (!item.ref) throw new Error(`${item.role} needs ref`);
+								}
+								// The reviewer names a subtask; the scheduler only knows assignment ids.
+								let packet: unknown;
+								if (item.role === "reviewer") {
+									if (!item.ref) throw new Error("reviewer needs ref");
+									const reviewed = requireSubtaskInScope(host, item.ref);
+									if (!reviewed.assignmentId)
+										throw new Error(`reviewer ref ${item.ref} names no dispatched subtask`);
+									packet = buildPacket({ ...item, ref: reviewed.assignmentId });
+								} else {
+									packet = buildPacket(item);
 								}
 								const dispatched = await host.dispatch({
 									taskId: item.taskId ?? "",
@@ -323,11 +335,13 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							}
 							case "stop": {
 								if (!item.subtaskId) throw new Error("stop needs subtaskId");
-								requireSubtaskInScope(host, item.subtaskId);
+								const subtask = requireSubtaskInScope(host, item.subtaskId);
+								if (!host.stopSubtask) throw new Error("This session cannot stop subtasks");
+								await host.stopSubtask(subtask.id);
 								return {
 									index,
 									kind: item.kind,
-									state: host.store.moveSubtask(item.subtaskId, "cancelled").state,
+									state: host.store.requireSubtask(subtask.id).state,
 								};
 							}
 							case "deliver": {
@@ -375,6 +389,17 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							case "cancel": {
 								if (!item.taskId) throw new Error("cancel needs taskId");
 								requireTaskInScope(host, item.taskId);
+								// Stop the live agents first, then release the slot so the queue can advance.
+								for (const subtask of host.store.subtasksOf(item.taskId)) {
+									if (
+										subtask.state !== "running" &&
+										subtask.state !== "queued" &&
+										subtask.state !== "interrupted"
+									)
+										continue;
+									if (host.stopSubtask) await host.stopSubtask(subtask.id).catch(() => undefined);
+									else host.store.moveSubtask(subtask.id, "cancelled");
+								}
 								const phase = host.store.moveTask(item.taskId, "abandoned").phase;
 								await host.onTaskClosed?.(item.taskId);
 								return { index, kind: item.kind, phase };
@@ -632,9 +657,10 @@ export function createOrchestratorNoteTool(host: OrchestratorToolHost) {
 			if (!subtask) throw new Error(`Unknown agent: ${params.agentId}`);
 			if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
 				throw new Error(`Agent ${params.agentId} is outside this session's scope`);
+			if (!subtask.assignmentId) throw new Error(`Agent ${params.agentId} has no assignment to steer`);
+			if (!host.steer) throw new Error("This session cannot send notes to subtasks");
 			if (subtask.state === "queued") host.store.moveSubtask(subtask.id, "running");
-			if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
-				throw new Error(`Agent ${params.agentId} is outside this session's scope`);
+			await host.steer(subtask.assignmentId, params.text.trim());
 			return result({ agentId: params.agentId, subtaskId: subtask.id, noted: true });
 		},
 	});

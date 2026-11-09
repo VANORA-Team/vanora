@@ -5,7 +5,7 @@ import { TaskStore } from "../src/core/task-store.ts";
 function setup() {
 	const store = new TaskStore();
 	const task = store.addTask({ requestId: store.addRequest("把按钮文案改成 Save").id, title: "保存按钮文案" });
-	const created: { role: string; task: string; worktreeId?: string }[] = [];
+	const created: { role: string; task: string; worktreeId?: string; plannerPath?: string }[] = [];
 	const sent: string[] = [];
 	const cancelled: string[] = [];
 	const gateway: AssignmentGateway = {
@@ -14,6 +14,7 @@ function setup() {
 				role: input.role,
 				task: input.task,
 				...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+				...(input.plannerPath ? { plannerPath: input.plannerPath } : {}),
 			});
 			return { id: "a1", agentId: "agent-1" };
 		},
@@ -89,5 +90,38 @@ describe("TaskDispatcher", () => {
 		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
 		expect(subtask.worktreeId).toBe("wt-9");
 		expect(created[0].worktreeId).toBe("wt-9");
+	});
+
+	it("refuses a worktree that differs from the task's own", async () => {
+		const { store, task, dispatcher } = setup();
+		store.setTaskWorktree(task.id, "wt-9");
+		await expect(
+			dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点", worktreeId: "wt-other" }),
+		).rejects.toThrow("does not match");
+	});
+
+	it("carries the task's planner path to a worker without the lead repeating it", async () => {
+		const { store, task, dispatcher, created } = setup();
+		store.setTaskPlannerPath(task.id, ".vanora/plans/save.md");
+		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
+		expect(created[0]?.plannerPath).toBe(".vanora/plans/save.md");
+	});
+
+	it("turns a ready task active when its first worker starts", async () => {
+		const { store, task, dispatcher } = setup();
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "按钮显示 Save",
+				done: [{ claim: "按钮显示 Save", check: "manual" }],
+				assumptions: ["文案就是按钮文字"],
+			},
+			["src/button.ts"],
+			Date.now(),
+			true,
+		);
+		expect(store.requireTask(task.id).phase).toBe("ready");
+		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
+		expect(store.requireTask(task.id).phase).toBe("active");
 	});
 });

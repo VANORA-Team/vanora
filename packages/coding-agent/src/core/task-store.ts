@@ -4,7 +4,6 @@ import { Value } from "typebox/value";
 import { RECORD_SCHEMAS, STORE_ENTRY, StoreBatchSchema } from "./task-store-schema.ts";
 import {
 	admitsTask,
-	canMoveTask,
 	type Expectation,
 	expectationProblems,
 	type Landing,
@@ -326,10 +325,21 @@ export class TaskStore {
 		const task = this.tasks.get(taskId);
 		if (!task || task.phase === "done" || task.phase === "abandoned") return undefined;
 		if (!this.taskComplete(taskId)) return undefined;
+		// Continue from where the task already is: a worker has usually moved a ready task active.
+		const remaining: TaskPhase[] =
+			task.phase === "drafting" || task.phase === "awaiting_user"
+				? ["ready", "active", "integrating", "done"]
+				: task.phase === "ready"
+					? ["active", "integrating", "done"]
+					: task.phase === "active"
+						? ["integrating", "done"]
+						: task.phase === "integrating"
+							? ["done"]
+							: [];
+		if (remaining.length === 0) return undefined;
 		const ops: StoreOp[] = [];
 		let current: Task = task;
-		for (const to of ["ready", "active", "integrating", "done"] as const) {
-			if (!canMoveTask(current.phase, to)) break;
+		for (const to of remaining) {
 			current = moveTask(current, to, now);
 			ops.push({ op: "put", kind: "task", record: current });
 		}
@@ -367,9 +377,12 @@ export class TaskStore {
 			state: "checked",
 			checkedAt: 0,
 		};
+		// Registering a landing is what starts integration; the branch is the task's exit work.
+		const registered: Task = { ...task, landings: [...task.landings, landing.id] };
+		const next = task.phase === "active" ? moveTask(registered, "integrating") : registered;
 		this.apply([
 			{ op: "put", kind: "landing", record: landing },
-			{ op: "put", kind: "task", record: { ...task, landings: [...task.landings, landing.id] } },
+			{ op: "put", kind: "task", record: next },
 		]);
 		return landing;
 	}
