@@ -65,7 +65,7 @@ export interface Landing {
 	taskId: string;
 	/** The worktree whose branch lands. */
 	worktreeId: string;
-	state: "checked" | "merging" | "merged";
+	state: "checked" | "requested" | "rebased" | "merging" | "merged";
 	/** When its check on the current mainline finished; 0 while unchecked. */
 	checkedAt: number;
 }

@@ -115,4 +115,24 @@ describe("merge queue", () => {
 		expect(store.requireLanding(first.id).state).toBe("checked");
 		expect(store.requireLanding(first.id).checkedAt).toBe(0);
 	});
+
+	it("admits a branch, moves it onto the mainline and clears the old check", async () => {
+		const { store, queue, first } = setup();
+		await queue.request(first.id);
+		expect(store.requireLanding(first.id).state).toBe("requested");
+
+		await queue.rebase(first.id);
+		const rebased = store.requireLanding(first.id);
+		expect(rebased.state).toBe("rebased");
+		expect(rebased.checkedAt).toBe(0);
+	});
+
+	it("refuses to land a branch that was not reviewed after its rebase", async () => {
+		const { store, queue, first } = setup();
+		await queue.request(first.id);
+		await queue.rebase(first.id);
+		await expect(queue.land(first.id)).rejects.toThrow(/needs a review/);
+		store.updateLanding(first.id, { state: "checked", checkedAt: 30 });
+		expect(await queue.land(first.id)).toEqual({ commit: "abc123" });
+	});
 });

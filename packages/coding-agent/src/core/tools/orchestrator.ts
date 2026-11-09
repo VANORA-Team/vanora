@@ -32,7 +32,9 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
-	/** Land a reviewed branch; the queue enforces the check and the mainline baseline. */
+	/** The two landing gates and the rebase between them. */
+	requestLanding?: (landingId: string) => Promise<void>;
+	rebaseLanding?: (landingId: string) => Promise<{ state: string }>;
 	approveLanding?: (landingId: string) => Promise<{ commit: string }>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
 	createTask?: (input: { title: string; worktreeId?: string }) => Promise<{
@@ -80,6 +82,8 @@ const commandItem = Type.Object(
 		landingId: Type.Optional(Type.String({ minLength: 1 })),
 		/** Older name for landingId; kept so an existing caller still lands. */
 		prId: Type.Optional(Type.String({ minLength: 1 })),
+		/** Which landing gate: admit, rebase, or land. */
+		gate: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("rebase"), Type.Literal("land")])),
 		question: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 		targets: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
 		findingsTopic: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
@@ -375,9 +379,19 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								// The second human gate: land the branch the queue already checked.
 								const landingId = item.landingId ?? item.prId;
 								if (!landingId) throw new Error("approve needs landingId");
+								if (item.gate === "request") {
+									if (!host.requestLanding) throw new Error("This session cannot admit branches");
+									await host.requestLanding(landingId);
+									return { index, kind: item.kind, approved: landingId, gate: "request" };
+								}
+								if (item.gate === "rebase") {
+									if (!host.rebaseLanding) throw new Error("This session cannot rebase branches");
+									const rebased = await host.rebaseLanding(landingId);
+									return { index, kind: item.kind, approved: landingId, gate: "rebase", state: rebased.state };
+								}
 								if (!host.approveLanding) throw new Error("This session cannot land branches");
 								const landed = await host.approveLanding(landingId);
-								return { index, kind: item.kind, approved: landingId, commit: landed.commit };
+								return { index, kind: item.kind, approved: landingId, gate: "land", commit: landed.commit };
 							}
 							default:
 								throw new Error(`Unknown command kind: ${String(item.kind)}`);

@@ -553,7 +553,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		);
 		/** Set once the worktree branch runs; landing needs a worktree manager. */
 		let mergeQueue: MergeQueue | undefined;
-		const deleteHost: DeleteNodeHost & { approveLanding: (landingId: string) => Promise<{ commit: string }> } = {
+		const deleteHost: DeleteNodeHost & {
+			requestLanding: (landingId: string) => Promise<void>;
+			rebaseLanding: (landingId: string) => Promise<{ state: string }>;
+			approveLanding: (landingId: string) => Promise<{ commit: string }>;
+		} = {
 			store: taskStore,
 			// A lead owns its task tree in its own store; deletion has to look across all of them.
 			lookupTask: (taskId) => {
@@ -592,7 +596,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					await getScheduler().cancel(requestId);
 				}
 			},
-			// `approve` is the second human gate: it lands the branch the queue already checked.
+			// Two human gates: admit the reviewed branch, rebase it, then land the re-reviewed tree.
+			requestLanding: async (landingId) => {
+				if (!mergeQueue) throw new Error("Admitting a branch needs worktrees");
+				await mergeQueue.request(landingId);
+			},
+			rebaseLanding: async (landingId) => {
+				if (!mergeQueue) throw new Error("Rebasing a branch needs worktrees");
+				const rebased = await mergeQueue.rebase(landingId);
+				return { state: rebased.state };
+			},
 			approveLanding: async (landingId) => {
 				if (!mergeQueue) throw new Error("Landing a branch needs worktrees");
 				return mergeQueue.land(landingId);

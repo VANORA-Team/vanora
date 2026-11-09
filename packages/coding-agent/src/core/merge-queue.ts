@@ -38,6 +38,24 @@ export function createMergeQueue(options: {
 		return undefined;
 	};
 	return {
+		async request(landingId) {
+			const owner = ownerOf(landingId);
+			if (!owner) throw new Error(`Unknown branch: ${landingId}`);
+			owner.updateLanding(landingId, { state: "requested" });
+		},
+		async rebase(landingId) {
+			const owner = ownerOf(landingId);
+			if (!owner) throw new Error(`Unknown branch: ${landingId}`);
+			const landing = owner.requireLanding(landingId);
+			const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
+			if (integrated.state === "conflict") throw new Error(integrated.message);
+			// The tree moved, so the previous review no longer describes it.
+			owner.updateLanding(landingId, {
+				state: "rebased",
+				checkedAt: 0,
+			});
+			return { state: integrated.state, message: integrated.message };
+		},
 		candidates() {
 			return stores().flatMap((owner) =>
 				owner.listLandings().map((landing) => ({
