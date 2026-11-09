@@ -90,6 +90,7 @@
 - Worktree listing resolves the Git worktree list once per read instead of re-running `git worktree list` per record, and the serialized lock now covers only the registry refresh and snapshot building; per-worktree `git status` calls run concurrently afterwards.
 
 ### Removed
+- Removed the `agent_message` tool: children report upward through `orchestrator_report`, which they now receive bound to the subtask they run.
 
 - Removed the interactive-mode focus-area dispatcher: `focus.ts`, `resolveFocusArea`, `focusArea`, `isFocusArea`, the area availability helpers, and the area-based border and sidebar-focus bookkeeping. Panes now own their focus state and border tint.
 

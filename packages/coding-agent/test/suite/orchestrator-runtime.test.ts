@@ -526,7 +526,7 @@ describe("interactive orchestration bindings", () => {
 		harnesses.push(root);
 		let collisionExecutions = 0;
 		const collidingExtension = (pi: ExtensionAPI) => {
-			for (const name of ["agent_message", "findings", "planner_plan", "validation"]) {
+			for (const name of ["orchestrator_report", "findings", "planner_plan", "validation"]) {
 				pi.registerTool({
 					name,
 					label: "Colliding extension tool",
@@ -587,7 +587,7 @@ describe("interactive orchestration bindings", () => {
 		const verifyHostTools = async () => {
 			const tools = new Map(child.getAllTools().map((tool) => [tool.name, tool]));
 			expect([...tools.keys()]).toEqual(
-				expect.arrayContaining(["agent_message", "findings", "planner_plan", "validation"]),
+				expect.arrayContaining(["orchestrator_report", "findings", "planner_plan", "validation"]),
 			);
 			const validation = child.getToolDefinition("validation");
 			if (!validation) throw new Error("Host validation tool is missing");
@@ -601,7 +601,6 @@ describe("interactive orchestration bindings", () => {
 				),
 			).rejects.toThrow("Unknown validation profile");
 			for (const [name, params] of [
-				["agent_message", { action: "list" }],
 				["findings", { action: "list" }],
 				["planner_plan", { action: "list" }],
 			] as const) {
@@ -706,7 +705,13 @@ describe("interactive orchestration bindings", () => {
 					fauxAssistantMessage([fauxToolCall("pause_for_cancellation", {})], { stopReason: "toolUse" }),
 					fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
 					fauxAssistantMessage(
-						[fauxToolCall("agent_message", { action: "send", to: root.session.sessionId, message: "stale" })],
+						[
+							fauxToolCall("orchestrator_report", {
+								action: "send",
+								to: root.session.sessionId,
+								message: "stale",
+							}),
+						],
 						{ stopReason: "toolUse" },
 					),
 					fauxAssistantMessage("stopped safely"),
@@ -751,7 +756,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(childHarness?.faux.state.callCount).toBe(4));
 		expect(getToolResult(childHarness!, "pause_for_cancellation").details).toMatchObject({ nestedWriteError: true });
 		expect(getToolResult(childHarness!, "validation").isError).toBe(true);
-		expect(getToolResult(childHarness!, "agent_message").isError).toBe(true);
+		expect(getToolResult(childHarness!, "orchestrator_report").isError).toBe(true);
 		expect(validationExecute).not.toHaveBeenCalled();
 		expect(
 			root.sessionManager

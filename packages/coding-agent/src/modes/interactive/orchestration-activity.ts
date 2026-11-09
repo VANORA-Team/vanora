@@ -90,15 +90,6 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 				default:
 					return `tasks · ${cleanLine(action, 48)}`;
 			}
-		case "agent_message":
-			switch (action) {
-				case "send":
-					return join(["Send message", field(params, "to", "to"), field(params, "message", "message")]);
-				case "list":
-					return "List agents";
-				default:
-					return `agent_message · ${cleanLine(action, 48)}`;
-			}
 		case "child_observe": {
 			if (action === "list") return "List child agents";
 			const subject = params.prospectiveWorker
@@ -217,8 +208,6 @@ export function formatOrchestrationActivityOutcome(
 			const id = stringField(result, "taskId") ?? stringField(result, "id");
 			return join([id ? `task ${shortId(id)}` : stringField(result, "title"), statusSuffix(result)]);
 		}
-		case "agent_message":
-			return result.delivered === true ? "message delivered" : undefined;
 		case "child_observe": {
 			if (action === "list") {
 				const total = asRecord(result.pagination)?.total;

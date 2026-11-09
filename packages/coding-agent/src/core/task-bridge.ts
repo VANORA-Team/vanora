@@ -83,6 +83,16 @@ export class TaskDispatcher {
 		return this.store.moveSubtask(subtaskId, "cancelled");
 	}
 
+	/** The task store this dispatcher owns. */
+	ownerStore(): TaskStore {
+		return this.store;
+	}
+
+	/** The subtask a child session runs, when that session was started here. */
+	subtaskByAgent(agentId: string): Subtask | undefined {
+		return this.store.subtaskByAgent(agentId);
+	}
+
 	/** The scheduler assignment a subtask runs, if it was dispatched. */
 	assignmentFor(subtaskId: string): string | undefined {
 		return this.assignmentOf.get(subtaskId);

@@ -1728,14 +1728,14 @@ describe("orchestrator task scheduling", () => {
 		await expect(scheduler.message(a.agentId!, a.agentId!, "loop")).rejects.toThrow("yourself");
 		expect(root.session.getActiveToolNames()).not.toEqual(expect.arrayContaining(["edit", "write", "bash"]));
 		for (const child of children) {
-			expect(child.session.getActiveToolNames()).toContain("agent_message");
+			expect(child.session.getActiveToolNames()).toContain("orchestrator_report");
 			for (const name of ["delegate", "subagent", "tasks", "ask", "edit", "write", "bash"])
 				expect(child.session.getActiveToolNames()).not.toContain(name);
 		}
 	});
 
 	it.each(["scout", "reviewer"] as const)(
-		"gives read-class %s inspection tools, todo, and peer messaging without write or delegation tools",
+		"gives read-class %s inspection tools, todo, and reporting without write or delegation tools",
 		async (role) => {
 			const { root, scheduler } = await setup({
 				initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
@@ -1749,7 +1749,9 @@ describe("orchestrator task scheduling", () => {
 			const reader = await finished(scheduler, readTask.id);
 			await root.session.waitForIdle();
 			const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
-			expect(readTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "agent_message"]));
+			expect(readTools).toEqual(
+				expect.arrayContaining(["read", "grep", "find", "ls", "todo", "orchestrator_report"]),
+			);
 			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
 				expect(readTools).not.toContain(name);
 
@@ -1757,14 +1759,14 @@ describe("orchestrator task scheduling", () => {
 			const worker = await finished(scheduler, workerTask.id);
 			const workerTools = scheduler.host.session(worker.agentId!).getActiveToolNames();
 			expect(workerTools).toEqual(
-				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "agent_message"]),
+				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "orchestrator_report"]),
 			);
 			for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal"])
 				expect(workerTools).not.toContain(name);
 		},
 	);
 
-	it("gives the planner todo and peer messaging but no file-reading tools", async () => {
+	it("gives the planner todo and reporting but no file-reading tools", async () => {
 		const { root, scheduler } = await setup({
 			initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
 		});
@@ -1772,7 +1774,7 @@ describe("orchestrator task scheduling", () => {
 		const planner = await finished(scheduler, plannerTask.id);
 		await root.session.waitForIdle();
 		const plannerTools = scheduler.host.session(planner.agentId!).getActiveToolNames();
-		expect(plannerTools).toEqual(expect.arrayContaining(["todo", "agent_message"]));
+		expect(plannerTools).toEqual(expect.arrayContaining(["todo", "orchestrator_report"]));
 		for (const name of ["read", "grep", "find", "ls"]) expect(plannerTools).not.toContain(name);
 		for (const name of ["delegate", "tasks", "subagent", "ask", "create_goal", "edit", "write", "bash"])
 			expect(plannerTools).not.toContain(name);
@@ -1969,7 +1971,7 @@ describe("orchestrator task scheduling", () => {
 		expect(root.session.getActiveToolNames()).toContain("subagent");
 		const child = scheduler.host.session(done.agentId!);
 		expect(child.getActiveToolNames()).toContain("write");
-		expect(child.getActiveToolNames()).toContain("agent_message");
+		expect(child.getActiveToolNames()).toContain("orchestrator_report");
 		for (const name of ["delegate", "tasks", "subagent", "ask"])
 			expect(child.getActiveToolNames()).not.toContain(name);
 		root.setResponses([

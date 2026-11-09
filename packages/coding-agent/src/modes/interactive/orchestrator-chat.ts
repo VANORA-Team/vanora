@@ -7,7 +7,6 @@ const HIDDEN_ORCHESTRATION_TOOLS = new Set(["todo"]);
 const COMPACT_ORCHESTRATION_TOOLS = new Set([
 	"subagent",
 	"tasks",
-	"agent_message",
 	"child_observe",
 	"findings",
 	"planner_plan",

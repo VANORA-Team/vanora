@@ -7,6 +7,10 @@ import type { TaskStore } from "../task-store.ts";
 
 export interface OrchestratorToolHost {
 	store: TaskStore;
+	/** A child session resolves the lead store that owns it at call time. */
+	resolveStore?: () => TaskStore | undefined;
+	/** The subtask a child session runs; it reports about itself, so it names no subtask. */
+	resolveSubtaskId?: () => string | undefined;
 	/** Starts the agent that runs a subtask; omitted in tests that only exercise the store. */
 	dispatch?: (input: {
 		taskId: string;
@@ -331,7 +335,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
-				subtaskId: Type.String({ minLength: 1 }),
+				subtaskId: Type.Optional(Type.String({ minLength: 1 })),
 				state: Type.Union([
 					Type.Literal("progress"),
 					Type.Literal("ready"),
@@ -344,23 +348,24 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const subtaskId = params.subtaskId ?? host.resolveSubtaskId?.();
+			if (!subtaskId) throw new Error("report needs subtaskId");
+			const store = host.resolveStore?.() ?? host.store;
 			if (params.state === "blocked" && !params.question?.trim())
 				throw new Error("blocked needs the concrete question or missing prerequisite");
 			// A report can arrive before the run was marked as started; take that step first, and a
 			// repeated progress or blocked report leaves the running subtask alone.
-			if (host.store.requireSubtask(params.subtaskId).state === "queued")
-				host.store.moveSubtask(params.subtaskId, "running");
+			if (store.requireSubtask(subtaskId).state === "queued") store.moveSubtask(subtaskId, "running");
 			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
-			const current = host.store.requireSubtask(params.subtaskId);
-			const subtask =
-				current.state === reportState ? current : host.store.moveSubtask(params.subtaskId, reportState);
+			const current = store.requireSubtask(subtaskId);
+			const subtask = current.state === reportState ? current : store.moveSubtask(subtaskId, reportState);
 			if (params.state === "blocked") {
 				const question = params.question!.trim();
-				const known = host.store
+				const known = store
 					.openPending()
 					.some((item) => item.taskId === subtask.taskId && item.question === question);
 				if (!known) {
-					host.store.addPending({
+					store.addPending({
 						...(subtask.taskId ? { taskId: subtask.taskId } : {}),
 						category: "acceptance",
 						question,

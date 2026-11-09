@@ -36,12 +36,13 @@ import {
 	type ChildRolePolicy,
 	createChildObserveTool,
 } from "./tools/child-observe.ts";
-import { createAgentMessageTool, createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
+import { createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
 import {
 	createOrchestratorCommandTool,
 	createOrchestratorExpectationTool,
 	createOrchestratorNoteTool,
 	createOrchestratorReadTool,
+	createOrchestratorReportTool,
 } from "./tools/orchestrator.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
@@ -83,7 +84,7 @@ function asPlannerArtifact(value: unknown, path: string): PlannerArtifactSnapsho
 }
 
 function childHostTools(role: AgentRole): string[] {
-	return ["agent_message", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
+	return ["orchestrator_report", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
 }
 
 function getChildRolePolicy(role: AgentRole, getWorkerTools: () => string[]): ChildRolePolicy {
@@ -191,7 +192,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		savedTools?.type === "custom" && Value.Check(WorkerToolsSchema, savedTools.data) ? savedTools.data.tools : [];
 	const workerTools = new Set(
 		[...recorded, ...root.getActiveToolNames()].filter(
-			(name) => registered.has(name) && !["delegate", "tasks", "agent_message", "subagent"].includes(name),
+			(name) => registered.has(name) && !["delegate", "tasks", "subagent"].includes(name),
 		),
 	);
 	if (workerTools.has("read")) {
@@ -289,7 +290,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					.filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred")
 					.map((tool) => tool.name),
 			]),
-		].filter((name) => !["subagent", "delegate", "tasks", "agent_message", "ask", "create_goal"].includes(name));
+		].filter((name) => !["subagent", "delegate", "tasks", "ask", "create_goal"].includes(name));
 	const { host } = await createSessionHost({
 		session: root,
 		agentDir: options.agentDir,
@@ -383,7 +384,24 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
 				};
 				const identity = () => childIdentity(agent.sessionId);
-				ensureTool("agent_message", () => createAgentMessageTool(getScheduler, agent.sessionId));
+				if (task.request.role !== "lead") {
+					// A child reports about the subtask it runs; the lead store that owns it is resolved
+					// from the session id, so the bind does not depend on creation order.
+					const owner = () => {
+						for (const dispatcher of leadDispatchers.values()) {
+							const subtask = dispatcher.subtaskByAgent(agent.sessionId);
+							if (subtask) return { store: dispatcher.ownerStore(), subtaskId: subtask.id };
+						}
+						return undefined;
+					};
+					ensureTool("orchestrator_report", () =>
+						createOrchestratorReportTool({
+							store: taskStore,
+							resolveStore: () => owner()?.store,
+							resolveSubtaskId: () => owner()?.subtaskId,
+						}),
+					);
+				}
 				const findingActions =
 					task.request.role === "scout"
 						? (["write", "list", "search", "inspect"] as const)
@@ -455,7 +473,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
 		);
 		root.registerCustomTool(createTasksTool(getScheduler, (path) => inspectPlannerArtifact(path)));
-		root.registerCustomTool(createAgentMessageTool(getScheduler, root.sessionId));
+
 		const capabilityProvider: ChildObserveCapabilityProvider = {
 			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),
 			getAttemptState: (task) => getScheduler().getChildAttemptState(task),

@@ -60,7 +60,7 @@ async function setup() {
 			const allowedToolNames = [
 				...new Set([
 					...base,
-					"agent_message",
+					"orchestrator_report",
 					"findings",
 					"planner_plan",
 					...(role === "reviewer" ? ["validation"] : []),
@@ -212,7 +212,7 @@ describe("child observe tool", () => {
 				tools: [],
 				metadataMissingNames: expect.arrayContaining([
 					"not_registered",
-					"agent_message",
+					"orchestrator_report",
 					"findings",
 					"planner_plan",
 				]),
@@ -297,7 +297,7 @@ describe("child observe tool", () => {
 				expectedRoleToolsAreAvailabilityGuarantee: false,
 				perCallAuthorizationRequired: true,
 				tools: [],
-				metadataMissingNames: expect.arrayContaining(["agent_message", "findings", "planner_plan"]),
+				metadataMissingNames: expect.arrayContaining(["orchestrator_report", "findings", "planner_plan"]),
 			},
 		});
 		await expect(

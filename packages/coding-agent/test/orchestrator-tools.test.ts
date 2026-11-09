@@ -117,4 +117,22 @@ describe("orchestrator_read", () => {
 		expect(details.subtasks.map((item) => item.id)).toEqual([subtask.id]);
 		expect(details.pending[0]?.question).toBe("接受吗？");
 	});
+
+	it("reports for the child session it belongs to", async () => {
+		const { store, task } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "worker" });
+		const tool = createOrchestratorReportTool({
+			store: new TaskStore(),
+			resolveStore: () => store,
+			resolveSubtaskId: () => subtask.id,
+		});
+		await run(tool, { state: "blocked", summary: "缺少接口定义", question: "用哪个接口？" });
+		expect(store.requireSubtask(subtask.id).state).toBe("running");
+		expect(store.openPending()[0]?.question).toBe("用哪个接口？");
+	});
+
+	it("refuses a child report it cannot attribute", async () => {
+		const tool = createOrchestratorReportTool({ store: new TaskStore() });
+		await expect(run(tool, { state: "progress", summary: "still working" })).rejects.toThrow(/subtaskId/);
+	});
 });
