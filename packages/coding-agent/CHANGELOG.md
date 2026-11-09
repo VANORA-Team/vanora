@@ -69,6 +69,7 @@
 
 ### Changed
 
+- The thing that lands is a branch, not a pull request: `PullRequest` became `Landing`, `prId` became `landingId`.
 - The `subagent` tool is now `subagents`, and the orchestration prompt and activity views use that name.
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.
 - Worker and planner assignments now require a passing reviewer verdict before their dependents release or the main task can be submitted. Reviewer packets require `reviewedAssignmentId` naming the reviewed assignment and must use its worktree; `tasks.review` records the verdict against the reviewed attempt. A passing review is invalidated by any new attempt, and `issues_found` or `incomplete` requires rework and a new review. Scout and reviewer assignments are not gated. The gate also covers assignments completed before this change, with no backfill.

@@ -6,10 +6,10 @@ function setup() {
 	const store = new TaskStore();
 	const request = store.addRequest("land two changes");
 	const task = store.addTask({ requestId: request.id, title: "骨架" });
-	const first = store.addPullRequest({ taskId: task.id, worktreeId: "root" });
-	const second = store.addPullRequest({ taskId: task.id, worktreeId: "feature" });
-	store.updatePullRequest(first.id, { checkedAt: 10 });
-	store.updatePullRequest(second.id, { checkedAt: 20 });
+	const first = store.addLanding({ taskId: task.id, worktreeId: "root" });
+	const second = store.addLanding({ taskId: task.id, worktreeId: "feature" });
+	store.updateLanding(first.id, { checkedAt: 10 });
+	store.updateLanding(second.id, { checkedAt: 20 });
 	const calls: string[] = [];
 	const queue = createMergeQueue({
 		store,
@@ -30,7 +30,7 @@ function setup() {
 describe("merge queue", () => {
 	it("lists checked pull requests in landing order", () => {
 		const { queue, first, second } = setup();
-		expect(queue.candidates().map((candidate) => candidate.pullRequestId)).toEqual([first.id, second.id]);
+		expect(queue.candidates().map((candidate) => candidate.landingId)).toEqual([first.id, second.id]);
 	});
 
 	it("lands the branch and reports the new mainline commit", async () => {
@@ -42,12 +42,12 @@ describe("merge queue", () => {
 	it("requires every other check to be redone once the mainline moves", async () => {
 		const { store, queue, first, second } = setup();
 		await queue.land(first.id);
-		expect(store.requirePullRequest(second.id).checkedAt).toBe(0);
+		expect(store.requireLanding(second.id).checkedAt).toBe(0);
 	});
 
 	it("refuses to land a pull request that was never checked", async () => {
 		const { store, queue, second } = setup();
-		store.updatePullRequest(second.id, { checkedAt: 0 });
+		store.updateLanding(second.id, { checkedAt: 0 });
 		await expect(queue.land(second.id)).rejects.toThrow(/Not checked/);
 	});
 
@@ -66,7 +66,7 @@ describe("merge queue", () => {
 			},
 		});
 		await expect(queue.land(first.id)).rejects.toThrow(/Rebase conflict/);
-		expect(store.requirePullRequest(first.id).state).toBe("checked");
+		expect(store.requireLanding(first.id).state).toBe("checked");
 	});
 
 	it("runs the configured full checks on the rebased mainline", async () => {
@@ -112,7 +112,7 @@ describe("merge queue", () => {
 			},
 		});
 		await expect(queue.land(first.id)).rejects.toThrow(/Full check failed/);
-		expect(store.requirePullRequest(first.id).state).toBe("checked");
-		expect(store.requirePullRequest(first.id).checkedAt).toBe(0);
+		expect(store.requireLanding(first.id).state).toBe("checked");
+		expect(store.requireLanding(first.id).checkedAt).toBe(0);
 	});
 });

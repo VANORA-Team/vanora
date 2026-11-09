@@ -5,8 +5,8 @@ import { canLand, type MergeCandidate, mergeOrder } from "../merges.ts";
 
 export interface MergeQueue {
 	candidates(): MergeCandidate[];
-	/** Land a checked pull request; returns the new mainline commit or throws. */
-	land(pullRequestId: string): Promise<{ commit: string }>;
+	/** Land a checked branch; returns the new mainline commit or throws. */
+	land(landingId: string): Promise<{ commit: string }>;
 }
 
 export function createOrchestratorMergesTool(queue: MergeQueue) {
@@ -14,12 +14,12 @@ export function createOrchestratorMergesTool(queue: MergeQueue) {
 		name: "orchestrator_merges",
 		label: "Orchestrator merges",
 		description:
-			"List the pull requests waiting to land, or land one. Landing rebases onto the current mainline, fast-forwards it, and refuses a pull request that was not checked on that mainline.",
+			"List the branches waiting to land, or land one. Landing rebases onto the current mainline, fast-forwards it, and refuses a branch that was not checked on that mainline.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("list"), Type.Literal("approve")]),
-				pullRequestId: Type.Optional(Type.String({ minLength: 1 })),
+				landingId: Type.Optional(Type.String({ minLength: 1 })),
 			},
 			{ additionalProperties: false },
 		),
@@ -28,15 +28,13 @@ export function createOrchestratorMergesTool(queue: MergeQueue) {
 				const order = mergeOrder(queue.candidates());
 				return { content: [{ type: "text", text: JSON.stringify({ items: order }) }], details: { items: order } };
 			}
-			if (!params.pullRequestId) throw new Error("approve needs pullRequestId");
-			const candidate = queue.candidates().find((item) => item.pullRequestId === params.pullRequestId);
+			if (!params.landingId) throw new Error("approve needs landingId");
+			const candidate = queue.candidates().find((item) => item.landingId === params.landingId);
 			const admission = canLand(candidate);
 			if (!admission.admitted) throw new Error(admission.reason);
-			const landed = await queue.land(params.pullRequestId);
+			const landed = await queue.land(params.landingId);
 			return {
-				content: [
-					{ type: "text", text: JSON.stringify({ pullRequestId: params.pullRequestId, commit: landed.commit }) },
-				],
+				content: [{ type: "text", text: JSON.stringify({ landingId: params.landingId, commit: landed.commit }) }],
 				details: landed,
 			};
 		},

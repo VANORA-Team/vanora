@@ -32,6 +32,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
+	/** Land a reviewed branch; the queue enforces the check and the mainline baseline. */
+	approveLanding?: (landingId: string) => Promise<{ commit: string }>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
 	createTask?: (input: { title: string; worktreeId?: string }) => Promise<{
 		worktreeId: string;
@@ -75,6 +77,8 @@ const commandItem = Type.Object(
 		ref: Type.Optional(Type.String({ minLength: 1 })),
 		taskId: Type.Optional(Type.String({ minLength: 1 })),
 		subtaskId: Type.Optional(Type.String({ minLength: 1 })),
+		landingId: Type.Optional(Type.String({ minLength: 1 })),
+		/** Older name for landingId; kept so an existing caller still lands. */
 		prId: Type.Optional(Type.String({ minLength: 1 })),
 		question: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 		targets: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
@@ -263,7 +267,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 		name: "orchestrator_command",
 		label: "Orchestrator command",
 		description:
-			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `stop` ends a subtask, `cancel` ends a task, `approve` merges a reviewed pull request.",
+			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `stop` ends a subtask, `cancel` ends a task, `approve` lands a reviewed branch.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ items: Type.Array(commandItem, { minItems: 1, maxItems: 20 }) },
@@ -368,8 +372,12 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
 							}
 							case "approve": {
-								if (!item.prId) throw new Error("approve needs prId");
-								return { index, kind: item.kind, approved: item.prId };
+								// The second human gate: land the branch the queue already checked.
+								const landingId = item.landingId ?? item.prId;
+								if (!landingId) throw new Error("approve needs landingId");
+								if (!host.approveLanding) throw new Error("This session cannot land branches");
+								const landed = await host.approveLanding(landingId);
+								return { index, kind: item.kind, approved: landingId, commit: landed.commit };
 							}
 							default:
 								throw new Error(`Unknown command kind: ${String(item.kind)}`);

@@ -5,10 +5,10 @@ import {
 	admitsTask,
 	type Expectation,
 	expectationProblems,
+	type Landing,
 	moveSubtask,
 	moveTask,
 	type PendingItem,
-	type PullRequest,
 	pendingOrder,
 	type Request,
 	type Subtask,
@@ -28,7 +28,7 @@ export class TaskStore {
 	private readonly subtasks = new Map<string, Subtask>();
 	private readonly pending = new Map<string, PendingItem>();
 	private readonly plans = new Map<string, Plan>();
-	private readonly pullRequests = new Map<string, PullRequest>();
+	private readonly landings = new Map<string, Landing>();
 	private sequence = 0;
 
 	private nextId(prefix: string): string {
@@ -54,7 +54,7 @@ export class TaskStore {
 			priority: input.priority ?? 0,
 			frozenAt: 0,
 			lease: [],
-			pullRequests: [],
+			landings: [],
 			doneResults: [],
 			createdAt: now,
 		};
@@ -100,14 +100,14 @@ export class TaskStore {
 		return updated;
 	}
 
-	/** Complete means every expectation item passed and every pull request landed. */
+	/** Complete means every expectation item passed and every branch landed. */
 	taskComplete(taskId: string): boolean {
 		const task = this.requireTask(taskId);
 		const total = task.expectation?.done.length ?? 0;
 		if (total === 0) return false;
 		const passed = new Set((task.doneResults ?? []).filter((item) => item.passed).map((item) => item.index));
 		if (passed.size < total) return false;
-		return task.pullRequests.every((id) => this.pullRequests.get(id)?.state === "merged");
+		return task.landings.every((id) => this.landings.get(id)?.state === "merged");
 	}
 
 	completeIfReady(taskId: string, now = Date.now()): Task | undefined {
@@ -121,12 +121,12 @@ export class TaskStore {
 		return this.requireTask(taskId).phase === "done" ? this.requireTask(taskId) : undefined;
 	}
 
-	/** Delete a task with its subtasks, pull requests and pending decisions. */
+	/** Delete a task with its subtasks, branches and pending decisions. */
 	removeTask(taskId: string): void {
 		this.requireTask(taskId);
 		for (const subtask of this.subtasksOf(taskId)) this.subtasks.delete(subtask.id);
-		for (const pullRequest of [...this.pullRequests.values()]) {
-			if (pullRequest.taskId === taskId) this.pullRequests.delete(pullRequest.id);
+		for (const landing of [...this.landings.values()]) {
+			if (landing.taskId === taskId) this.landings.delete(landing.id);
 		}
 		for (const item of [...this.pending.values()]) {
 			if (item.taskId === taskId) this.pending.delete(item.id);
@@ -139,33 +139,33 @@ export class TaskStore {
 		this.subtasks.delete(subtaskId);
 	}
 
-	addPullRequest(input: { taskId: string; worktreeId: string }): PullRequest {
+	addLanding(input: { taskId: string; worktreeId: string }): Landing {
 		this.requireTask(input.taskId);
-		const pullRequest: PullRequest = {
+		const landing: Landing = {
 			id: this.nextId("pr"),
 			taskId: input.taskId,
 			worktreeId: input.worktreeId,
 			state: "checked",
 			checkedAt: 0,
 		};
-		this.pullRequests.set(pullRequest.id, pullRequest);
-		this.tasks.get(input.taskId)!.pullRequests.push(pullRequest.id);
-		return pullRequest;
+		this.landings.set(landing.id, landing);
+		this.tasks.get(input.taskId)!.landings.push(landing.id);
+		return landing;
 	}
 
-	requirePullRequest(id: string): PullRequest {
-		const pullRequest = this.pullRequests.get(id);
-		if (!pullRequest) throw new Error(`Unknown pull request: ${id}`);
-		return pullRequest;
+	requireLanding(id: string): Landing {
+		const landing = this.landings.get(id);
+		if (!landing) throw new Error(`Unknown branch: ${id}`);
+		return landing;
 	}
 
-	listPullRequests(): PullRequest[] {
-		return [...this.pullRequests.values()];
+	listLandings(): Landing[] {
+		return [...this.landings.values()];
 	}
 
-	updatePullRequest(id: string, patch: Partial<Omit<PullRequest, "id" | "taskId">>): PullRequest {
-		const updated = { ...this.requirePullRequest(id), ...patch };
-		this.pullRequests.set(id, updated);
+	updateLanding(id: string, patch: Partial<Omit<Landing, "id" | "taskId">>): Landing {
+		const updated = { ...this.requireLanding(id), ...patch };
+		this.landings.set(id, updated);
 		return updated;
 	}
 

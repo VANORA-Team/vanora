@@ -21,7 +21,7 @@ function task(overrides: Partial<Task> = {}): Task {
 		priority: 0,
 		frozenAt: 0,
 		lease: [],
-		pullRequests: [],
+		landings: [],
 		createdAt: 1,
 		...overrides,
 	};

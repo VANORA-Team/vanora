@@ -37,7 +37,7 @@ export interface Expectation {
 	visuals?: Visual[];
 }
 
-/** One piece of work with its own expectation, lease and pull requests. */
+/** One piece of work with its own expectation, lease and branches waiting to land. */
 export interface Task {
 	id: string;
 	requestId: string;
@@ -51,7 +51,7 @@ export interface Task {
 	lease: string[];
 	/** The one worktree this task works in; subtasks default to it. */
 	worktreeId?: string;
-	pullRequests: string[];
+	landings: string[];
 	/** Which `done[]` items are verified, by index; the delivery records them. */
 	doneResults?: { index: number; passed: boolean; at: number; detail?: string }[];
 	createdAt: number;
@@ -60,7 +60,7 @@ export interface Task {
 export type SubtaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /** A branch waiting to land: checked on the current mainline, landing, or landed. */
-export interface PullRequest {
+export interface Landing {
 	id: string;
 	taskId: string;
 	/** The worktree whose branch lands. */
@@ -79,7 +79,7 @@ export interface Subtask {
 	ref?: string;
 	agentId?: string;
 	worktreeId?: string;
-	pullRequestId?: string;
+	landingId?: string;
 	state: SubtaskState;
 	attempt: number;
 }

@@ -9,7 +9,7 @@ import { createToolNameMatcher } from "./mcp-servers.ts";
 import { createMergeQueue } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
-import { createOrchestratorMergesTool } from "./tools/merges.ts";
+import { createOrchestratorMergesTool, type MergeQueue } from "./tools/merges.ts";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "stalled"]);
 
@@ -551,7 +551,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				},
 			}),
 		);
-		const deleteHost: DeleteNodeHost = {
+		/** Set once the worktree branch runs; landing needs a worktree manager. */
+		let mergeQueue: MergeQueue | undefined;
+		const deleteHost: DeleteNodeHost & { approveLanding: (landingId: string) => Promise<{ commit: string }> } = {
 			store: taskStore,
 			// A lead owns its task tree in its own store; deletion has to look across all of them.
 			lookupTask: (taskId) => {
@@ -589,6 +591,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				) {
 					await getScheduler().cancel(requestId);
 				}
+			},
+			// `approve` is the second human gate: it lands the branch the queue already checked.
+			approveLanding: async (landingId) => {
+				if (!mergeQueue) throw new Error("Landing a branch needs worktrees");
+				return mergeQueue.land(landingId);
 			},
 		};
 		root.registerCustomTool(
@@ -640,27 +647,25 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		root.registerCustomTool(createPlannerPlanTool(planStore, rootPlanIdentity, plannerPlanActions("orchestrator")));
 		let worktrees: WorktreeControlSurface | undefined;
 		if (worktreeManager) {
+			mergeQueue = createMergeQueue({
+				store: taskStore,
+				stores: () => [taskStore, ...leadStores.values()],
+				worktrees: worktreeManager,
+				mainlineId: "root",
+				...(root.settingsManager.getSettings().validation?.fullCheck?.length
+					? { fullCheck: root.settingsManager.getSettings().validation!.fullCheck }
+					: {}),
+				run: async (argv, cwd) => {
+					const result = runChildExec({ argv, cwd });
+					return { exitCode: result.exitCode, output: result.refused ?? result.output };
+				},
+				cwdOf: async (id) => (await worktreeManager.resolveWorktree(id))?.cwd ?? root.sessionManager.getCwd(),
+			});
 			worktrees = createWorktreeControlSurface(worktreeManager, {
 				isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id),
 			});
 			root.registerCustomTool(createWorktreeTool(worktrees));
-			root.registerCustomTool(
-				createOrchestratorMergesTool(
-					createMergeQueue({
-						store: taskStore,
-						worktrees: worktreeManager,
-						mainlineId: "root",
-						...(root.settingsManager.getSettings().validation?.fullCheck?.length
-							? { fullCheck: root.settingsManager.getSettings().validation!.fullCheck }
-							: {}),
-						run: async (argv, cwd) => {
-							const result = runChildExec({ argv, cwd });
-							return { exitCode: result.exitCode, output: result.refused ?? result.output };
-						},
-						cwdOf: async (id) => (await worktreeManager.resolveWorktree(id))?.cwd ?? root.sessionManager.getCwd(),
-					}),
-				),
-			);
+			root.registerCustomTool(createOrchestratorMergesTool(mergeQueue!));
 		}
 		refreshTools();
 		await scheduler.restore();

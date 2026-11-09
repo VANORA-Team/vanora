@@ -1,4 +1,4 @@
-/** Lands checked pull requests on the mainline, one rebase at a time. */
+/** Lands checked branchs on the mainline, one rebase at a time. */
 
 import { canLand } from "./merges.ts";
 import type { TaskStore } from "./task-store.ts";
@@ -15,6 +15,8 @@ export interface MergeWorktrees {
 
 export function createMergeQueue(options: {
 	store: TaskStore;
+	/** Every store holding landings; a lead keeps its own tree. */
+	stores?: () => readonly TaskStore[];
 	worktrees: MergeWorktrees;
 	/** The worktree holding the mainline branch. */
 	mainlineId: string;
@@ -27,30 +29,42 @@ export function createMergeQueue(options: {
 		throw new Error("A merge queue with full checks needs a command runner and a worktree path resolver");
 	}
 	const { store, worktrees, mainlineId } = options;
+	const stores = () => options.stores?.() ?? [store];
+	/** The store that owns a landing; leads keep their own. */
+	const ownerOf = (landingId: string): TaskStore | undefined => {
+		for (const candidate of stores()) {
+			if (candidate.listLandings().some((landing) => landing.id === landingId)) return candidate;
+		}
+		return undefined;
+	};
 	return {
 		candidates() {
-			return store.listPullRequests().map((pullRequest) => ({
-				pullRequestId: pullRequest.id,
-				taskId: pullRequest.taskId,
-				priority: store.requireTask(pullRequest.taskId).priority,
-				checkedAt: pullRequest.checkedAt,
-				state: pullRequest.state,
-			}));
+			return stores().flatMap((owner) =>
+				owner.listLandings().map((landing) => ({
+					landingId: landing.id,
+					taskId: landing.taskId,
+					priority: owner.requireTask(landing.taskId).priority,
+					checkedAt: landing.checkedAt,
+					state: landing.state,
+				})),
+			);
 		},
-		async land(pullRequestId) {
-			const pullRequest = store.requirePullRequest(pullRequestId);
+		async land(landingId) {
+			const owner = ownerOf(landingId);
+			if (!owner) throw new Error(`Unknown branch: ${landingId}`);
+			const landing = owner.requireLanding(landingId);
 			const admission = canLand({
-				pullRequestId: pullRequest.id,
-				taskId: pullRequest.taskId,
-				priority: store.requireTask(pullRequest.taskId).priority,
-				checkedAt: pullRequest.checkedAt,
-				state: pullRequest.state,
+				landingId: landing.id,
+				taskId: landing.taskId,
+				priority: owner.requireTask(landing.taskId).priority,
+				checkedAt: landing.checkedAt,
+				state: landing.state,
 			});
 			if (!admission.admitted) throw new Error(admission.reason);
-			store.updatePullRequest(pullRequestId, { state: "merging" });
-			const integrated = await worktrees.integrate(pullRequest.worktreeId, mainlineId);
+			owner.updateLanding(landingId, { state: "merging" });
+			const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
 			if (integrated.state === "conflict") {
-				store.updatePullRequest(pullRequestId, { state: "checked" });
+				owner.updateLanding(landingId, { state: "checked" });
 				throw new Error(integrated.message);
 			}
 			if ((options.fullCheck?.length ?? 0) > 0 && options.run && options.cwdOf) {
@@ -59,16 +73,18 @@ export function createMergeQueue(options: {
 					const result = await options.run(argv, cwd);
 					if (result.exitCode === 0) continue;
 					// The tree has to be checked again after the fix, so this check does not count.
-					store.updatePullRequest(pullRequestId, { state: "checked", checkedAt: 0 });
+					owner.updateLanding(landingId, { state: "checked", checkedAt: 0 });
 					const detail = result.output.trim().slice(-2000);
 					throw new Error(`Full check failed: ${argv.join(" ")}${detail ? `\n${detail}` : ""}`);
 				}
 			}
-			store.updatePullRequest(pullRequestId, { state: "merged" });
+			owner.updateLanding(landingId, { state: "merged" });
 			// The mainline moved, so every other check now describes an older tree.
-			for (const other of store.listPullRequests()) {
-				if (other.id !== pullRequestId && other.state === "checked") {
-					store.updatePullRequest(other.id, { checkedAt: 0 });
+			for (const other of stores()) {
+				for (const landing of other.listLandings()) {
+					if (landing.id !== landingId && landing.state === "checked") {
+						other.updateLanding(landing.id, { checkedAt: 0 });
+					}
 				}
 			}
 			return { commit: await worktrees.headCommit(mainlineId) };

@@ -147,8 +147,8 @@ describe("orchestrator_read", () => {
 			["src/export.ts"],
 		);
 		store.recordDoneResult(task.id, 0, true);
-		const pullRequest = store.addPullRequest({ taskId: task.id, worktreeId: "wt-1" });
-		store.updatePullRequest(pullRequest.id, { state: "merged" });
+		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
+		store.updateLanding(landing.id, { state: "merged" });
 		const subtask = store.addSubtask({ taskId: task.id, role: "worker", worktreeId: "wt-1" });
 		const removedWorktrees: string[] = [];
 		const stopped: string[] = [];
@@ -260,5 +260,28 @@ describe("orchestrator_read", () => {
 		expect(tasks.items.map((item) => item.id)).toEqual([task.id]);
 		const pending = (await run(read, { resource: "pending" })) as { items: { question: string }[] };
 		expect(pending.items[0]?.question).toBe("要 CSV 吗？");
+	});
+
+	it("lands an approved branch through the queue and reports the new commit", async () => {
+		const { store, command } = setup();
+		const landing = store.addLanding({
+			taskId: store.addTask({ requestId: store.addRequest("导出").id, title: "导出" }).id,
+			worktreeId: "wt-1",
+		});
+		store.updateLanding(landing.id, { checkedAt: 5 });
+		const landed: string[] = [];
+		const withMerge = createOrchestratorCommandTool({
+			store,
+			approveLanding: async (id) => {
+				landed.push(id);
+				return { commit: "abc123" };
+			},
+		});
+		const outcome = (await run(withMerge, { items: [{ kind: "approve", prId: landing.id }] })) as {
+			results: { commit?: string }[];
+		};
+		expect(landed).toEqual([landing.id]);
+		expect(outcome.results[0]?.commit).toBe("abc123");
+		void command;
 	});
 });

@@ -27,8 +27,8 @@ export async function deleteNode(host: DeleteNodeHost, target: DeleteTarget): Pr
 		if (task.phase !== "done" && !scope.store.taskComplete(task.id))
 			throw new Error(`Task ${task.id} is not complete; finish it before deleting it`);
 		const worktrees = new Set<string>();
-		for (const pullRequest of scope.store.listPullRequests()) {
-			if (pullRequest.taskId === task.id) worktrees.add(pullRequest.worktreeId);
+		for (const landing of scope.store.listLandings()) {
+			if (landing.taskId === task.id) worktrees.add(landing.worktreeId);
 		}
 		for (const subtask of scope.store.subtasksOf(task.id)) {
 			if (subtask.worktreeId) worktrees.add(subtask.worktreeId);
