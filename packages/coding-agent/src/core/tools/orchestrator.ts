@@ -23,6 +23,20 @@ export interface OrchestratorToolHost {
 	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
 	/** Directory a planner writes plans to; used to check that a step reference exists. */
 	stepExists?: (taskId: string, ref: string) => boolean;
+	/** Locate a task or subtask outside this store, e.g. one a lead owns. */
+	lookupTask?: (taskId: string) => { store: TaskStore; taskId: string } | undefined;
+	lookupSubtask?: (subtaskId: string) => { store: TaskStore; subtaskId: string } | undefined;
+	stopSubtask?: (subtaskId: string) => Promise<void>;
+	removeWorktree?: (worktreeId: string) => Promise<void>;
+	cancelTask?: (requestId: string) => Promise<void>;
+	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
+	recordVerdict?: (input: {
+		subtaskId: string;
+		verdict: "passed" | "issues_found" | "incomplete";
+		scope: string[];
+		evidence: { claim: string; validationCallId?: string }[];
+		notRun: string[];
+	}) => void;
 }
 
 function result(value: unknown): AgentToolResult<unknown> {
@@ -43,6 +57,9 @@ const commandItem = Type.Object(
 			Type.Literal("stop"),
 			Type.Literal("cancel"),
 			Type.Literal("approve"),
+			Type.Literal("deliver"),
+			Type.Literal("propose"),
+			Type.Literal("delete"),
 		]),
 		role: Type.Optional(ROLE),
 		task: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
@@ -61,6 +78,52 @@ const commandItem = Type.Object(
 		evidenceRequirements: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
 		target: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
 		plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+		instructions: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
+		files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 })),
+		symbols: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 100 })),
+		constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
+		verification: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						command: Type.String({ minLength: 1, maxLength: 1000 }),
+						expected: Type.String({ minLength: 1, maxLength: 1000 }),
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 50 },
+			),
+		),
+		verdict: Type.Optional(
+			Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
+		),
+		scope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						claim: Type.String({ minLength: 1, maxLength: 4000 }),
+						validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 100 },
+			),
+		),
+		notRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 100 })),
+		done: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						index: Type.Integer({ minimum: 0 }),
+						passed: Type.Boolean(),
+						detail: Type.Optional(Type.String({ maxLength: 2000 })),
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 100 },
+			),
+		),
 		reason: Type.Optional(Type.String({ maxLength: 1000 })),
 		dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 50 })),
 		worktreeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
@@ -89,6 +152,17 @@ type CommandItem = {
 	acceptanceItems?: string[];
 	evidenceRequirements?: string[];
 	target?: string;
+	plannerPath?: string;
+	instructions?: string;
+	files?: string[];
+	symbols?: string[];
+	constraints?: string[];
+	verification?: { command: string; expected: string }[];
+	verdict?: "passed" | "issues_found" | "incomplete";
+	scope?: string[];
+	evidence?: { claim: string; validationCallId?: string }[];
+	notRun?: string[];
+	done?: { index: number; passed: boolean; detail?: string }[];
 };
 
 /** The role-matched contract a lead derives; a worker's contract comes from its plan step. */
@@ -238,6 +312,76 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 									state: host.store.moveSubtask(item.subtaskId, "cancelled").state,
 								};
 							}
+							case "deliver": {
+								if (!item.taskId || !item.task) throw new Error("deliver needs taskId and summary");
+								const store = host.store;
+								const task = store.requireTask(item.taskId);
+								for (const doneItem of item.done ?? []) {
+									store.recordDoneResult(task.id, doneItem.index, doneItem.passed, doneItem.detail);
+								}
+								store.completeIfReady(task.id);
+								store.addPending({
+									taskId: task.id,
+									category: "acceptance",
+									question: `请求交付：${item.task.trim()}`,
+									options: [],
+									blocking: "task",
+								});
+								return { index, kind: item.kind, taskId: task.id, requested: true };
+							}
+							case "propose": {
+								if (!item.taskId || !item.task) throw new Error("propose needs taskId and summary");
+								const store = host.store;
+								const task = store.requireTask(item.taskId);
+								store.addPending({
+									taskId: task.id,
+									category: "plan",
+									question: item.ref ? `${item.task.trim()}（计划：${item.ref}）` : item.task.trim(),
+									options: [],
+									blocking: "task",
+								});
+								return { index, kind: item.kind, taskId: task.id, requested: true };
+							}
+							case "delete": {
+								if (item.taskId) {
+									const target = host.lookupTask?.(item.taskId) ?? { store: host.store, taskId: item.taskId };
+									const task = target.store.requireTask(target.taskId);
+									if (task.phase !== "done" && !target.store.taskComplete(task.id))
+										throw new Error(`Task ${task.id} is not complete; finish it before deleting it`);
+									const worktrees = new Set<string>();
+									for (const pullRequest of target.store.listPullRequests()) {
+										if (pullRequest.taskId === task.id) worktrees.add(pullRequest.worktreeId);
+									}
+									for (const subtask of target.store.subtasksOf(task.id)) {
+										if (subtask.worktreeId) worktrees.add(subtask.worktreeId);
+										await host.stopSubtask?.(subtask.id);
+									}
+									for (const worktreeId of worktrees) {
+										if (worktreeId === "root") continue;
+										await host.removeWorktree?.(worktreeId);
+									}
+									await host.cancelTask?.(task.requestId);
+									target.store.removeTask(task.id);
+									return { index, kind: item.kind, taskId: task.id, deleted: true };
+								}
+								if (item.subtaskId) {
+									const target = host.lookupSubtask?.(item.subtaskId) ?? {
+										store: host.store,
+										subtaskId: item.subtaskId,
+									};
+									const subtask = target.store.requireSubtask(target.subtaskId);
+									if (subtask.state === "running" || subtask.state === "queued")
+										await host.stopSubtask?.(subtask.id);
+									target.store.removeSubtask(subtask.id);
+									return { index, kind: item.kind, subtaskId: subtask.id, deleted: true };
+								}
+								if (item.worktreeId) {
+									if (!host.removeWorktree) throw new Error("This session cannot remove worktrees");
+									await host.removeWorktree(item.worktreeId);
+									return { index, kind: item.kind, worktreeId: item.worktreeId, deleted: true };
+								}
+								throw new Error("delete needs taskId, subtaskId or worktreeId");
+							}
 							case "cancel": {
 								if (!item.taskId) throw new Error("cancel needs taskId");
 								return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
@@ -344,6 +488,23 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 				]),
 				summary: Type.String({ minLength: 1, maxLength: 8000 }),
 				question: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+				verdict: Type.Optional(
+					Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
+				),
+				scope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+				evidence: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								claim: Type.String({ minLength: 1, maxLength: 4000 }),
+								validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+							},
+							{ additionalProperties: false },
+						),
+						{ maxItems: 100 },
+					),
+				),
+				notRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 100 })),
 			},
 			{ additionalProperties: false },
 		),
@@ -355,6 +516,19 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 				throw new Error("blocked needs the concrete question or missing prerequisite");
 			// A report can arrive before the run was marked as started; take that step first, and a
 			// repeated progress or blocked report leaves the running subtask alone.
+			if (params.verdict) {
+				if (store.requireSubtask(subtaskId).role !== "reviewer")
+					throw new Error("Only a reviewer reports a verdict");
+				if (params.state !== "ready") throw new Error("A verdict travels with a ready report");
+				if (!host.recordVerdict) throw new Error("This session cannot record a verdict");
+				host.recordVerdict({
+					subtaskId,
+					verdict: params.verdict,
+					scope: params.scope ?? [],
+					evidence: params.evidence ?? [],
+					notRun: params.notRun ?? [],
+				});
+			}
 			if (store.requireSubtask(subtaskId).state === "queued") store.moveSubtask(subtaskId, "running");
 			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
 			const current = store.requireSubtask(subtaskId);

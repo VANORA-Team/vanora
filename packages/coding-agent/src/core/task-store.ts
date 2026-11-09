@@ -55,6 +55,7 @@ export class TaskStore {
 			frozenAt: 0,
 			lease: [],
 			pullRequests: [],
+			doneResults: [],
 			createdAt: now,
 		};
 		this.tasks.set(task.id, task);
@@ -78,6 +79,64 @@ export class TaskStore {
 
 	subtasksOf(taskId: string): Subtask[] {
 		return [...this.subtasks.values()].filter((subtask) => subtask.taskId === taskId);
+	}
+
+	/** One worktree per task: later dispatches default to it. */
+	setTaskWorktree(taskId: string, worktreeId: string): Task {
+		const task = this.requireTask(taskId);
+		const updated = { ...task, worktreeId };
+		this.tasks.set(taskId, updated);
+		return updated;
+	}
+
+	/** Record one verified expectation item; a later result replaces the earlier one. */
+	recordDoneResult(taskId: string, index: number, passed: boolean, detail?: string, now = Date.now()): Task {
+		const task = this.requireTask(taskId);
+		const count = task.expectation?.done.length ?? 0;
+		if (index < 0 || index >= count) throw new Error(`Done item ${index} is outside the expectation`);
+		const results = (task.doneResults ?? []).filter((item) => item.index !== index);
+		const updated = { ...task, doneResults: [...results, { index, passed, at: now, ...(detail ? { detail } : {}) }] };
+		this.tasks.set(taskId, updated);
+		return updated;
+	}
+
+	/** Complete means every expectation item passed and every pull request landed. */
+	taskComplete(taskId: string): boolean {
+		const task = this.requireTask(taskId);
+		const total = task.expectation?.done.length ?? 0;
+		if (total === 0) return false;
+		const passed = new Set((task.doneResults ?? []).filter((item) => item.passed).map((item) => item.index));
+		if (passed.size < total) return false;
+		return task.pullRequests.every((id) => this.pullRequests.get(id)?.state === "merged");
+	}
+
+	completeIfReady(taskId: string, now = Date.now()): Task | undefined {
+		if (["done", "abandoned"].includes(this.requireTask(taskId).phase)) return undefined;
+		if (!this.taskComplete(taskId)) return undefined;
+		// Walk the state machine so completion never skips a phase the transitions forbid.
+		if (["drafting", "awaiting_user"].includes(this.requireTask(taskId).phase)) this.moveTask(taskId, "ready", now);
+		if (this.requireTask(taskId).phase === "ready") this.moveTask(taskId, "active", now);
+		if (this.requireTask(taskId).phase === "active") this.moveTask(taskId, "integrating", now);
+		if (this.requireTask(taskId).phase === "integrating") this.moveTask(taskId, "done", now);
+		return this.requireTask(taskId).phase === "done" ? this.requireTask(taskId) : undefined;
+	}
+
+	/** Delete a task with its subtasks, pull requests and pending decisions. */
+	removeTask(taskId: string): void {
+		this.requireTask(taskId);
+		for (const subtask of this.subtasksOf(taskId)) this.subtasks.delete(subtask.id);
+		for (const pullRequest of [...this.pullRequests.values()]) {
+			if (pullRequest.taskId === taskId) this.pullRequests.delete(pullRequest.id);
+		}
+		for (const item of [...this.pending.values()]) {
+			if (item.taskId === taskId) this.pending.delete(item.id);
+		}
+		this.tasks.delete(taskId);
+	}
+
+	removeSubtask(subtaskId: string): void {
+		this.requireSubtask(subtaskId);
+		this.subtasks.delete(subtaskId);
 	}
 
 	addPullRequest(input: { taskId: string; worktreeId: string }): PullRequest {

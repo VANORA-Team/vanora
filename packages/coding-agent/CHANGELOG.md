@@ -10,6 +10,10 @@
 
 ### Added
 
+- A task now owns exactly one worktree, and its subtasks default to it.
+- `orchestrator_command` can delete a task with its worktree and sub agents once it is complete, delete one sub agent, or remove one worktree; deletion is never automatic.
+- `orchestrator_command` can `deliver` (records the verified expectation items and asks for delivery) and `propose` (asks the user to approve a plan).
+- A reviewer reports its verdict through `orchestrator_report`; the harness records it when the review attempt completes and turns a recording failure into a pending decision.
 - Added the `lead` role: one lead runs one task, drafts its expectation with `orchestrator_expectation`, and dispatches the work under it with `orchestrator_command`.
 - A lead's `orchestrator_command` subtasks now start real scheduler assignments: the role-matched packet is derived from the command item, and a worker step runs from its plan file.
 - A lead's subtask now follows the assignment it started: a completed assignment marks it succeeded, a failed or cancelled one ends it accordingly.

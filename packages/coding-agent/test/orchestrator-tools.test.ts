@@ -135,4 +135,83 @@ describe("orchestrator_read", () => {
 		const tool = createOrchestratorReportTool({ store: new TaskStore() });
 		await expect(run(tool, { state: "progress", summary: "still working" })).rejects.toThrow(/subtaskId/);
 	});
+
+	it("deletes a task only after it is complete, with its worktree and sub agents", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{ outcome: "导出可用", done: [{ claim: "命令可跑", check: "test" }], assumptions: ["契约用例"] },
+			["src/export.ts"],
+		);
+		store.recordDoneResult(task.id, 0, true);
+		const pullRequest = store.addPullRequest({ taskId: task.id, worktreeId: "wt-1" });
+		store.updatePullRequest(pullRequest.id, { state: "merged" });
+		const subtask = store.addSubtask({ taskId: task.id, role: "worker", worktreeId: "wt-1" });
+		const removedWorktrees: string[] = [];
+		const stopped: string[] = [];
+		const command = createOrchestratorCommandTool({
+			store,
+			removeWorktree: async (id) => {
+				removedWorktrees.push(id);
+			},
+			stopSubtask: async (id) => {
+				stopped.push(id);
+			},
+		});
+
+		await run(command, { items: [{ kind: "delete", taskId: task.id }] });
+		expect(stopped).toEqual([subtask.id]);
+		expect(removedWorktrees).toEqual(["wt-1"]);
+		expect(() => store.requireTask(task.id)).toThrow(/Unknown task/);
+	});
+
+	it("refuses to delete a task before it is complete", async () => {
+		const { task, command } = setup();
+		const result = (await run(command, { items: [{ kind: "delete", taskId: task.id }] })) as {
+			results: { refused?: string }[];
+		};
+		expect(result.results[0]?.refused).toContain("not complete");
+	});
+
+	it("deletes one sub agent without touching the task", async () => {
+		const { store, task, command } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "scout" });
+		await run(command, { items: [{ kind: "delete", subtaskId: subtask.id }] });
+		expect(store.subtasksOf(task.id)).toEqual([]);
+		expect(store.requireTask(task.id).id).toBe(task.id);
+	});
+
+	it("deletes a worktree through the host", async () => {
+		const { command } = setup();
+		const removed: string[] = [];
+		const withWorktrees = createOrchestratorCommandTool({
+			store: new TaskStore(),
+			removeWorktree: async (id) => {
+				removed.push(id);
+			},
+		});
+		await run(withWorktrees, { items: [{ kind: "delete", worktreeId: "wt-2" }] });
+		expect(removed).toEqual(["wt-2"]);
+		void command;
+	});
+
+	it("records the delivered done items and asks for delivery", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{ outcome: "导出可用", done: [{ claim: "命令可跑", check: "test" }], assumptions: ["契约用例"] },
+			[],
+		);
+		const command = createOrchestratorCommandTool({ store });
+		const deliverResult = (await run(command, {
+			items: [{ kind: "deliver", taskId: task.id, task: "交付导出", done: [{ index: 0, passed: true }] }],
+		})) as { results: unknown[] };
+		expect(deliverResult.results[0]).toMatchObject({ requested: true });
+		expect(store.requireTask(task.id).doneResults?.[0]).toMatchObject({ index: 0, passed: true });
+		expect(store.openPending()[0]?.question).toContain("交付导出");
+	});
 });

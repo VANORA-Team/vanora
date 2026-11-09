@@ -55,11 +55,13 @@ export class TaskDispatcher {
 		subtask: Subtask;
 		assignmentId: string;
 	}> {
+		const task = this.store.requireTask(input.taskId);
+		const worktreeId = input.worktreeId ?? task.worktreeId;
 		const subtask = this.store.addSubtask({
 			taskId: input.taskId,
 			role: input.role,
 			...(input.ref ? { ref: input.ref } : {}),
-			...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+			...(worktreeId ? { worktreeId } : {}),
 		});
 		const assignment = await this.gateway.createAssignment({
 			role: input.role,

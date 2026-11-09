@@ -49,7 +49,11 @@ export interface Task {
 	expectation?: Expectation;
 	/** Files this task may write, one writer per file at a time. */
 	lease: string[];
+	/** The one worktree this task works in; subtasks default to it. */
+	worktreeId?: string;
 	pullRequests: string[];
+	/** Which `done[]` items are verified, by index; the delivery records them. */
+	doneResults?: { index: number; passed: boolean; at: number; detail?: string }[];
 	createdAt: number;
 }
 

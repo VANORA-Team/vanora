@@ -68,4 +68,11 @@ describe("TaskDispatcher", () => {
 		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
 		expect(dispatcher.assignmentFor(subtask.id)).toBe("a1");
 	});
+
+	it("puts every subtask in the task's one worktree", async () => {
+		const { store, task, dispatcher } = setup();
+		store.setTaskWorktree(task.id, "wt-9");
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(subtask.worktreeId).toBe("wt-9");
+	});
 });
