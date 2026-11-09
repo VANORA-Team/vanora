@@ -1,6 +1,7 @@
 /** The six model-facing orchestration tools; each one is flat and validated at runtime. */
 import { Type } from "typebox";
 import { type DeleteNodeHost, type DeleteTarget, deleteNode } from "../delete-node.ts";
+import { type CheckedItem, formatDelivery, uncoveredChanges } from "../delivery.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import type { TaskStore } from "../task-store.ts";
@@ -55,6 +56,14 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		evidence: { claim: string; validationCallId?: string }[];
 		notRun: string[];
 	}) => void;
+	/** Validation facts recorded on one assignment; delivery evidence is graded against these. */
+	assignmentValidations?: (
+		assignmentId: string,
+	) =>
+		| readonly { callId: string; termination: string; exitCode: number | null; snapshotStable: boolean }[]
+		| undefined;
+	/** Files the task's branch changed against the mainline; delivery only touches this when called. */
+	deliverChangedFiles?: (worktreeId: string) => Promise<string[]>;
 }
 
 /** Resolve one task and refuse it when this session is scoped to another task. */
@@ -156,12 +165,27 @@ const commandItem = Type.Object(
 				Type.Object(
 					{
 						index: Type.Integer({ minimum: 0 }),
-						passed: Type.Boolean(),
+						/** The validation call that checked this item; a manual item needs none. */
+						validationCallId: Type.Optional(Type.String({ minLength: 1 })),
 						detail: Type.Optional(Type.String({ maxLength: 2000 })),
 					},
 					{ additionalProperties: false },
 				),
 				{ maxItems: 100 },
+			),
+		),
+		/** The ambiguous choices the lead made while working, shown with the delivery. */
+		candidates: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						label: Type.String({ minLength: 1, maxLength: 200 }),
+						summary: Type.String({ minLength: 1, maxLength: 2000 }),
+						files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 10 },
 			),
 		),
 		reason: Type.Optional(Type.String({ maxLength: 1000 })),
@@ -222,7 +246,8 @@ type CommandItem = {
 	scope?: string[];
 	evidence?: { claim: string; validationCallId?: string }[];
 	notRun?: string[];
-	done?: { index: number; passed: boolean; detail?: string }[];
+	done?: { index: number; validationCallId?: string; detail?: string }[];
+	candidates?: { label: string; summary: string; files?: string[] }[];
 	context?: string[];
 	scoutFindings?: string[];
 };
@@ -391,19 +416,104 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								if (!item.taskId || !item.task) throw new Error("deliver needs taskId and summary");
 								const store = host.store;
 								const task = requireTaskInScope(host, item.taskId);
-								for (const doneItem of item.done ?? []) {
-									store.recordDoneResult(task.id, doneItem.index, doneItem.passed, doneItem.detail);
+								if (task.frozenAt === 0) throw new Error("deliver needs an expectation frozen by the user");
+								const expectation = task.expectation!;
+								const doneItems = item.done ?? [];
+								// The user decides the exit, so every expectation item carries a conclusion here.
+								for (let goal = 0; goal < expectation.done.length; goal++) {
+									if (!doneItems.some((done) => done.index === goal))
+										throw new Error(`deliver lacks a conclusion for done item ${goal}`);
 								}
-								const completed = store.completeIfReady(task.id);
-								if (completed) await host.onTaskClosed?.(completed.id);
-								store.addPending({
+								// Evidence is graded, not claimed: each automatic item cites a validation call one
+								// of this task's subtasks recorded, and that call must have passed.
+								const checks: CheckedItem[] = [];
+								for (const done of doneItems) {
+									const entry = expectation.done[done.index]!;
+									if (entry.check === "manual") {
+										checks.push({
+											claim: entry.claim,
+											passed: true,
+											detail: done.detail ?? "manual，交付批准时由用户确认",
+										});
+										continue;
+									}
+									if (!done.validationCallId)
+										throw new Error(
+											`done item ${done.index}（${entry.claim}，${entry.check}）must cite a validationCallId`,
+										);
+									let fact:
+										| {
+												callId: string;
+												termination: string;
+												exitCode: number | null;
+												snapshotStable: boolean;
+										  }
+										| undefined;
+									for (const subtask of store.subtasksOf(task.id)) {
+										if (!subtask.assignmentId) continue;
+										const found = host
+											.assignmentValidations?.(subtask.assignmentId)
+											?.find((candidate) => candidate.callId === done.validationCallId);
+										if (found) {
+											fact = found;
+											break;
+										}
+									}
+									if (!fact)
+										throw new Error(
+											`validation call ${done.validationCallId} is not on this task's subtasks`,
+										);
+									if (!(fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable))
+										throw new Error(
+											`validation call ${fact.callId} did not pass: ${fact.termination}, exit ${fact.exitCode ?? "unknown"}`,
+										);
+									checks.push({
+										claim: entry.claim,
+										passed: true,
+										detail: done.detail ?? `validation ${fact.callId}`,
+									});
+								}
+								// A newer delivery request supersedes the older one waiting for the user.
+								for (const open of store.openPending()) {
+									if (open.taskId === task.id && open.kind === "delivery")
+										store.answerPending(open.id, "superseded");
+								}
+								// Uncovered files come from the branch itself, not from the lead's words.
+								const changed = host.deliverChangedFiles
+									? await host.deliverChangedFiles(task.worktreeId ?? "root")
+									: [];
+								const summary = formatDelivery({
+									checks,
+									uncoveredFiles: uncoveredChanges(task.lease, changed),
+									...(item.candidates?.length
+										? {
+												candidates: item.candidates.map((candidate) => ({
+													label: candidate.label,
+													summary: candidate.summary,
+													files: candidate.files ?? [],
+													checked: [],
+												})),
+											}
+										: {}),
+								});
+								const requested = store.addPending({
 									taskId: task.id,
 									category: "acceptance",
-									question: `请求交付：${item.task.trim()}`,
-									options: [],
+									kind: "delivery",
+									question: `${item.task.trim()}\n\n${summary}`,
+									options: [
+										{ id: "o1", label: "批准" },
+										{ id: "o2", label: "修改" },
+									],
 									blocking: "task",
 								});
-								return { index, kind: item.kind, taskId: task.id, requested: true };
+								return {
+									index,
+									kind: item.kind,
+									taskId: task.id,
+									deliveryPendingId: requested.id,
+									requested: true,
+								};
 							}
 							case "propose": {
 								if (!item.taskId || !item.task) throw new Error("propose needs taskId and summary");

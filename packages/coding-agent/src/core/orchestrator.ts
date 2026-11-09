@@ -339,6 +339,31 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				steer: async (assignmentId, text) => {
 					await getScheduler().sendAssignment(assignmentId, text, undefined, "steer");
 				},
+				assignmentValidations: (assignmentId) => {
+					try {
+						return getScheduler().inspect(assignmentId).validations ?? [];
+					} catch {
+						return [];
+					}
+				},
+				// The delivery summary diffs the task's branch against the mainline's branch.
+				deliverChangedFiles: worktreeManager
+					? async (worktreeId) => {
+							if (worktreeId === "root") return [];
+							const mainline = await worktreeManager.inspect("root");
+							const branch = (await worktreeManager.inspect(worktreeId)).branch;
+							if (!mainline.branch || !branch) return [];
+							const diff = runChildExec({
+								argv: ["git", "diff", "--name-only", "-z", `${mainline.branch}...${branch}`],
+								cwd: mainline.path,
+							});
+							if (diff.refused) return [];
+							return diff.output
+								.split("\0")
+								.map((file) => file.trim())
+								.filter(Boolean);
+						}
+					: undefined,
 			}),
 		);
 		ensureChildTool(agent, "orchestrator_expectation", () =>
@@ -779,6 +804,33 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
 						`用户没有确认预期，回答是：「${answer}」。请据此修改预期并再次提交。`,
+					);
+					return;
+				}
+				// The delivery's answer is the exit gate: approving records every item as passed,
+				// registers the branch as one landing, and moves the task to integrating. Anything
+				// else goes back to the lead as a change request.
+				if (item.kind === "delivery" && item.taskId) {
+					const task = taskStore.requireTask(item.taskId);
+					if (!task.leadAssignmentId) return;
+					if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+						const total = task.expectation?.done.length ?? 0;
+						for (let index = 0; index < total; index++) {
+							taskStore.recordDoneResult(item.taskId, index, true);
+						}
+						let current = task;
+						if (current.phase === "ready") current = taskStore.moveTask(item.taskId, "active");
+						const landing = taskStore.addLanding({ taskId: item.taskId, worktreeId: task.worktreeId ?? "root" });
+						taskStore.updateLanding(landing.id, { checkedAt: Date.now() });
+						await getScheduler().sendAssignment(
+							task.leadAssignmentId,
+							"用户批准了交付：验收结论已记录，分支已作为 landing 登记（checked）。合并走两道人工闸门。",
+						);
+						return;
+					}
+					await getScheduler().sendAssignment(
+						task.leadAssignmentId,
+						`用户没有批准交付，回答是：「${answer}」。请修改工作后再次请求交付。`,
 					);
 					return;
 				}

@@ -335,7 +335,32 @@ describe("orchestrator_read", () => {
 		void command;
 	});
 
-	it("records the delivered done items and asks for delivery", async () => {
+	it("raises the delivery decision but never records the exit itself", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{ outcome: "导出可用", done: [{ claim: "界面显示导出", check: "manual" }], assumptions: ["契约用例"] },
+			[],
+		);
+		store.freezeExpectation(task.id);
+		const command = createOrchestratorCommandTool({ store });
+		const deliverResult = (await run(command, {
+			items: [{ kind: "deliver", taskId: task.id, task: "交付导出", done: [{ index: 0 }] }],
+		})) as { results: { requested?: boolean; deliveryPendingId?: string }[] };
+		expect(deliverResult.results[0]).toMatchObject({ requested: true });
+		// The exit is not recorded until the user approves the raised decision.
+		expect(store.requireTask(task.id).doneResults ?? []).toEqual([]);
+		const decision = store.openPending().find((item) => item.kind === "delivery");
+		expect(decision?.question).toContain("交付导出");
+		expect(decision?.options).toEqual([
+			{ id: "o1", label: "批准" },
+			{ id: "o2", label: "修改" },
+		]);
+	});
+
+	it("refuses a delivery whose automatic item cites no passing validation", async () => {
 		const store = new TaskStore();
 		const request = store.addRequest("导出功能");
 		const task = store.addTask({ requestId: request.id, title: "导出" });
@@ -344,13 +369,108 @@ describe("orchestrator_read", () => {
 			{ outcome: "导出可用", done: [{ claim: "命令可跑", check: "test" }], assumptions: ["契约用例"] },
 			[],
 		);
+		store.freezeExpectation(task.id);
+		const subtask = store.addSubtask({ taskId: task.id, role: "reviewer", ref: task.id });
+		store.setSubtaskAssignment(subtask.id, "as-r");
+		const referencedCall = { callId: "v-run", termination: "exited", exitCode: 0, snapshotStable: true };
+		const command = createOrchestratorCommandTool({
+			store,
+			assignmentValidations: (assignmentId) => (assignmentId === "as-r" ? [referencedCall] : []),
+		});
+		// A fabricated call id is refused; so is a real one that did not pass.
+		const fabricated = (await run(command, {
+			items: [{ kind: "deliver", taskId: task.id, task: "交付", done: [{ index: 0, validationCallId: "no-such" }] }],
+		})) as { results: { refused?: string }[] };
+		expect(fabricated.results[0]?.refused).toContain("not on this task's subtasks");
+		const failedCall = (await run(command, {
+			items: [
+				{
+					kind: "deliver",
+					taskId: task.id,
+					task: "交付",
+					done: [{ index: 0, validationCallId: "v-run" }],
+				},
+			],
+		})) as { results: { requested?: boolean }[] };
+		expect(failedCall.results[0]?.requested).toBe(true);
+	});
+
+	it("refuses a delivery that lacks a conclusion for one expectation item", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "导出可用",
+				done: [
+					{ claim: "命令可跑", check: "test" },
+					{ claim: "界面显示导出", check: "manual" },
+				],
+				assumptions: ["契约用例"],
+			},
+			[],
+		);
+		store.freezeExpectation(task.id);
+		const subtask = store.addSubtask({ taskId: task.id, role: "reviewer", ref: task.id });
+		store.setSubtaskAssignment(subtask.id, "as-r");
+		const command = createOrchestratorCommandTool({
+			store,
+			assignmentValidations: (assignmentId) =>
+				assignmentId === "as-r"
+					? [{ callId: "v-run", termination: "exited", exitCode: 0, snapshotStable: true }]
+					: [],
+		});
+		const refused = (await run(command, {
+			items: [{ kind: "deliver", taskId: task.id, task: "交付", done: [{ index: 0, validationCallId: "v-run" }] }],
+		})) as { results: { refused?: string }[] };
+		expect(refused.results[0]?.refused).toContain("lacks a conclusion for done item 1");
+	});
+
+	it("ships manual items to the delivery decision without a validation call", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{ outcome: "导出可用", done: [{ claim: "界面显示导出", check: "manual" }], assumptions: ["无"] },
+			[],
+		);
+		store.freezeExpectation(task.id);
 		const command = createOrchestratorCommandTool({ store });
-		const deliverResult = (await run(command, {
-			items: [{ kind: "deliver", taskId: task.id, task: "交付导出", done: [{ index: 0, passed: true }] }],
-		})) as { results: unknown[] };
-		expect(deliverResult.results[0]).toMatchObject({ requested: true });
-		expect(store.requireTask(task.id).doneResults?.[0]).toMatchObject({ index: 0, passed: true });
-		expect(store.openPending()[0]?.question).toContain("交付导出");
+		const result = (await run(command, {
+			items: [{ kind: "deliver", taskId: task.id, task: "交付导出", done: [{ index: 0 }] }],
+		})) as { results: { requested?: boolean }[] };
+		expect(result.results[0]?.requested).toBe(true);
+		expect(store.openPending()[0]?.question).toContain("manual");
+	});
+
+	it("accepts a delivery whose validation call passed on a subtask assignment", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{ outcome: "导出可用", done: [{ claim: "命令可跑", check: "test" }], assumptions: ["契约用例"] },
+			[],
+		);
+		store.freezeExpectation(task.id);
+		const subtask = store.addSubtask({ taskId: task.id, role: "reviewer", ref: task.id });
+		store.setSubtaskAssignment(subtask.id, "as-r");
+		const command = createOrchestratorCommandTool({
+			store,
+			assignmentValidations: (assignmentId) =>
+				assignmentId === "as-r"
+					? [{ callId: "v-run", termination: "exited", exitCode: 0, snapshotStable: true }]
+					: [],
+		});
+		const result = (await run(command, {
+			items: [
+				{ kind: "deliver", taskId: task.id, task: "交付导出", done: [{ index: 0, validationCallId: "v-run" }] },
+			],
+		})) as { results: { requested?: boolean }[] };
+		expect(result.results[0]?.requested).toBe(true);
+		expect(store.openPending()[0]?.question).toContain("pass 命令可跑");
 	});
 
 	it("raises the expectation decision and never freezes it itself", async () => {

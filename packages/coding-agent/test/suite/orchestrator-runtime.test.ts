@@ -499,6 +499,123 @@ describe("interactive orchestration bindings", () => {
 		);
 	});
 
+	it("records the delivery exit only through the user's approval answer", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-deliver-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const created = await command.execute(
+			"freeze",
+			{ items: [{ kind: "task", task: "wire the parser" }] } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the parser");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		leadHarness.appendResponses([fauxAssistantMessage("drafting"), fauxAssistantMessage("steered")]);
+		await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "the parser wires CSV input",
+				done: [{ claim: "the parser accepts CSV", check: "manual" }],
+				assumptions: ["CSV comes from stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		expect(tree()?.phase).toBe("ready");
+
+		// The lead delivers with a conclusion for every expectation item; the tool only raises
+		// the decision and never records the exit.
+		const leadCommand = lead.getToolDefinition("orchestrator_command");
+		if (!leadCommand) throw new Error("Lead orchestrator_command tool is missing");
+		const deliver = () =>
+			leadCommand.execute(
+				"deliver",
+				{
+					items: [
+						{
+							kind: "deliver",
+							taskId,
+							task: "导出可用",
+							done: [{ index: 0, detail: "手工核对过导出界面" }],
+						},
+					],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+		const delivered = await deliver();
+		const deliveryPendingId = (delivered.details as { results: Array<{ deliveryPendingId?: string }> }).results[0]
+			?.deliveryPendingId;
+		if (!deliveryPendingId) throw new Error("No delivery decision was raised");
+		const decision = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		expect(decision).toMatchObject({ taskId, blocking: "task" });
+		expect(decision?.question).toContain("导出可用");
+		expect(decision?.question).toContain("pass the parser accepts CSV");
+
+		// A non-answer keeps the task in ready and steers the lead instead of recording an exit.
+		// The steer lands as a running-attempt message or a continuation, whichever path the
+		// scheduler takes.
+		await orchestrator.answerPending!(deliveryPendingId, "导出格式还不对");
+		const amending = () => orchestrator.scheduler.inspect(leadAssignment.id);
+		await vi.waitFor(() => {
+			const record = amending();
+			expect(
+				record.delivered?.some((item) => item.message.includes("用户没有批准交付")) ||
+					record.message?.includes("用户没有批准交付"),
+			).toBe(true);
+		});
+		expect(tree()?.phase).toBe("ready");
+
+		// 批准 records every expectation item as passed, registers one checked landing and
+		// moves the task to integrating.
+		leadHarness.appendResponses([fauxAssistantMessage("approved")]);
+		await deliver();
+		const reRaised = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		if (!reRaised) throw new Error("Re-raised delivery decision missing");
+		await orchestrator.answerPending!(reRaised.id, "批准");
+		expect(tree()?.phase).toBe("integrating");
+		expect(orchestrator.pendingItems!().filter((entry) => entry.item.kind === "delivery")).toHaveLength(0);
+		const page = await root.session
+			.getToolDefinition("orchestrator_read")!
+			.execute("page", { resource: `task/${taskId}` } as never, undefined, undefined, undefined as never);
+		const taskRecord = (
+			page.details as { task: { doneResults: Array<{ index: number; passed: boolean }>; landings: string[] } }
+		).task;
+		expect(taskRecord.doneResults).toEqual([expect.objectContaining({ index: 0, passed: true })]);
+		expect(taskRecord.landings).toHaveLength(1);
+	});
+
 	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
 		projectDirs.push(testRoot);
