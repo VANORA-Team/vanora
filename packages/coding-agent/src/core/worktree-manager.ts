@@ -180,6 +180,8 @@ export class WorktreeManager {
 	private readyPromise?: Promise<void>;
 	private operationTail: Promise<void> = Promise.resolve();
 	private readonly statusCache = new Map<string, boolean>();
+	/** Names from the last registry read, so display never waits on git. */
+	private readonly nameCache = new Map<string, string>();
 	private statusRefresh?: Promise<void>;
 
 	private constructor(options: WorktreeManagerOptions) {
@@ -267,6 +269,11 @@ export class WorktreeManager {
 			this.statusRefresh = undefined;
 		});
 		return this.statusRefresh;
+	}
+
+	/** Name of a worktree from the last registry read; read-only, for display. */
+	cachedName(id: string): string | undefined {
+		return this.nameCache.get(id);
 	}
 
 	async inspect(id: string): Promise<WorktreeSnapshot> {
@@ -420,6 +427,13 @@ export class WorktreeManager {
 	}
 
 	/** The commit a worktree's branch currently points at. */
+	/** Refresh the display names from the registry. */
+	async refreshNames(): Promise<void> {
+		const records = await this.refreshRegistry();
+		this.nameCache.clear();
+		for (const record of records) this.nameCache.set(record.id, record.name);
+	}
+
 	async headCommit(id: string): Promise<string> {
 		await this.ensureReady();
 		const records = await this.refreshRegistry();

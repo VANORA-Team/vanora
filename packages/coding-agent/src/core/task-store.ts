@@ -176,7 +176,11 @@ export class TaskStore {
 	}
 
 	/** Attach a confirmed expectation and freeze it; problems refuse the change. */
-	setExpectation(id: string, expectation: Expectation, lease: string[], now = Date.now()): Task {
+	/**
+	 * Write an expectation round. Drafts stay writable so a second round can add what the code
+	 * evidence changed; only `confirm` freezes them.
+	 */
+	setExpectation(id: string, expectation: Expectation, lease: string[], now = Date.now(), confirm = false): Task {
 		const problems = expectationProblems(expectation);
 		if (problems.length) throw new Error(`Invalid expectation: ${problems.join("; ")}`);
 		const task = this.requireTask(id);
@@ -188,8 +192,9 @@ export class TaskStore {
 				leasesConflict(lease, other.lease),
 		);
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
+		if (task.frozenAt > 0) throw new Error(`The expectation of task ${id} is confirmed and frozen`);
 		const updated: Task = { ...task, expectation, lease };
-		if (updated.phase === "drafting" || updated.phase === "awaiting_user") {
+		if (confirm && (updated.phase === "drafting" || updated.phase === "awaiting_user")) {
 			const ready = moveTask(updated, "ready", now);
 			this.tasks.set(id, ready);
 			return ready;

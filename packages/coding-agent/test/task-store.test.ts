@@ -11,7 +11,11 @@ function storeWithTask(lease: string[] = ["src/ui/footer.ts"]) {
 	const store = new TaskStore();
 	const request = store.addRequest("把按钮文案改成 Save");
 	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
-	return { store, task, ready: store.setExpectation(task.id, expectation(), lease) };
+	return {
+		store,
+		task,
+		ready: store.setExpectation(task.id, expectation(), lease, Date.now(), true),
+	};
 }
 
 describe("leases", () => {
@@ -28,6 +32,27 @@ describe("TaskStore", () => {
 		expect(ready.lease).toEqual(["src/ui/footer.ts"]);
 		expect(ready.phase).toBe("ready");
 		expect(ready.frozenAt).toBeGreaterThan(0);
+	});
+
+	it("keeps a draft writable until it is confirmed", () => {
+		const store = new TaskStore();
+		const request = store.addRequest("把按钮文案改成 Save");
+		const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+		const draft = store.setExpectation(task.id, expectation(), ["src/ui/footer.ts"]);
+		expect(draft.phase).toBe("drafting");
+		expect(draft.frozenAt).toBe(0);
+		const amended = store.setExpectation(
+			task.id,
+			{ ...expectation("按钮文案改为 Save，并补测试"), assumptions: ["旧文案测试一并改"] },
+			["src/ui/footer.ts"],
+		);
+		expect(amended.expectation?.outcome).toContain("并补测试");
+		expect(amended.phase).toBe("drafting");
+	});
+
+	it("refuses another round once the expectation is confirmed", () => {
+		const { store, task } = storeWithTask();
+		expect(() => store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"])).toThrow(/frozen/);
 	});
 
 	it("refuses a lease another unfinished task already holds", () => {

@@ -10,6 +10,9 @@
 
 ### Added
 
+- `orchestrator_command` can create a task: it makes the task's one worktree and starts the lead that runs it there.
+- The expectation is written in rounds: a draft stays amendable until `confirm` freezes it, so a second round can add what a scout found.
+- The sidebar shows worktree names instead of ids.
 - A task now owns exactly one worktree, and its subtasks default to it.
 - `orchestrator_command` can delete a task with its worktree and sub agents once it is complete, delete one sub agent, or remove one worktree; deletion is never automatic.
 - The sidebar deletes the selected task, worktree or sub agent with `shift+d`, sharing the same completion and worktree guards as the command tool.
@@ -102,6 +105,7 @@
 
 ### Fixed
 
+- Escape now stops the orchestrator's own running turn in orchestration mode instead of being ignored.
 - Shell commands now run as background jobs: a command still running after five seconds returns its job id and keeps going, `job_output` reads it, `job_kill` stops it, a finished background job is delivered back into its session, and `tasks.submit` lists finished jobs nobody read. Jobs are killed after thirty minutes.
 - `subagent.send` steers feedback into a running attempt between its tool calls by default, and `mode: "queue"` starts a new attempt instead; each delivered message is recorded on the assignment.
 - A passed review now requires a validation run recorded on its attempt with exit code 0 and an unchanged worktree; review evidence names the claim it supports and cites that recorded call, so a review can no longer pass without an executed check.

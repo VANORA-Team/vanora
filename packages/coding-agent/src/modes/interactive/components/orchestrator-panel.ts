@@ -99,7 +99,16 @@ export interface OrchestratorPanelTask {
 	cost?: { tokens: number; attempts: number };
 	worktrees: readonly {
 		worktreeId: string;
-		subtasks: readonly { id?: string; role: string; state: string; assignmentId?: string; attempt?: number }[];
+		/** What the row shows; the id stays internal. */
+		worktreeName?: string;
+		subtasks: readonly {
+			id?: string;
+			role: string;
+			state: string;
+			assignmentId?: string;
+			attempt?: number;
+			label?: string;
+		}[];
 	}[];
 }
 
@@ -484,7 +493,7 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 				worktreeId: worktree.worktreeId,
 				selected: input.selectedWorktreeId === worktree.worktreeId,
 				prefix: "    ",
-				text: `${input.selectedWorktreeId === worktree.worktreeId ? "›" : " "}   ${LAST_BRANCH} ${worktree.worktreeId}`,
+				text: `${input.selectedWorktreeId === worktree.worktreeId ? "›" : " "}   ${LAST_BRANCH} ${worktree.worktreeName ?? worktree.worktreeId}`,
 			});
 			for (const subtask of worktree.subtasks) {
 				const agentIndex = subtask.assignmentId ? agentIndexById.get(subtask.assignmentId) : undefined;

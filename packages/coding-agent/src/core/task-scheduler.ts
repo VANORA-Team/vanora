@@ -1518,7 +1518,7 @@ export class TaskScheduler {
 
 	private childSystemPrompt(role: AgentRole): string {
 		const roleInstructions: Record<AgentRole, string> = {
-			lead: "You run one task. Draft the expectation with orchestrator_expectation before any work starts, keep its plan in the task, and dispatch subtasks with orchestrator_command. Do not edit files yourself; report blocked with the concrete missing prerequisite instead of a bare failure.",
+			lead: "You run one task. Confirm the expectation in two rounds: the first from the user's own words before any code evidence exists, then a second with what a scout found, and only then call orchestrator_expectation with confirm. Dispatch every subtask in this task's own worktree with orchestrator_command. Do not edit files yourself; report blocked with the concrete missing prerequisite instead of a bare failure.",
 			scout: "Investigate the packet's question and named targets read-only. Do not edit files. Record concrete paths, symbols, and evidence, then persist findings with findings under the requested topic. Report missing evidence or unresolved questions to the orchestrator.",
 			planner:
 				"You have no file-reading tools. Work from the root request, the assignment packet, and findings. Do not edit code. Produce a decision-closed plan with concrete targets, outputs, allowed files or symbols, behavior, scope boundaries, dependencies, acceptance, and verification. Record every unresolved choice as a root decision with the evidence and required root action; do not present blocked steps as executable.",

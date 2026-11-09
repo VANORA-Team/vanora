@@ -30,6 +30,11 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
+	/** Create a task: its worktree and the lead that runs it in that worktree. */
+	createTask?: (input: { title: string; worktreeId?: string }) => Promise<{
+		worktreeId: string;
+		assignmentId?: string;
+	}>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
 	recordVerdict?: (input: {
 		subtaskId: string;
@@ -61,6 +66,7 @@ const commandItem = Type.Object(
 			Type.Literal("deliver"),
 			Type.Literal("propose"),
 			Type.Literal("delete"),
+			Type.Literal("task"),
 		]),
 		role: Type.Optional(ROLE),
 		task: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
@@ -381,7 +387,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Record the expectation for a task before any work starts: one outcome, the done items that decide completion, the premises you filled in, and optionally the visual drafts the user confirmed.",
+			"Record one round of a task's expectation. Call it before any code evidence exists from the user's words, then again with what a scout found; a draft stays amendable until `confirm` freezes it. Each round carries one outcome, the done items that decide completion, the premises you filled in, and optionally the visual drafts the user confirmed.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -424,6 +430,8 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					),
 				),
 				lease: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
+				/** Freeze this round. Without it the expectation stays a draft another round can amend. */
+				confirm: Type.Optional(Type.Boolean()),
 			},
 			{ additionalProperties: false },
 		),
@@ -437,8 +445,15 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					...(params.visuals ? { visuals: params.visuals } : {}),
 				},
 				params.lease ?? [],
+				Date.now(),
+				params.confirm === true,
 			);
-			return result({ taskId: expected.id, phase: expected.phase, frozenAt: expected.frozenAt });
+			return result({
+				taskId: expected.id,
+				phase: expected.phase,
+				frozenAt: expected.frozenAt,
+				confirmed: expected.frozenAt > 0,
+			});
 		},
 	});
 }

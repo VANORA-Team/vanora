@@ -143,6 +143,8 @@ export interface TaskTreeSnapshot {
 	total: number;
 	worktrees: {
 		worktreeId: string;
+		/** The worktree's human name; ids stay internal. */
+		worktreeName?: string;
 		subtasks: { id: string; role: string; state: string; assignmentId?: string; attempt: number }[];
 	}[];
 }
@@ -155,6 +157,9 @@ export interface Orchestrator {
 	subtaskForAssignment(assignmentId: string): string | undefined;
 	/** Every task tree the orchestrator owns, root and lead alike. */
 	taskTrees?(): TaskTreeSnapshot[];
+	/** Human name of a worktree; ids are internal. */
+	worktreeName?(id: string): string | undefined;
+	refreshWorktreeNames?(): Promise<void>;
 	/** Decisions waiting on the user across those trees, each with the lead assignment that asked. */
 	pendingItems?(): { ownerId: string; item: PendingItem }[];
 	/** Decisions waiting on the user across those trees. */
@@ -571,7 +576,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			},
 		};
-		root.registerCustomTool(createOrchestratorCommandTool(deleteHost));
+		root.registerCustomTool(
+			createOrchestratorCommandTool({
+				...deleteHost,
+				// A task owns one worktree and one lead; the lead then dispatches everything inside it.
+				createTask: async (input) => {
+					const title = input.title.slice(0, 120);
+					const worktreeId =
+						input.worktreeId ?? (worktreeManager ? (await worktreeManager.create({ name: title })).id : "root");
+					if (worktreeManager) await worktreeManager.refreshNames();
+					const assignment = await getScheduler().createAssignment({
+						role: "lead",
+						task: title,
+						title,
+						worktreeId,
+						assignmentPacket: { role: "lead", objective: title },
+					});
+					await getScheduler().sendAssignment(assignment.id);
+					return { worktreeId, assignmentId: assignment.id };
+				},
+			}),
+		);
 		root.registerCustomTool(createOrchestratorExpectationTool({ store: taskStore }));
 		root.registerCustomTool(
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
@@ -627,6 +652,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		return {
 			scheduler,
 			deleteNode: (target) => deleteNode(deleteHost, target),
+			worktreeName: (id) => (id === "root" ? "root" : worktreeManager?.cachedName(id)),
+			refreshWorktreeNames: async () => {
+				await worktreeManager?.refreshNames();
+			},
 			subtaskForAssignment: (assignmentId) => {
 				for (const dispatcher of leadDispatchers.values()) {
 					const subtaskId = dispatcher.subtaskFor(assignmentId);
@@ -651,6 +680,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				throw new Error(`Unknown pending decision: ${pendingId}`);
 			},
 			taskTrees: () => {
+				const worktreeNames = new Map<string, string>([["root", "root"]]);
 				const trees: TaskTreeSnapshot[] = [];
 				for (const [ownerId, store] of [["", taskStore] as const, ...leadStores]) {
 					const dispatcher = leadDispatchers.get(ownerId);
@@ -675,7 +705,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							phase: task.phase,
 							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
 							total: subtasks.length,
-							worktrees: [{ worktreeId, subtasks: agents }],
+							worktrees: [
+								{
+									worktreeId,
+									...(worktreeNames.get(worktreeId) ? { worktreeName: worktreeNames.get(worktreeId)! } : {}),
+									subtasks: agents,
+								},
+							],
 						});
 					}
 				}

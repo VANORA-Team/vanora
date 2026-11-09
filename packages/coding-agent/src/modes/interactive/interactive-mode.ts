@@ -3408,10 +3408,9 @@ export class InteractiveMode {
 				this.cancelOrchestratorAgent(selectedAgentId);
 				return;
 			}
-			// In orchestration mode with no agent selected, ESC leaves the root run alone but still
-			// aborts bash and keeps the double-escape tree/fork navigation.
-			const orchestrationActive = this.runtimeHost.orchestrator !== undefined;
-			if (this.session.isStreaming && !orchestrationActive) {
+			// ESC stops the turn the user is looking at: the root orchestrator's own turn here, since no
+			// agent row is selected. Bash and the double-escape navigation follow as before.
+			if (this.session.isStreaming) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
