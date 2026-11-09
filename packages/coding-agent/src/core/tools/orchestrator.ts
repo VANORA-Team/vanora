@@ -24,6 +24,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
 	/** Directory a planner writes plans to; used to check that a step reference exists. */
 	stepExists?: (taskId: string, ref: string) => boolean;
+	/** Read the tasks and decisions the leads own, so the root sees the whole orchestration. */
+	crossStore?: { tasks: () => unknown[]; pending: () => unknown[] };
 	/** Locate a task or subtask outside this store, e.g. one a lead owns. */
 	lookupTask?: (taskId: string) => { store: TaskStore; taskId: string } | undefined;
 	lookupSubtask?: (subtaskId: string) => { store: TaskStore; subtaskId: string } | undefined;
@@ -243,9 +245,9 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 			if (!RESOURCES.includes(params.resource)) throw new Error(`Unknown resource: ${params.resource}`);
 			const items =
 				params.resource === "tasks"
-					? host.store.unfinishedTasks()
+					? (host.crossStore?.tasks() ?? host.store.unfinishedTasks())
 					: params.resource === "pending"
-						? host.store.openPending()
+						? (host.crossStore?.pending() ?? host.store.openPending())
 						: params.resource === "subtasks"
 							? host.store.allTasks().flatMap((task) => host.store.subtasksOf(task.id))
 							: [];

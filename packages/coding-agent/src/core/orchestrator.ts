@@ -535,7 +535,22 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return undefined;
 		};
 		const taskStore = new TaskStore();
-		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
+		root.registerCustomTool(
+			createOrchestratorReadTool({
+				store: taskStore,
+				// Leads own their task trees; the root reads across all of them.
+				crossStore: {
+					tasks: () =>
+						[taskStore, ...leadStores.values()].flatMap((store) =>
+							store.allTasks().filter((task) => task.phase !== "done" && task.phase !== "abandoned"),
+						),
+					pending: () =>
+						[taskStore, ...leadStores.values()].flatMap((store) =>
+							store.openPending().map((item) => ({ ...item })),
+						),
+				},
+			}),
+		);
 		const deleteHost: DeleteNodeHost = {
 			store: taskStore,
 			// A lead owns its task tree in its own store; deletion has to look across all of them.

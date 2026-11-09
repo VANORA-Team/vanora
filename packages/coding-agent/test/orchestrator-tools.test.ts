@@ -240,4 +240,25 @@ describe("orchestrator_read", () => {
 		await run(tool, { ...expectation, confirm: true });
 		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
 	});
+
+	it("reads the tasks and decisions the leads own", async () => {
+		const store = new TaskStore();
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.addPending({
+			taskId: task.id,
+			category: "acceptance",
+			question: "要 CSV 吗？",
+			options: [],
+			blocking: "task",
+		});
+		const read = createOrchestratorReadTool({
+			store: new TaskStore(),
+			crossStore: { tasks: () => [task], pending: () => store.openPending() },
+		});
+		const tasks = (await run(read, { resource: "tasks" })) as { items: { id: string }[] };
+		expect(tasks.items.map((item) => item.id)).toEqual([task.id]);
+		const pending = (await run(read, { resource: "pending" })) as { items: { question: string }[] };
+		expect(pending.items[0]?.question).toBe("要 CSV 吗？");
+	});
 });
