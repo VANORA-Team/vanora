@@ -1,8 +1,10 @@
-/** In-memory holder of requests, tasks, subtasks and pending items, with the rules applied. */
+/** One persistent store of requests, tasks, subtasks, branches and pending items, with the rules applied. */
 
-import type { Plan } from "./plan.ts";
+import { Value } from "typebox/value";
+import { RECORD_SCHEMAS, STORE_ENTRY, StoreBatchSchema } from "./task-store-schema.ts";
 import {
 	admitsTask,
+	canMoveTask,
 	type Expectation,
 	expectationProblems,
 	type Landing,
@@ -17,29 +19,216 @@ import {
 	type TaskPhase,
 } from "./task-tree.ts";
 
+/** The record kinds a store persists, mapped to their in-code shapes. */
+type Records = {
+	request: Request;
+	task: Task;
+	subtask: Subtask;
+	pending: PendingItem;
+	landing: Landing;
+};
+
+export type StoreKind = keyof typeof RECORD_SCHEMAS;
+
+export type StoreOp =
+	| { [K in StoreKind]: { op: "put"; kind: K; record: Records[K] } }[StoreKind]
+	| { [K in StoreKind]: { op: "del"; kind: K; id: string } }[StoreKind];
+
 /** Whether two write leases claim the same file; one writer per file at a time. */
 export function leasesConflict(a: readonly string[], b: readonly string[]): boolean {
 	return a.some((file) => b.includes(file));
 }
 
+interface Snapshot {
+	requests: Map<string, Request>;
+	tasks: Map<string, Task>;
+	subtasks: Map<string, Subtask>;
+	pending: Map<string, PendingItem>;
+	landings: Map<string, Landing>;
+}
+
 export class TaskStore {
-	private readonly requests = new Map<string, Request>();
-	private readonly tasks = new Map<string, Task>();
-	private readonly subtasks = new Map<string, Subtask>();
-	private readonly pending = new Map<string, PendingItem>();
-	private readonly plans = new Map<string, Plan>();
-	private readonly landings = new Map<string, Landing>();
+	private requests = new Map<string, Request>();
+	private tasks = new Map<string, Task>();
+	private subtasks = new Map<string, Subtask>();
+	private pending = new Map<string, PendingItem>();
+	private landings = new Map<string, Landing>();
 	private sequence = 0;
+	private readonly persist?: (seq: number, ops: readonly StoreOp[]) => void;
+	private persistSeq = 0;
+	private failed = false;
+
+	constructor(persist?: (seq: number, ops: readonly StoreOp[]) => void) {
+		this.persist = persist;
+	}
+
+	/**
+	 * Rebuild a store from one session's entries. Entries owned by other sessions are skipped;
+	 * an entry that does not validate is an error, not silently dropped data.
+	 */
+	static restore(
+		entries: readonly unknown[],
+		ownerId: string,
+		persist?: (seq: number, ops: readonly StoreOp[]) => void,
+	): TaskStore {
+		const batches: { seq: number; ops: readonly StoreOp[] }[] = [];
+		let lastSeq = 0;
+		for (const entry of entries) {
+			if (
+				typeof entry !== "object" ||
+				entry === null ||
+				!("type" in entry) ||
+				entry.type !== "custom" ||
+				!("customType" in entry) ||
+				entry.customType !== STORE_ENTRY
+			) {
+				continue;
+			}
+			const data = "data" in entry ? entry.data : undefined;
+			if (
+				typeof data !== "object" ||
+				data === null ||
+				!("ownerId" in data) ||
+				(data as { ownerId: unknown }).ownerId !== ownerId
+			) {
+				continue;
+			}
+			if (!Value.Check(StoreBatchSchema, data)) throw new Error("A persisted task store entry is invalid");
+			const batch = data as { ownerId: string; seq: number; ops: readonly StoreOp[] };
+			if (batch.seq > lastSeq) lastSeq = batch.seq;
+			batches.push({ seq: batch.seq, ops: batch.ops });
+		}
+		batches.sort((a, b) => a.seq - b.seq);
+		const store = new TaskStore(persist);
+		for (const batch of batches) {
+			store.persistSeq = batch.seq;
+			store.replay(batch.ops);
+		}
+		store.recoverSequence();
+		return store;
+	}
 
 	private nextId(prefix: string): string {
 		this.sequence += 1;
 		return `${prefix}-${this.sequence}`;
 	}
 
+	/** Validate every operation, change the maps, write one batch entry; roll back on write failure. */
+	private apply(ops: readonly StoreOp[]): void {
+		if (this.failed) throw new Error("The task store's storage failed; no further changes are accepted");
+		for (const op of ops) {
+			if (op.op === "put" && !Value.Check(RECORD_SCHEMAS[op.kind], op.record)) {
+				throw new Error(`A record of kind ${op.kind} failed validation`);
+			}
+		}
+		const snapshot: Snapshot | undefined = this.persist ? this.snapshot() : undefined;
+		for (const op of ops) this.write(op);
+		if (!this.persist) return;
+		this.persistSeq += 1;
+		try {
+			this.persist!(this.persistSeq, ops);
+		} catch {
+			if (snapshot) this.replaceWith(snapshot);
+			this.failed = true;
+			throw new Error("The task store could not persist its last change and refused further changes");
+		}
+	}
+
+	private snapshot(): Snapshot {
+		return {
+			requests: new Map(this.requests),
+			tasks: new Map(this.tasks),
+			subtasks: new Map(this.subtasks),
+			pending: new Map(this.pending),
+			landings: new Map(this.landings),
+		};
+	}
+
+	private replaceWith(snapshot: Snapshot): void {
+		this.requests = snapshot.requests;
+		this.tasks = snapshot.tasks;
+		this.subtasks = snapshot.subtasks;
+		this.pending = snapshot.pending;
+		this.landings = snapshot.landings;
+	}
+
+	private write(op: StoreOp): void {
+		if (op.op === "put") {
+			switch (op.kind) {
+				case "request":
+					this.requests.set(op.record.id, op.record);
+					break;
+				case "task":
+					this.tasks.set(op.record.id, op.record);
+					break;
+				case "subtask":
+					this.subtasks.set(op.record.id, op.record);
+					break;
+				case "pending":
+					this.pending.set(op.record.id, op.record);
+					break;
+				case "landing":
+					this.landings.set(op.record.id, op.record);
+					break;
+			}
+		} else {
+			switch (op.kind) {
+				case "request":
+					this.requests.delete(op.id);
+					break;
+				case "task":
+					this.tasks.delete(op.id);
+					break;
+				case "subtask":
+					this.subtasks.delete(op.id);
+					break;
+				case "pending":
+					this.pending.delete(op.id);
+					break;
+				case "landing":
+					this.landings.delete(op.id);
+					break;
+			}
+		}
+	}
+
+	/** Restore-time application: validated ops go straight into the maps, nothing is written. */
+	private replay(ops: readonly StoreOp[]): void {
+		for (const op of ops) {
+			if (op.op === "put" && !Value.Check(RECORD_SCHEMAS[op.kind], op.record)) {
+				throw new Error(`A record of kind ${op.kind} failed validation`);
+			}
+			this.write(op);
+		}
+	}
+
+	private recoverSequence(): void {
+		let max = 0;
+		for (const id of [
+			...this.requests.keys(),
+			...this.tasks.keys(),
+			...this.subtasks.keys(),
+			...this.pending.keys(),
+			...this.landings.keys(),
+		]) {
+			const match = /-(\d+)$/.exec(id);
+			if (match) max = Math.max(max, Number(match[1]));
+		}
+		this.sequence = max;
+	}
+
 	addRequest(text: string, now = Date.now()): Request {
 		const request: Request = { id: this.nextId("r"), text, createdAt: now, status: "open" };
-		this.requests.set(request.id, request);
+		this.apply([{ op: "put", kind: "request", record: request }]);
 		return request;
+	}
+
+	/** The open request carrying the same user words, or a new one; one original request per wording. */
+	requestByText(text: string, now = Date.now()): Request {
+		const existing = [...this.requests.values()].findLast(
+			(request) => request.text === text && request.status === "open",
+		);
+		return existing ?? this.addRequest(text, now);
 	}
 
 	/** Create a task for a confirmed split; refuses when five tasks are already unfinished. */
@@ -58,23 +247,45 @@ export class TaskStore {
 			doneResults: [],
 			createdAt: now,
 		};
-		this.tasks.set(task.id, task);
+		this.apply([{ op: "put", kind: "task", record: task }]);
 		return task;
 	}
 
-	allTasks(): Task[] {
-		return [...this.tasks.values()];
+	setTaskLeadAssignment(taskId: string, assignmentId: string): Task {
+		const updated = { ...this.requireTask(taskId), leadAssignmentId: assignmentId };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
+	}
+
+	taskByLeadAssignment(assignmentId: string): Task | undefined {
+		return [...this.tasks.values()].find((task) => task.leadAssignmentId === assignmentId);
+	}
+
+	/** The plan a planner produced for a task; workers execute its steps. */
+	setTaskPlannerPath(taskId: string, plannerPath: string): Task {
+		const updated = { ...this.requireTask(taskId), plannerPath };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
 	}
 
 	setSubtaskAgent(id: string, agentId: string): Subtask {
-		const current = this.requireSubtask(id);
-		const updated = { ...current, agentId };
-		this.subtasks.set(id, updated);
+		const updated = { ...this.requireSubtask(id), agentId };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
 		return updated;
 	}
 
 	subtaskByAgent(agentId: string): Subtask | undefined {
 		return [...this.subtasks.values()].find((subtask) => subtask.agentId === agentId);
+	}
+
+	setSubtaskAssignment(subtaskId: string, assignmentId: string): Subtask {
+		const updated = { ...this.requireSubtask(subtaskId), assignmentId };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
+		return updated;
+	}
+
+	subtaskByAssignment(assignmentId: string): Subtask | undefined {
+		return [...this.subtasks.values()].find((subtask) => subtask.assignmentId === assignmentId);
 	}
 
 	subtasksOf(taskId: string): Subtask[] {
@@ -83,9 +294,8 @@ export class TaskStore {
 
 	/** One worktree per task: later dispatches default to it. */
 	setTaskWorktree(taskId: string, worktreeId: string): Task {
-		const task = this.requireTask(taskId);
-		const updated = { ...task, worktreeId };
-		this.tasks.set(taskId, updated);
+		const updated = { ...this.requireTask(taskId), worktreeId };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
 	}
 
@@ -96,7 +306,7 @@ export class TaskStore {
 		if (index < 0 || index >= count) throw new Error(`Done item ${index} is outside the expectation`);
 		const results = (task.doneResults ?? []).filter((item) => item.index !== index);
 		const updated = { ...task, doneResults: [...results, { index, passed, at: now, ...(detail ? { detail } : {}) }] };
-		this.tasks.set(taskId, updated);
+		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
 	}
 
@@ -110,37 +320,45 @@ export class TaskStore {
 		return task.landings.every((id) => this.landings.get(id)?.state === "merged");
 	}
 
+	/** Walk the phase machine to done in one batch once every item passed and branch landed. */
 	completeIfReady(taskId: string, now = Date.now()): Task | undefined {
-		if (["done", "abandoned"].includes(this.requireTask(taskId).phase)) return undefined;
+		const task = this.tasks.get(taskId);
+		if (!task || task.phase === "done" || task.phase === "abandoned") return undefined;
 		if (!this.taskComplete(taskId)) return undefined;
-		// Walk the state machine so completion never skips a phase the transitions forbid.
-		if (["drafting", "awaiting_user"].includes(this.requireTask(taskId).phase)) this.moveTask(taskId, "ready", now);
-		if (this.requireTask(taskId).phase === "ready") this.moveTask(taskId, "active", now);
-		if (this.requireTask(taskId).phase === "active") this.moveTask(taskId, "integrating", now);
-		if (this.requireTask(taskId).phase === "integrating") this.moveTask(taskId, "done", now);
-		return this.requireTask(taskId).phase === "done" ? this.requireTask(taskId) : undefined;
+		const ops: StoreOp[] = [];
+		let current: Task = task;
+		for (const to of ["ready", "active", "integrating", "done"] as const) {
+			if (!canMoveTask(current.phase, to)) break;
+			current = moveTask(current, to, now);
+			ops.push({ op: "put", kind: "task", record: current });
+		}
+		if (current.phase !== "done") return undefined;
+		this.apply(ops);
+		return current;
 	}
 
-	/** Delete a task with its subtasks, branches and pending decisions. */
+	/** Delete a task with its subtasks, branches and pending decisions, in one batch. */
 	removeTask(taskId: string): void {
 		this.requireTask(taskId);
-		for (const subtask of this.subtasksOf(taskId)) this.subtasks.delete(subtask.id);
+		const ops: StoreOp[] = [];
+		for (const subtask of this.subtasksOf(taskId)) ops.push({ op: "del", kind: "subtask", id: subtask.id });
 		for (const landing of [...this.landings.values()]) {
-			if (landing.taskId === taskId) this.landings.delete(landing.id);
+			if (landing.taskId === taskId) ops.push({ op: "del", kind: "landing", id: landing.id });
 		}
 		for (const item of [...this.pending.values()]) {
-			if (item.taskId === taskId) this.pending.delete(item.id);
+			if (item.taskId === taskId) ops.push({ op: "del", kind: "pending", id: item.id });
 		}
-		this.tasks.delete(taskId);
+		ops.push({ op: "del", kind: "task", id: taskId });
+		this.apply(ops);
 	}
 
 	removeSubtask(subtaskId: string): void {
 		this.requireSubtask(subtaskId);
-		this.subtasks.delete(subtaskId);
+		this.apply([{ op: "del", kind: "subtask", id: subtaskId }]);
 	}
 
 	addLanding(input: { taskId: string; worktreeId: string }): Landing {
-		this.requireTask(input.taskId);
+		const task = this.requireTask(input.taskId);
 		const landing: Landing = {
 			id: this.nextId("pr"),
 			taskId: input.taskId,
@@ -148,8 +366,10 @@ export class TaskStore {
 			state: "checked",
 			checkedAt: 0,
 		};
-		this.landings.set(landing.id, landing);
-		this.tasks.get(input.taskId)!.landings.push(landing.id);
+		this.apply([
+			{ op: "put", kind: "landing", record: landing },
+			{ op: "put", kind: "task", record: { ...task, landings: [...task.landings, landing.id] } },
+		]);
 		return landing;
 	}
 
@@ -165,17 +385,16 @@ export class TaskStore {
 
 	updateLanding(id: string, patch: Partial<Omit<Landing, "id" | "taskId">>): Landing {
 		const updated = { ...this.requireLanding(id), ...patch };
-		this.landings.set(id, updated);
+		this.apply([{ op: "put", kind: "landing", record: updated }]);
 		return updated;
 	}
 
 	moveTask(id: string, to: TaskPhase, now = Date.now()): Task {
 		const moved = moveTask(this.requireTask(id), to, now);
-		this.tasks.set(id, moved);
+		this.apply([{ op: "put", kind: "task", record: moved }]);
 		return moved;
 	}
 
-	/** Attach a confirmed expectation and freeze it; problems refuse the change. */
 	/**
 	 * Write an expectation round. Drafts stay writable so a second round can add what the code
 	 * evidence changed; only `confirm` freezes them.
@@ -194,13 +413,12 @@ export class TaskStore {
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
 		if (task.frozenAt > 0) throw new Error(`The expectation of task ${id} is confirmed and frozen`);
 		const updated: Task = { ...task, expectation, lease };
-		if (confirm && (updated.phase === "drafting" || updated.phase === "awaiting_user")) {
-			const ready = moveTask(updated, "ready", now);
-			this.tasks.set(id, ready);
-			return ready;
-		}
-		this.tasks.set(id, updated);
-		return this.tasks.get(id)!;
+		const ready =
+			confirm && (updated.phase === "drafting" || updated.phase === "awaiting_user")
+				? moveTask(updated, "ready", now)
+				: updated;
+		this.apply([{ op: "put", kind: "task", record: ready }]);
+		return ready;
 	}
 
 	addSubtask(input: { taskId: string; role: Subtask["role"]; ref?: string; worktreeId?: string }): Subtask {
@@ -214,29 +432,27 @@ export class TaskStore {
 			...(input.ref ? { ref: input.ref } : {}),
 			...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
 		};
-		this.subtasks.set(subtask.id, subtask);
+		this.apply([{ op: "put", kind: "subtask", record: subtask }]);
 		return subtask;
 	}
 
 	moveSubtask(id: string, to: SubtaskState): Subtask {
-		const current = this.subtasks.get(id);
-		if (!current) throw new Error(`Unknown subtask: ${id}`);
-		const moved = moveSubtask(current, to);
-		this.subtasks.set(id, moved);
+		const moved = moveSubtask(this.requireSubtask(id), to);
+		this.apply([{ op: "put", kind: "subtask", record: moved }]);
 		return moved;
 	}
 
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
 		const item: PendingItem = { ...input, id: this.nextId("p"), createdAt: now };
-		this.pending.set(item.id, item);
+		this.apply([{ op: "put", kind: "pending", record: item }]);
 		return item;
 	}
 
-	answerPending(id: string, answer: string): PendingItem {
+	answerPending(id: string, answer: string, now = Date.now()): PendingItem {
 		const item = this.pending.get(id);
 		if (!item) throw new Error(`Unknown pending item: ${id}`);
-		const answered = { ...item, answer };
-		this.pending.set(id, answered);
+		const answered = { ...item, answer, answeredAt: now };
+		this.apply([{ op: "put", kind: "pending", record: answered }]);
 		return answered;
 	}
 
@@ -248,15 +464,8 @@ export class TaskStore {
 		return [...this.tasks.values()].filter((task) => task.phase !== "done" && task.phase !== "abandoned");
 	}
 
-	/** Attach the plan a planner produced for this task. */
-	setPlan(taskId: string, plan: Plan): Plan {
-		this.requireTask(taskId);
-		this.plans.set(taskId, plan);
-		return plan;
-	}
-
-	planFor(taskId: string): Plan | undefined {
-		return this.plans.get(taskId);
+	allTasks(): Task[] {
+		return [...this.tasks.values()];
 	}
 
 	requireSubtask(id: string): Subtask {

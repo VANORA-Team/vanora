@@ -4,20 +4,12 @@ import { getAgentDir } from "../config.ts";
 import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { runChildExec } from "./child-exec.ts";
+import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { createMergeQueue } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
-import { createOrchestratorMergesTool, type MergeQueue } from "./tools/merges.ts";
-
-const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "stalled"]);
-
-function isTerminalStatus(status: string): boolean {
-	return TERMINAL_STATUSES.has(status);
-}
-
-import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
@@ -31,6 +23,7 @@ import {
 	type TaskSchedulerOptions,
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
+import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
 import type { PendingItem } from "./task-tree.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
@@ -39,6 +32,7 @@ import {
 	createChildObserveTool,
 } from "./tools/child-observe.ts";
 import { createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
+import { createOrchestratorMergesTool, type MergeQueue } from "./tools/merges.ts";
 import {
 	createOrchestratorCommandTool,
 	createOrchestratorExpectationTool,
@@ -135,7 +129,7 @@ export interface OrchestratorOptions {
 /** One task of the three-layer model as the sidebar needs it. */
 export interface TaskTreeSnapshot {
 	taskId: string;
-	/** The request this task serves; for a lead-owned task this is the lead assignment id. */
+	/** The request this task serves, grouped by the user's own wording. */
 	requestId: string;
 	title: string;
 	phase: string;
@@ -212,14 +206,28 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	let recordedTools = JSON.stringify([...workerTools].sort());
 	root.sessionManager.appendCustomEntry(WORKER_TOOLS_ENTRY, { tools: [...workerTools] });
 	let scheduler: TaskScheduler | undefined;
-	/** Tasks a lead owns; the root task store holds whatever the root created itself. */
-	const leadStores = new Map<string, TaskStore>();
-	const leadDispatchers = new Map<string, TaskDispatcher>();
+	/** The session's one task store: every task, subtask, branch and pending item lives here. */
+	const taskStore = TaskStore.restore(root.sessionManager.getEntries(), root.sessionId, (seq, ops) => {
+		root.sessionManager.appendCustomEntry(STORE_ENTRY, {
+			v: STORE_VERSION,
+			ownerId: root.sessionId,
+			seq,
+			// One entry per committed change; restore replays them in seq order.
+			ops: structuredClone(ops),
+		});
+	});
+	/** The one dispatcher over the global store; a subtask persists its scheduler assignment id. */
+	const dispatcher = new TaskDispatcher(
+		taskStore,
+		createSchedulerGateway(() => {
+			if (!scheduler) throw new Error("Orchestrator is not initialized");
+			return scheduler;
+		}),
+	);
 	/** Verdicts a reviewer reported during its turn; the harness applies them once it completes. */
 	const pendingVerdicts = new Map<
 		string,
 		{
-			ownerId: string;
 			subtaskId: string;
 			verdict: "passed" | "issues_found" | "incomplete";
 			scope: string[];
@@ -408,26 +416,20 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				};
 				const identity = () => childIdentity(agent.sessionId);
 				if (task.request.role !== "lead") {
-					// A child reports about the subtask it runs; the lead store that owns it is resolved
-					// from the session id, so the bind does not depend on creation order.
+					// A child reports about the subtask it runs; it is resolved from the session id, so the
+					// bind does not depend on creation order.
 					const owner = () => {
-						for (const dispatcher of leadDispatchers.values()) {
-							const subtask = dispatcher.subtaskByAgent(agent.sessionId);
-							if (subtask) return { store: dispatcher.ownerStore(), subtaskId: subtask.id };
-						}
-						return undefined;
+						const subtask = taskStore.subtaskByAgent(agent.sessionId);
+						return subtask ? { subtaskId: subtask.id } : undefined;
 					};
 					ensureTool("orchestrator_report", () =>
 						createOrchestratorReportTool({
 							store: taskStore,
-							resolveStore: () => owner()?.store,
 							resolveSubtaskId: () => owner()?.subtaskId,
 							recordVerdict: (verdict) => {
-								const holder = ownerOfSubtask(verdict.subtaskId);
-								const assignmentId = holder?.dispatcher.assignmentFor(verdict.subtaskId);
-								if (!holder || !assignmentId)
-									throw new Error("This subtask has no scheduler assignment to review");
-								pendingVerdicts.set(assignmentId, { ownerId: holder.ownerId, ...verdict });
+								const assignmentId = taskStore.requireSubtask(verdict.subtaskId).assignmentId;
+								if (!assignmentId) throw new Error("This subtask has no scheduler assignment to review");
+								pendingVerdicts.set(assignmentId, { ...verdict });
 							},
 						}),
 					);
@@ -445,36 +447,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					ensureTool("child_exec", () => createChildExecTool(workspace));
 				}
 				if (task.request.role === "lead") {
-					const leadStore = new TaskStore();
-					leadStores.set(task.id, leadStore);
-					const leadTask = leadStore.addTask({ requestId: task.id, title: task.request.task.slice(0, 120) });
-					const dispatcher = new TaskDispatcher(
-						leadStore,
-						createSchedulerGateway(() => {
-							if (!scheduler) throw new Error("a lead needs a scheduler to dispatch a subtask");
-							return scheduler;
-						}),
+					// The lead's task already lives in the global store, bound through leadAssignmentId;
+					// building a second store here would recreate it on every restart.
+					const leadTask = taskStore.taskByLeadAssignment(task.id);
+					if (!leadTask) throw new Error(`Lead assignment ${task.id} has no task in the session's task store`);
+					ensureTool("orchestrator_read", () =>
+						createOrchestratorReadTool({ store: taskStore, scopeTaskId: leadTask.id }),
 					);
-					leadDispatchers.set(task.id, dispatcher);
-					let stopListening: (() => void) | undefined;
-					stopListening = scheduler?.subscribe((event) => {
-						if (event.type !== "task") return;
-						if (event.task.id === task.id && isTerminalStatus(event.task.status)) {
-							stopListening?.();
-							return;
-						}
-						dispatcher.finish(event.task);
-					});
-					ensureTool("orchestrator_read", () => createOrchestratorReadTool({ store: leadStore }));
 					ensureTool("orchestrator_command", () =>
 						createOrchestratorCommandTool({
-							store: leadStore,
+							store: taskStore,
+							scopeTaskId: leadTask.id,
 							dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTask.id }),
 							stopSubtask: (subtaskId) => dispatcher.stop(subtaskId).then(() => undefined),
 						}),
 					);
-					ensureTool("orchestrator_expectation", () => createOrchestratorExpectationTool({ store: leadStore }));
-					ensureTool("orchestrator_note", () => createOrchestratorNoteTool({ store: leadStore }));
+					ensureTool("orchestrator_expectation", () =>
+						createOrchestratorExpectationTool({ store: taskStore, scopeTaskId: leadTask.id }),
+					);
+					ensureTool("orchestrator_note", () =>
+						createOrchestratorNoteTool({ store: taskStore, scopeTaskId: leadTask.id }),
+					);
 				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
@@ -496,6 +489,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
+		/** Applied once a completed review attempt ends; only its own task's landings move. */
 		const applyPendingVerdict = (event: TaskSchedulerEvent) => {
 			if (event.type !== "task" || event.task.status !== "completed") return;
 			const pending = pendingVerdicts.get(event.task.id);
@@ -511,59 +505,32 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 				// A passing review of a rebased branch is exactly what the landing gate waits for.
 				if (pending.verdict === "passed") {
-					const owner = leadStores.get(pending.ownerId);
-					// Only this subtask's own task can be released; other landings keep their state.
-					const reviewed = owner?.requireSubtask(pending.subtaskId);
-					if (owner && reviewed) {
-						for (const landing of owner.listLandings()) {
-							if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
-							owner.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
-						}
+					const reviewed = taskStore.requireSubtask(pending.subtaskId);
+					for (const landing of taskStore.listLandings()) {
+						if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
+						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
 					}
 				}
 			} catch (error) {
 				// A verdict that cannot be recorded is a decision for the user, not a silent drop.
-				leadDispatchers
-					.get(pending.ownerId)
-					?.ownerStore()
-					.addPending({
-						category: "acceptance",
-						question: `Review verdict could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
-						options: [],
-						blocking: "task",
-					});
+				taskStore.addPending({
+					...(taskStore.requireSubtask(pending.subtaskId).taskId
+						? { taskId: taskStore.requireSubtask(pending.subtaskId).taskId }
+						: {}),
+					category: "acceptance",
+					question: `Review verdict could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
+					options: [],
+					blocking: "task",
+				});
 			}
 		};
-		scheduler.subscribe((event) => applyPendingVerdict(event));
-		/** The lead that owns a subtask, so a reviewer's verdict reaches its own store. */
-		const ownerOfSubtask = (subtaskId: string) => {
-			for (const [ownerId, dispatcher] of leadDispatchers) {
-				const found = dispatcher
-					.ownerStore()
-					.allTasks()
-					.flatMap((task) => dispatcher.ownerStore().subtasksOf(task.id))
-					.find((candidate) => candidate.id === subtaskId);
-				if (found) return { ownerId, dispatcher, subtask: found };
-			}
-			return undefined;
-		};
-		const taskStore = new TaskStore();
-		root.registerCustomTool(
-			createOrchestratorReadTool({
-				store: taskStore,
-				// Leads own their task trees; the root reads across all of them.
-				crossStore: {
-					tasks: () =>
-						[taskStore, ...leadStores.values()].flatMap((store) =>
-							store.allTasks().filter((task) => task.phase !== "done" && task.phase !== "abandoned"),
-						),
-					pending: () =>
-						[taskStore, ...leadStores.values()].flatMap((store) =>
-							store.openPending().map((item) => ({ ...item })),
-						),
-				},
-			}),
-		);
+		scheduler.subscribe((event) => {
+			// Scheduler statuses end in the store: every finished or interrupted assignment updates
+			// the subtask that assignment runs, whatever the role.
+			if (event.type === "task") dispatcher.finish(event.task);
+			applyPendingVerdict(event);
+		});
+		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
 		/** Set once the worktree branch runs; landing needs a worktree manager. */
 		let mergeQueue: MergeQueue | undefined;
 		const deleteHost: DeleteNodeHost & {
@@ -572,26 +539,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			approveLanding: (landingId: string) => Promise<{ commit: string }>;
 		} = {
 			store: taskStore,
-			// A lead owns its task tree in its own store; deletion has to look across all of them.
-			lookupTask: (taskId) => {
-				for (const store of leadStores.values()) {
-					if (store.allTasks().some((task) => task.id === taskId)) return { store, taskId };
-				}
-				return undefined;
-			},
-			lookupSubtask: (subtaskId) => {
-				for (const store of leadStores.values()) {
-					const task = store
-						.allTasks()
-						.find((candidate) => store.subtasksOf(candidate.id).some((subtask) => subtask.id === subtaskId));
-					if (task) return { store, subtaskId };
-				}
-				return undefined;
-			},
 			stopSubtask: async (subtaskId) => {
-				for (const dispatcher of leadDispatchers.values()) {
-					await dispatcher.stop(subtaskId).catch(() => undefined);
-				}
+				await dispatcher.stop(subtaskId).catch(() => undefined);
 			},
 			removeWorktree: worktreeManager
 				? async (worktreeId) => {
@@ -630,9 +579,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				// A task owns one worktree and one lead; the lead then dispatches everything inside it.
 				createTask: async (input) => {
 					const title = input.title.slice(0, 120);
+					const request = taskStore.requestByText(input.request?.trim() || input.title);
+					const task = taskStore.addTask({ requestId: request.id, title });
 					const worktreeId =
 						input.worktreeId ?? (worktreeManager ? (await worktreeManager.create({ name: title })).id : "root");
 					if (worktreeManager) await worktreeManager.refreshNames();
+					taskStore.setTaskWorktree(task.id, worktreeId);
 					const assignment = await getScheduler().createAssignment({
 						role: "lead",
 						task: title,
@@ -640,8 +592,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						worktreeId,
 						assignmentPacket: { role: "lead", objective: title },
 					});
+					taskStore.setTaskLeadAssignment(task.id, assignment.id);
 					await getScheduler().sendAssignment(assignment.id);
-					return { worktreeId, assignmentId: assignment.id };
+					return { taskId: task.id, worktreeId, assignmentId: assignment.id };
 				},
 			}),
 		);
@@ -675,7 +628,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		if (worktreeManager) {
 			mergeQueue = createMergeQueue({
 				store: taskStore,
-				stores: () => [taskStore, ...leadStores.values()],
 				worktrees: worktreeManager,
 				mainlineId: "root",
 				...(root.settingsManager.getSettings().validation?.fullCheck?.length
@@ -702,66 +654,47 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			refreshWorktreeNames: async () => {
 				await worktreeManager?.refreshNames();
 			},
-			subtaskForAssignment: (assignmentId) => {
-				for (const dispatcher of leadDispatchers.values()) {
-					const subtaskId = dispatcher.subtaskFor(assignmentId);
-					if (subtaskId) return subtaskId;
-				}
-				return undefined;
-			},
-			pendingItems: () =>
-				[["", taskStore] as const, ...leadStores].flatMap(([ownerId, store]) =>
-					store.openPending().map((item) => ({ ownerId, item })),
-				),
-			pendingDecisions: () =>
-				[taskStore, ...leadStores.values()].reduce((sum, store) => sum + store.openPending().length, 0),
+			subtaskForAssignment: (assignmentId) => dispatcher.subtaskFor(assignmentId),
+			pendingItems: () => taskStore.openPending().map((item) => ({ ownerId: root.sessionId, item })),
+			pendingDecisions: () => taskStore.openPending().length,
 			answerPending: async (pendingId, answer) => {
-				for (const [ownerId, store] of leadStores) {
-					const item = store.openPending().find((candidate) => candidate.id === pendingId);
-					if (!item) continue;
-					store.answerPending(pendingId, answer);
-					await getScheduler().sendAssignment(ownerId, `Decision on "${item.question}": ${answer}`);
-					return;
+				const item = taskStore.openPending().find((candidate) => candidate.id === pendingId);
+				if (!item) throw new Error(`Unknown pending decision: ${pendingId}`);
+				taskStore.answerPending(pendingId, answer);
+				if (item.taskId) {
+					const task = taskStore.requireTask(item.taskId);
+					if (!task.leadAssignmentId) return;
+					await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`);
 				}
-				throw new Error(`Unknown pending decision: ${pendingId}`);
 			},
 			taskTrees: () => {
-				const worktreeNames = new Map<string, string>([["root", "root"]]);
-				const trees: TaskTreeSnapshot[] = [];
-				for (const [ownerId, store] of [["", taskStore] as const, ...leadStores]) {
-					const dispatcher = leadDispatchers.get(ownerId);
-					for (const task of store.allTasks()) {
-						const subtasks = store.subtasksOf(task.id);
-						// One worktree per task: every subtask works in the task's worktree.
-						const worktreeId = task.worktreeId ?? subtasks[0]?.worktreeId ?? "root";
-						const agents = subtasks.map((subtask) => {
-							const assignmentId = dispatcher?.assignmentFor(subtask.id);
-							return {
-								id: subtask.id,
-								role: subtask.role,
-								state: subtask.state,
-								...(assignmentId ? { assignmentId } : {}),
-								attempt: subtask.attempt,
-							};
-						});
-						trees.push({
-							taskId: task.id,
-							requestId: task.requestId,
-							title: task.title,
-							phase: task.phase,
-							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
-							total: subtasks.length,
-							worktrees: [
-								{
-									worktreeId,
-									...(worktreeNames.get(worktreeId) ? { worktreeName: worktreeNames.get(worktreeId)! } : {}),
-									subtasks: agents,
-								},
-							],
-						});
-					}
-				}
-				return trees;
+				return taskStore.allTasks().map((task) => {
+					const subtasks = taskStore.subtasksOf(task.id);
+					// One worktree per task: every subtask works in the task's worktree.
+					const worktreeId = task.worktreeId ?? subtasks[0]?.worktreeId ?? "root";
+					const worktreeName = worktreeId === "root" ? "root" : worktreeManager?.cachedName(worktreeId);
+					return {
+						taskId: task.id,
+						requestId: task.requestId,
+						title: task.title,
+						phase: task.phase,
+						done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
+						total: subtasks.length,
+						worktrees: [
+							{
+								worktreeId,
+								...(worktreeName ? { worktreeName } : {}),
+								subtasks: subtasks.map((subtask) => ({
+									id: subtask.id,
+									role: subtask.role,
+									state: subtask.state,
+									...(subtask.assignmentId ? { assignmentId: subtask.assignmentId } : {}),
+									attempt: subtask.attempt,
+								})),
+							},
+						],
+					};
+				});
 			},
 			...(worktrees ? { worktrees } : {}),
 			refreshTools,

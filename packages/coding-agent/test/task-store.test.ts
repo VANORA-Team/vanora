@@ -1,11 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { leasesConflict, TaskStore } from "../src/core/task-store.ts";
+import { leasesConflict, type StoreOp, TaskStore } from "../src/core/task-store.ts";
+import { STORE_ENTRY, STORE_VERSION } from "../src/core/task-store-schema.ts";
 
 const expectation = (outcome = "按钮文案改为 Save") => ({
 	outcome,
 	done: [{ claim: "e2e 通过", check: "test" as const, target: "test/footer.test.ts" }],
 	assumptions: ["旧文案测试一并改"],
 });
+
+/** A collector that mimics the session's custom entries, one per committed batch. */
+function persisting(storeId: string) {
+	const entries: unknown[] = [];
+	let seq = 0;
+	const persist = (batch: number, ops: readonly StoreOp[]) => {
+		seq = batch;
+		entries.push({
+			type: "custom",
+			customType: STORE_ENTRY,
+			data: { v: STORE_VERSION, ownerId: storeId, seq: batch, ops: structuredClone(ops) },
+		});
+	};
+	return { entries, persist, lastSeq: () => seq };
+}
 
 function storeWithTask(lease: string[] = ["src/ui/footer.ts"]) {
 	const store = new TaskStore();
@@ -100,5 +116,100 @@ describe("TaskStore", () => {
 		);
 		store.answerPending(answered.id, "ok");
 		expect(store.openPending().map((item) => item.question)).toEqual(["done[3] 范围", "step-4 拆分吗"]);
+	});
+});
+
+describe("TaskStore persistence", () => {
+	it("rebuilds a store from its own entries and keeps allocating fresh ids", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		const request = store.addRequest("把按钮文案改成 Save");
+		const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+		store.setExpectation(task.id, expectation(), ["src/ui/footer.ts"], Date.now(), true);
+		store.addSubtask({ taskId: task.id, role: "scout" });
+		store.addPending({ taskId: task.id, category: "plan", question: "拆分吗", options: [], blocking: "none" });
+
+		const restored = TaskStore.restore(saved.entries, "root-session");
+		const restoredTask = restored.requireTask(task.id);
+		expect(restoredTask.frozenAt).toBeGreaterThan(0);
+		expect(restored.subtasksOf(task.id)).toHaveLength(1);
+		expect(restored.openPending()[0]?.question).toBe("拆分吗");
+		expect(restored.requestByText("把按钮文案改成 Save").id).toBe(request.id);
+		expect(restored.addSubtask({ taskId: task.id, role: "worker" }).id).not.toBe(restored.subtasksOf(task.id)[0]?.id);
+	});
+
+	it("skips entries owned by other sessions", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		store.addRequest("我自己的");
+		const foreign = persisting("other-session");
+		const other = new TaskStore(foreign.persist);
+		other.addRequest("别人的");
+		const merged = TaskStore.restore([...saved.entries, ...foreign.entries], "root-session");
+		expect(merged.allTasks()).toHaveLength(0);
+		expect(merged.requestByText("我自己的").id).toBeDefined();
+		expect(() => merged.requestByText("别人的")).not.toThrow();
+		expect(merged.addRequest("别人的").id).toBeDefined();
+	});
+
+	it("keeps the lead assignment unique across a restart", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		const request = store.addRequest("导出功能");
+		const task = store.addTask({ requestId: request.id, title: "导出" });
+		store.setTaskLeadAssignment(task.id, "lead-as-1");
+
+		const restored = TaskStore.restore(saved.entries, "root-session");
+		expect(restored.taskByLeadAssignment("lead-as-1")?.id).toBe(task.id);
+		// A second store over the same entries must not mint a second task for this assignment.
+		const again = TaskStore.restore(saved.entries, "root-session");
+		expect(again.allTasks()).toHaveLength(1);
+	});
+
+	it("continues the persisted sequence after a restore", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		const task = store.addTask({ requestId: store.addRequest("x").id, title: "x" });
+		const batchesBefore = saved.entries.length;
+		const restored = TaskStore.restore(saved.entries, "root-session", saved.persist);
+		const next = restored.addTask({
+			requestId: restored.requestByText("x").id,
+			title: "x2",
+		});
+		expect(Number.parseInt(next.id.slice(2), 10)).toBeGreaterThan(Number.parseInt(task.id.slice(2), 10));
+		expect(saved.lastSeq()).toBe(batchesBefore + 1);
+	});
+
+	it("rolls back and refuses later writes when persistence fails", () => {
+		const entries: unknown[] = [];
+		const store = new TaskStore((seq, ops) => {
+			if (seq === 3) throw new Error("disk full");
+			entries.push({ type: "custom", customType: STORE_ENTRY, data: { v: STORE_VERSION, ownerId: "s", seq, ops } });
+		});
+		const request = store.addRequest("好的");
+		const task = store.addTask({ requestId: request.id, title: "x" });
+		expect(store.requireTask(task.id).id).toBe(task.id);
+		expect(() => store.addTask({ requestId: request.id, title: "y" })).toThrow(/persist/);
+		expect(() => store.addRequest("more")).toThrow(/storage failed/);
+		expect(store.allTasks()).toHaveLength(1);
+
+		// The failed batch was never written; restore from the good entries stays consistent.
+		const restored = TaskStore.restore(entries, "s");
+		expect(restored.allTasks()).toHaveLength(1);
+		expect(() => restored.requireTask(`${task.id.slice(0, 2)}${Number.parseInt(task.id.slice(2), 10) + 1}`)).toThrow(
+			/Unknown task/,
+		);
+	});
+
+	it("answers a restored pending item", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		store.addPending({ category: "acceptance", question: "接受吗", options: [], blocking: "global" });
+		const restored = TaskStore.restore(saved.entries, "root-session");
+		const item = restored.openPending()[0]!;
+		const answered = restored.answerPending(item.id, "是");
+		expect(answered.answer).toBe("是");
+		expect(answered.answeredAt).toBeGreaterThan(0);
+		expect(restored.openPending()).toHaveLength(0);
 	});
 });

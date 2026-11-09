@@ -3,8 +3,6 @@ import type { TaskStore } from "./task-store.ts";
 
 export interface DeleteNodeHost {
 	store: TaskStore;
-	lookupTask?: (taskId: string) => { store: TaskStore; taskId: string } | undefined;
-	lookupSubtask?: (subtaskId: string) => { store: TaskStore; subtaskId: string } | undefined;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
@@ -22,15 +20,14 @@ export interface DeleteResult {
 /** Delete the named node. A task must be complete first; its worktrees and sub agents go with it. */
 export async function deleteNode(host: DeleteNodeHost, target: DeleteTarget): Promise<DeleteResult> {
 	if ("taskId" in target) {
-		const scope = host.lookupTask?.(target.taskId) ?? { store: host.store, taskId: target.taskId };
-		const task = scope.store.requireTask(scope.taskId);
-		if (task.phase !== "done" && !scope.store.taskComplete(task.id))
+		const task = host.store.requireTask(target.taskId);
+		if (task.phase !== "done" && !host.store.taskComplete(task.id))
 			throw new Error(`Task ${task.id} is not complete; finish it before deleting it`);
 		const worktrees = new Set<string>();
-		for (const landing of scope.store.listLandings()) {
+		for (const landing of host.store.listLandings()) {
 			if (landing.taskId === task.id) worktrees.add(landing.worktreeId);
 		}
-		for (const subtask of scope.store.subtasksOf(task.id)) {
+		for (const subtask of host.store.subtasksOf(task.id)) {
 			if (subtask.worktreeId) worktrees.add(subtask.worktreeId);
 			await host.stopSubtask?.(subtask.id);
 		}
@@ -38,15 +35,14 @@ export async function deleteNode(host: DeleteNodeHost, target: DeleteTarget): Pr
 			if (worktreeId === "root") continue;
 			await host.removeWorktree?.(worktreeId);
 		}
-		await host.cancelTask?.(task.requestId);
-		scope.store.removeTask(task.id);
+		await host.cancelTask?.(task.leadAssignmentId ?? task.requestId);
+		host.store.removeTask(task.id);
 		return { deleted: true, taskId: task.id };
 	}
 	if ("subtaskId" in target) {
-		const scope = host.lookupSubtask?.(target.subtaskId) ?? { store: host.store, subtaskId: target.subtaskId };
-		const subtask = scope.store.requireSubtask(scope.subtaskId);
-		if (subtask.state === "running" || subtask.state === "queued") await host.stopSubtask?.(subtask.id);
-		scope.store.removeSubtask(subtask.id);
+		const subtask = host.store.requireSubtask(target.subtaskId);
+		if (["queued", "running", "interrupted"].includes(subtask.state)) await host.stopSubtask?.(subtask.id);
+		host.store.removeSubtask(subtask.id);
 		return { deleted: true, subtaskId: subtask.id };
 	}
 	if (!host.removeWorktree) throw new Error("This session cannot remove worktrees");

@@ -54,10 +54,14 @@ export interface Task {
 	landings: string[];
 	/** Which `done[]` items are verified, by index; the delivery records them. */
 	doneResults?: { index: number; passed: boolean; at: number; detail?: string }[];
+	/** The lead assignment that runs this task; a restored session rebinds the lead through it. */
+	leadAssignmentId?: string;
+	/** The plan artifact a planner produced for this task; workers execute its steps. */
+	plannerPath?: string;
 	createdAt: number;
 }
 
-export type SubtaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type SubtaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
 
 /** A branch waiting to land: checked on the current mainline, landing, or landed. */
 export interface Landing {
@@ -78,6 +82,8 @@ export interface Subtask {
 	/** The plan step (worker) or reviewed subtask (reviewer) it acts on. */
 	ref?: string;
 	agentId?: string;
+	/** The scheduler assignment that runs this subtask; survives a restart. */
+	assignmentId?: string;
 	worktreeId?: string;
 	landingId?: string;
 	state: SubtaskState;
@@ -97,10 +103,12 @@ const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
 
 const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly SubtaskState[]>> = {
 	queued: ["running", "cancelled"],
-	running: ["succeeded", "failed", "cancelled"],
+	running: ["succeeded", "failed", "cancelled", "interrupted"],
 	succeeded: [],
 	failed: [],
 	cancelled: [],
+	// A restart leaves the agent context alive in the scheduler; it can run, fail or be cancelled.
+	interrupted: ["running", "failed", "cancelled"],
 };
 
 /** Whether a task may move from one phase to another. */
@@ -160,16 +168,21 @@ export function queueOrder(tasks: readonly Task[]): Task[] {
 
 export type PendingCategory = "acceptance" | "plan";
 
+/** What the answer decides; the orchestrator routes a answered item by this. */
+export type PendingKind = "expectation" | "question" | "delivery" | "landing_request" | "landing_land" | "blocked";
+
 /** A question that waits for the user; the orchestrator never blocks on it. */
 export interface PendingItem {
 	id: string;
 	taskId?: string;
 	category: PendingCategory;
+	kind?: PendingKind;
 	question: string;
 	options: { id: string; label: string }[];
 	blocking: "global" | "task" | "none";
 	createdAt: number;
 	answer?: string;
+	answeredAt?: number;
 }
 
 /** Pending items in display order: cross-task first, then by waiting time. */

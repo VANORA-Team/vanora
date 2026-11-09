@@ -4,17 +4,21 @@ import type { TaskRequest } from "../src/core/task-scheduler.ts";
 
 function recorder() {
 	const requests: TaskRequest[] = [];
+	const sent: string[] = [];
 	const cancelled: string[] = [];
 	const gateway = createSchedulerGateway(() => ({
 		async createAssignment(request: TaskRequest) {
 			requests.push(request);
 			return { id: `assignment-${requests.length}`, agentId: "agent-1" };
 		},
+		async sendAssignment(id: string) {
+			sent.push(id);
+		},
 		async cancel(id: string) {
 			cancelled.push(id);
 		},
 	}));
-	return { gateway, requests, cancelled };
+	return { gateway, requests, sent, cancelled };
 }
 
 describe("scheduler gateway", () => {
@@ -44,6 +48,18 @@ describe("scheduler gateway", () => {
 		await expect(gateway.createAssignment({ role: "worker", task: "step two", ref: "step-2" })).rejects.toThrow(
 			/planner path/,
 		);
+	});
+
+	it("passes the task worktree to the scheduler", async () => {
+		const { gateway, requests } = recorder();
+		await gateway.createAssignment({ role: "scout", task: "look around", worktreeId: "wt-9" });
+		expect(requests[0].worktreeId).toBe("wt-9");
+	});
+
+	it("starts through the scheduler", async () => {
+		const { gateway, sent } = recorder();
+		await gateway.sendAssignment("assignment-1");
+		expect(sent).toEqual(["assignment-1"]);
 	});
 
 	it("cancels through the scheduler", async () => {

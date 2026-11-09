@@ -12,7 +12,18 @@ function setup() {
 	const store = new TaskStore();
 	const request = store.addRequest("把按钮文案改成 Save");
 	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
-	const host = { store };
+	const host = {
+		store,
+		dispatch: async (input: { taskId: string; role: "scout" | "planner" | "worker" | "reviewer"; ref?: string }) => {
+			const subtask = store.addSubtask({
+				taskId: input.taskId,
+				role: input.role,
+				...(input.ref ? { ref: input.ref } : {}),
+			});
+			store.moveSubtask(subtask.id, "running");
+			return { subtask: store.requireSubtask(subtask.id), assignmentId: `as-${subtask.id}` };
+		},
+	};
 	return { store, task, host, command: createOrchestratorCommandTool(host) };
 }
 
@@ -123,8 +134,7 @@ describe("orchestrator_read", () => {
 		const { store, task } = setup();
 		const subtask = store.addSubtask({ taskId: task.id, role: "worker" });
 		const tool = createOrchestratorReportTool({
-			store: new TaskStore(),
-			resolveStore: () => store,
+			store,
 			resolveSubtaskId: () => subtask.id,
 		});
 		await run(tool, { state: "blocked", summary: "缺少接口定义", question: "用哪个接口？" });
@@ -241,7 +251,7 @@ describe("orchestrator_read", () => {
 		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
 	});
 
-	it("reads the tasks and decisions the leads own", async () => {
+	it("reads the tasks and decisions the store holds", async () => {
 		const store = new TaskStore();
 		const request = store.addRequest("导出功能");
 		const task = store.addTask({ requestId: request.id, title: "导出" });
@@ -252,10 +262,7 @@ describe("orchestrator_read", () => {
 			options: [],
 			blocking: "task",
 		});
-		const read = createOrchestratorReadTool({
-			store: new TaskStore(),
-			crossStore: { tasks: () => [task], pending: () => store.openPending() },
-		});
+		const read = createOrchestratorReadTool({ store });
 		const tasks = (await run(read, { resource: "tasks" })) as { items: { id: string }[] };
 		expect(tasks.items.map((item) => item.id)).toEqual([task.id]);
 		const pending = (await run(read, { resource: "pending" })) as { items: { question: string }[] };

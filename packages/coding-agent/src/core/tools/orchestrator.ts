@@ -1,18 +1,18 @@
 /** The six model-facing orchestration tools; each one is flat and validated at runtime. */
 import { Type } from "typebox";
-import { type DeleteNodeHost, deleteNode } from "../delete-node.ts";
+import { type DeleteNodeHost, type DeleteTarget, deleteNode } from "../delete-node.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
-import { stepReady } from "../plan.ts";
 import type { TaskStore } from "../task-store.ts";
+import type { Subtask, Task } from "../task-tree.ts";
 
 export interface OrchestratorToolHost extends DeleteNodeHost {
 	store: TaskStore;
-	/** A child session resolves the lead store that owns it at call time. */
-	resolveStore?: () => TaskStore | undefined;
-	/** The subtask a child session runs; it reports about itself, so it names no subtask. */
+	/** A lead is scoped to its one task; the root sets no scope and sees everything. */
+	scopeTaskId?: string;
+	/** A child session reports about the subtask it runs; it names no subtask itself. */
 	resolveSubtaskId?: () => string | undefined;
-	/** Starts the agent that runs a subtask; omitted in tests that only exercise the store. */
+	/** Starts the agent that runs a subtask; a subtask without it is refused. */
 	dispatch?: (input: {
 		taskId: string;
 		role: "scout" | "planner" | "worker" | "reviewer";
@@ -22,13 +22,6 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		packet?: unknown;
 		plannerPath?: string;
 	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
-	/** Directory a planner writes plans to; used to check that a step reference exists. */
-	stepExists?: (taskId: string, ref: string) => boolean;
-	/** Read the tasks and decisions the leads own, so the root sees the whole orchestration. */
-	crossStore?: { tasks: () => unknown[]; pending: () => unknown[] };
-	/** Locate a task or subtask outside this store, e.g. one a lead owns. */
-	lookupTask?: (taskId: string) => { store: TaskStore; taskId: string } | undefined;
-	lookupSubtask?: (subtaskId: string) => { store: TaskStore; subtaskId: string } | undefined;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
@@ -37,7 +30,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	rebaseLanding?: (landingId: string) => Promise<{ state: string }>;
 	approveLanding?: (landingId: string) => Promise<{ commit: string }>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
-	createTask?: (input: { title: string; worktreeId?: string }) => Promise<{
+	createTask?: (input: { title: string; request?: string; worktreeId?: string }) => Promise<{
+		taskId: string;
 		worktreeId: string;
 		assignmentId?: string;
 	}>;
@@ -49,6 +43,22 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		evidence: { claim: string; validationCallId?: string }[];
 		notRun: string[];
 	}) => void;
+}
+
+/** Resolve one task and refuse it when this session is scoped to another task. */
+function requireTaskInScope(host: OrchestratorToolHost, taskId: string): Task {
+	const task = host.store.requireTask(taskId);
+	if (host.scopeTaskId && task.id !== host.scopeTaskId)
+		throw new Error(`Task ${task.id} is outside this session's scope`);
+	return task;
+}
+
+/** Resolve one subtask and refuse it whose task is outside this session's scope. */
+function requireSubtaskInScope(host: OrchestratorToolHost, subtaskId: string): Subtask {
+	const subtask = host.store.requireSubtask(subtaskId);
+	if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
+		throw new Error(`Subtask ${subtask.id} is outside this session's scope`);
+	return subtask;
 }
 
 function result(value: unknown): AgentToolResult<unknown> {
@@ -241,9 +251,10 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const scoped = host.scopeTaskId;
 			const taskId = resourceTaskId(params.resource);
 			if (taskId) {
-				const task = host.store.requireTask(taskId);
+				const task = requireTaskInScope(host, taskId);
 				return result({
 					task,
 					subtasks: host.store.subtasksOf(task.id),
@@ -251,13 +262,14 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 				});
 			}
 			if (!RESOURCES.includes(params.resource)) throw new Error(`Unknown resource: ${params.resource}`);
+			const tasks = scoped ? [host.store.requireTask(scoped)] : host.store.allTasks();
 			const items =
 				params.resource === "tasks"
-					? (host.crossStore?.tasks() ?? host.store.unfinishedTasks())
+					? tasks
 					: params.resource === "pending"
-						? (host.crossStore?.pending() ?? host.store.openPending())
+						? host.store.openPending().filter((item) => !scoped || item.taskId === scoped)
 						: params.resource === "subtasks"
-							? host.store.allTasks().flatMap((task) => host.store.subtasksOf(task.id))
+							? tasks.flatMap((task) => host.store.subtasksOf(task.id))
 							: [];
 			const offset = params.offset ?? 0;
 			const limit = params.limit ?? 20;
@@ -284,45 +296,32 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 						switch (item.kind) {
 							case "subtask": {
 								if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
+								if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
+								requireTaskInScope(host, item.taskId ?? "");
 								const packet = buildPacket(item);
 								if (item.role === "worker" || item.role === "reviewer") {
 									if (!item.ref) throw new Error(`${item.role} needs ref`);
-									if (item.role === "worker") {
-										const plan = host.store.planFor(item.taskId ?? "");
-										if (plan) {
-											const readiness = stepReady(plan, item.ref);
-											if (!readiness.ready) throw new Error(readiness.reason);
-										}
-									}
 								}
-								if (host.dispatch) {
-									const dispatched = await host.dispatch({
-										taskId: item.taskId ?? "",
-										role: item.role,
-										task: item.task,
-										...(item.ref ? { ref: item.ref } : {}),
-										...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
-										...(packet !== undefined ? { packet } : {}),
-										...(item.plannerPath ? { plannerPath: item.plannerPath } : {}),
-									});
-									return {
-										index,
-										kind: item.kind,
-										subtaskId: dispatched.subtask.id,
-										assignmentId: dispatched.assignmentId,
-										state: dispatched.subtask.state,
-									};
-								}
-								const subtask = host.store.addSubtask({
+								const dispatched = await host.dispatch({
 									taskId: item.taskId ?? "",
 									role: item.role,
+									task: item.task,
 									...(item.ref ? { ref: item.ref } : {}),
 									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
+									...(packet !== undefined ? { packet } : {}),
+									...(item.plannerPath ? { plannerPath: item.plannerPath } : {}),
 								});
-								return { index, kind: item.kind, subtaskId: subtask.id, state: subtask.state };
+								return {
+									index,
+									kind: item.kind,
+									subtaskId: dispatched.subtask.id,
+									assignmentId: dispatched.assignmentId,
+									state: dispatched.subtask.state,
+								};
 							}
 							case "stop": {
 								if (!item.subtaskId) throw new Error("stop needs subtaskId");
+								requireSubtaskInScope(host, item.subtaskId);
 								return {
 									index,
 									kind: item.kind,
@@ -332,7 +331,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							case "deliver": {
 								if (!item.taskId || !item.task) throw new Error("deliver needs taskId and summary");
 								const store = host.store;
-								const task = store.requireTask(item.taskId);
+								const task = requireTaskInScope(host, item.taskId);
 								for (const doneItem of item.done ?? []) {
 									store.recordDoneResult(task.id, doneItem.index, doneItem.passed, doneItem.detail);
 								}
@@ -349,7 +348,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							case "propose": {
 								if (!item.taskId || !item.task) throw new Error("propose needs taskId and summary");
 								const store = host.store;
-								const task = store.requireTask(item.taskId);
+								const task = requireTaskInScope(host, item.taskId);
 								store.addPending({
 									taskId: task.id,
 									category: "plan",
@@ -360,19 +359,19 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								return { index, kind: item.kind, taskId: task.id, requested: true };
 							}
 							case "delete": {
-								const target = item.taskId
-									? { taskId: item.taskId }
-									: item.subtaskId
-										? { subtaskId: item.subtaskId }
-										: item.worktreeId
-											? { worktreeId: item.worktreeId }
-											: undefined;
+								let target: DeleteTarget | undefined;
+								if (item.taskId) target = { taskId: item.taskId };
+								else if (item.subtaskId) target = { subtaskId: item.subtaskId };
+								else if (item.worktreeId) target = { worktreeId: item.worktreeId };
 								if (!target) throw new Error("delete needs taskId, subtaskId or worktreeId");
+								if ("taskId" in target) requireTaskInScope(host, target.taskId);
+								if ("subtaskId" in target) requireSubtaskInScope(host, target.subtaskId);
 								const deleted = await deleteNode(host, target);
 								return { index, kind: item.kind, ...deleted };
 							}
 							case "cancel": {
 								if (!item.taskId) throw new Error("cancel needs taskId");
+								requireTaskInScope(host, item.taskId);
 								return { index, kind: item.kind, phase: host.store.moveTask(item.taskId, "abandoned").phase };
 							}
 							case "approve": {
@@ -392,6 +391,16 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								if (!host.approveLanding) throw new Error("This session cannot land branches");
 								const landed = await host.approveLanding(landingId);
 								return { index, kind: item.kind, approved: landingId, gate: "land", commit: landed.commit };
+							}
+							case "task": {
+								if (!item.task?.trim()) throw new Error("task needs the request text");
+								if (!host.createTask) throw new Error("This session cannot create tasks");
+								const created = await host.createTask({
+									title: item.task.slice(0, 120),
+									request: item.task,
+									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
+								});
+								return { index, kind: item.kind, ...created };
 							}
 							default:
 								throw new Error(`Unknown command kind: ${String(item.kind)}`);
@@ -559,14 +568,14 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const subtaskId = params.subtaskId ?? host.resolveSubtaskId?.();
 			if (!subtaskId) throw new Error("report needs subtaskId");
-			const store = host.resolveStore?.() ?? host.store;
+			const store = host.store;
+			let current = requireSubtaskInScope(host, subtaskId);
 			if (params.state === "blocked" && !params.question?.trim())
 				throw new Error("blocked needs the concrete question or missing prerequisite");
 			// A report can arrive before the run was marked as started; take that step first, and a
 			// repeated progress or blocked report leaves the running subtask alone.
 			if (params.verdict) {
-				if (store.requireSubtask(subtaskId).role !== "reviewer")
-					throw new Error("Only a reviewer reports a verdict");
+				if (current.role !== "reviewer") throw new Error("Only a reviewer reports a verdict");
 				if (params.state !== "ready") throw new Error("A verdict travels with a ready report");
 				if (!host.recordVerdict) throw new Error("This session cannot record a verdict");
 				host.recordVerdict({
@@ -577,9 +586,8 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 					notRun: params.notRun ?? [],
 				});
 			}
-			if (store.requireSubtask(subtaskId).state === "queued") store.moveSubtask(subtaskId, "running");
+			if (current.state === "queued") current = store.moveSubtask(subtaskId, "running");
 			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
-			const current = store.requireSubtask(subtaskId);
 			const subtask = current.state === reportState ? current : store.moveSubtask(subtaskId, reportState);
 			if (params.state === "blocked") {
 				const question = params.question!.trim();
@@ -617,7 +625,11 @@ export function createOrchestratorNoteTool(host: OrchestratorToolHost) {
 			if (words.length > 100) throw new Error(`A note is at most 100 words; this one has ${words.length}`);
 			const subtask = host.store.subtaskByAgent(params.agentId);
 			if (!subtask) throw new Error(`Unknown agent: ${params.agentId}`);
+			if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
+				throw new Error(`Agent ${params.agentId} is outside this session's scope`);
 			if (subtask.state === "queued") host.store.moveSubtask(subtask.id, "running");
+			if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
+				throw new Error(`Agent ${params.agentId} is outside this session's scope`);
 			return result({ agentId: params.agentId, subtaskId: subtask.id, noted: true });
 		},
 	});

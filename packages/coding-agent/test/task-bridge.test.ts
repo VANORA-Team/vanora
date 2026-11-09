@@ -5,19 +5,27 @@ import { TaskStore } from "../src/core/task-store.ts";
 function setup() {
 	const store = new TaskStore();
 	const task = store.addTask({ requestId: store.addRequest("把按钮文案改成 Save").id, title: "保存按钮文案" });
-	const created: { role: string; task: string }[] = [];
+	const created: { role: string; task: string; worktreeId?: string }[] = [];
+	const sent: string[] = [];
 	const cancelled: string[] = [];
 	const gateway: AssignmentGateway = {
 		createAssignment: async (input) => {
-			created.push({ role: input.role, task: input.task });
+			created.push({
+				role: input.role,
+				task: input.task,
+				...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+			});
 			return { id: "a1", agentId: "agent-1" };
+		},
+		sendAssignment: async (id) => {
+			sent.push(id);
 		},
 		cancel: async (id) => {
 			cancelled.push(id);
 			return {};
 		},
 	};
-	return { store, task, gateway, created, cancelled, dispatcher: new TaskDispatcher(store, gateway) };
+	return { store, task, gateway, created, sent, cancelled, dispatcher: new TaskDispatcher(store, gateway) };
 }
 
 describe("TaskDispatcher", () => {
@@ -27,6 +35,12 @@ describe("TaskDispatcher", () => {
 		expect(created).toEqual([{ role: "scout", task: "查引用点" }]);
 		expect(assignmentId).toBe("a1");
 		expect(subtask.state).toBe("running");
+	});
+
+	it("starts the assignment it creates", async () => {
+		const { task, dispatcher, sent } = setup();
+		await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		expect(sent).toEqual(["a1"]);
 	});
 
 	it("maps the assignment back to its subtask", async () => {
@@ -70,9 +84,10 @@ describe("TaskDispatcher", () => {
 	});
 
 	it("puts every subtask in the task's one worktree", async () => {
-		const { store, task, dispatcher } = setup();
+		const { store, task, dispatcher, created } = setup();
 		store.setTaskWorktree(task.id, "wt-9");
 		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
 		expect(subtask.worktreeId).toBe("wt-9");
+		expect(created[0].worktreeId).toBe("wt-9");
 	});
 });
