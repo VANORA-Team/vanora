@@ -12,6 +12,7 @@
 
 - `orchestrator_command` can create a task: it makes the task's one worktree and starts the lead that runs it there.
 - The expectation is written in rounds: a draft stays amendable until `confirm` freezes it, so a second round can add what a scout found.
+- `orchestrator_expectation` turns grill questions into pending decisions instead of blocking, and refuses to confirm while any of them is unanswered.
 - The sidebar shows worktree names instead of ids.
 - A task now owns exactly one worktree, and its subtasks default to it.
 - `orchestrator_command` can delete a task with its worktree and sub agents once it is complete, delete one sub agent, or remove one worktree; deletion is never automatic.

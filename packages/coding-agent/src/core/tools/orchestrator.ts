@@ -387,7 +387,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Record one round of a task's expectation. Call it before any code evidence exists from the user's words, then again with what a scout found; a draft stays amendable until `confirm` freezes it. Each round carries one outcome, the done items that decide completion, the premises you filled in, and optionally the visual drafts the user confirmed.",
+			"Record one round of a task's expectation. Call it before any code evidence exists from the user's words, then again with what a scout found; a draft stays amendable until `confirm` freezes it. Each round carries one outcome, the done items that decide completion, the premises you filled in, and optionally the visual drafts the user confirmed. Pass `questions` for anything only the user can settle: each becomes a pending decision in the window, never a blocking wait, and `confirm` is refused until they are answered.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -432,10 +432,46 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				lease: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
 				/** Freeze this round. Without it the expectation stays a draft another round can amend. */
 				confirm: Type.Optional(Type.Boolean()),
+				/** Grill questions for the user; each becomes a pending decision and never blocks the caller. */
+				questions: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								question: Type.String({ minLength: 1, maxLength: 1000 }),
+								options: Type.Optional(
+									Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 10 }),
+								),
+							},
+							{ additionalProperties: false },
+						),
+						{ maxItems: 20 },
+					),
+				),
 			},
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			for (const question of params.questions ?? []) {
+				const text = question.question.trim();
+				const known = host.store
+					.openPending()
+					.some((item) => item.taskId === params.taskId && item.question === text);
+				if (known) continue;
+				host.store.addPending({
+					taskId: params.taskId,
+					category: "acceptance",
+					question: text,
+					options: (question.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
+					blocking: "task",
+				});
+			}
+			if (params.confirm === true) {
+				const open = host.store.openPending().filter((item) => item.taskId === params.taskId);
+				if (open.length > 0)
+					throw new Error(
+						`The expectation cannot be confirmed while ${open.length} question(s) wait for the user: ${open.map((item) => item.question).join("; ")}`,
+					);
+			}
 			const expected = host.store.setExpectation(
 				params.taskId,
 				{

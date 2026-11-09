@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { TaskStore } from "../src/core/task-store.ts";
 import {
 	createOrchestratorCommandTool,
+	createOrchestratorExpectationTool,
 	createOrchestratorNoteTool,
 	createOrchestratorReadTool,
 	createOrchestratorReportTool,
@@ -213,5 +214,30 @@ describe("orchestrator_read", () => {
 		expect(deliverResult.results[0]).toMatchObject({ requested: true });
 		expect(store.requireTask(task.id).doneResults?.[0]).toMatchObject({ index: 0, passed: true });
 		expect(store.openPending()[0]?.question).toContain("交付导出");
+	});
+
+	it("turns grill questions into pending decisions and refuses to confirm while they are open", async () => {
+		const { store, task, host } = setup();
+		const expectation = {
+			taskId: task.id,
+			outcome: "按钮文案改成 Save",
+			done: [{ claim: "e2e 通过", check: "test" as const }],
+			assumptions: ["旧文案测试一并改"],
+			lease: ["src/ui/footer.ts"],
+		};
+		const tool = createOrchestratorExpectationTool(host);
+		await run(tool, {
+			...expectation,
+			questions: [{ question: "旧文案的截图要不要一起更新？", options: ["要", "不要"] }],
+		});
+		expect(store.openPending().map((item) => item.question)).toEqual(["旧文案的截图要不要一起更新？"]);
+		expect(store.openPending()[0]?.options).toHaveLength(2);
+		expect(store.requireTask(task.id).frozenAt).toBe(0);
+
+		await expect(run(tool, { ...expectation, confirm: true })).rejects.toThrow(/cannot be confirmed/);
+
+		store.answerPending(store.openPending()[0]!.id, "要");
+		await run(tool, { ...expectation, confirm: true });
+		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
 	});
 });
