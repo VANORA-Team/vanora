@@ -111,6 +111,7 @@
 
 ### Fixed
 
+- A task's lead now gets its orchestration tools: the child is configured before its assignment id can be bound to the task, so the creator installs the lead tools once the binding exists. Restoring a session no longer fails on an unbound lead assignment.
 - Escape now stops the orchestrator's own running turn in orchestration mode instead of being ignored.
 - Shell commands now run as background jobs: a command still running after five seconds returns its job id and keeps going, `job_output` reads it, `job_kill` stops it, a finished background job is delivered back into its session, and `tasks.submit` lists finished jobs nobody read. Jobs are killed after thirty minutes.
 - `subagent.send` steers feedback into a running attempt between its tool calls by default, and `mode: "queue"` starts a new attempt instead; each delivered message is recorded on the assignment.

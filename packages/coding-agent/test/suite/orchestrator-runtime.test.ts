@@ -269,6 +269,70 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.scheduler.closeAssignment(assignment.id);
 	});
 
+	it("installs lead tools after binding, queues past five tasks, and starts the queue head when a slot frees", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const execute = (params: unknown) =>
+			command.execute("queue", params as never, undefined, undefined, undefined as never);
+		const created = await execute({
+			items: Array.from({ length: 6 }, (_, index) => ({ kind: "task", task: `queue task ${index}` })),
+		});
+		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
+		expect(results).toHaveLength(6);
+		for (const started of results.slice(0, 5)) expect(started.assignmentId).toBeDefined();
+		expect(results[5]?.assignmentId).toBeUndefined();
+		const trees = () => orchestrator.taskTrees?.() ?? [];
+		expect(trees().map((tree) => tree.phase)).toEqual([
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"queued",
+		]);
+		// createAssignment configures the child before the creator knows the assignment id; binding
+		// happens afterwards, so the lead tools must be installed by the creator.
+		const firstLead = orchestrator.scheduler.inspect(results[0]!.assignmentId!);
+		if (!firstLead.agentId) throw new Error("First lead has no child agent");
+		const lead = orchestrator.scheduler.host.session(firstLead.agentId);
+		for (const name of [
+			"orchestrator_read",
+			"orchestrator_command",
+			"orchestrator_expectation",
+			"orchestrator_note",
+		]) {
+			expect(lead.getToolDefinition(name), name).toBeDefined();
+			expect(lead.getActiveToolNames(), name).toContain(name);
+		}
+		// Restoring reconfigures a lead whose binding is already in the store.
+		await orchestrator.scheduler.restore();
+		expect(lead.getToolDefinition("orchestrator_command")).toBeDefined();
+		// Closing a task frees a slot; the queue head starts with a lead of its own.
+		const queuedId = results[5]!.taskId;
+		await execute({ items: [{ kind: "cancel", taskId: results[0]!.taskId }] });
+		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("drafting"));
+		const started = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "queue task 5");
+		if (!started?.agentId) throw new Error("Queue head did not start a lead");
+		expect(
+			orchestrator.scheduler.host.session(started.agentId).getToolDefinition("orchestrator_command"),
+		).toBeDefined();
+	});
+
 	it("creates and sends a worker assignment without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });

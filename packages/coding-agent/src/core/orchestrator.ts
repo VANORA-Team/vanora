@@ -312,6 +312,46 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			},
 		});
 	const childToolDefinitions = new Map<string, Map<string, ToolDefinition>>();
+	/** Create a child tool once and make sure the agent's trusted implementation is the one we hold. */
+	const ensureChildTool = (agent: AgentSession, name: string, create: () => ToolDefinition) => {
+		const definitions = childToolDefinitions.get(agent.sessionId) ?? new Map<string, ToolDefinition>();
+		childToolDefinitions.set(agent.sessionId, definitions);
+		const expected = definitions.get(name) ?? create();
+		definitions.set(name, expected);
+		if (agent.getToolDefinition(name) !== expected) agent.registerHostTool(expected);
+		if (agent.getToolDefinition(name) !== expected)
+			throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
+	};
+	/** The tools a lead drives its own task with; installed once its assignment is bound to that task. */
+	const installLeadTools = (agent: AgentSession, leadTaskId: string) => {
+		ensureChildTool(agent, "orchestrator_read", () =>
+			createOrchestratorReadTool({ store: taskStore, scopeTaskId: leadTaskId }),
+		);
+		ensureChildTool(agent, "orchestrator_command", () =>
+			createOrchestratorCommandTool({
+				store: taskStore,
+				scopeTaskId: leadTaskId,
+				dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTaskId }),
+				stopSubtask: (subtaskId) => dispatcher.stop(subtaskId).then(() => undefined),
+			}),
+		);
+		ensureChildTool(agent, "orchestrator_expectation", () =>
+			createOrchestratorExpectationTool({ store: taskStore, scopeTaskId: leadTaskId }),
+		);
+		ensureChildTool(agent, "orchestrator_note", () =>
+			createOrchestratorNoteTool({ store: taskStore, scopeTaskId: leadTaskId }),
+		);
+		// Creation configures the child before these exist, so activate them explicitly.
+		agent.setActiveToolsByName([
+			...new Set([
+				...agent.getActiveToolNames(),
+				"orchestrator_read",
+				"orchestrator_command",
+				"orchestrator_expectation",
+				"orchestrator_note",
+			]),
+		]);
+	};
 	const getWorkerTools = () =>
 		[
 			...new Set([
@@ -405,15 +445,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			},
 			configureAgent: (agent, task) => {
-				const definitions = childToolDefinitions.get(agent.sessionId) ?? new Map<string, ToolDefinition>();
-				childToolDefinitions.set(agent.sessionId, definitions);
-				const ensureTool = (name: string, create: () => ToolDefinition) => {
-					const expected = definitions.get(name) ?? create();
-					definitions.set(name, expected);
-					if (agent.getToolDefinition(name) !== expected) agent.registerHostTool(expected);
-					if (agent.getToolDefinition(name) !== expected)
-						throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
-				};
+				const ensureTool = (name: string, create: () => ToolDefinition) => ensureChildTool(agent, name, create);
 				const identity = () => childIdentity(agent.sessionId);
 				if (task.request.role !== "lead") {
 					// A child reports about the subtask it runs; it is resolved from the session id, so the
@@ -447,27 +479,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					ensureTool("child_exec", () => createChildExecTool(workspace));
 				}
 				if (task.request.role === "lead") {
-					// The lead's task already lives in the global store, bound through leadAssignmentId;
-					// building a second store here would recreate it on every restart.
+					// The lead's task already lives in the global store, bound through leadAssignmentId.
+					// createAssignment configures a fresh child before the creator knows the assignment id,
+					// so a missing binding here means startTask will install the lead tools after binding.
 					const leadTask = taskStore.taskByLeadAssignment(task.id);
-					if (!leadTask) throw new Error(`Lead assignment ${task.id} has no task in the session's task store`);
-					ensureTool("orchestrator_read", () =>
-						createOrchestratorReadTool({ store: taskStore, scopeTaskId: leadTask.id }),
-					);
-					ensureTool("orchestrator_command", () =>
-						createOrchestratorCommandTool({
-							store: taskStore,
-							scopeTaskId: leadTask.id,
-							dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTask.id }),
-							stopSubtask: (subtaskId) => dispatcher.stop(subtaskId).then(() => undefined),
-						}),
-					);
-					ensureTool("orchestrator_expectation", () =>
-						createOrchestratorExpectationTool({ store: taskStore, scopeTaskId: leadTask.id }),
-					);
-					ensureTool("orchestrator_note", () =>
-						createOrchestratorNoteTool({ store: taskStore, scopeTaskId: leadTask.id }),
-					);
+					if (leadTask) installLeadTools(agent, leadTask.id);
 				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
@@ -477,7 +493,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					const activeTask = getScheduler().activeAttemptForAgent(agent.sessionId);
 					if (!activeTask || getScheduler().getChildAttemptState(activeTask) !== "active_attempt")
 						return "Child tool calls require an active task attempt bound to the current root navigation.";
-					const expected = definitions.get(name);
+					const expected = childToolDefinitions.get(agent.sessionId)?.get(name);
 					if (expected && agent.getToolDefinition(name) !== expected)
 						return `Host-owned tool ${name} no longer matches its trusted implementation.`;
 					return !tools.has(name) ? `Tool ${name} is not available to ${task.request.role} tasks.` : undefined;
@@ -547,6 +563,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				assignmentPacket: { role: "lead", objective: task.title },
 			});
 			taskStore.setTaskLeadAssignment(task.id, assignment.id);
+			if (!assignment.agentId) throw new Error(`Lead assignment ${assignment.id} has no child agent`);
+			installLeadTools(getScheduler().host.session(assignment.agentId), task.id);
 			await getScheduler().sendAssignment(assignment.id);
 			if (taskStore.requireTask(task.id).phase === "queued") taskStore.moveTask(task.id, "drafting");
 			return { taskId: task.id, worktreeId, assignmentId: assignment.id };
