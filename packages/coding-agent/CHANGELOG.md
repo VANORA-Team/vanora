@@ -62,7 +62,6 @@
 - Added read-only viewing of child-agent sessions. Press Enter to open a session and the back key to leave it; sending messages there is not possible.
 - Added `AgentSession.getRequestMetrics()`, which reports the last request's time to first token, output tokens, tokens per second, and context percentage.
 - Added the `planner` role. Planning is a delegation choice, not a mode or an approval flow.
-- Added a required `grill` summary to `tasks.propose`, recording the assumptions challenged with the user; the approval dialog shows it.
 - Added explicit task and agent lifecycles: a task can have multiple assignments, and `subagent.send` continues the same agent conversation. Scouts and reviewers share inspection tools; planners work from persisted findings.
 - Added the read-only `child_observe` tool for inspecting child transcripts and tool history on request.
 - Added persistent Markdown files for `findings` and `planner_plan`. Scouts hold the only findings write access and planners the only plan write access; other roles can look them up.
@@ -70,7 +69,6 @@
 - Added root-managed Git worktrees. The orchestrator chooses worktree boundaries and assigns agents to them; integration rebases the target onto the source branch without a merge commit.
 - Added the reviewer `validation` tool with a fixed command allowlist and a non-writing `check:readonly` profile, verified against structured execution facts. Approved scripts still run repository code with this process's permissions; this is an argument allowlist, not an OS sandbox.
 - `child_observe` distinguishes live effective tool capabilities from historical or unknown declarations. Agent completion is recorded by the scheduler and does not require a child self-report, but worker and planner assignments stay gated on a passing review.
-- Added main-task confirmation in interactive mode. A proposed plan asks for approval or a rejection reason, and a submitted result asks to accept, rework with feedback, or abandon, using the same question UI as `ask`. The panel's root row shows the main-task state. Dismissing a question keeps the decision pending; pressing Enter on the panel's root row asks again with the current content, and resuming a session asks once when a decision is still waiting.
 - Added `SessionManager.getBranchVersion()`, an O(1) accessor combining the leaf id and entry count, used as a cheap cache key for incremental projections.
 - Added an incremental `TaskScheduler.list()` projection keyed on the branch version. Appends only index the new entries, and a repeated call with no branch change returns the cached list without re-validating or cloning history.
 - Added cache-first worktree listing: `WorktreeManager.listCached()` builds snapshots from the registry without spawning `git status`, and `refreshStatuses()` warms the dirty cache in the background behind an in-flight guard.
@@ -81,7 +79,7 @@
 - The thing that lands is a branch, not a pull request: `PullRequest` became `Landing`, `prId` became `landingId`.
 - The `subagent` tool is now `subagents`, and the orchestration prompt and activity views use that name.
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.
-- Worker and planner assignments now require a passing reviewer verdict before their dependents release or the main task can be submitted. Reviewer packets require `reviewedAssignmentId` naming the reviewed assignment and must use its worktree; `tasks.review` records the verdict against the reviewed attempt. A passing review is invalidated by any new attempt, and `issues_found` or `incomplete` requires rework and a new review. Scout and reviewer assignments are not gated. The gate also covers assignments completed before this change, with no backfill.
+- Worker and planner assignments now require a passing reviewer verdict before their dependents release. Reviewer packets require `reviewedAssignmentId` naming the reviewed assignment and must use its worktree; the reviewer's report records the verdict against the reviewed attempt. A passing review is invalidated by any new attempt, and `issues_found` or `incomplete` requires rework and a new review. Scout and reviewer assignments are not gated. The gate also covers assignments completed before this change, with no backfill.
 - Root orchestrators no longer expose direct repository inspection or `todo` tools; they can inspect planner snapshots but only planner agents can write them.
 - The orchestration sidebar owns text selection and copy, including selection between the visible tree and fixed metrics, word and line clicks, and edge scrolling; single clicks and its scrollbar keep their existing actions. Generic scrollable sidebars use component-owned selection.
 - Input-pane selection covers status, footer, frame, and custom-editor rows without using fullscreen global selection; built-in editor drags auto-scroll at the edges.
@@ -101,7 +99,7 @@
 - Interactive mode now runs as the orchestrator by default, and the root session holds no implementation tools. When `--tools`/`--exclude-tools` filtering drops `tasks` or `subagent`, it falls back to a regular agent.
 - The session sidebar is replaced by the orchestration panel. Added `app.focus.next`, `app.focus.previous`, `app.orchestrator.cancelAgent`, and `app.orchestrator.agentView.back`; `app.session.toggleSidebar` now defaults to `ctrl+shift+h`.
 - Removed the child-agent concurrency cap; ready tasks run concurrently, with the dispatch and peer-message safety fuses unchanged.
-- Separated assignment completion from main-task acceptance. Agent runs finish as `completed` or `failed` without a child self-report, but a completed worker or planner assignment still needs a passing reviewer verdict before its dependents release. The root submits the overall result for user acceptance only after linked assignments settle and pass review.
+- Separated assignment completion from user acceptance. Agent runs finish as `completed` or `failed` without a child self-report, but a completed worker or planner assignment still needs a passing reviewer verdict before its dependents release.
 - Orchestration tool rows show compact actions and statuses. Partial tool updates are accumulated from deltas rather than repeatedly sending full output snapshots.
 - The `planner` role no longer has file-reading tools and works from findings instead.
 - Child agents are now described consistently as agents, with "session" reserved for their persisted records. The child-agent system prompt and the `subagent` and `delegate` tool descriptions were clarified accordingly.
@@ -111,6 +109,8 @@
 - Worktree listing resolves the Git worktree list once per read instead of re-running `git worktree list` per record, and the serialized lock now covers only the registry refresh and snapshot building; per-worktree `git status` calls run concurrently afterwards.
 
 ### Removed
+- Removed the main-task gate: the `MainTask` record, `MAIN_TASK_ENTRY`/`readMainTask`, `getMainTask`, the per-assignment `mainTaskId`, the `assertWriteAllowed` main-task check, main-task confirmation in interactive mode, and the panel's main-task status. Task state is now the scheduler's assignment state.
+- Removed the `tasks.propose`, `tasks.submit`, and `tasks.review` actions. `tasks` is read-only (`list`, `inspect`); a reviewer's report records its verdict on the reviewed assignment.
 - Removed the `agent_message` tool: children report upward through `orchestrator_report`, which they now receive bound to the subtask they run.
 
 - Removed the interactive-mode focus-area dispatcher: `focus.ts`, `resolveFocusArea`, `focusArea`, `isFocusArea`, the area availability helpers, and the area-based border and sidebar-focus bookkeeping. Panes now own their focus state and border tint.

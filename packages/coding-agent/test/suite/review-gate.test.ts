@@ -157,10 +157,8 @@ describe("review gate", () => {
 		await finish(scheduler, dependent.id);
 	});
 
-	it("stalls the dependent after issues_found and blocks main-task submission", async () => {
+	it("stalls the dependent after issues_found", async () => {
 		const { scheduler } = await setup();
-		scheduler.proposePlan("Fix parser", "Implement and verify");
-		scheduler.approvePlan();
 		const worker = await scheduler.createAssignment({
 			role: "worker",
 			task: "implement the parser",
@@ -187,17 +185,10 @@ describe("review gate", () => {
 		expect(scheduler.inspect(dependent.id).error).toBe(
 			`Depends on assignment ${worker.id}, whose review outcome was issues_found`,
 		);
-		// The unsettled-execution gate fires while the stalled dependent is linked; cancelling it exposes the review gate.
-		await scheduler.cancel(dependent.id);
-		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["verified"] })).toThrow(
-			`Cannot submit the main task while assignment ${worker.id} (worker) review outcome was issues_found`,
-		);
 	});
 
 	it("invalidates a passing review when continue() creates a new attempt", async () => {
 		const { scheduler } = await setup();
-		scheduler.proposePlan("Fix parser", "Implement and verify");
-		scheduler.approvePlan();
 		const worker = await scheduler.delegate({ role: "worker", task: "implement the parser" });
 		await finish(scheduler, worker.id);
 		await completeAssignmentWithReview(scheduler, worker.id);
@@ -217,30 +208,10 @@ describe("review gate", () => {
 		expect(scheduler.inspect(dependent.id).status).toBe("queued");
 		await pumpOnce(scheduler);
 		expect(scheduler.inspect(dependent.id).status).toBe("queued");
-		// Cancel the queued dependent so the unsettled-execution gate cannot mask the review gate.
-		await scheduler.cancel(dependent.id);
-		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["verified"] })).toThrow(
-			`Cannot submit the main task while assignment ${worker.id} (worker) has not been reviewed`,
-		);
-	});
-
-	it("blocks main-task submission for an unreviewed completed planner", async () => {
-		const { scheduler } = await setup();
-		scheduler.proposePlan("Fix parser", "Implement and verify");
-		scheduler.approvePlan();
-		const planner = await scheduler.delegate({ role: "planner", task: "plan the parser change" });
-		await finish(scheduler, planner.id);
-		expect(() => scheduler.submitResult({ summary: "Done", evidence: ["verified"] })).toThrow(
-			`Cannot submit the main task while assignment ${planner.id} (planner) has not been reviewed`,
-		);
-		await completeAssignmentWithReview(scheduler, planner.id);
-		expect(scheduler.submitResult({ summary: "Done", evidence: ["verified"] }).status).toBe("awaiting_acceptance");
 	});
 
 	it("does not gate completed scout or reviewer assignments", async () => {
 		const { scheduler } = await setup();
-		scheduler.proposePlan("Fix parser", "Implement and verify");
-		scheduler.approvePlan();
 		const worker = await scheduler.delegate({ role: "worker", task: "implement the parser" });
 		await finish(scheduler, worker.id);
 		await completeAssignmentWithReview(scheduler, worker.id);
@@ -251,7 +222,6 @@ describe("review gate", () => {
 		expect(reviewGateState(scheduler.inspect(scout.id))).toBe("not_required");
 		expect(reviewGateState(scheduler.inspect(reviewer.id))).toBe("not_required");
 		expect(isReviewSatisfied(scheduler.inspect(reviewer.id))).toBe(true);
-		expect(scheduler.submitResult({ summary: "Done", evidence: ["verified"] }).status).toBe("awaiting_acceptance");
 	});
 
 	it("rejects a reviewer packet without a reviewedAssignmentId", async () => {

@@ -681,7 +681,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		root.registerCustomTool(
 			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
 		);
-		root.registerCustomTool(createTasksTool(getScheduler, (path) => inspectPlannerArtifact(path)));
+		root.registerCustomTool(createTasksTool(getScheduler));
 
 		const capabilityProvider: ChildObserveCapabilityProvider = {
 			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),

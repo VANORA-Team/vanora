@@ -50,7 +50,6 @@ type RebindContext = {
 	updateTerminalTitle: () => void;
 	closeAgentView: () => void;
 	bindOrchestratorPanel: () => void;
-	promptPendingMainTask: () => void;
 };
 
 type ReloadCommandContext = {
@@ -287,7 +286,6 @@ describe("regression #5943: session_start transient UI", () => {
 				updateTerminalTitle: () => {},
 				closeAgentView: () => {},
 				bindOrchestratorPanel: () => {},
-				promptPendingMainTask: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
@@ -340,7 +338,6 @@ describe("regression #5943: session_start transient UI", () => {
 				updateTerminalTitle: () => {},
 				closeAgentView: () => {},
 				bindOrchestratorPanel: () => {},
-				promptPendingMainTask: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
@@ -396,7 +393,6 @@ describe("regression #5943: session_start transient UI", () => {
 				updateTerminalTitle: () => {},
 				closeAgentView: () => {},
 				bindOrchestratorPanel: () => {},
-				promptPendingMainTask: () => {},
 			};
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });

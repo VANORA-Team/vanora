@@ -6,19 +6,6 @@ import { Value } from "typebox/value";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { HealthBoard } from "./health.ts";
-import {
-	abandonResult,
-	acceptResult,
-	approvePlan,
-	MAIN_TASK_ENTRY,
-	type MainTask,
-	type MainTaskResult,
-	proposePlan,
-	readMainTask,
-	rejectPlan,
-	rejectResult,
-	submitResult,
-} from "./main-task.ts";
 import { ProgressTracker } from "./progress.ts";
 import type { SessionHost, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
@@ -224,7 +211,6 @@ export const AssignmentSchema = Type.Object({
 	agentId: Type.Optional(Type.String()),
 	// @deprecated Legacy restore only: read by the one-way TASK_GROUP_ENTRY migration; never written.
 	taskGroupId: Type.Optional(Type.String()),
-	mainTaskId: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String()),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
@@ -311,7 +297,6 @@ export interface TaskSchedulerOptions {
 
 export type TaskSchedulerEvent =
 	| { type: "task"; task: Assignment }
-	| { type: "main_task_changed"; task: MainTask }
 	| { type: "message"; from: string; to: string; id: string }
 	| { type: "error"; error: string };
 
@@ -354,10 +339,6 @@ export const CHILD_EXCLUDED_TOOLS = [
 	"child_observe",
 	"worktree",
 ];
-
-function roleClass(role: AgentRole): "read" | "write" {
-	return role === "worker" ? "write" : "read";
-}
 
 /**
  * Scouts and reviewers inspect and maintain todos; planners work from findings only and have no
@@ -796,12 +777,6 @@ export class TaskScheduler {
 		if (!Value.Check(AgentRoleSchema, request.role)) throw new Error("Invalid agent role");
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
-		const mainTask = this.getMainTask();
-		const mainTaskId =
-			mainTask && ["pending_approval", "running", "awaiting_acceptance"].includes(mainTask.status)
-				? mainTask.id
-				: undefined;
-		this.assertWriteAllowed(request.role, mainTaskId);
 		const knownIds = new Set(this.list().map((item) => item.id));
 		for (const dependency of request.dependsOn ?? []) {
 			if (!knownIds.has(dependency)) throw new Error(`Unknown dependency assignment: ${dependency}`);
@@ -897,7 +872,6 @@ export class TaskScheduler {
 		const task: Assignment = {
 			id: randomUUID(),
 			ownerId: this.root.sessionId,
-			...(mainTaskId ? { mainTaskId } : {}),
 			...(request.worktreeId ? { worktreeId: request.worktreeId } : {}),
 			...(request.plannerPath ? { plannerPath: request.plannerPath } : {}),
 			...(normalized.skipPlanningReason ? { skipPlanningReason: normalized.skipPlanningReason } : {}),
@@ -981,16 +955,11 @@ export class TaskScheduler {
 		if (task.status !== "created") return this.continue(id, instruction, signal);
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
-		this.assertWriteAllowed(task.request.role, task.mainTaskId);
 		this.recordDispatch(task.id);
 		this.save({ ...task, status: "queued", message: instruction });
 		this.suspended = false;
 		this.pump();
 		return this.inspect(id);
-	}
-
-	getMainTask(): MainTask | undefined {
-		return readMainTask(this.root.sessionManager.getBranch());
 	}
 
 	activeAttemptForAgent(agentId: string): Assignment | undefined {
@@ -1010,74 +979,6 @@ export class TaskScheduler {
 		return this.isActiveAttemptBindingCurrent(binding) ? "active_attempt" : "inactive_attempt";
 	}
 
-	proposePlan(goal: string, plan: string, savedPlanEvidence?: string): MainTask {
-		const main = proposePlan(this.getMainTask(), goal, plan, { id: randomUUID(), now: Date.now() });
-		if (savedPlanEvidence?.trim()) {
-			return this.saveMainTask({
-				...main,
-				planEvidence: [savedPlanEvidence.trim().slice(0, 4000)],
-			});
-		}
-		return this.saveMainTask(main);
-	}
-
-	approvePlan(): MainTask {
-		return this.saveMainTask(approvePlan(this.getMainTask(), Date.now()));
-	}
-
-	rejectPlan(): MainTask {
-		return this.saveMainTask(rejectPlan(this.getMainTask(), Date.now()));
-	}
-
-	submitResult(result: MainTaskResult): MainTask {
-		const current = this.getMainTask();
-		if (!current) throw new Error("No main task is awaiting a result");
-		this.assertMainTaskExecutionsSettled(current);
-		return this.saveMainTask(submitResult(current, result, Date.now()));
-	}
-
-	acceptResult(): MainTask {
-		const current = this.getMainTask();
-		if (!current) throw new Error("No main task is awaiting acceptance");
-		this.assertMainTaskExecutionsSettled(current);
-		return this.saveMainTask(acceptResult(current, Date.now()));
-	}
-
-	rejectResult(message?: string): { task: MainTask; feedback: string } {
-		const task = this.saveMainTask(rejectResult(this.getMainTask(), Date.now()));
-		return { task, feedback: message?.trim() || "请根据验收反馈返修。" };
-	}
-
-	abandonResult(): MainTask {
-		return this.saveMainTask(abandonResult(this.getMainTask(), Date.now()));
-	}
-
-	private assertMainTaskExecutionsSettled(mainTask: MainTask): void {
-		for (const task of this.list()) {
-			if (task.mainTaskId !== mainTask.id) continue;
-			if (["created", "queued", "running"].includes(task.status))
-				throw new Error(`Main task has unsettled executions in task ${task.id} (${task.status})`);
-		}
-		const unreviewed = this.list().find(
-			(assignment) =>
-				assignment.mainTaskId === mainTask.id &&
-				assignment.status === "completed" &&
-				!isReviewSatisfied(assignment),
-		);
-		if (unreviewed) {
-			const gate = reviewGateState(unreviewed);
-			const reason =
-				gate === "stale"
-					? "review was invalidated by a new attempt"
-					: gate === "failed"
-						? `review outcome was ${unreviewed.review?.outcome}`
-						: "has not been reviewed";
-			throw new Error(
-				`Cannot submit the main task while assignment ${unreviewed.id} (${unreviewed.request.role}) ${reason}`,
-			);
-		}
-	}
-
 	/** Internal convenience for host integrations. The model-facing lifecycle uses task and subagent tools. */
 	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<TaskDelegationResult> {
 		const assignment = await this.createAssignment(request, signal);
@@ -1089,7 +990,6 @@ export class TaskScheduler {
 		if (!message.trim() || message.length > 16000) throw new Error("Continuation must contain 1 to 16000 characters");
 		signal?.throwIfAborted();
 		this.assertDispatchAllowed();
-		this.assertWriteAllowed(task.request.role, task.mainTaskId);
 		if (["running", "queued", "created"].includes(task.status)) throw new Error("Task is already active or unsent");
 		const current = task;
 		let assignedWorktreeCwd: string | undefined;
@@ -1492,14 +1392,6 @@ export class TaskScheduler {
 		return { isError: result.message.isError, ...(exitCode === undefined ? {} : { exitCode }) };
 	}
 
-	private saveMainTask(task: MainTask): MainTask {
-		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
-		const snapshot = structuredClone(task);
-		this.root.sessionManager.appendCustomEntry(MAIN_TASK_ENTRY, snapshot);
-		this.emit({ type: "main_task_changed", task: structuredClone(snapshot) });
-		return structuredClone(snapshot);
-	}
-
 	private inspectDependency(id: string): {
 		taskId: string;
 		status: string;
@@ -1551,18 +1443,6 @@ export class TaskScheduler {
 		this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
 	}
 
-	private assertWriteAllowed(role: AgentRole, mainTaskId?: string): void {
-		if (roleClass(role) !== "write") return;
-		const mainTask = this.getMainTask();
-		if (mainTaskId && mainTask?.id !== mainTaskId)
-			throw new Error("The main task changed after this task was created; inspect the current plan before writing");
-		const status = mainTask?.status;
-		if (status === "pending_approval") throw new Error("方案待用户确认，暂不能派发写任务");
-		if (status === "awaiting_acceptance") throw new Error("请先验收或返修，再派发写任务");
-		if (mainTaskId && status === "accepted") throw new Error("主任务已验收，不能继续修改其执行项");
-		if (status === "rejected") throw new Error("主任务已拒绝或放弃，不能派发写任务");
-	}
-
 	private assertDispatchAllowed(): void {
 		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
 		if (this.storageFailed)
@@ -1586,18 +1466,6 @@ export class TaskScheduler {
 			// A previous notification may have changed this task or the active branch.
 			const task = this.list().find((item) => item.id === id);
 			if (!task || task.status !== "queued" || this.active.has(task.id)) continue;
-			try {
-				this.assertWriteAllowed(task.request.role, task.mainTaskId);
-			} catch (error) {
-				const stalled: Assignment = {
-					...task,
-					status: "stalled",
-					error: error instanceof Error ? error.message : String(error),
-				};
-				this.save(stalled);
-				this.notify(stalled);
-				continue;
-			}
 			const dependencies = (task.request.dependsOn ?? []).map((id) => this.inspectDependency(id));
 			if (
 				dependencies.some((dependency) =>

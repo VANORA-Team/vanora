@@ -5,7 +5,6 @@ import { renderLayoutFrame } from "../../tui/src/layout.ts";
 import { computeCacheHitRate } from "../src/core/cache-stats.ts";
 import { getMessageKeys, setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import type { MainTaskStatus } from "../src/core/main-task.ts";
 import type { WorktreeSnapshot } from "../src/core/worktree-manager.ts";
 import { AgentTranscriptView, planAgentTranscript } from "../src/modes/interactive/components/agent-transcript.ts";
 import {
@@ -186,38 +185,6 @@ describe("orchestrator panel", () => {
 		);
 		expect(rows.find((row) => row.kind === "agent")?.text).toContain(t("orchestrator.review.issues_found"));
 		expect(rows.find((row) => row.kind === "todo")?.text).toBe("    [x] run checks");
-	});
-
-	test("shows the main-task status on the root row", () => {
-		const base = { agents: [agent({ taskId: "task-1" })], selectedIndex: 0 };
-		const runningLine = `  ${t("orchestrator.panel.orchestratorRunning")}`;
-		expect(buildAgentRows({ ...base, mainTaskStatus: "pending_approval" }, undefined)[0]?.text).toBe(
-			`${runningLine} · ${t("orchestrator.mainTask.status.pendingApproval")}`,
-		);
-		expect(buildAgentRows({ ...base, mainTaskStatus: "accepted" }, undefined)[0]?.text).toContain(
-			t("orchestrator.mainTask.status.accepted"),
-		);
-		// `off` and a missing main task keep the bare orchestrator line.
-		expect(buildAgentRows({ ...base, mainTaskStatus: "off" }, undefined)[0]?.text).toBe(runningLine);
-		expect(buildAgentRows(base, undefined)[0]?.text).toBe(runningLine);
-	});
-
-	test("refreshes the root-row status from the main-task provider", () => {
-		let status: MainTaskStatus | undefined = "awaiting_acceptance";
-		const panel = new OrchestratorPanelComponent();
-		panel.setAgents([]);
-		panel.setMainTaskProvider(() => status);
-		panel.refresh();
-		const rootLine = () => stripTerminalSequences(renderPanel(panel, 60)[0] ?? "");
-
-		expect(rootLine()).toContain(t("orchestrator.mainTask.status.awaitingAcceptance"));
-		status = "rejected";
-		panel.refresh();
-		expect(rootLine()).toContain(t("orchestrator.mainTask.status.rejected"));
-		status = undefined;
-		panel.refresh();
-		expect(rootLine()).toContain(t("orchestrator.panel.orchestratorIdle"));
-		expect(rootLine()).not.toContain("·");
 	});
 
 	test("names the root row Orchestrator in en and 编排者 in zh", () => {

@@ -55,7 +55,6 @@ type AgentViewSlotContext = {
 	rebindCurrentSession(this: AgentViewSlotContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
 	applyRuntimeSettings(this: AgentViewSlotContext): void;
 	bindOrchestratorPanel(this: AgentViewSlotContext): void;
-	promptPendingMainTask(): void;
 	bindCurrentSessionExtensions(this: AgentViewSlotContext): Promise<void>;
 	updateAvailableProviderCount(this: AgentViewSlotContext): void;
 	updateEditorBorderColor(this: AgentViewSlotContext): void;
@@ -193,7 +192,6 @@ function createContext(): AgentViewSlotContext {
 		rebindCurrentSession: prototype.rebindCurrentSession,
 		applyRuntimeSettings: vi.fn(),
 		bindOrchestratorPanel: vi.fn(),
-		promptPendingMainTask: vi.fn(),
 		bindCurrentSessionExtensions: async () => {},
 		updateAvailableProviderCount: vi.fn(),
 		updateEditorBorderColor: vi.fn(),

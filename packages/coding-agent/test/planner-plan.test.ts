@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { MAIN_TASK_ENTRY, proposePlan, readMainTask } from "../src/core/main-task.ts";
 import { type PlannerPlanIdentity, PlannerPlanStore } from "../src/core/planner-plan.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { createPlannerPlanTool } from "../src/core/tools/planner-plan.ts";
@@ -344,15 +343,5 @@ describe("planner Markdown snapshots", () => {
 		mkdirSync(join(projectCwd, ".vanora"));
 		symlinkSync(outside, join(projectCwd, ".vanora", "plans"));
 		expect(() => store.write(identity, planInput)).toThrow("real directory");
-	});
-
-	it("does not approve or change the main-task state when a plan is saved", () => {
-		const { session, store, identity } = setup();
-		const mainTask = proposePlan(undefined, "Existing goal", "Await user approval", { id: "main-1", now: 10 });
-		session.appendCustomEntry(MAIN_TASK_ENTRY, mainTask);
-		const before = readMainTask(session.getBranch());
-		store.write(identity, planInput);
-		expect(readMainTask(session.getBranch())).toEqual(before);
-		expect(readMainTask(session.getBranch())?.status).toBe("pending_approval");
 	});
 });

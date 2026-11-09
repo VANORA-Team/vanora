@@ -74,19 +74,6 @@ export function formatOrchestrationActivityCall(toolName: string, args: unknown)
 					return "List tasks";
 				case "inspect":
 					return join(["Inspect task", field(params, "taskId", "task")]);
-				case "review":
-					return join([
-						"Record review",
-						field(params, "taskId", "task"),
-						field(params, "reviewOutcome", "outcome"),
-					]);
-				case "propose":
-					return join([
-						"Propose main-task plan",
-						field(params, "plannerPath", "plan") ?? field(params, "goal", "goal"),
-					]);
-				case "submit":
-					return join(["Submit main-task result", field(params, "summary", "summary")]);
 				default:
 					return `tasks · ${cleanLine(action, 48)}`;
 			}

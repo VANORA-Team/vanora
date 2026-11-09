@@ -13,7 +13,6 @@ import {
 } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
-import { MAIN_TASK_ENTRY, proposePlan } from "../../src/core/main-task.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
 import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
 import { HOST_CHILD } from "../../src/core/session-host-state.ts";
@@ -513,15 +512,14 @@ describe("orchestrator task scheduling", () => {
 		root.sessionManager.branch(anchor);
 	});
 
-	it("settles child execution without a completion ceremony or main-task acceptance", async () => {
+	it("settles child execution without a completion ceremony", async () => {
 		const { scheduler } = await setup();
 		const task = await scheduler.delegate({ role: "scout", task: "inspect completion evidence" });
 		const completed = await finished(scheduler, task.id);
 		expect(completed.status).toBe("completed");
-		expect(scheduler.getMainTask()).toBeUndefined();
 	});
 
-	it("keeps todo progress separate from main-task acceptance", async () => {
+	it("keeps todo progress separate from assignment completion", async () => {
 		const { scheduler } = await setup({
 			response: () => [
 				fauxAssistantMessage([fauxToolCall("todo", { todos: [{ content: "run checks", status: "completed" }] })], {
@@ -542,7 +540,6 @@ describe("orchestrator task scheduling", () => {
 		expect(completed.status).toBe("completed");
 		const child = scheduler.host.session(completed.agentId!);
 		expect(latestTodos(child.sessionManager.getBranch())).toEqual([{ content: "run checks", status: "completed" }]);
-		expect(scheduler.getMainTask()).toBeUndefined();
 	});
 
 	it("allows a source-only review without forcing a validation command", async () => {
@@ -708,7 +705,6 @@ describe("orchestrator task scheduling", () => {
 		expect(reviewed.status).toBe("completed");
 		expect(reviewed.reviewOutcome).toBe("passed");
 		expect(reviewed.validationCallId).toBe(call.id);
-		expect(scheduler.getMainTask()).toBeUndefined();
 	});
 
 	it("persists attempt validation provenance under the literal taskId key and resolves it", async () => {
@@ -1182,24 +1178,6 @@ describe("orchestrator task scheduling", () => {
 		await finished(scheduler, second.id);
 		expect(children).toHaveLength(2);
 		gate.release();
-	});
-
-	it("rechecks the main-task write gate when a dependency is about to release", async () => {
-		const gate = barrier();
-		const { scheduler, children, root } = await setup({ response: () => [gate.response] });
-		const blocker = await scheduler.delegate({ role: "scout", task: "hold dependency" });
-		await vi.waitFor(() => expect(children).toHaveLength(1));
-		const worker = await scheduler.delegate({ role: "worker", task: "wait for dependency", dependsOn: [blocker.id] });
-		expect(scheduler.inspect(worker.id).status).toBe("queued");
-		root.sessionManager.appendCustomEntry(
-			MAIN_TASK_ENTRY,
-			proposePlan(undefined, "planned write", "wait for approval", { id: "main-queued", now: Date.now() }),
-		);
-		gate.release();
-		await finished(scheduler, blocker.id);
-		await vi.waitFor(() => expect(scheduler.inspect(worker.id).status).toBe("stalled"));
-		expect(children).toHaveLength(2);
-		expect(scheduler.inspect(worker.id).error).toContain("方案待用户确认");
 	});
 
 	it("starts dependency-blocked work without model polling when dependencies report", async () => {

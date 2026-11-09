@@ -105,7 +105,6 @@ import { statusLine } from "../../core/goal.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { applyLanguageSetting, type LanguageSetting, t, tPlural } from "../../core/i18n/index.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
-import type { MainTask } from "../../core/main-task.ts";
 import type { McpHttpServerConfig } from "../../core/mcp-servers.ts";
 import { createCustomMessage } from "../../core/messages.ts";
 import {
@@ -225,13 +224,6 @@ import {
 import { WelcomeScreen } from "./components/welcome-screen.ts";
 import { editInExternalEditor } from "./external-editor.ts";
 import type { InputPane } from "./input-pane.ts";
-import {
-	buildAcceptanceQuestion,
-	buildPlanApprovalQuestion,
-	decideAcceptance,
-	decidePlanApproval,
-	MAIN_TASK_DECISION,
-} from "./main-task-prompt.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getDistinctModelName, getModelSearchText } from "./model-search.ts";
 import {
@@ -410,16 +402,6 @@ export function formatCrashExtensionHint(extensionMatches: readonly string[] | u
 
 function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
-}
-
-/** The two main-task states that block work until the user decides. */
-function isMainTaskAwaitingDecision(status: MainTask["status"]): boolean {
-	return status === "pending_approval" || status === "awaiting_acceptance";
-}
-
-/** Identifies one promptable state, so repeated snapshots of the same state stay quiet. */
-function mainTaskPromptKey(task: MainTask): string {
-	return `${task.id}:${task.status}:${task.updatedAt}`;
 }
 
 /**
@@ -757,10 +739,6 @@ export class InteractiveMode {
 	private readonly messageTerminalColumns = () => (this.ui.mode === "fullscreen" ? this.ui.terminal.columns : 0);
 	private readonly showMessageBlock = () => this.ui.mode === "fullscreen";
 	private sidebarEnabled = true;
-	/** Main-task states that already showed a decision prompt, so repeated snapshots stay quiet. */
-	private readonly mainTaskPrompts = new Set<string>();
-	/** True while a main-task question owns the editor slot, so Enter cannot stack a second one. */
-	private mainTaskPromptOpen = false;
 	/** The panel is only shown above this terminal width; narrower terminals fall back to the session selector. */
 	private readonly sidebarMinTerminalWidth = 100;
 	// Cache hit-rate memo for the sidebar metrics. `currentSessionMetrics()` runs on every panel render
@@ -1188,7 +1166,6 @@ export class InteractiveMode {
 		this.orchestratorPanel = new OrchestratorPanelComponent();
 		this.orchestratorPanel.setDataProvider(() => this.collectOrchestratorAgents());
 		this.orchestratorPanel.setMetricsProvider(() => this.currentSessionMetrics());
-		this.orchestratorPanel.setMainTaskProvider(() => this.runtimeHost.orchestrator?.scheduler.getMainTask()?.status);
 		this.orchestratorPanel.setTaskProvider(
 			() => this.orchestratorTaskRows(),
 			() => this.runtimeHost.orchestrator?.pendingDecisions?.() ?? 0,
@@ -1209,7 +1186,7 @@ export class InteractiveMode {
 		};
 		this.orchestratorPanel.onOpenMain = () => {
 			if (this.focusOpenDialog()) return;
-			this.handleMainRowAction();
+			this.openMainSession();
 		};
 		this.orchestratorPanel.onDeleteSelection = (target) => void this.deleteOrchestrationNode(target);
 		this.orchestratorPanel.onOpenPending = () => {
@@ -2443,8 +2420,6 @@ export class InteractiveMode {
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
-		// A restored main task may be waiting for a decision that the user never answered.
-		this.promptPendingMainTask();
 	}
 
 	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
@@ -3735,10 +3710,6 @@ export class InteractiveMode {
 		this.orchestratorPanelUnsubscribes.push(
 			orchestrator.scheduler.subscribe((event) => {
 				if (event.type === "task") refresh();
-				if (event.type === "main_task_changed") {
-					refresh();
-					this.handleMainTaskChanged(event.task);
-				}
 			}),
 		);
 		this.orchestratorPanelUnsubscribes.push(
@@ -3969,62 +3940,6 @@ export class InteractiveMode {
 		});
 	}
 
-	/**
-	 * Ask the user about a main-task state. The scheduler repeats snapshots of the same state, so the
-	 * prompt key (task, state, timestamp) makes each state ask at most once; a dismissed question is
-	 * reopened explicitly from the panel or on resume.
-	 */
-	private handleMainTaskChanged(task: MainTask): void {
-		if (!isMainTaskAwaitingDecision(task.status)) return;
-		const key = mainTaskPromptKey(task);
-		if (this.mainTaskPrompts.has(key)) return;
-		this.mainTaskPrompts.add(key);
-		this.showMainTaskPrompt(task);
-	}
-
-	/** One question at a time; a second Enter or a repeated snapshot must not stack another dialog. */
-	private showMainTaskPrompt(task: MainTask): void {
-		if (this.mainTaskPromptOpen) return;
-		this.mainTaskPromptOpen = true;
-		void this.promptMainTask(task)
-			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)))
-			.finally(() => {
-				this.mainTaskPromptOpen = false;
-			});
-	}
-
-	/**
-	 * Ask about a main task restored from disk, once per state. A dismissed question stays reopenable
-	 * from the panel's root row.
-	 */
-	private promptPendingMainTask(): void {
-		const task = this.runtimeHost.orchestrator?.scheduler.getMainTask();
-		if (!task || !isMainTaskAwaitingDecision(task.status)) return;
-		const key = mainTaskPromptKey(task);
-		if (this.mainTaskPrompts.has(key)) return;
-		this.mainTaskPrompts.add(key);
-		this.showMainTaskPrompt(task);
-	}
-
-	/**
-	 * Reopen the waiting question after a dismissal, reading the current snapshot so goal, plan,
-	 * evidence, and summary are never stale. Returns false when nothing is waiting for a decision.
-	 */
-	private reopenMainTaskPrompt(): boolean {
-		const task = this.runtimeHost.orchestrator?.scheduler.getMainTask();
-		if (!task || !isMainTaskAwaitingDecision(task.status)) return false;
-		this.mainTaskPrompts.add(mainTaskPromptKey(task));
-		this.showMainTaskPrompt(task);
-		return true;
-	}
-
-	/** Enter on the panel's root row answers a pending decision, or leaves the read-only view. */
-	private handleMainRowAction(): void {
-		if (this.reopenMainTaskPrompt()) return;
-		this.openMainSession();
-	}
-
-	/** Both prompts use the `ask` question UI; the runtime applies the transition the answer picks. */
 	/** Open the pending-decision window and hand every answer back to the lead that asked. */
 	private async openPendingDecisions(): Promise<void> {
 		const orchestrator = this.runtimeHost.orchestrator;
@@ -4042,52 +3957,6 @@ export class InteractiveMode {
 		if (!answers) return;
 		for (const answer of answers) await orchestrator.answerPending(answer.id, answer.answer);
 		this.showStatus(t("orchestrator.pending.done"));
-	}
-
-	private async promptMainTask(task: MainTask): Promise<void> {
-		if (task.status === "pending_approval") {
-			const question = buildPlanApprovalQuestion(task);
-			const decision = decidePlanApproval(question, await this.showExtensionAsk([question]));
-			const scheduler = this.runtimeHost.orchestrator?.scheduler;
-			if (!decision || !scheduler) return;
-			if (decision.kind === "approve") {
-				scheduler.approvePlan();
-				return;
-			}
-			scheduler.rejectPlan();
-			// Wake the root so it revises the plan instead of waiting for approval that was refused.
-			await this.session.sendCustomMessage(
-				{
-					customType: MAIN_TASK_DECISION,
-					content: t("orchestrator.mainTask.planRejectedMessage", {
-						goal: task.goal,
-						reason: decision.reason ?? t("orchestrator.mainTask.noReason"),
-					}),
-					display: true,
-				},
-				{ triggerTurn: true },
-			);
-			return;
-		}
-		if (task.status !== "awaiting_acceptance") return;
-		const question = buildAcceptanceQuestion(task);
-		const decision = decideAcceptance(question, await this.showExtensionAsk([question]));
-		const scheduler = this.runtimeHost.orchestrator?.scheduler;
-		if (!decision || !scheduler) return;
-		if (decision.kind === "accept") {
-			scheduler.acceptResult();
-			return;
-		}
-		if (decision.kind === "abandon") {
-			scheduler.abandonResult();
-			this.showStatus(t("orchestrator.mainTask.abandoned"));
-			return;
-		}
-		// Rework keeps the same main task and the same worker conversation; only the feedback is new.
-		const { feedback } = scheduler.rejectResult(
-			decision.feedback ?? t("orchestrator.mainTask.reworkDefaultFeedback"),
-		);
-		await this.session.sendUserMessage(feedback);
 	}
 
 	/**

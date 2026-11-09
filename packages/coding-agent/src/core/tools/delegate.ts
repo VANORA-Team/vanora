@@ -2,26 +2,14 @@ import { StringEnum } from "@vanora/ai";
 import { type TProperties, Type } from "typebox";
 import { AGENT_ROLE_SCHEMAS, AgentRoleSchema } from "../agent-roles.ts";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
-import { unreadFinishedJobs } from "../jobs.ts";
-import type { MainTask } from "../main-task.ts";
 import {
 	type Assignment,
 	PlannerAssignmentPacketSchema,
-	ReviewEvidenceSchema,
 	ReviewerAssignmentPacketSchema,
 	ScoutAssignmentPacketSchema,
 	type TaskScheduler,
 	WorkerExecutionPacketSchema,
 } from "../task-scheduler.ts";
-
-export interface ResolvedPlannerArtifact {
-	title: string;
-	path: string;
-	updatedAt: string;
-	goal: string;
-	evidence: string[];
-	markdown: string;
-}
 
 function result<T>(value: T): AgentToolResult<T> {
 	return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
@@ -46,7 +34,6 @@ function assignmentSummary(task: Assignment, includeResult = false) {
 		...(task.plannerPath ? { plannerPath: task.plannerPath } : {}),
 		...(task.planStepId ? { planStepId: task.planStepId } : {}),
 		dependsOn: task.request.dependsOn ?? [],
-		...(task.mainTaskId ? { mainTaskId: task.mainTaskId } : {}),
 		...(task.reviewOutcome ? { reviewOutcome: task.reviewOutcome } : {}),
 		attempt: task.attempt,
 		...(errorPreview
@@ -112,98 +99,15 @@ const taskInspectParameters = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-const taskReviewCommonFields = {
-	taskId: Type.String({
-		minLength: 1,
-		description:
-			"Task id (the assignment id) of the reviewer assignment that reports the verdict, not the reviewed assignment.",
-	}),
-	reviewScope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 100 }),
-	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-};
-const taskReviewDefaultParameters = Type.Object(
-	{
-		action: Type.Literal("review"),
-		...taskReviewCommonFields,
-		reviewEvidence: Type.Optional(Type.Array(ReviewEvidenceSchema, { maxItems: 100 })),
-	},
-	{ additionalProperties: false },
-);
-const taskReviewIncompleteParameters = Type.Object(
-	{
-		action: Type.Literal("review"),
-		...taskReviewCommonFields,
-		reviewOutcome: Type.Literal("incomplete"),
-		reviewEvidence: Type.Optional(Type.Array(ReviewEvidenceSchema, { maxItems: 100 })),
-	},
-	{ additionalProperties: false },
-);
-const taskReviewPassedParameters = Type.Object(
-	{
-		action: Type.Literal("review"),
-		...taskReviewCommonFields,
-		reviewOutcome: Type.Literal("passed"),
-		reviewEvidence: Type.Array(ReviewEvidenceSchema, { minItems: 1, maxItems: 100 }),
-	},
-	{ additionalProperties: false },
-);
-const taskReviewIssuesParameters = Type.Object(
-	{
-		action: Type.Literal("review"),
-		...taskReviewCommonFields,
-		reviewOutcome: Type.Literal("issues_found"),
-		reviewEvidence: Type.Array(ReviewEvidenceSchema, { minItems: 1, maxItems: 100 }),
-	},
-	{ additionalProperties: false },
-);
-const taskProposeSavedPlanParameters = Type.Object(
-	{
-		action: Type.Literal("propose"),
-		plannerPath: Type.String({ minLength: 1, maxLength: 1000 }),
-		goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
-	},
-	{ additionalProperties: false },
-);
-const taskProposeInlinePlanParameters = Type.Object(
-	{
-		action: Type.Literal("propose"),
-		goal: Type.String({ minLength: 1, maxLength: 4000 }),
-		plan: Type.String({ minLength: 1, maxLength: 16000 }),
-	},
-	{ additionalProperties: false },
-);
-const taskSubmitParameters = Type.Object(
-	{
-		action: Type.Literal("submit"),
-		summary: Type.String({ minLength: 1, maxLength: 8000 }),
-		evidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { minItems: 1, maxItems: 50 }),
-		open: Type.Optional(Type.Array(Type.String({ maxLength: 4000 }), { maxItems: 50 })),
-	},
-	{ additionalProperties: false },
-);
-const taskParameters = Type.Union([
-	taskListParameters,
-	taskInspectParameters,
-	taskReviewDefaultParameters,
-	taskReviewIncompleteParameters,
-	taskReviewPassedParameters,
-	taskReviewIssuesParameters,
-	taskProposeSavedPlanParameters,
-	taskProposeInlinePlanParameters,
-	taskSubmitParameters,
-]);
+const taskParameters = Type.Union([taskListParameters, taskInspectParameters]);
 
-/** Read-only task view plus main-task review, propose, and submit ceremony. */
-export function createTasksTool(
-	getScheduler: () => TaskScheduler,
-	resolvePlannerArtifact?: (path: string) => ResolvedPlannerArtifact | undefined,
-) {
+/** Read-only task view. */
+export function createTasksTool(getScheduler: () => TaskScheduler) {
 	return defineTool({
 		name: "tasks",
 		label: "Tasks",
 		description:
-			"Read-only view of tasks (one task per assignment). `list` pages task summaries and optionally filters by status, role, or worktreeId; `inspect` returns one task by taskId. Use `review` with taskId (the reviewer assignment) and non-empty reviewScope; reviewOutcome may be incomplete, passed, or issues_found, and conclusive outcomes require reviewEvidence. The verdict is written to the reviewed assignment named in the reviewer packet; passed requires that assignment to be completed at the same attempt, and reviewScope plus review evidence stay required. reviewNotRun and validationCallId are optional. Use `propose` with plannerPath (and optionally its matching goal) or both goal and plan. Use `submit` with a non-empty summary and at least one evidence item; open is optional. Create and operate tasks with subagents.create and subagents.send; subagents.stop cancels execution and subagents.close releases the agent session. Link planner-backed tasks with plannerPath; set skipPlanningReason when a direct worker needs no plan. Do not create a worker task for a blocked planner step. Main-task proposal and submission remain separate from agent completion. Every worker and planner assignment requires a reviewer assignment and tasks.review with outcome passed before its dependents release or tasks.submit succeeds. After issues_found or incomplete, send the evidence to the same assignment with subagents.send, then create a new reviewer assignment and review again.",
+			"Read-only view of tasks (one task per assignment). `list` pages task summaries and optionally filters by status, role, or worktreeId; `inspect` returns one task by taskId. Create and operate tasks with subagents.create and subagents.send; subagents.stop cancels execution and subagents.close releases the agent session. Link planner-backed tasks with plannerPath; set skipPlanningReason when a direct worker needs no plan. Do not create a worker task for a blocked planner step. Every worker and planner assignment requires a passing reviewer assignment before its dependents release; after issues_found or incomplete, send the evidence to the same assignment with subagents.send, then create a new reviewer assignment and review again. Agent completion is separate from user acceptance.",
 		exposure: "model-only",
 		parameters: taskParameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
@@ -232,73 +136,6 @@ export function createTasksTool(
 					rejectUnexpectedFields(params.action, params, ["taskId"]);
 					if (!params.taskId) throw new Error("taskId is required");
 					return result(assignmentSummary(scheduler.inspect(params.taskId), true));
-				}
-				case "review": {
-					rejectUnexpectedFields(params.action, params, [
-						"taskId",
-						"reviewOutcome",
-						"reviewScope",
-						"reviewEvidence",
-						"reviewNotRun",
-						"validationCallId",
-					]);
-					if (!params.taskId) throw new Error("taskId is required");
-					if (!params.reviewScope?.length || params.reviewScope.some((item) => !item.trim()))
-						throw new Error("review requires a non-empty reviewScope");
-					const reviewOutcome = "reviewOutcome" in params ? params.reviewOutcome : undefined;
-					const reviewEvidence = "reviewEvidence" in params ? params.reviewEvidence : undefined;
-					if (
-						reviewOutcome !== undefined &&
-						reviewOutcome !== "incomplete" &&
-						(!reviewEvidence?.length ||
-							reviewEvidence.some(
-								(item) => !item.claim.trim() || (reviewOutcome === "passed" && !item.validationCallId?.trim()),
-							))
-					)
-						throw new Error("Conclusive review outcomes require non-empty reviewEvidence");
-					const review = scheduler.recordReviewOutcome(
-						params.taskId,
-						reviewOutcome ?? "incomplete",
-						params.reviewScope ?? [],
-						reviewEvidence ?? [],
-						params.reviewNotRun ?? [],
-						params.validationCallId,
-					);
-					return result(assignmentSummary(review, true));
-				}
-				case "propose": {
-					const plannerPath = "plannerPath" in params ? params.plannerPath : undefined;
-					const plan = "plan" in params ? params.plan : undefined;
-					rejectUnexpectedFields(params.action, params, plannerPath ? ["plannerPath", "goal"] : ["goal", "plan"]);
-					if (!plannerPath && (!params.goal?.trim() || !plan?.trim()))
-						throw new Error("propose requires plannerPath or both goal and plan");
-					const artifact = plannerPath ? resolvePlannerArtifact?.(plannerPath) : undefined;
-					if (plannerPath && !artifact) throw new Error(`Unknown planner file: ${plannerPath}`);
-					if (artifact && params.goal?.trim() && params.goal.trim() !== artifact.goal)
-						throw new Error("goal must match the saved planner file");
-					const goal = artifact?.goal ?? params.goal ?? "";
-					const planText = artifact?.markdown ?? plan ?? "";
-					const savedPlanEvidence = artifact ? `planner file: ${artifact.path}` : undefined;
-					const task = scheduler.proposePlan(goal, planText, savedPlanEvidence);
-					return result({ id: task.id, goal: task.goal, status: task.status, plannerPath: artifact?.path });
-				}
-				case "submit": {
-					rejectUnexpectedFields(params.action, params, ["summary", "evidence", "open"]);
-					if (!params.summary?.trim() || !params.evidence?.length || params.evidence.some((item) => !item.trim()))
-						throw new Error("submit requires a non-empty summary and at least one non-empty evidence item");
-					const unreadJobs = unreadFinishedJobs().map((job) => ({
-						jobId: job.id,
-						command: job.command.slice(0, 200),
-						status: job.status,
-						exitCode: job.exitCode,
-						finishedAt: job.finishedAt,
-					}));
-					const task = scheduler.submitResult({
-						summary: params.summary ?? "",
-						evidence: params.evidence ?? [],
-						open: params.open,
-					});
-					return result({ ...mainTaskSummary(task), ...(unreadJobs.length ? { unreadJobs } : {}) });
 				}
 			}
 		},
@@ -429,7 +266,7 @@ const ReviewerCreatePacketSchema = Type.Object(
 		reviewedAssignmentId: Type.String({
 			minLength: 1,
 			description:
-				"Task id (the assignment id) of the worker or planner task being reviewed; must be completed before tasks.review records the verdict.",
+				"Task id (the assignment id) of the worker or planner task being reviewed; must be completed before the reviewer's report records the verdict.",
 		}),
 	},
 	{ additionalProperties: false },
@@ -437,15 +274,6 @@ const ReviewerCreatePacketSchema = Type.Object(
 
 const subagentParameters = createSubagentParameters(optionalWorktreeTaskFields);
 const subagentRequiredWorktreeParameters = createSubagentParameters(requiredWorktreeTaskFields);
-
-function mainTaskSummary(task: MainTask) {
-	return {
-		id: task.id,
-		goal: task.goal,
-		status: task.status,
-		...(task.result ? { summary: task.result.summary, evidenceCount: task.result.evidence.length } : {}),
-	};
-}
 
 /** Creates and operates tasks; each task is one assignment with one agent. */
 export function createTaskSubagentTool(
@@ -458,8 +286,8 @@ export function createTaskSubagentTool(
 		name: "subagents",
 		label: "Subagent",
 		description: requireWorktreeId
-			? "Create and manage tasks, one assignment per task. Every `create` requires task, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree and record the verdict with tasks.review instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks require a passing tasks.review before their dependents run or tasks.submit succeeds; scout and reviewer tasks are not reviewed."
-			: "Create and manage tasks, one assignment per task. Use `create` with task and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree and record the verdict with tasks.review instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. Optional scope narrows the task. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks require a passing tasks.review before their dependents run or tasks.submit succeeds; scout and reviewer tasks are not reviewed.",
+			? "Create and manage tasks, one assignment per task. Every `create` requires task, role, worktreeId from worktree.list, and a role-matched packet. Use worktreeId=root for the primary worktree. Scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree; the reviewer's report records the verdict instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks need a passing reviewer verdict before their dependents run; scout and reviewer tasks are not reviewed."
+			: "Create and manage tasks, one assignment per task. Use `create` with task and role plus a role-matched packet: scouts need a question, targets, evidence requirements, and findings topic; planners need goal, scope, inputs, and required outputs; for review, use role=reviewer with reviewedAssignmentId naming the worker or planner assignment, plus target/scope/acceptance/evidenceRequirements; use the reviewed assignment's worktree; the reviewer's report records the verdict instead of self-reporting; direct workers need a complete execution packet and skipPlanningReason when no plan is needed. `create` also accepts title, context, acceptance, dependsOn (task ids), plannerPath, and skipPlanningReason. Optional scope narrows the task. Optional worktreeId selects its worktree; if omitted, the parent session's working directory is used. For a planner-backed worker task, use role=worker and planStepId; omit assignmentPacket because the scheduler resolves it and rejects blocked steps or incomplete dependencies. `create` persists the child session but does not start a model run. `send` requires taskId; omit message to start a created task, or provide feedback to start or continue it. `stop` cancels execution; `close` releases the agent session without completing the task. Use the `tasks` tool to list or inspect tasks. Worker and planner tasks need a passing reviewer verdict before their dependents run; scout and reviewer tasks are not reviewed.",
 		exposure: "model-only",
 		parameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {

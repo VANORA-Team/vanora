@@ -15,7 +15,6 @@ import {
 	wrapTextWithAnsi,
 } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
-import type { MainTaskStatus } from "../../../core/main-task.ts";
 import type { Assignment } from "../../../core/task-scheduler.ts";
 import { type TodoItem, todoMarker } from "../../../core/todo.ts";
 import type { WorktreeSnapshot } from "../../../core/worktree-manager.ts";
@@ -66,8 +65,6 @@ export interface OrchestratorPanelInput {
 	selectedIndex: number;
 	/** Whether the main session row, not an agent, is the highlighted entry. */
 	mainSelected?: boolean;
-	/** Main-task state shown on the root row; absent before the first goal. */
-	mainTaskStatus?: MainTaskStatus;
 	maxTodosPerAgent?: number;
 	/** Single-view grouping switch; enabled by the host when a worktree provider exists. */
 	worktreeGrouping?: boolean;
@@ -313,24 +310,6 @@ export function orderAgentsByStatus(agents: readonly OrchestratorPanelAgent[]): 
 	return [...agents].sort((a, b) => agentStatusTier(a.status) - agentStatusTier(b.status));
 }
 
-/** Main-task states that own the conversation; `off` has no row label. */
-export function formatMainTaskStatus(status: MainTaskStatus): string | undefined {
-	switch (status) {
-		case "off":
-			return undefined;
-		case "pending_approval":
-			return t("orchestrator.mainTask.status.pendingApproval");
-		case "running":
-			return t("orchestrator.mainTask.status.running");
-		case "awaiting_acceptance":
-			return t("orchestrator.mainTask.status.awaitingAcceptance");
-		case "accepted":
-			return t("orchestrator.mainTask.status.accepted");
-		case "rejected":
-			return t("orchestrator.mainTask.status.rejected");
-	}
-}
-
 /** Panel footer hints. Key names come from the keybinding table, never from literals. */
 function panelHint(selectedWorktreeId?: string): string {
 	const separator = theme.fg("dim", " · ");
@@ -430,15 +409,14 @@ export function groupAgentsByWorktree(
 /** Build the panel tree without touching session state, so rendering and tests share one path. */
 export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: string): OrchestratorPanelRow[] {
 	// The first row always returns to the main conversation, so the panel is never a dead end while
-	// a child transcript is open. Its trailing status describes the main task, when there is one.
-	const mainStatus = input.mainTaskStatus ? formatMainTaskStatus(input.mainTaskStatus) : undefined;
+	// a child transcript is open.
 	const running = input.agents.some((agent) => agent.status === "running" || agent.status === "queued");
 	const rows: OrchestratorPanelRow[] = [
 		{
 			kind: "main",
 			selected: input.mainSelected === true,
 			prefix: "  ",
-			text: `${input.mainSelected === true ? "›" : " "} ${t(running ? "orchestrator.panel.orchestratorRunning" : "orchestrator.panel.orchestratorIdle")}${mainStatus ? ` · ${mainStatus}` : ""}`,
+			text: `${input.mainSelected === true ? "›" : " "} ${t(running ? "orchestrator.panel.orchestratorRunning" : "orchestrator.panel.orchestratorIdle")}`,
 		},
 	];
 	const pending = input.pendingCount ?? 0;
@@ -770,7 +748,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private mainSelected = false;
 	private _focused = false;
 	private metrics: OrchestratorPanelMetrics | undefined;
-	private mainTaskStatus: MainTaskStatus | undefined;
 	private tasks: OrchestratorPanelTask[] = [];
 	private readonly expandedTaskIds = new Set<string>();
 	private selectedTaskTreeId: string | undefined;
@@ -779,7 +756,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private worktreeProvider?: () => Promise<WorktreeSnapshot[]>;
 	private worktreeInUseProvider?: (id: string) => boolean;
 	private metricsProvider?: () => OrchestratorPanelMetrics | undefined;
-	private mainTaskProvider?: () => MainTaskStatus | undefined;
 	private taskProvider?: () => OrchestratorPanelTask[];
 	private pendingProvider?: () => number;
 	private worktreeRefreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -939,11 +915,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.metricsProvider = provider;
 	}
 
-	/** The host owns the main-task lifecycle, so the row only pulls its state on refresh. */
-	setMainTaskProvider(provider: (() => MainTaskStatus | undefined) | undefined): void {
-		this.mainTaskProvider = provider;
-	}
-
 	setAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		this.applyAgents(agents);
 		this.invalidate();
@@ -968,11 +939,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			const metrics = this.metricsProvider();
 			if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
 			this.metrics = metrics;
-		}
-		if (this.mainTaskProvider) {
-			const status = this.mainTaskProvider();
-			if (this.mainTaskStatus !== status) this.textSelection.clear();
-			this.mainTaskStatus = status;
 		}
 		this.invalidate();
 		this.onUpdate?.();
@@ -1108,7 +1074,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				agents: this.agents,
 				selectedIndex: Math.max(0, this.selectedAgentIndex()),
 				mainSelected: this.mainSelected,
-				mainTaskStatus: this.mainTaskStatus,
 				// Grouping is enabled by the host wiring a provider, not by how many worktrees exist yet.
 				worktreeGrouping: this.worktreeProvider !== undefined,
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
