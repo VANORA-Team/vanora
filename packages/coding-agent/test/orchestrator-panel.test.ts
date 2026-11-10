@@ -1657,6 +1657,28 @@ describe("orchestrator panel", () => {
 		expect(provider.list).toHaveBeenCalledTimes(3);
 	});
 
+	test("re-pulls the worktree list as a side effect of refresh(), debounced", async () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "a1" })]);
+		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
+		panel.setWorktreeProvider(provider.list, provider.isInUse);
+		await flushWorktreeRefresh();
+		expect(provider.list).toHaveBeenCalledTimes(1);
+
+		panel.refresh();
+		// Debounced: not pulled synchronously with refresh().
+		expect(provider.list).toHaveBeenCalledTimes(1);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(provider.list).toHaveBeenCalledTimes(2);
+
+		// Bursts of refreshes collapse into one extra pull.
+		panel.refresh();
+		panel.refresh();
+		panel.refresh();
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(provider.list).toHaveBeenCalledTimes(3);
+	});
+
 	test("runs create, integrate, and remove on the selected non-root group header", async () => {
 		const panel = await groupedPanel(
 			[worktree({ id: "wt-a", name: "alpha", branch: "feature" })],

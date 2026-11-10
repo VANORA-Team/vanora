@@ -969,6 +969,9 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		this.invalidate();
 		this.onUpdate?.();
+		// Agent, model, and host mutations of the worktree list do not flow through panel
+		// actions, so piggyback a debounced re-pull onto every refresh cycle.
+		this.refreshWorktrees();
 	}
 
 	/** Refresh worktree status after a completed create, integration, or removal action. */

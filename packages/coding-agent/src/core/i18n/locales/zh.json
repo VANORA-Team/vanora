@@ -68,7 +68,7 @@
 	"orchestrator.worktree.alreadyIntegrated": "{source} 已包含在 {target} 的历史中",
 	"orchestrator.worktree.noIntegrateTargets": "没有可 rebase 到当前 worktree 的干净、空闲且关联分支的 worktree。",
 	"orchestrator.worktree.removeTitle": "移除 worktree",
-	"orchestrator.worktree.removeConfirm": "移除 {name}（{branch}），路径为 {path}？会保留分支。worktree 不能有未提交或被忽略的文件。",
+	"orchestrator.worktree.removeConfirm": "移除 {name}（{branch}），路径为 {path}？将连同创建它的分支一起删除。worktree 不能有未提交或被忽略的文件。",
 	"orchestrator.worktree.removed": "已移除 worktree {name}。",
 	"orchestrator.agentView.readOnly": "子代理记录（只读）",
 	"orchestrator.agentView.backHint": "返回对话",
