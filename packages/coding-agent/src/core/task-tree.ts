@@ -104,7 +104,6 @@ export interface Subtask {
 	/** The scheduler assignment that runs this subtask; survives a restart. */
 	assignmentId?: string;
 	worktreeId?: string;
-	landingId?: string;
 	state: SubtaskState;
 	attempt: number;
 }
