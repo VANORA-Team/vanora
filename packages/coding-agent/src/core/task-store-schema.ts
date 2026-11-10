@@ -73,6 +73,8 @@ export const TaskSchema = Type.Object({
 	plannerPath: Type.Optional(Type.String()),
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt: Type.Optional(Type.Integer()),
+	/** When the task reached a terminal phase (done or abandoned); absent while it can still run. */
+	settledAt: Type.Optional(Type.Integer()),
 	createdAt: Type.Integer(),
 });
 

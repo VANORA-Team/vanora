@@ -73,6 +73,8 @@ export interface Task {
 	scoutFindings?: string[];
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt?: number;
+	/** When the task reached a terminal phase (done or abandoned); those phases have no way back, so it is stamped once. */
+	settledAt?: number;
 	createdAt: number;
 }
 
@@ -139,7 +141,8 @@ export function canMoveTask(from: TaskPhase, to: TaskPhase): boolean {
 export function moveTask(task: Task, to: TaskPhase, now = Date.now()): Task {
 	if (!canMoveTask(task.phase, to)) throw new Error(`A task cannot move from ${task.phase} to ${to}`);
 	const frozenAt = to === "ready" && task.frozenAt === 0 ? now : task.frozenAt;
-	return { ...task, phase: to, frozenAt };
+	const settledAt = to === "done" || to === "abandoned" ? now : undefined;
+	return { ...task, phase: to, frozenAt, ...(settledAt !== undefined ? { settledAt } : {}) };
 }
 
 /** Whether a subtask may move from one state to another. */

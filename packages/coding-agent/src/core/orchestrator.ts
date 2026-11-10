@@ -1039,9 +1039,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
 						total: subtasks.length,
 						startedAt: task.frozenAt > 0 ? task.frozenAt : task.createdAt,
+						// A settled task's end is its settle stamp unless a later delivery result says otherwise.
 						...(settled
 							? {
-									endedAt: Math.max(0, ...(task.doneResults ?? []).map((result) => result.at)) || undefined,
+									endedAt:
+										Math.max(task.settledAt ?? 0, ...(task.doneResults ?? []).map((result) => result.at)) ||
+										undefined,
 								}
 							: {}),
 						worktrees: [

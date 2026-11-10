@@ -46,6 +46,15 @@ describe("task phases", () => {
 	it("does not reopen a finished task", () => {
 		expect(() => moveTask(task({ phase: "done" }), "active")).toThrow("cannot move from done");
 	});
+
+	it("stamps the time a task settles into a terminal phase", () => {
+		expect(moveTask(task({ phase: "integrating" }), "done", 42).settledAt).toBe(42);
+		expect(moveTask(task({ phase: "ready" }), "abandoned", 5).settledAt).toBe(5);
+	});
+
+	it("leaves the settle time off while the task can still run", () => {
+		expect(moveTask(task({ phase: "drafting" }), "awaiting_user", 42).settledAt).toBeUndefined();
+	});
 });
 
 describe("subtask states", () => {
