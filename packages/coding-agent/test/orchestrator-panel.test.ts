@@ -1984,6 +1984,64 @@ describe("read-only agent transcript", () => {
 		expect(texts[4]).toContain("scout succeeded");
 	});
 
+	test("drops a task's worktree row once the snapshot no longer lists the worktree", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				expandedTaskIds: ["t-1"],
+				worktreeGrouping: true,
+				worktrees: [{ id: "root", name: "root" }],
+				tasks: [
+					{
+						taskId: "t-1",
+						title: "保存按钮",
+						done: 0,
+						total: 1,
+						worktrees: [
+							{ worktreeId: "wt-removed", subtasks: [{ role: "scout", state: "succeeded" }] },
+							{ worktreeId: "root", subtasks: [] },
+						],
+					},
+				],
+			},
+			undefined,
+		);
+		const texts = rows.map((row) => row.text).join("\n");
+		// The removed worktree stops rendering even though the task store still holds its id.
+		expect(texts).not.toContain("wt-removed");
+		expect(texts).toContain("root");
+	});
+
+	test("renders worktrees no task claims below the task tree", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				worktreeGrouping: true,
+				worktrees: [
+					{ id: "root", name: "root" },
+					{ id: "wt-standalone", name: "scratch" },
+				],
+				tasks: [
+					{
+						taskId: "t-1",
+						title: "保存按钮",
+						done: 0,
+						total: 1,
+						worktrees: [{ worktreeId: "wt-task", worktreeName: "分支任务", subtasks: [] }],
+					},
+				],
+			},
+			undefined,
+		);
+		const texts = rows.map((row) => row.text).join("\n");
+		// A standalone worktree is selectable (and deletable) instead of invisible.
+		expect(texts).toContain("scratch");
+		// A claimed worktree missing from the snapshot still does not render.
+		expect(texts).not.toContain("分支任务");
+	});
+
 	test("leaves the tree out when the host has no task store", () => {
 		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
 		expect(rows.some((row) => row.kind === "pending" || row.kind === "task")).toBe(false);
