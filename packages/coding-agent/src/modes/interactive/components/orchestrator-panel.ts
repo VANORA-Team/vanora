@@ -981,6 +981,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		if (JSON.stringify(this.agents) !== JSON.stringify(agents)) this.textSelection.clear();
+		// A task row vanishes with its task; a selection left on it would render no cursor anywhere.
+		const taskIds = new Set(this.tasks.map((task) => task.taskId));
+		if (this.selectedTaskTreeId !== undefined && !taskIds.has(this.selectedTaskTreeId))
+			this.selectedTaskTreeId = undefined;
 		const previousTaskId = this.selectedTaskId;
 		const previousWorktreeId = this.selectedWorktreeId;
 		const previousMainSelected = this.mainSelected;

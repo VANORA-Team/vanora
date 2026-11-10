@@ -95,6 +95,19 @@ describe("pending window", () => {
 		expect(text).toContain("A: now");
 	});
 
+	test("the repeat-previous row answers with the previous option", () => {
+		const p = window(tasks);
+		// Answer the first stateless question so a previous answer exists for the second one.
+		p.input(tab, tab, "y", "e", "s", enter);
+		// Back to the task list, key 3 selects the pseudo row past the two options, and Enter
+		// repeats the previous answer.
+		p.input(tab, "3", enter);
+		expect(p.done).toHaveBeenCalledWith([
+			{ id: "p-1", answer: "yes" },
+			{ id: "p-2", answer: "yes" },
+		]);
+	});
+
 	test("cycles the task list, the conversation and the answer field", () => {
 		const p = window(tasks);
 		p.input(tab);

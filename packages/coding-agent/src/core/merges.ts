@@ -43,11 +43,3 @@ export function canRequest(candidate: MergeCandidate | undefined): { admitted: b
 	if (candidate.checkedAt === 0) return { admitted: false, reason: "Not checked yet" };
 	return { admitted: true };
 }
-
-/** Moving to the mainline requires the first gate; the result still needs its own review. */
-export function canRebase(candidate: MergeCandidate | undefined): { admitted: boolean; reason?: string } {
-	if (!candidate) return { admitted: false, reason: "Unknown branch" };
-	if (candidate.state === "merged") return { admitted: false, reason: "Already landed" };
-	if (candidate.state !== "requested") return { admitted: false, reason: "Not approved to land yet" };
-	return { admitted: true };
-}

@@ -72,22 +72,31 @@ export class TaskDispatcher {
 			...(input.ref ? { ref: input.ref } : {}),
 			...(worktreeId ? { worktreeId } : {}),
 		});
-		const assignment = await this.gateway.createAssignment({
-			role: input.role,
-			task: input.task,
-			...(input.ref ? { ref: input.ref } : {}),
-			...(worktreeId ? { worktreeId } : {}),
-			...(input.packet !== undefined ? { packet: input.packet } : {}),
-			...(plannerPath ? { plannerPath } : {}),
-		});
-		this.store.setSubtaskAssignment(subtask.id, assignment.id);
-		await this.gateway.sendAssignment(assignment.id);
+		let assignmentId: string;
+		try {
+			const assignment = await this.gateway.createAssignment({
+				role: input.role,
+				task: input.task,
+				...(input.ref ? { ref: input.ref } : {}),
+				...(worktreeId ? { worktreeId } : {}),
+				...(input.packet !== undefined ? { packet: input.packet } : {}),
+				...(plannerPath ? { plannerPath } : {}),
+			});
+			this.store.setSubtaskAssignment(subtask.id, assignment.id);
+			await this.gateway.sendAssignment(assignment.id);
+			if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
+			assignmentId = assignment.id;
+		} catch (error) {
+			// A subtask whose agent never started is a record of a dead end, not a queued one:
+			// leaving it queued would let the UI show work that does not exist.
+			this.store.moveSubtask(subtask.id, "failed");
+			throw error;
+		}
 		this.store.moveSubtask(subtask.id, "running");
-		if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
 		// The first worker turns a ready task active; delivery and landing carry it further.
 		if (input.role === "worker" && this.store.requireTask(input.taskId).phase === "ready")
 			this.store.moveTask(input.taskId, "active");
-		return { subtask: this.store.requireSubtask(subtask.id), assignmentId: assignment.id };
+		return { subtask: this.store.requireSubtask(subtask.id), assignmentId };
 	}
 
 	/** Stop a subtask through the scheduler and mark it cancelled. */
@@ -108,11 +117,6 @@ export class TaskDispatcher {
 		if (!subtask.assignmentId) throw new Error(`Subtask ${subtaskId} has no scheduler assignment to resume`);
 		await this.gateway.sendAssignment(subtask.assignmentId, message);
 		return this.store.moveSubtask(subtaskId, "running");
-	}
-
-	/** The task store this dispatcher owns. */
-	ownerStore(): TaskStore {
-		return this.store;
 	}
 
 	/** The subtask a child session runs, when that session was started here. */

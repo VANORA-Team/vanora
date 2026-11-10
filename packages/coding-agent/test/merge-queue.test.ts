@@ -51,8 +51,12 @@ describe("merge queue", () => {
 		await expect(queue.land(second.id)).rejects.toThrow(/Not checked/);
 	});
 
-	it("keeps the branch rebased when landing conflicts", async () => {
+	it("abandons a conflicted rebase and retreats past both gates", async () => {
 		const { store, first } = setup();
+		// The approval was recorded when the branch first entered the flow; the rebase and re-check
+		// that followed kept it, and it must not survive a conflict.
+		store.updateLanding(first.id, { requestedAt: 5 });
+		const aborted: string[] = [];
 		const queue = createMergeQueue({
 			store,
 			mainlineId: "root",
@@ -63,12 +67,40 @@ describe("merge queue", () => {
 				async headCommit() {
 					return "unused";
 				},
+				async abortRebase(id) {
+					aborted.push(id);
+				},
 			},
 		});
 		await expect(queue.land(first.id)).rejects.toThrow(/Rebase conflict/);
-		// The branch no longer matches what was reviewed, so it needs another pass.
-		expect(store.requireLanding(first.id).state).toBe("rebased");
-		expect(store.requireLanding(first.id).checkedAt).toBe(0);
+		// The half-done rebase on the mainline is dropped, and the stale approval is gone so the
+		// next cycle re-raises the user's gate instead of landing on its strength.
+		expect(aborted).toEqual(["root"]);
+		const retreated = store.requireLanding(first.id);
+		expect(retreated.state).toBe("checked");
+		expect(retreated.checkedAt).toBe(0);
+		expect(retreated.requestedAt).toBe(0);
+	});
+
+	it("un-sticks a landing whose attempt fails outside the handled retreats", async () => {
+		const { store, first } = setup();
+		const queue = createMergeQueue({
+			store,
+			mainlineId: "root",
+			worktrees: {
+				async integrate() {
+					throw new Error("git exploded");
+				},
+				async headCommit() {
+					return "abc123";
+				},
+			},
+		});
+		await expect(queue.land(first.id)).rejects.toThrow(/git exploded/);
+		// The landing is back to checked with its check time intact, so the fast-forward can be
+		// retried instead of leaving it stranded in "merging".
+		expect(store.requireLanding(first.id).state).toBe("checked");
+		expect(store.requireLanding(first.id).checkedAt).toBe(10);
 	});
 
 	it("runs the configured full checks on the rebased mainline", async () => {

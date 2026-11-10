@@ -11,6 +11,8 @@ export interface MergeWorktrees {
 		targetId: string,
 	): Promise<{ state: "rebased" | "already_integrated" | "conflict"; message: string }>;
 	headCommit(id: string): Promise<string>;
+	/** Ends a half-done rebase in the worktree; optional so test queues need not fake it. */
+	abortRebase?(worktreeId: string): Promise<void>;
 }
 
 export function createMergeQueue(options: {
@@ -65,32 +67,45 @@ export function createMergeQueue(options: {
 			});
 			if (!admission.admitted) throw new Error(admission.reason);
 			store.updateLanding(landingId, { state: "merging" });
-			// The branch already carries the mainline, so this move is a fast-forward.
-			const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
-			if (integrated.state === "conflict") {
-				// The branch no longer matches what was reviewed, so it goes back for another pass.
-				store.updateLanding(landingId, { state: "rebased", checkedAt: 0 });
-				throw new Error(integrated.message);
-			}
-			if ((options.fullCheck?.length ?? 0) > 0 && options.run && options.cwdOf) {
-				const cwd = await options.cwdOf(mainlineId);
-				for (const argv of options.fullCheck ?? []) {
-					const result = await options.run(argv, cwd);
-					if (result.exitCode === 0) continue;
-					// The tree has to be checked again after the fix, so this check does not count.
-					store.updateLanding(landingId, { state: "checked", checkedAt: 0 });
-					const detail = result.output.trim().slice(-2000);
-					throw new Error(`Full check failed: ${argv.join(" ")}${detail ? `\n${detail}` : ""}`);
+			try {
+				// The branch already carries the mainline, so this move is a fast-forward.
+				const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
+				if (integrated.state === "conflict") {
+					// The mainline moved past the branch since admission. Drop the half-done rebase,
+					// retreat past both gates, and let the next cycle redo the whole admit flow.
+					await worktrees.abortRebase?.(mainlineId);
+					store.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
+					throw new Error(integrated.message);
 				}
-			}
-			store.updateLanding(landingId, { state: "merged" });
-			// The mainline moved, so every other check now describes an older tree.
-			for (const other of store.listLandings()) {
-				if (other.id !== landingId && other.state === "checked") {
-					store.updateLanding(other.id, { checkedAt: 0 });
+				if ((options.fullCheck?.length ?? 0) > 0 && options.run && options.cwdOf) {
+					const cwd = await options.cwdOf(mainlineId);
+					for (const argv of options.fullCheck ?? []) {
+						const result = await options.run(argv, cwd);
+						if (result.exitCode === 0) continue;
+						// The tree has to be checked again after the fix, so this check does not count;
+						// the stale approval does not survive either — the next answer re-raises gate one.
+						store.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
+						const detail = result.output.trim().slice(-2000);
+						throw new Error(`Full check failed: ${argv.join(" ")}${detail ? `\n${detail}` : ""}`);
+					}
 				}
+				store.updateLanding(landingId, { state: "merged" });
+				// The mainline moved, so every other check now describes an older tree.
+				for (const other of store.listLandings()) {
+					if (other.id !== landingId && other.state === "checked") {
+						store.updateLanding(other.id, { checkedAt: 0 });
+					}
+				}
+				return { commit: await worktrees.headCommit(mainlineId) };
+			} catch (error) {
+				// Only the handled retreats above change the tree; any other failure leaves the
+				// mainline as it was. Without this the landing would sit in "merging" forever,
+				// un-completable and un-deletable; since the fast-forward is idempotent the
+				// next attempt picks up where this one stopped.
+				const failed = store.requireLanding(landingId);
+				if (failed.state === "merging") store.updateLanding(landingId, { state: "checked" });
+				throw error;
 			}
-			return { commit: await worktrees.headCommit(mainlineId) };
 		},
 	};
 }

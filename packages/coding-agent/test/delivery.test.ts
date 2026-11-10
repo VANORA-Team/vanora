@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type DeliverySummary, deliveryBlockers, formatDelivery, uncoveredChanges } from "../src/core/delivery.ts";
+import { type DeliverySummary, formatDelivery, uncoveredChanges } from "../src/core/delivery.ts";
 
 const summary: DeliverySummary = {
 	checks: [
@@ -29,14 +29,6 @@ describe("delivery", () => {
 				"",
 			].join("\n"),
 		);
-	});
-
-	it("blocks delivery on an unmet check", () => {
-		expect(deliveryBlockers(summary)).toEqual(["unmet: 旧文案测试 (exit 1)"]);
-	});
-
-	it("does not block when every check passed", () => {
-		expect(deliveryBlockers({ checks: [{ claim: "ok", passed: true }], uncoveredFiles: [] })).toEqual([]);
 	});
 });
 

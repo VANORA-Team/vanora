@@ -364,6 +364,17 @@ export class WorktreeManager {
 		});
 	}
 
+	/** Drops a half-done rebase in a worktree; a no-op when no rebase is in progress. */
+	async abortRebase(id: string): Promise<void> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			const records = await this.refreshRegistry();
+			const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
+			if (!record) throw new Error(`Worktree ${id} is unknown or missing`);
+			await this.git(record.path, ["rebase", "--abort"]);
+		});
+	}
+
 	async integrate(
 		sourceId: string,
 		targetId: string,

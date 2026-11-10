@@ -87,7 +87,6 @@ export const SubtaskSchema = Type.Object({
 	/** The scheduler assignment that runs this subtask; replaces the bridge's in-memory maps. */
 	assignmentId: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String()),
-	landingId: Type.Optional(Type.String()),
 	state: Type.Union([
 		Type.Literal("queued"),
 		Type.Literal("running"),

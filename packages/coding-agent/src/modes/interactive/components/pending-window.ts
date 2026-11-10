@@ -311,7 +311,10 @@ export function createPendingWindow(
 			const optionCount = (decision?.options.length ?? 0) + (answers.length > 0 ? 1 : 0);
 			if (optionCount > 0 && (matchesKey(data, "return") || matchesKey(data, "enter"))) {
 				if (optionIndex >= 0) {
-					submit(`${optionIndex + 1}`);
+					// The pseudo row past the options repeats the previous answer; the digit-guard in
+					// submit only accepts rows 1..options.length, so it cannot be reached by number.
+					if (decision && optionIndex === decision.options.length) submit(SAME_AS_PREVIOUS);
+					else submit(`${optionIndex + 1}`);
 				}
 				return;
 			}

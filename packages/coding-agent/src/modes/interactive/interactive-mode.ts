@@ -3971,7 +3971,15 @@ export class InteractiveMode {
 			{ blocked: { kind: "question", message: t("orchestrator.panel.pending", { count: items.length }) } },
 		);
 		if (!answers) return;
-		for (const answer of answers) await orchestrator.answerPending(answer.id, answer.answer);
+		// One failed delivery must not strand the answers still queued behind it: each decision is
+		// delivered on its own, and the ones the orchestrator no longer knows about are skipped.
+		for (const answer of answers) {
+			try {
+				await orchestrator.answerPending(answer.id, answer.answer);
+			} catch (error) {
+				this.showStatus(error instanceof Error ? error.message : String(error));
+			}
+		}
 		this.showStatus(t("orchestrator.pending.done"));
 	}
 

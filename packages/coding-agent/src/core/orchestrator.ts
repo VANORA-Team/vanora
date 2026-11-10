@@ -342,6 +342,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		if (agent.getToolDefinition(name) !== expected)
 			throw new Error(`Host-owned tool ${name} is not the active trusted implementation`);
 	};
+	/** Bound inside the scheduler try block below once deleteHost exists; empty until then. */
+	let releaseTaskSlot: ((taskId: string) => Promise<void>) | undefined;
 	/** The tools a lead drives its own task with; installed once its assignment is bound to that task. */
 	const installLeadTools = (agent: AgentSession, leadTaskId: string) => {
 		ensureChildTool(agent, "orchestrator_read", () =>
@@ -375,6 +377,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						return [];
 					}
 				},
+				onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 				// The delivery summary diffs the task's branch against the mainline's branch.
 				deliverChangedFiles: worktreeManager
 					? async (worktreeId) => {
@@ -589,11 +592,32 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
-		/** Applied once a completed review attempt ends; only its own task's landings move. */
+		/** Applied once a review attempt ends; the verdict recorded at its start moves the landing. */
 		const applyPendingVerdict = (event: TaskSchedulerEvent) => {
-			if (event.type !== "task" || event.task.status !== "completed") return;
+			if (event.type !== "task") return;
 			const pending = pendingVerdicts.get(event.task.id);
 			if (!pending) return;
+			if (event.task.status !== "completed") {
+				// An interrupted attempt still holds its verdict for when it resumes; a dead one takes
+				// it away, so the lead learns to arrange another review instead of waiting for nothing.
+				if (event.task.status === "failed" || event.task.status === "cancelled") {
+					pendingVerdicts.delete(event.task.id);
+					try {
+						const subtask = taskStore.requireSubtask(pending.subtaskId);
+						const task = taskStore.requireTask(subtask.taskId);
+						if (task.leadAssignmentId)
+							void getScheduler()
+								.sendAssignment(
+									task.leadAssignmentId,
+									`复查未能完成（${event.task.status}）。请重新安排审查，或重新请求交付。`,
+								)
+								.catch(() => undefined);
+					} catch {
+						// The subtask or task is gone; the leaked entry is what this consumed.
+					}
+				}
+				return;
+			}
 			pendingVerdicts.delete(event.task.id);
 			try {
 				// A report carries its validation inside the evidence objects; the scheduler's
@@ -601,7 +625,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				let evidenceCallId: string | undefined;
 				for (let i = pending.evidence.length - 1; i >= 0; i -= 1) {
 					const item = pending.evidence[i];
-					if (typeof item !== "string" && item.validationCallId) {
+					if (item.validationCallId) {
 						evidenceCallId = item.validationCallId;
 						break;
 					}
@@ -637,10 +661,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			} catch (error) {
 				// A verdict that cannot be recorded is a decision for the user, not a silent drop.
+				let subtaskTaskId: string | undefined;
+				try {
+					subtaskTaskId = taskStore.requireSubtask(pending.subtaskId).taskId;
+				} catch {
+					// The subtask vanished; the decision waits unscoped at the window's top.
+				}
 				taskStore.addPending({
-					...(taskStore.requireSubtask(pending.subtaskId).taskId
-						? { taskId: taskStore.requireSubtask(pending.subtaskId).taskId }
-						: {}),
+					...(subtaskTaskId ? { taskId: subtaskTaskId } : {}),
 					category: "acceptance",
 					question: `Review verdict could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
 					options: [],
@@ -671,21 +699,30 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			const worktreeId = worktreeManager ? (await worktreeManager.create({ name: task.title })).id : "root";
 			if (worktreeManager) await worktreeManager.refreshNames();
 			taskStore.setTaskWorktree(task.id, worktreeId);
-			const assignment = await getScheduler().createAssignment({
-				role: "lead",
-				task: task.title,
-				title: task.title,
-				worktreeId,
-				...(task.context ? { context: task.context } : {}),
-				...(task.scoutFindings ? { scoutFindings: task.scoutFindings } : {}),
-				assignmentPacket: { role: "lead", objective: task.title },
-			});
-			taskStore.setTaskLeadAssignment(task.id, assignment.id);
-			if (!assignment.agentId) throw new Error(`Lead assignment ${assignment.id} has no child agent`);
-			installLeadTools(getScheduler().host.session(assignment.agentId), task.id);
-			await getScheduler().sendAssignment(assignment.id);
+			let assignmentId: string;
+			try {
+				const assignment = await getScheduler().createAssignment({
+					role: "lead",
+					task: task.title,
+					title: task.title,
+					worktreeId,
+					...(task.context ? { context: task.context } : {}),
+					...(task.scoutFindings ? { scoutFindings: task.scoutFindings } : {}),
+					assignmentPacket: { role: "lead", objective: task.title },
+				});
+				taskStore.setTaskLeadAssignment(task.id, assignment.id);
+				if (!assignment.agentId) throw new Error(`Lead assignment ${assignment.id} has no child agent`);
+				installLeadTools(getScheduler().host.session(assignment.agentId), task.id);
+				await getScheduler().sendAssignment(assignment.id);
+				assignmentId = assignment.id;
+			} catch (error) {
+				// Without a lead the branch is dead weight and the queued task would leak one on retry.
+				if (worktreeManager && worktreeId !== "root")
+					await worktreeManager.remove(worktreeId).catch(() => undefined);
+				throw error;
+			}
 			if (taskStore.requireTask(task.id).phase === "queued") taskStore.moveTask(task.id, "drafting");
-			return { taskId: task.id, worktreeId, assignmentId: assignment.id };
+			return { taskId: task.id, worktreeId, assignmentId };
 		};
 
 		/**
@@ -739,21 +776,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			try {
 				await mergeQueue.rebase(landingId);
 			} catch (error) {
-				// A conflict sends the branch back to work: the landing retreats and the task reopens.
-				taskStore.updateLanding(landingId, { state: "checked", checkedAt: 0 });
+				// A conflict sends the branch back to work: the landing retreats past the first gate,
+				// so the next cycle re-raises "landing_request" instead of reusing the stale approval.
+				taskStore.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
 				if (taskStore.requireTask(landing.taskId).phase === "integrating")
 					taskStore.moveTask(landing.taskId, "active");
 				const message = error instanceof Error ? error.message : String(error);
-				await dispatcher.dispatch({
-					taskId: landing.taskId,
-					role: "worker",
-					task: `解决 landing ${landingId} 与主线的 rebase 冲突：${message}`,
-					...(landing.worktreeId ? { worktreeId: landing.worktreeId } : {}),
-				});
+				// Only the lead knows which worker can resolve this; an unscheduled packetless dispatch
+				// would be rejected outright, so the conflict resolution is the lead's to arrange.
 				if (task.leadAssignmentId)
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
-						"用户批准纳入合并，但 rebase 冲突：landing 已回退，已派 worker 解决冲突。解决后请重新请求交付。",
+						`用户批准纳入合并，但 rebase 冲突：landing 已回退。请自行安排 worker 解决冲突（${message}），解决后重新请求交付。`,
 					);
 				return;
 			}
@@ -764,7 +798,24 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		const landLanding = async (landingId: string) => {
 			if (!mergeQueue) throw new Error("Landing a branch needs worktrees");
 			const task = taskStore.requireTask(taskStore.requireLanding(landingId).taskId);
-			const landed = await mergeQueue.land(landingId);
+			let landed: Awaited<ReturnType<typeof mergeQueue.land>>;
+			try {
+				landed = await mergeQueue.land(landingId);
+			} catch (error) {
+				// A retreat inside the queue still leaves this answer consumed: without telling the
+				// lead, guide and user would wait on a landing that silently went back one gate.
+				const landing = taskStore.requireLanding(landingId);
+				if (landing.state !== "merging" && landing.state !== "merged") {
+					if (task.leadAssignmentId)
+						await getScheduler().sendAssignment(
+							task.leadAssignmentId,
+							`用户批准合并，但落地失败：${error instanceof Error ? error.message : String(error)}。landing 已回退，请在修复后重新请求交付走完两道闸门。`,
+						);
+					if (taskStore.requireTask(task.id).phase === "integrating") taskStore.moveTask(task.id, "active");
+					return;
+				}
+				throw error;
+			}
 			const entry = taskStore.completeIfReady(task.id);
 			if (!task.leadAssignmentId) return;
 			await getScheduler().sendAssignment(
@@ -814,6 +865,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			},
 		};
+		releaseTaskSlot = (taskId) => deleteHost.onTaskClosed?.(taskId) ?? Promise.resolve();
 		root.registerCustomTool(
 			createOrchestratorCommandTool({
 				...deleteHost,
@@ -975,7 +1027,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						// instead of registering a second landing that can never merge.
 						const existing = taskStore
 							.listLandings()
-							.find((landing) => landing.taskId === item.taskId && landing.state === "checked");
+							.find((landing) => landing.taskId === item.taskId && landing.state !== "merged");
 						const landing =
 							existing ?? taskStore.addLanding({ taskId: item.taskId, worktreeId: task.worktreeId ?? "root" });
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });

@@ -69,9 +69,10 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	deliverChangedFiles?: (worktreeId: string) => Promise<string[]>;
 }
 
-/** Resolve one task and refuse it when this session is scoped to another task. */
+/** Resolve one task and refuse it when this session is scoped to another task.
+ * A scoped session that omits the id names its own task: the lead leads exactly one task. */
 function requireTaskInScope(host: OrchestratorToolHost, taskId: string): Task {
-	const task = host.store.requireTask(taskId);
+	const task = host.store.requireTask(taskId || host.scopeTaskId || "");
 	if (host.scopeTaskId && task.id !== host.scopeTaskId)
 		throw new Error(`Task ${task.id} is outside this session's scope`);
 	return task;
@@ -357,7 +358,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 							case "subtask": {
 								if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
 								if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
-								requireTaskInScope(host, item.taskId ?? "");
+								const task = requireTaskInScope(host, item.taskId ?? "");
 								if (item.role === "worker" || item.role === "reviewer") {
 									if (!item.ref) throw new Error(`${item.role} needs ref`);
 								}
@@ -373,7 +374,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 									packet = buildPacket(item);
 								}
 								const dispatched = await host.dispatch({
-									taskId: item.taskId ?? "",
+									taskId: task.id,
 									role: item.role,
 									task: item.task,
 									...(item.ref ? { ref: item.ref } : {}),
@@ -666,6 +667,9 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			// Drafts and questions change a task's fate, so they honor the session's scope.
+			if (host.scopeTaskId && params.taskId !== host.scopeTaskId)
+				throw new Error(`Task ${params.taskId} is outside this session's scope`);
 			if (params.question?.trim()) {
 				const openQuestion = host.store
 					.openPending()

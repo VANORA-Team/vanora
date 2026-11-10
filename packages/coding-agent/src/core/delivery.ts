@@ -41,14 +41,6 @@ export function formatDelivery(summary: DeliverySummary): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** Whether the delivery may proceed: every checked item passed and no candidate is left unchosen. */
-export function deliveryBlockers(summary: DeliverySummary): string[] {
-	const blockers = summary.checks
-		.filter((check) => !check.passed)
-		.map((check) => `unmet: ${check.claim}${check.detail ? ` (${check.detail})` : ""}`);
-	return blockers;
-}
-
 /** Files a delivery changed that the task's lease never claimed. */
 export function uncoveredChanges(lease: readonly string[], changed: readonly string[]): string[] {
 	return changed.filter((file) => !lease.includes(file));
