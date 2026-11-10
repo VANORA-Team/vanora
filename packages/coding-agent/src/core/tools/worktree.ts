@@ -133,7 +133,7 @@ function defineWorktreeTool(controls: WorktreeLifecycle) {
 		name: "worktree",
 		label: "Manage worktrees",
 		description:
-			"Use paginated `list` with optional offset/limit, `inspect` or `remove` with id, `create` with name and optional branch/baseRef/path, or `integrate` with sourceId and targetId. List shows short summaries; inspect returns path and commit details. Create uses a new branch from baseRef (default HEAD) under the configured worktree root; path is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target worktree; do not retry while that rebase is active. Remove refuses dirty or ignored files, keeps the branch, and never stops agents.",
+			"Use paginated `list` with optional offset/limit, `inspect` or `remove` with id, `create` with name and optional branch/baseRef/path, or `integrate` with sourceId and targetId. List shows short summaries; inspect returns path and commit details. Create uses a new branch from baseRef (default HEAD) under the configured worktree root; path is relative to that root. Integrate requires clean, idle worktrees and rebases the target onto the source without a merge commit. If conflicts occur, resolve them and run `git rebase --continue` in the target worktree; do not retry while that rebase is active. Remove refuses dirty worktrees, ignored files, or a branch whose commits are merged nowhere else; it deletes the branch it created with the worktree and never stops agents.",
 		promptSnippet: "Manage isolated Git worktrees for task assignments and integration.",
 		exposure: "model-only",
 		parameters,
@@ -223,7 +223,9 @@ function defineWorktreeTool(controls: WorktreeLifecycle) {
 					if (!params.id) throw new Error("remove requires id");
 					await controls.remove(params.id);
 					return {
-						content: [{ type: "text", text: `Removed worktree ${params.id}; its branch was kept.` }],
+						content: [
+							{ type: "text", text: `Removed worktree ${params.id} and the branch it was created with.` },
+						],
 						details: { id: params.id, removed: true },
 					};
 				}

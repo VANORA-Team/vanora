@@ -3854,9 +3854,7 @@ export class InteractiveMode {
 			if (!latest) throw new Error(t("orchestrator.worktree.missing"));
 			this.assertWorktreeMutationAllowed(latest, controls, "remove");
 			await controls.remove(worktreeId);
-			this.showStatus(
-				t("orchestrator.worktree.removed", { name: worktree.name, branch: worktree.branch ?? "detached" }),
-			);
+			this.showStatus(t("orchestrator.worktree.removed", { name: worktree.name }));
 			this.orchestratorPanel?.refreshWorktreesNow();
 		} catch (error: unknown) {
 			this.showError(error instanceof Error ? error.message : String(error));

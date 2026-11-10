@@ -40,6 +40,11 @@ interface StoredWorktree {
 	/** Owning session id. Legacy records written before session scoping have no owner until claimed. */
 	sessionId?: string;
 	baseRef?: string;
+	/**
+	 * The branch the manager created with `git worktree add -b`, remembered so removal deletes
+	 * that branch even after the worktree's checked-out branch was switched by hand.
+	 */
+	branch?: string;
 }
 
 interface WorktreeRegistry {
@@ -341,6 +346,7 @@ export class WorktreeManager {
 				createdAt: new Date().toISOString(),
 				sessionId: this.sessionId,
 				baseRef,
+				branch,
 			});
 			await this.writeRegistry(records);
 			const snapshot = await this.gitWorktreeForPath(canonical);
@@ -465,27 +471,32 @@ export class WorktreeManager {
 			]);
 			if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
 			if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
-			// The branch was created with the worktree and dies with it; a branch whose commits are
-			// merged nowhere else stays so no work is lost.
-			if (worktree.branch) {
-				const merged = await this.git(this.repoRoot, ["branch", "--contains", `${worktree.branch}^{commit}`]);
-				if (merged.code !== 0)
-					throw new Error(`Could not inspect branch ${worktree.branch}: ${merged.stderr.trim()}`);
-				const others = merged.stdout
-					.split("\n")
-					.map((line) => line.replace(/^[*+]\s*/, "").trim())
-					.filter((branch) => branch && branch !== worktree.branch);
-				if (others.length === 0)
-					throw new Error(
-						`Refusing to remove a worktree whose branch has commits merged nowhere else: ${worktree.branch}. Integrate it first.`,
-					);
+			// The branch created with the worktree dies with it; a branch whose commits are merged
+			// nowhere else stays so no work is lost. The registry remembers that branch because the
+			// worktree's checked-out branch can be switched by hand at any time. Legacy records have
+			// no remembered branch, so their branches survive removal.
+			let deletableBranch: string | undefined;
+			if (record.branch) {
+				const merged = await this.git(this.repoRoot, ["branch", "--contains", `${record.branch}^{commit}`]);
+				if (merged.code === 0) {
+					const others = merged.stdout
+						.split("\n")
+						.map((line) => line.replace(/^[*+]\s*/, "").trim())
+						.filter((branch) => branch && branch !== record.branch);
+					if (others.length === 0)
+						throw new Error(
+							`Refusing to remove a worktree whose branch has commits merged nowhere else: ${record.branch}. Integrate it first.`,
+						);
+					deletableBranch = record.branch;
+				}
+				// A non-zero status means the branch no longer resolves; there is nothing to delete.
 			}
 			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", worktree.path]);
 			if (removed.code !== 0) throw new Error(`Could not remove worktree: ${removed.stderr.trim()}`);
-			if (worktree.branch) {
-				const branch = await this.git(this.repoRoot, ["branch", "--delete", "--", worktree.branch]);
+			if (deletableBranch) {
+				const branch = await this.git(this.repoRoot, ["branch", "--delete", "--", deletableBranch]);
 				if (branch.code !== 0)
-					throw new Error(`Could not delete worktree branch ${worktree.branch}: ${branch.stderr.trim()}`);
+					throw new Error(`Could not delete worktree branch ${deletableBranch}: ${branch.stderr.trim()}`);
 			}
 			await this.refreshRegistry();
 		});

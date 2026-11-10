@@ -216,6 +216,19 @@ describe("WorktreeManager", () => {
 		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
 	});
 
+	it("deletes the branch it created, not the branch the worktree was switched to", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		git(repo, ["branch", "dev", "main"]);
+		const created = await manager.create({ name: "Feature" });
+		// A hand-held checkout inside the worktree must not change what removal deletes.
+		git(created.path, ["checkout", "-q", "dev"]);
+		await manager.remove(created.id);
+		expect(git(repo, ["branch", "--list", "main"])).toContain("main");
+		expect(git(repo, ["branch", "--list", "dev"])).toContain("dev");
+		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
+	});
+
 	it("rebases the selected target onto the source without creating a merge commit", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");
