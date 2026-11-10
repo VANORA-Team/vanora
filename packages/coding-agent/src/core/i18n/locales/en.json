@@ -1,6 +1,7 @@
 {
 	"orchestrator.command": "Show delegated tasks; /tasks stop cancels all work",
 	"orchestrator.empty": "No delegated tasks.",
+	"orchestrator.tasks.pending": "Pending decisions: {count}",
 	"orchestrator.created": "Created",
 	"orchestrator.queued": "Queued",
 	"orchestrator.running": "Running",

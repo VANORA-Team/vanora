@@ -6,10 +6,22 @@ import { createOrchestratorExtension } from "../src/extensions/orchestrator/inde
 interface FakeTask {
 	id: string;
 	status: string;
-	request: { role: string; task: string; dependsOn?: string[] };
+	request: { role: string; task: string };
 }
 
-function createHarness(tasks: FakeTask[]) {
+function createHarness(options: {
+	tasks: FakeTask[];
+	taskStates: {
+		taskId: string;
+		title: string;
+		phase: string;
+		expectationFrozen: boolean;
+		done: number;
+		total: number;
+		leadInterrupted: boolean;
+	}[];
+	pendingDecisions: number;
+}) {
 	let handler: ((event: BeforeAgentStartEvent, ctx: ExtensionContext) => unknown) | undefined;
 	const pi = {
 		registerCommand: () => {},
@@ -19,8 +31,13 @@ function createHarness(tasks: FakeTask[]) {
 		},
 		getActiveTools: () => [],
 	} as unknown as ExtensionAPI;
-	const scheduler = { list: () => tasks, subscribe: () => () => {}, stopAll: async () => {} };
-	const orchestrator = { refreshTools: () => {}, scheduler } as unknown as Orchestrator;
+	const scheduler = { list: () => options.tasks, subscribe: () => () => {}, stopAll: async () => {} };
+	const orchestrator = {
+		refreshTools: () => {},
+		scheduler,
+		taskStates: () => options.taskStates,
+		pendingDecisions: () => options.pendingDecisions,
+	} as unknown as Orchestrator;
 	createOrchestratorExtension(() => orchestrator)(pi);
 	return {
 		run(supportsMidConvoSystemMessages: boolean) {
@@ -37,38 +54,67 @@ function createHarness(tasks: FakeTask[]) {
 	};
 }
 
-const tasks: FakeTask[] = [
-	{ id: "t1", status: "running", request: { role: "worker", task: "改按钮" } },
-	{ id: "t2", status: "completed", request: { role: "scout", task: "查调用链" } },
-];
+const harnessOptions = () => ({
+	tasks: [
+		{ id: "s1", status: "running", request: { role: "scout", task: "查调用链" } },
+		{ id: "s2", status: "completed", request: { role: "scout", task: "已完成的侦察" } },
+	],
+	taskStates: [
+		{
+			taskId: "t1",
+			title: "改按钮",
+			phase: "active",
+			expectationFrozen: true,
+			done: 1,
+			total: 2,
+			leadInterrupted: false,
+		},
+	],
+	pendingDecisions: 2,
+});
 
 describe("orchestrator task state", () => {
 	it("keeps the task table out of the orchestration section", () => {
-		const { event } = createHarness(tasks).run(true);
+		const { event } = createHarness(harnessOptions()).run(true);
 		expect(event.systemPromptOptions.sections.orchestration).not.toContain("Current tasks");
 	});
 
 	it("uses a task_state section when the model accepts mid-conversation system messages", () => {
-		const { event, result } = createHarness(tasks).run(true);
+		const { event, result } = createHarness(harnessOptions()).run(true);
 		expect(event.systemPromptOptions.sections.task_state).toContain("Current tasks:");
 		expect(result?.message).toBeUndefined();
 	});
 
 	it("appends a message when the model does not accept them", () => {
-		const { event, result } = createHarness(tasks).run(false);
+		const { event, result } = createHarness(harnessOptions()).run(false);
 		expect(event.systemPromptOptions.sections.task_state).toBeUndefined();
 		expect(result?.message?.customType).toBe("orchestrator.task_state");
 	});
 
-	it("lists only unfinished assignments", () => {
-		const { result } = createHarness(tasks).run(false);
-		const content = String(result?.message?.content);
-		expect(content).toContain("t1");
-		expect(content).not.toContain("t2");
+	it("summarizes tasks from the store, active scouts from the scheduler, and pending decisions", () => {
+		const { result } = createHarness(harnessOptions()).run(false);
+		const state = JSON.parse(String(result?.message?.content).replace("Current tasks:\n", "")) as {
+			tasks: { taskId: string; phase: string }[];
+			scouts: { assignmentId: string }[];
+			pendingDecisions: number;
+		};
+		expect(state.tasks).toEqual([
+			{
+				taskId: "t1",
+				title: "改按钮",
+				phase: "active",
+				expectationFrozen: true,
+				done: 1,
+				total: 2,
+				leadInterrupted: false,
+			},
+		]);
+		expect(state.scouts).toEqual([{ assignmentId: "s1", status: "running", task: "查调用链" }]);
+		expect(state.pendingDecisions).toBe(2);
 	});
 
 	it("does not repeat an unchanged task state", () => {
-		const harness = createHarness(tasks);
+		const harness = createHarness(harnessOptions());
 		harness.run(false);
 		expect(harness.run(false).result).toBeUndefined();
 	});

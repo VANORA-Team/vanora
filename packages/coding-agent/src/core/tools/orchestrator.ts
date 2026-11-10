@@ -29,6 +29,12 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	/** Send a note to the agent running an assignment, between its tool calls. */
 	steer?: (assignmentId: string, text: string) => Promise<void>;
+	/** Continue an interrupted subtask or task lead, with a message that names where to pick up. */
+	resume?: (input: {
+		subtaskId?: string;
+		taskId?: string;
+		message: string;
+	}) => Promise<{ state?: string; phase?: string }>;
 	removeWorktree?: (worktreeId: string) => Promise<void>;
 	cancelTask?: (requestId: string) => Promise<void>;
 	/** A task is done or abandoned: stop its lead and start the next queued one. */
@@ -100,6 +106,7 @@ const commandItem = Type.Object(
 			Type.Literal("approve"),
 			Type.Literal("deliver"),
 			Type.Literal("propose"),
+			Type.Literal("resume"),
 			Type.Literal("delete"),
 			Type.Literal("task"),
 		]),
@@ -336,7 +343,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 		name: "orchestrator_command",
 		label: "Orchestrator command",
 		description:
-			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `approve` asks the user to approve a landing's next merge gate.",
+			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `resume` continues an interrupted subtask or task lead in its same agent (`task` may carry the message naming where it left off), `approve` asks the user to approve a landing's next merge gate.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ items: Type.Array(commandItem, { minItems: 1, maxItems: 20 }) },
@@ -507,6 +514,23 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 									deliveryPendingId: requested.id,
 									requested: true,
 								};
+							}
+							case "resume": {
+								// An interrupted agent keeps its context; a message names where to pick up.
+								const message = item.task?.trim() || "Continue the interrupted work from where it left off.";
+								if (item.subtaskId) {
+									if (!host.resume) throw new Error("This session cannot resume subtasks");
+									const subtask = requireSubtaskInScope(host, item.subtaskId);
+									const state = (await host.resume({ subtaskId: subtask.id, message })).state;
+									return { index, kind: item.kind, subtaskId: subtask.id, ...(state ? { state } : {}) };
+								}
+								if (item.taskId) {
+									if (!host.resume) throw new Error("This session cannot resume tasks");
+									const task = requireTaskInScope(host, item.taskId);
+									const phase = (await host.resume({ taskId: task.id, message })).phase;
+									return { index, kind: item.kind, taskId: task.id, ...(phase ? { phase } : {}) };
+								}
+								throw new Error("resume needs subtaskId or taskId");
 							}
 							case "propose": {
 								if (!item.taskId || !item.task) throw new Error("propose needs taskId and summary");

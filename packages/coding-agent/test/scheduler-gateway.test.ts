@@ -4,15 +4,15 @@ import type { TaskRequest } from "../src/core/task-scheduler.ts";
 
 function recorder() {
 	const requests: TaskRequest[] = [];
-	const sent: string[] = [];
+	const sent: { id: string; message?: string }[] = [];
 	const cancelled: string[] = [];
 	const gateway = createSchedulerGateway(() => ({
 		async createAssignment(request: TaskRequest) {
 			requests.push(request);
 			return { id: `assignment-${requests.length}`, agentId: "agent-1" };
 		},
-		async sendAssignment(id: string) {
-			sent.push(id);
+		async sendAssignment(id: string, message?: string) {
+			sent.push({ id, ...(message ? { message } : {}) });
 		},
 		async cancel(id: string) {
 			cancelled.push(id);
@@ -59,7 +59,13 @@ describe("scheduler gateway", () => {
 	it("starts through the scheduler", async () => {
 		const { gateway, sent } = recorder();
 		await gateway.sendAssignment("assignment-1");
-		expect(sent).toEqual(["assignment-1"]);
+		expect(sent).toEqual([{ id: "assignment-1" }]);
+	});
+
+	it("passes a resume message through the scheduler", async () => {
+		const { gateway, sent } = recorder();
+		await gateway.sendAssignment("assignment-1", "从步骤 2 继续");
+		expect(sent).toEqual([{ id: "assignment-1", message: "从步骤 2 继续" }]);
 	});
 
 	it("cancels through the scheduler", async () => {

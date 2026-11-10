@@ -15,7 +15,7 @@ export interface AssignmentGateway {
 		/** Plan file a planner-backed worker executes a step from. */
 		plannerPath?: string;
 	}): Promise<{ id: string; agentId?: string }>;
-	sendAssignment(id: string): Promise<unknown>;
+	sendAssignment(id: string, message?: string): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
 }
 
@@ -95,6 +95,19 @@ export class TaskDispatcher {
 		const subtask = this.store.requireSubtask(subtaskId);
 		if (subtask.assignmentId) await this.gateway.cancel(subtask.assignmentId);
 		return this.store.moveSubtask(subtaskId, "cancelled");
+	}
+
+	/**
+	 * Continues an interrupted subtask in its same agent: the subtask runs again and a message
+	 * tells the assignment what to pick back up.
+	 */
+	async resume(subtaskId: string, message: string): Promise<Subtask> {
+		const subtask = this.store.requireSubtask(subtaskId);
+		if (subtask.state !== "interrupted")
+			throw new Error(`Subtask ${subtaskId} is not interrupted (${subtask.state})`);
+		if (!subtask.assignmentId) throw new Error(`Subtask ${subtaskId} has no scheduler assignment to resume`);
+		await this.gateway.sendAssignment(subtask.assignmentId, message);
+		return this.store.moveSubtask(subtaskId, "running");
 	}
 
 	/** The task store this dispatcher owns. */

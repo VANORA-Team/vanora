@@ -157,6 +157,16 @@ export interface Orchestrator {
 	refreshWorktreeNames?(): Promise<void>;
 	/** Decisions waiting on the user across those trees, each with the lead assignment that asked. */
 	pendingItems?(): { ownerId: string; item: PendingItem }[];
+	/** One status row per unfinished task, for the root's task_state payload. */
+	taskStates?(): {
+		taskId: string;
+		title: string;
+		phase: string;
+		expectationFrozen: boolean;
+		done: number;
+		total: number;
+		leadInterrupted: boolean;
+	}[];
 	/** Decisions waiting on the user across those trees. */
 	pendingDecisions?(): number;
 	/** Answer a decision and hand it to the lead that asked. */
@@ -334,6 +344,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				scopeTaskId: leadTaskId,
 				dispatch: (input) => dispatcher.dispatch({ ...input, taskId: input.taskId || leadTaskId }),
 				stopSubtask: (subtaskId) => dispatcher.stop(subtaskId).then(() => undefined),
+				resume: async (input) => {
+					if (input.subtaskId) {
+						const subtask = await dispatcher.resume(input.subtaskId, input.message);
+						return { state: subtask.state };
+					}
+					// The lead ignores subtaskId scopes: a lead resumes its own task's lead assignment.
+					const leadTask = input.taskId ?? leadTaskId;
+					const task = taskStore.requireTask(leadTask);
+					if (!task.leadAssignmentId) throw new Error(`Task ${leadTask} has no lead assignment to resume`);
+					await getScheduler().sendAssignment(task.leadAssignmentId, input.message);
+					return { phase: taskStore.requireTask(leadTask).phase };
+				},
 				steer: async (assignmentId, text) => {
 					await getScheduler().sendAssignment(assignmentId, text, undefined, "steer");
 				},
@@ -778,6 +800,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		root.registerCustomTool(
 			createOrchestratorCommandTool({
 				...deleteHost,
+				resume: async (input) => {
+					if (input.subtaskId) {
+						const subtask = await dispatcher.resume(input.subtaskId, input.message);
+						return { state: subtask.state };
+					}
+					const task = taskStore.requireTask(input.taskId ?? "");
+					if (!task.leadAssignmentId) throw new Error(`Task ${task.id} has no lead assignment to resume`);
+					await getScheduler().sendAssignment(task.leadAssignmentId, input.message);
+					return { phase: taskStore.requireTask(task.id).phase };
+				},
 				// A task owns one worktree and one lead; the lead then dispatches everything inside it.
 				createTask: async (input) => {
 					const title = input.title.slice(0, 120);
@@ -863,6 +895,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				await worktreeManager?.refreshNames();
 			},
 			subtaskForAssignment: (assignmentId) => dispatcher.subtaskFor(assignmentId),
+			// One row per unfinished task; the payload keys on what the lead, not its children, reports.
+			taskStates: () =>
+				taskStore.unfinishedTasks().map((task) => {
+					let leadInterrupted = false;
+					if (task.leadAssignmentId) {
+						try {
+							leadInterrupted = getScheduler().inspect(task.leadAssignmentId).status === "interrupted";
+						} catch {
+							// The scheduler forgets assignments pruned from the visible tree.
+						}
+					}
+					return {
+						taskId: task.id,
+						title: task.title,
+						phase: task.phase,
+						expectationFrozen: task.frozenAt !== 0,
+						done: task.doneResults?.filter((entry) => entry.passed).length ?? 0,
+						total: task.expectation?.done.length ?? 0,
+						leadInterrupted,
+					};
+				}),
 			pendingItems: () => taskStore.openPending().map((item) => ({ ownerId: root.sessionId, item })),
 			pendingDecisions: () => taskStore.openPending().length,
 			answerPending: async (pendingId, answer) => {

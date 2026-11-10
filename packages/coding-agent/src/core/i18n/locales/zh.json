@@ -1,6 +1,7 @@
 {
 	"orchestrator.command": "查看委派任务；/tasks stop 取消全部工作",
 	"orchestrator.empty": "暂无委派任务。",
+	"orchestrator.tasks.pending": "待回答决定：{count}",
 	"orchestrator.created": "已创建",
 	"orchestrator.queued": "排队中",
 	"orchestrator.running": "运行中",

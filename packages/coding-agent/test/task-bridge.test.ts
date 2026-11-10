@@ -84,6 +84,27 @@ describe("TaskDispatcher", () => {
 		expect(dispatcher.assignmentFor(subtask.id)).toBe("a1");
 	});
 
+	it("resumes an interrupted subtask in its same assignment", async () => {
+		const { task, dispatcher, store, sent } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		store.moveSubtask(subtask.id, "interrupted");
+		const resumed = await dispatcher.resume(subtask.id, "从步骤 2 继续");
+		expect(resumed.state).toBe("running");
+		expect(store.requireSubtask(subtask.id).state).toBe("running");
+		expect(sent).toEqual(["a1", "a1"]);
+	});
+
+	it("refuses a resume that is not interrupted or has no assignment", async () => {
+		const { task, dispatcher, store } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		await expect(dispatcher.resume(subtask.id, "继续")).rejects.toThrow(/not interrupted/);
+		store.moveSubtask(subtask.id, "interrupted");
+		const orphan = store.addSubtask({ taskId: task.id, role: "scout" });
+		store.moveSubtask(orphan.id, "running");
+		store.moveSubtask(orphan.id, "interrupted");
+		await expect(dispatcher.resume(orphan.id, "继续")).rejects.toThrow(/no scheduler assignment/);
+	});
+
 	it("puts every subtask in the task's one worktree", async () => {
 		const { store, task, dispatcher, created } = setup();
 		store.setTaskWorktree(task.id, "wt-9");

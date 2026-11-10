@@ -28,7 +28,11 @@
 - A task now owns exactly one worktree, and its subtasks default to it.
 - `orchestrator_command` can delete a task with its worktree and sub agents once it is complete, delete one sub agent, or remove one worktree; deletion is never automatic.
 - The sidebar deletes the selected task, worktree or sub agent with `shift+d`, sharing the same completion and worktree guards as the command tool.
-- `orchestrator_command` can `deliver` (records the verified expectation items and asks for delivery) and `propose` (asks the user to approve a plan).
+- `orchestrator_command` can `deliver` (records the verified expectation items and asks for delivery) and `propose` (asks the user to approve a plan), and `resume` continues an interrupted subtask or task lead in its same agent, with a message naming where it left off.
+- The root's `task_state` payload now lists the store's unfinished tasks with phase, expectation-freeze, done progress and whether the lead is interrupted, next to the scheduler's still-running scouts and the pending decisions; the old planner packets section moved into the planner's own role prompt.
+- The root prompt now asks the user when the request is unclear, dispatches a scout when scope is unclear, titles tasks with the user's context and scout conclusions, arbitrates across tasks itself, and resumes interrupted agents instead of re-dispatching them.
+- The lead prompt fixes a six-step flow: draft the expectation, ask pending questions one at a time, wait for the user's freeze, dispatch planner, worker and reviewer inside the task's worktree, deliver with validation call ids, and report blocked with the missing prerequisite.
+- `/tasks` renders task trees with phase, done progress and worktree names, and the pending-decisions footer counts zero decisions as no line.
 - A reviewer reports its verdict through `orchestrator_report`; the harness records it when the review attempt completes and turns a recording failure into a pending decision.
 - Added the `lead` role: one lead runs one task, drafts its expectation with `orchestrator_expectation`, and dispatches the work under it with `orchestrator_command`.
 - A lead's `orchestrator_command` subtasks now start real scheduler assignments: the role-matched packet is derived from the command item, and a worker step runs from its plan file.

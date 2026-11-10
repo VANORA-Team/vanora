@@ -922,15 +922,13 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("subagents.create");
-		expect(sections).toContain("subagents.send");
-		expect(sections).toContain("Do not ask children to self-report completion");
-		expect(sections).toContain("Worker packets must state goal, allowed files or symbols, concrete instructions");
-		expect(sections).toContain("keep the affected worker unassigned");
-		expect(sections).toContain("include a scoped commit in implementation packets");
-		expect(sections).toContain("the root worktree (often the main branch) can be used directly");
-		expect(sections).toContain("rebase the root worktree onto that source");
-		expect(sections).toContain("use a separate integration worktree");
+		expect(sections).toContain("ask the user before doing anything else");
+		expect(sections).toContain("dispatch a scout first with orchestrator_command");
+		expect(sections).toContain("a small, fully specified request may go straight to creating a task");
+		expect(sections).toContain("explicit title, the user's context, and the scout conclusions");
+		expect(sections).toContain("Arbitrate across tasks yourself");
+		expect(sections).toContain("the user approves every merge");
+		expect(sections).toContain("orchestrator_command resume");
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("orchestrator_read");

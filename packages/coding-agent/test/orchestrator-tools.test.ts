@@ -22,6 +22,7 @@ function setup() {
 	const stopped: string[] = [];
 	const steered: Array<{ assignmentId: string; text: string }> = [];
 	const scouts: Array<{ task: string; packet?: unknown }> = [];
+	const resumed: Array<{ subtaskId?: string; taskId?: string; message: string }> = [];
 	const host = {
 		store,
 		dispatch: async (input: {
@@ -50,6 +51,17 @@ function setup() {
 		steer: async (assignmentId: string, text: string) => {
 			steered.push({ assignmentId, text });
 		},
+		resume: async (input: { subtaskId?: string; taskId?: string; message: string }) => {
+			resumed.push(input);
+			if (input.subtaskId) {
+				const current = store.requireSubtask(input.subtaskId);
+				if (current.state !== "interrupted")
+					throw new Error(`Subtask ${input.subtaskId} is not interrupted (${current.state})`);
+				store.moveSubtask(input.subtaskId, "running");
+				return { state: "running" };
+			}
+			return { phase: store.requireTask(input.taskId ?? "").phase };
+		},
 		scout: async (input: { task: string; packet?: unknown }) => {
 			scouts.push(input);
 			return { assignmentId: `as-scout-${scouts.length}`, state: "queued" };
@@ -63,6 +75,7 @@ function setup() {
 		stopped,
 		steered,
 		scouts,
+		resumed,
 		command: createOrchestratorCommandTool(host),
 	};
 }
@@ -173,6 +186,80 @@ describe("orchestrator_command", () => {
 			items: [{ kind: "subtask", role: "reviewer", task: "评审改动", taskId: task.id, ref: queued.id }],
 		})) as { results: { refused?: string }[] };
 		expect(details.results[0]?.refused).toContain("names no dispatched subtask");
+	});
+});
+
+describe("orchestrator_command resume", () => {
+	it("continues an interrupted subtask in its same agent", async () => {
+		const { task, command, store, resumed } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		store.moveSubtask(subtaskId, "interrupted");
+		const details = (await run(command, { items: [{ kind: "resume", subtaskId }] })) as {
+			results: { state?: string; refused?: string }[];
+		};
+		expect(details.results[0]?.refused).toBeUndefined();
+		expect(details.results[0]?.state).toBe("running");
+		expect(store.requireSubtask(subtaskId).state).toBe("running");
+		expect(resumed[0]).toEqual({
+			subtaskId,
+			message: "Continue the interrupted work from where it left off.",
+		});
+	});
+
+	it("carries the task text as the resume message", async () => {
+		const { task, command, store, resumed } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "占位", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		store.moveSubtask(subtaskId, "interrupted");
+		await run(command, { items: [{ kind: "resume", subtaskId, task: "从步骤 2 继续" }] });
+		expect(resumed[0]?.message).toBe("从步骤 2 继续");
+	});
+
+	it("refuses when neither a subtask nor a task is named", async () => {
+		const { command } = setup();
+		const missing = (await run(command, { items: [{ kind: "resume" }] })) as {
+			results: { refused?: string }[];
+		};
+		expect(missing.results[0]?.refused).toContain("needs subtaskId or taskId");
+	});
+
+	it("refuses a resume when the host has no resume path", async () => {
+		const { task, host } = setup();
+		const command = createOrchestratorCommandTool({ ...host, resume: undefined });
+		const details = (await run(command, { items: [{ kind: "resume", taskId: task.id }] })) as {
+			results: { refused?: string }[];
+		};
+		expect(details.results[0]?.refused).toContain("cannot resume");
+	});
+
+	it("refuses a subtask that is not interrupted", async () => {
+		const { task, command, store } = setup();
+		const dispatched = (await run(command, {
+			items: [{ kind: "subtask", role: "scout", task: "查引用点", taskId: task.id }],
+		})) as { results: { subtaskId?: string }[] };
+		const subtaskId = dispatched.results[0]!.subtaskId!;
+		const details = (await run(command, { items: [{ kind: "resume", subtaskId }] })) as {
+			results: { refused?: string }[];
+		};
+		expect(details.results[0]?.refused).toContain("not interrupted");
+		expect(store.requireSubtask(subtaskId).state).toBe("running");
+	});
+
+	it("resumes a task's lead through the store", async () => {
+		const { task, command, resumed } = setup();
+		const details = (await run(command, {
+			items: [{ kind: "resume", taskId: task.id, task: "从头号拐点继续" }],
+		})) as {
+			results: { phase?: string; refused?: string }[];
+		};
+		expect(details.results[0]?.refused).toBeUndefined();
+		expect(details.results[0]?.phase).toBe("drafting");
+		expect(resumed[0]).toEqual({ taskId: task.id, message: "从头号拐点继续" });
 	});
 });
 
