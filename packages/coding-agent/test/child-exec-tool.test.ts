@@ -56,4 +56,24 @@ describe("child_exec tool", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("hands back a job id for a command still running after the foreground limit", async () => {
+		const dir = repo();
+		try {
+			const tool = createChildExecTool(dir);
+			const outcome = (await tool.execute(
+				"call",
+				{ argv: ["sleep", "6"] },
+				undefined,
+				undefined,
+				undefined as never,
+			)) as { content: { text: string }[]; isError?: boolean; details?: unknown };
+			expect(outcome.isError).toBeUndefined();
+			expect(outcome.content[0]?.text).toContain("still running");
+			expect(outcome.content[0]?.text).toContain("sleep 6");
+			expect(outcome.details).toMatchObject({ jobId: expect.any(String), command: expect.any(String) });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

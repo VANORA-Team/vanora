@@ -145,6 +145,12 @@ export function listJobs(): JobSnapshot[] {
 	return [...jobs.values()].map(snapshot);
 }
 
+/** Record that a running job's result was delivered another way, so finishing it steers nobody. */
+export function markJobDelivered(id: string): void {
+	const job = jobs.get(id);
+	if (job && job.status === "running") job.delivered = true;
+}
+
 /** Kill one job; its final snapshot, or undefined when the id is unknown. */
 export function killJob(id: string): JobSnapshot | undefined {
 	const job = jobs.get(id);

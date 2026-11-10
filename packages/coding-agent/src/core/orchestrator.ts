@@ -13,6 +13,7 @@ import { createSchedulerGateway } from "./scheduler-gateway.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
+import { createSupervisor, type Supervisor } from "./supervisor.ts";
 import { TaskDispatcher } from "./task-bridge.ts";
 import type { TaskSchedulerEvent } from "./task-scheduler.ts";
 import {
@@ -235,6 +236,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return scheduler;
 		}),
 	);
+	/** The supervisor watches live assignments for dead sessions, silences and unhandled reports. */
+	let supervisor: Supervisor | undefined;
 	/** Verdicts a reviewer reported during its turn; the harness applies them once it completes. */
 	const pendingVerdicts = new Map<
 		string,
@@ -373,7 +376,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							const mainline = await worktreeManager.inspect("root");
 							const branch = (await worktreeManager.inspect(worktreeId)).branch;
 							if (!mainline.branch || !branch) return [];
-							const diff = runChildExec({
+							const diff = await runChildExec({
 								argv: ["git", "diff", "--name-only", "-z", `${mainline.branch}...${branch}`],
 								cwd: mainline.path,
 							});
@@ -645,6 +648,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			if (event.type === "task") dispatcher.finish(event.task);
 			applyPendingVerdict(event);
 		});
+		// The supervisor watches the same stream: dead threads update their lead, silences
+		// and unhandled reports surface to the root.
+		supervisor = createSupervisor({
+			store: taskStore,
+			scheduler: () => getScheduler(),
+			steerRoot: (text) => root.steer(text),
+			stallMs: () => (root.settingsManager.getSettings().orchestration?.stallMinutes ?? 10) * 60_000,
+		});
 		root.registerCustomTool(createOrchestratorReadTool({ store: taskStore }));
 		/** Set once the worktree branch runs; landing needs a worktree manager. */
 		let mergeQueue: MergeQueue | undefined;
@@ -872,7 +883,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					? { fullCheck: root.settingsManager.getSettings().validation!.fullCheck }
 					: {}),
 				run: async (argv, cwd) => {
-					const result = runChildExec({ argv, cwd });
+					const result = await runChildExec({ argv, cwd });
 					return { exitCode: result.exitCode, output: result.refused ?? result.output };
 				},
 				cwdOf: async (id) => (await worktreeManager.resolveWorktree(id))?.cwd ?? root.sessionManager.getCwd(),
@@ -1040,11 +1051,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			refreshTools,
 			async dispose() {
 				removeRootToolGuard();
+				supervisor?.dispose();
 				await getScheduler().dispose();
 			},
 		};
 	} catch (error) {
 		removeRootToolGuard();
+		supervisor?.dispose();
 		if (scheduler) await scheduler.dispose();
 		else await host.dispose();
 		throw error;

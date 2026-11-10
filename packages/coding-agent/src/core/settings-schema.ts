@@ -253,6 +253,21 @@ export const SettingsSchema = Type.Object(
 				{ additionalProperties: false },
 			),
 		),
+		orchestration: Type.Optional(
+			Type.Object(
+				{
+					stallMinutes: Type.Optional(
+						Type.Integer({
+							minimum: 1,
+							maximum: 24 * 60,
+							description:
+								"Minutes a running subtask may stay silent with no observable progress before the orchestration supervisor pings the root; defaults to 10.",
+						}),
+					),
+				},
+				{ additionalProperties: false },
+			),
+		),
 		transport: Type.Optional(
 			Type.Union(
 				[Type.Literal("auto"), Type.Literal("sse"), Type.Literal("websocket"), Type.Literal("websocket-cached")],

@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { deniedReason, parseStatusFiles, runChildExec } from "../src/core/child-exec.ts";
+import { describe, expect, it, vi } from "vitest";
+import { deniedReason, parseStatusFiles, runChildExec, runChildExecJobbed } from "../src/core/child-exec.ts";
+import { getJob, setJobSessionDelivery } from "../src/core/jobs.ts";
 
 describe("deniedReason", () => {
 	it("refuses repository-changing git subcommands", () => {
@@ -30,27 +31,23 @@ describe("parseStatusFiles", () => {
 	});
 });
 
-describe("runChildExec", () => {
-	function repo(): string {
-		const dir = mkdtempSync(join(tmpdir(), "child-exec-"));
-		execFileSync("git", ["init", "-q"], { cwd: dir });
-		execFileSync(
-			"git",
-			["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"],
-			{
-				cwd: dir,
-			},
-		);
-		writeFileSync(join(dir, "tracked.txt"), "before\n");
-		execFileSync("git", ["add", "."], { cwd: dir });
-		execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "file"], { cwd: dir });
-		return dir;
-	}
+function repo(): string {
+	const dir = mkdtempSync(join(tmpdir(), "child-exec-"));
+	execFileSync("git", ["init", "-q"], { cwd: dir });
+	execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], {
+		cwd: dir,
+	});
+	writeFileSync(join(dir, "tracked.txt"), "before\n");
+	execFileSync("git", ["add", "."], { cwd: dir });
+	execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "file"], { cwd: dir });
+	return dir;
+}
 
-	it("runs a read-only command and keeps the worktree clean", () => {
+describe("runChildExec", () => {
+	it("runs a read-only command and keeps the worktree clean", async () => {
 		const dir = repo();
 		try {
-			const result = runChildExec({ argv: ["git", "log", "-1", "--oneline"], cwd: dir });
+			const result = await runChildExec({ argv: ["git", "log", "-1", "--oneline"], cwd: dir });
 			expect(result.exitCode).toBe(0);
 			expect(result.changed).toEqual([]);
 			expect(result.output.trim().length).toBeGreaterThan(0);
@@ -59,10 +56,10 @@ describe("runChildExec", () => {
 		}
 	});
 
-	it("reverts what a writing command changed", () => {
+	it("reverts what a writing command changed", async () => {
 		const dir = repo();
 		try {
-			const result = runChildExec({ argv: ["sh", "-c", "echo after > tracked.txt"], cwd: dir });
+			const result = await runChildExec({ argv: ["sh", "-c", "echo after > tracked.txt"], cwd: dir });
 			expect(result.changed).toEqual(["tracked.txt"]);
 			expect(execFileSync("cat", ["tracked.txt"], { cwd: dir, encoding: "utf8" })).toBe("before\n");
 		} finally {
@@ -70,12 +67,108 @@ describe("runChildExec", () => {
 		}
 	});
 
-	it("refuses a denied command without running it", () => {
+	it("refuses a denied command without running it", async () => {
 		const dir = repo();
 		try {
-			const result = runChildExec({ argv: ["git", "push"], cwd: dir });
+			const result = await runChildExec({ argv: ["git", "push"], cwd: dir });
 			expect(result.refused).toContain("git push");
 			expect(result.exitCode).toBeNull();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("runChildExecJobbed", () => {
+	it("delivers a settled foreground command inline without steering the session", async () => {
+		const dir = repo();
+		const steered: string[] = [];
+		setJobSessionDelivery("session-a", (job) => steered.push(job.id));
+		try {
+			const result = await runChildExecJobbed({
+				argv: ["git", "log", "-1", "--oneline"],
+				cwd: dir,
+				sessionId: "session-a",
+			});
+			if ("jobId" in result) throw new Error("expected an inline result");
+			expect(result.exitCode).toBe(0);
+			expect(result.changed).toEqual([]);
+			expect(steered).toEqual([]);
+			await vi.waitFor(() => expect(getJob("*")?.status).not.toBe("running"));
+		} finally {
+			setJobSessionDelivery("session-a", undefined);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("converts a slow command to a running job and steers its settled result", async () => {
+		const dir = repo();
+		const steered: string[] = [];
+		setJobSessionDelivery("session-b", (job) => steered.push(`${job.id}:${job.status}`));
+		try {
+			// The command outlives the five-second foreground limit, so the call returns a job and
+			// the steer happens when the command exits on its own.
+			const outcome = await runChildExecJobbed({
+				argv: ["sleep", "6"],
+				cwd: dir,
+				sessionId: "session-b",
+			});
+			expect("jobId" in outcome ? outcome.jobId : undefined).toBeTruthy();
+			const jobId = "jobId" in outcome ? outcome.jobId : "";
+			expect("jobId" in outcome ? outcome.command : "").toContain("sleep");
+			const job = await vi.waitFor(
+				() => {
+					const snapshot = getJob(jobId);
+					if (!snapshot || snapshot.status === "running") throw new Error("not settled yet");
+					return snapshot;
+				},
+				{ timeout: 10_000 },
+			);
+			expect(job.status).toBe("exited");
+			expect(job.exitCode).toBe(0);
+			expect(steered).toEqual([`${jobId}:exited`]);
+		} finally {
+			setJobSessionDelivery("session-b", undefined);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reverts a slow writing command before its job steers", async () => {
+		const dir = repo();
+		const steered: string[] = [];
+		setJobSessionDelivery("session-c", (job) => steered.push(job.output));
+		try {
+			const outcome = await runChildExecJobbed({
+				argv: ["sh", "-c", "echo after > tracked.txt; sleep 6"],
+				cwd: dir,
+				sessionId: "session-c",
+			});
+			expect("jobId" in outcome).toBe(true);
+			const jobId = "jobId" in outcome ? outcome.jobId : "";
+			const job = await vi.waitFor(
+				() => {
+					const snapshot = getJob(jobId);
+					if (!snapshot || snapshot.status === "running") throw new Error("not settled yet");
+					return snapshot;
+				},
+				{ timeout: 10_000 },
+			);
+			expect(job.output).toContain("[reverted: tracked.txt]");
+			expect(execFileSync("cat", ["tracked.txt"], { cwd: dir, encoding: "utf8" })).toBe("before\n");
+			expect(steered).toEqual([job.output]);
+		} finally {
+			setJobSessionDelivery("session-c", undefined);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a denied command without starting a job", async () => {
+		const dir = repo();
+		try {
+			const outcome = await runChildExecJobbed({ argv: ["git", "reset", "--hard"], cwd: dir });
+			if (!("refused" in outcome)) throw new Error("expected a refused result");
+			expect(outcome.refused).toContain("git reset");
+			expect(outcome.exitCode).toBeNull();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

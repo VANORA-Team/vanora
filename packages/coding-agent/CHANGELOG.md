@@ -82,6 +82,7 @@
 - Added optional `context` and `scoutFindings` to task creation. They are persisted with the task and seed the lead's startup packet, so a lead starts from what the user confirmed and what the root already found instead of scouting again.
 - Subagents nest at most three levels past the root, and a worker's own `subagents` tool hosts its children under the worker's session, so nested subtask work stays inside the task's worktree.
 - Added end-to-end orchestration tests on the faux harness: the full path from seeds through planner, worker, reviewer, delivery and both merge gates to a landed task that starts the queued next task; refusals for forged deliveries, direct merging and unknown landings; cross-task lease arbitration; interruption across a restart that only explicit resumes continue; and a worker subagent running inside the task's worktree.
+- Added an orchestration supervisor that watches live assignments: a child whose session dies steers its task's lead once per attempt to review and resume or re-dispatch, a running subtask silent beyond `orchestration.stallMinutes` (default 10) pings the root user once per silence episode, and a child whose second consecutive report goes unanswered raises a deduplicated blocking global pending decision.
 
 ### Changed
 
@@ -137,6 +138,7 @@
 - A task's lead now gets its orchestration tools: the child is configured before its assignment id can be bound to the task, so the creator installs the lead tools once the binding exists. Restoring a session no longer fails on an unbound lead assignment.
 - Escape now stops the orchestrator's own running turn in orchestration mode instead of being ignored.
 - Shell commands now run as background jobs: a command still running after five seconds returns its job id and keeps going, `job_output` reads it, `job_kill` stops it, a finished background job is delivered back into its session, and `tasks.submit` lists finished jobs nobody read. Jobs are killed after thirty minutes.
+- The read-only `child_exec` tool runs its commands the same way: a command still running after five seconds keeps running as a background job and reports its id, its settled result — worktree writes reverted — is steered into the originating session when it finishes, and a result delivered inline is not steered again.
 - `subagent.send` steers feedback into a running attempt between its tool calls by default, and `mode: "queue"` starts a new attempt instead; each delivered message is recorded on the assignment.
 - A passed review now requires a validation run recorded on its attempt with exit code 0 and an unchanged worktree; review evidence names the claim it supports and cites that recorded call, so a review can no longer pass without an executed check.
 - Kept the orchestrator task table out of the system prompt head so a task state change no longer invalidates the provider's prefix cache for the whole conversation. It travels as its own section when the model accepts mid-conversation system messages, and as an appended message otherwise.
