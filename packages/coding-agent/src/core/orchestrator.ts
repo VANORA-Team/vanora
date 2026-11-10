@@ -137,6 +137,12 @@ export interface TaskTreeSnapshot {
 	phase: string;
 	done: number;
 	total: number;
+	/**
+	 * When the task started costing: the expectation freeze, or creation for a task still drafting.
+	 * `endedAt` is fixed once the phase settles, undefined while it can still run.
+	 */
+	startedAt: number;
+	endedAt?: number;
 	worktrees: {
 		worktreeId: string;
 		/** The worktree's human name; ids stay internal. */
@@ -1024,6 +1030,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					// One worktree per task: every subtask works in the task's worktree.
 					const worktreeId = task.worktreeId ?? subtasks[0]?.worktreeId ?? "root";
 					const worktreeName = worktreeId === "root" ? "root" : worktreeManager?.cachedName(worktreeId);
+					const settled = task.phase === "done" || task.phase === "abandoned";
 					return {
 						taskId: task.id,
 						requestId: task.requestId,
@@ -1031,6 +1038,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						phase: task.phase,
 						done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
 						total: subtasks.length,
+						startedAt: task.frozenAt > 0 ? task.frozenAt : task.createdAt,
+						...(settled
+							? {
+									endedAt: Math.max(0, ...(task.doneResults ?? []).map((result) => result.at)) || undefined,
+								}
+							: {}),
 						worktrees: [
 							{
 								worktreeId,

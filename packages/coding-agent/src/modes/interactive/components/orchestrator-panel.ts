@@ -92,8 +92,11 @@ export interface OrchestratorPanelTask {
 	title: string;
 	done: number;
 	total: number;
-	/** Token spend and attempt count of the task; shown on the task row only. */
-	cost?: { tokens: number; attempts: number };
+	/**
+	 * Cost of the task as its row shows: token spend, elapsed duration, and attempt count. `over`
+	 * marks cost above the configured thresholds, which renders the whole suffix in red.
+	 */
+	cost?: { tokens: number; attempts: number; durationMs?: number; over?: boolean };
 	worktrees: readonly {
 		worktreeId: string;
 		/** What the row shows; the id stays internal. */
@@ -125,6 +128,31 @@ export interface OrchestratorPanelRow {
 	status?: Assignment["status"];
 	/** Trailing phase badge on a worktree group header, styled apart from the label. */
 	badge?: string;
+	/** Trailing cost suffix on a task row, styled apart from the label when over the thresholds. */
+	costSuffix?: string;
+	costOver?: boolean;
+}
+
+/**
+ * Elapsed duration as the task row shows it: minutes below an hour, hours below a day, then days.
+ */
+export function formatTaskDuration(ms: number): string {
+	const totalMinutes = Math.max(0, Math.floor(ms / 60_000));
+	const hours = Math.floor(totalMinutes / 60);
+	if (hours >= 24) return `${Math.floor(hours / 24)}d${hours % 24}h`;
+	if (hours > 0) return `${hours}h${String(totalMinutes % 60).padStart(2, "0")}m`;
+	return `${totalMinutes}m`;
+}
+
+/** Segments of a task row's cost label; `over` is the duration mark when the cost is above it. */
+export function taskRowCost(
+	cost: { tokens: number; attempts: number; durationMs?: number; over?: boolean } | undefined,
+): { suffix: string; over: boolean } {
+	if (!cost) return { suffix: "", over: false };
+	const suffix = `${cost.tokens > 0 ? ` · ${cost.tokens}tok` : ""}${
+		cost.durationMs !== undefined && cost.durationMs >= 60_000 ? ` · ${formatTaskDuration(cost.durationMs)}` : ""
+	}${cost.attempts > 1 ? ` · ×${cost.attempts}` : ""}`;
+	return { suffix, over: cost.over === true };
 }
 
 /** Phases a worktree group can report, in descending priority. */
@@ -451,16 +479,15 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		const todos = taskAgents.flatMap((agent) => agent.todos);
 		const done = todos.length ? todos.filter((todo) => todo.status === "completed").length : task.done;
 		const total = todos.length ? todos.length : task.total;
-		const cost = task.cost
-			? `${task.cost.tokens > 0 ? ` · ${task.cost.tokens}tok` : ""}${task.cost.attempts > 1 ? ` · ×${task.cost.attempts}` : ""}`
-			: "";
+		const cost = taskRowCost(task.cost);
 		rows.push({
 			kind: "task",
 			taskId: task.taskId,
 			...(task.requestId ? { requestId: task.requestId } : {}),
 			selected,
 			prefix: "  ",
-			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done, total })}${cost}`,
+			...(cost.suffix ? { costSuffix: cost.suffix, costOver: cost.over } : {}),
+			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done, total })}${cost.suffix}`,
 		});
 		if (!expanded) continue;
 		for (const worktree of task.worktrees) {
@@ -1399,6 +1426,17 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			}
 			if (row.kind === "main") {
 				lines.push(...this.renderMainRow(row, lineWidth));
+				continue;
+			}
+			if (row.kind === "task" && row.costSuffix && row.costOver) {
+				// Over-threshold cost reads red at the end of the row; a wrapped continuation line that
+				// does not carry the suffix keeps the plain color, like the badge branch below.
+				for (const line of wrapRowText(row, lineWidth)) {
+					const styled = line.endsWith(row.costSuffix)
+						? `${theme.fg("text", line.slice(0, line.length - row.costSuffix.length))}${theme.fg("error", row.costSuffix)}`
+						: theme.fg("text", line);
+					lines.push(row.selected && this._focused ? theme.bg("selectedBg", styled) : styled);
+				}
 				continue;
 			}
 			if (row.kind === "worktreeGroup") {

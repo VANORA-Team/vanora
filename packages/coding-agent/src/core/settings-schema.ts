@@ -264,6 +264,21 @@ export const SettingsSchema = Type.Object(
 								"Minutes a running subtask may stay silent with no observable progress before the orchestration supervisor pings the root; defaults to 10.",
 						}),
 					),
+					costRedMinutes: Type.Optional(
+						Type.Integer({
+							minimum: 1,
+							maximum: 24 * 60,
+							description:
+								"Minutes of cumulative task duration above which the sidebar renders a task's cost label in red; defaults to 120.",
+						}),
+					),
+					costRedTokens: Type.Optional(
+						Type.Integer({
+							minimum: 1,
+							description:
+								"Token spend above which the sidebar renders a task's cost label in red; defaults to 1000000.",
+						}),
+					),
 				},
 				{ additionalProperties: false },
 			),

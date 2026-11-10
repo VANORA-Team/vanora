@@ -3918,12 +3918,18 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Task trees with the token spend and attempt count each task row shows. */
+	/** Task trees with the token spend, elapsed duration and attempt count each task row shows. */
 	private orchestratorTaskRows(): OrchestratorPanelTask[] {
 		const orchestrator = this.runtimeHost.orchestrator;
 		const trees = orchestrator?.taskTrees?.() ?? [];
 		if (!orchestrator) return trees;
 		const assignments = orchestrator.scheduler.list();
+		const now = Date.now();
+		// A task whose cost is above one of the thresholds renders its label red; the thresholds are
+		// settings because "over the threshold" stays the user's call, not a hard limit.
+		const orchestration = this.settingsManager.getSettings().orchestration;
+		const redMinutes = orchestration?.costRedMinutes ?? 120;
+		const redTokens = orchestration?.costRedTokens ?? 1_000_000;
 		return trees.map((tree) => {
 			let tokens = 0;
 			let attempts = 0;
@@ -3936,7 +3942,16 @@ export class InteractiveMode {
 					if (session) tokens += session.getSessionStats().tokens.total;
 				}
 			}
-			return { ...tree, cost: { tokens, attempts } };
+			const durationMs = (tree.endedAt ?? now) - tree.startedAt;
+			return {
+				...tree,
+				cost: {
+					tokens,
+					attempts,
+					durationMs,
+					...(durationMs >= redMinutes * 60_000 || tokens >= redTokens ? { over: true } : {}),
+				},
+			};
 		});
 	}
 

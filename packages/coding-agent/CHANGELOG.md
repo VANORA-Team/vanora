@@ -50,7 +50,7 @@
 - Fixed an open dialog being hidden by a view switch: restoring the editor slot now keeps the dialog on top and focused, and sidebar navigation no longer takes the keyboard from it.
 - The sidebar now opens with an `Orchestration` title and an orchestrator status line; task nodes are selectable, expand to their worktrees and subtasks, and open the lead session that owns them.
 - The pending window cycles through the task list, the conversation and the answer field, keeps each settled question and answer above the open one, and reaches answered tasks to read them.
-- The sidebar nests each worktree's agents under its task, counts their todos on the task row, shows the task's token spend and attempts, and drops the duplicate flat agent list once task trees exist.
+- The sidebar nests each worktree's agents under its task, counts their todos on the task row, shows each task's token spend, elapsed duration and attempts, and renders the cost suffix red once it is over `orchestration.costRedMinutes` (default 120) or `orchestration.costRedTokens` (default 1000000).
 - `orchestrator_note` addresses an `agentId`, and `orchestrator_read` returns a task with its expectation, subtasks and open decisions.
 - Pending decisions are grouped per task, put cross-task items first, ordered by blocking level and age, and marked ● for global and ◐ for task blocking.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.

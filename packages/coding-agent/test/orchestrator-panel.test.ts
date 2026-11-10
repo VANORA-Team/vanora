@@ -14,6 +14,7 @@ import {
 	formatAssignmentStatus,
 	formatCacheHitRate,
 	formatContextPercent,
+	formatTaskDuration,
 	formatTokensPerSecond,
 	formatTtft,
 	GROUP_GLYPH_COLLAPSED,
@@ -2015,6 +2016,57 @@ describe("read-only agent transcript", () => {
 		const task = rows.find((row) => row.kind === "task");
 		expect(task?.text).toContain("1234tok");
 		expect(task?.text).toContain("×3");
+	});
+
+	test("shows elapsed duration between tokens and attempts on the task row", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				tasks: [
+					{
+						taskId: "t-1",
+						title: "保存按钮",
+						done: 1,
+						total: 3,
+						cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000 },
+						worktrees: [],
+					},
+				],
+			},
+			undefined,
+		);
+		const task = rows.find((row) => row.kind === "task");
+		expect(task?.costSuffix).toBe(" · 1234tok · 15m · ×2");
+		expect(task?.text.endsWith(task?.costSuffix ?? "")).toBe(true);
+	});
+
+	test("formats durations in minutes, hours and days", () => {
+		expect(formatTaskDuration(5 * 60_000)).toBe("5m");
+		expect(formatTaskDuration(2 * 3_600_000 + 5 * 60_000)).toBe("2h05m");
+		expect(formatTaskDuration(25 * 3_600_000)).toBe("1d1h");
+	});
+
+	test("renders over-threshold cost red while under-threshold cost stays plain", () => {
+		const buildPanel = (over: boolean) => {
+			const panel = new OrchestratorPanelComponent();
+			panel.setAgents([]);
+			panel.setTaskProvider(() => [
+				{
+					taskId: "t-1",
+					title: "保存按钮",
+					done: 0,
+					total: 1,
+					cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000, ...(over ? { over: true } : {}) },
+					worktrees: [],
+				},
+			]);
+			panel.refresh();
+			return renderPanel(panel, 80, 20).join("\n");
+		};
+		const suffix = " · 1234tok · 15m · ×2";
+		expect(buildPanel(true)).toContain(theme.fg("error", suffix));
+		expect(buildPanel(false)).not.toContain(theme.fg("error", suffix));
 	});
 
 	test("deletes the selected task, worktree and sub agent with the delete key", () => {
