@@ -441,6 +441,8 @@ describe("interactive orchestration bindings", () => {
 			.list()
 			.find((item) => item.request.role === "lead" && item.request.task === "wire the parser");
 		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		// The task tree names its own lead, so the sidebar opens the live assignment's session.
+		expect(tree()?.leadAssignmentId).toBe(leadAssignment.id);
 		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
 		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
 		if (!expectationTool) throw new Error("Lead expectation tool is missing");

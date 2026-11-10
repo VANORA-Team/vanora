@@ -88,7 +88,7 @@ export interface OrchestratorPanelInput {
 export interface OrchestratorPanelTask {
 	taskId: string;
 	/** The lead assignment that owns this task; opening it shows the lead's session. */
-	requestId?: string;
+	leadAssignmentId?: string;
 	title: string;
 	done: number;
 	total: number;
@@ -124,7 +124,7 @@ export interface OrchestratorPanelRow {
 	worktreeId?: string;
 	agentIndex?: number;
 	selected?: boolean;
-	requestId?: string;
+	leadAssignmentId?: string;
 	status?: Assignment["status"];
 	/** Trailing phase badge on a worktree group header, styled apart from the label. */
 	badge?: string;
@@ -483,7 +483,7 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		rows.push({
 			kind: "task",
 			taskId: task.taskId,
-			...(task.requestId ? { requestId: task.requestId } : {}),
+			...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
 			selected,
 			prefix: "  ",
 			...(cost.suffix ? { costSuffix: cost.suffix, costOver: cost.over } : {}),
@@ -1224,7 +1224,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				const row = this.selectionRows().find(
 					(row) => row.kind === "task" && row.taskId === this.selectedTaskTreeId,
 				);
-				if (row?.requestId) this.onOpenAgent?.(row.requestId);
+				if (row?.leadAssignmentId) this.onOpenAgent?.(row.leadAssignmentId);
 				else this.toggleTaskExpansion(this.selectedTaskTreeId);
 				return;
 			}

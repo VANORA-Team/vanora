@@ -131,8 +131,8 @@ export interface OrchestratorOptions {
 /** One task of the three-layer model as the sidebar needs it. */
 export interface TaskTreeSnapshot {
 	taskId: string;
-	/** The request this task serves, grouped by the user's own wording. */
-	requestId: string;
+	/** The lead assignment that owns the task; the sidebar's task row opens its session. */
+	leadAssignmentId?: string;
 	title: string;
 	phase: string;
 	done: number;
@@ -1033,7 +1033,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					const settled = task.phase === "done" || task.phase === "abandoned";
 					return {
 						taskId: task.id,
-						requestId: task.requestId,
+						...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
 						title: task.title,
 						phase: task.phase,
 						done: subtasks.filter((subtask) => subtask.state === "succeeded").length,

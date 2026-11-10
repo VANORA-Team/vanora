@@ -1973,7 +1973,7 @@ describe("read-only agent transcript", () => {
 		panel.setTaskProvider(() => [
 			{
 				taskId: "t-1",
-				requestId: "lead-1",
+				leadAssignmentId: "lead-1",
 				title: "保存按钮",
 				done: 1,
 				total: 3,

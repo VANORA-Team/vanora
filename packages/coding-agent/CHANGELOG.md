@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- Restored the sidebar's keyboard entry to a task's lead session. Confirming a task row passed the request id instead of the lead's assignment id, so the lookup found nothing and opened an empty transcript; the task tree now carries the real `leadAssignmentId`.
 - Two tasks cancelled in one `orchestrator_command` batch now start two distinct queue heads; before, both closes dequeued the same head and started its lead and worktree twice.
 - Delivery now completes a task from whichever phase it reached; before, a task whose first worker had moved it active never progressed to done.
 - A task's lead now gets its orchestration tools: the child is configured before its assignment id can be bound to the task, so the creator installs the lead tools once the binding exists. Restoring a session no longer fails on an unbound lead assignment.
