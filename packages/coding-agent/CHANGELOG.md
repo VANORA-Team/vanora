@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- Removing a worktree now deletes the branch it was created with, and a branch whose commits are merged nowhere else still blocks the removal. A sidebar deletion of a worktree or task also re-pulls the worktree list, so removed rows disappear immediately.
 - Restored the sidebar's keyboard entry to a task's lead session. Confirming a task row passed the request id instead of the lead's assignment id, so the lookup found nothing and opened an empty transcript; the task tree now carries the real `leadAssignmentId`.
 - Two tasks cancelled in one `orchestrator_command` batch now start two distinct queue heads; before, both closes dequeued the same head and started its lead and worktree twice.
 - Delivery now completes a task from whichever phase it reached; before, a task whose first worker had moved it active never progressed to done.

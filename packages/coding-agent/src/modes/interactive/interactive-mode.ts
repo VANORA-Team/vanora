@@ -3912,6 +3912,9 @@ export class InteractiveMode {
 				}
 				await orchestrator.deleteNode({ subtaskId });
 			}
+			// Deleting a task or worktree removes worktrees behind the agent/task rows, so the
+			// worktree list must re-pull as well; refresh() alone only re-renders those rows.
+			this.orchestratorPanel?.refreshWorktreesNow();
 			this.orchestratorPanel?.refresh();
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));

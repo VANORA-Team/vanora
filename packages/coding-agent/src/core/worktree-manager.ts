@@ -465,8 +465,28 @@ export class WorktreeManager {
 			]);
 			if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
 			if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
+			// The branch was created with the worktree and dies with it; a branch whose commits are
+			// merged nowhere else stays so no work is lost.
+			if (worktree.branch) {
+				const merged = await this.git(this.repoRoot, ["branch", "--contains", `${worktree.branch}^{commit}`]);
+				if (merged.code !== 0)
+					throw new Error(`Could not inspect branch ${worktree.branch}: ${merged.stderr.trim()}`);
+				const others = merged.stdout
+					.split("\n")
+					.map((line) => line.replace(/^[*+]\s*/, "").trim())
+					.filter((branch) => branch && branch !== worktree.branch);
+				if (others.length === 0)
+					throw new Error(
+						`Refusing to remove a worktree whose branch has commits merged nowhere else: ${worktree.branch}. Integrate it first.`,
+					);
+			}
 			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", worktree.path]);
 			if (removed.code !== 0) throw new Error(`Could not remove worktree: ${removed.stderr.trim()}`);
+			if (worktree.branch) {
+				const branch = await this.git(this.repoRoot, ["branch", "--delete", "--", worktree.branch]);
+				if (branch.code !== 0)
+					throw new Error(`Could not delete worktree branch ${worktree.branch}: ${branch.stderr.trim()}`);
+			}
 			await this.refreshRegistry();
 		});
 	}

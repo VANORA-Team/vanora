@@ -179,7 +179,7 @@ describe("WorktreeManager", () => {
 		await expect(manager.inspect("missing")).rejects.toThrow("Unknown or missing worktree");
 	});
 
-	it("requires clean worktrees before removal and leaves the branch intact", async () => {
+	it("requires clean worktrees before removal and deletes the merged branch", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");
 		const created = await manager.create({ name: "Storage" });
@@ -196,9 +196,24 @@ describe("WorktreeManager", () => {
 		expect(await readFile(join(created.path, "ignored.txt"), "utf8")).toBe("keep this too\n");
 		await rm(join(created.path, "ignored.txt"));
 		await manager.remove(created.id);
-		expect(git(repo, ["branch", "--list", created.branch as string])).toContain(created.branch);
+		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
 		expect(await manager.resolveWorktree(created.id)).toBeUndefined();
 		await expect(manager.remove("root")).rejects.toThrow("primary worktree cannot be removed");
+	});
+
+	it("refuses to remove a worktree whose branch has commits merged nowhere else", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const created = await manager.create({ name: "Feature" });
+		await writeFile(join(created.path, "feature.txt"), "feature\n");
+		git(created.path, ["add", "feature.txt"]);
+		git(created.path, ["commit", "-m", "feature"]);
+		await expect(manager.remove(created.id)).rejects.toThrow("merged nowhere else");
+		expect(git(repo, ["branch", "--list", created.branch as string])).toContain(created.branch as string);
+
+		await manager.integrate(created.id, "root");
+		await manager.remove(created.id);
+		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
 	});
 
 	it("rebases the selected target onto the source without creating a merge commit", async () => {
