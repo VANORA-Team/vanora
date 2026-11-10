@@ -360,7 +360,6 @@ export {
 	ToolExecutionUpdateAccumulator,
 	type ToolExecutionUpdateAccumulatorOptions,
 } from "./core/tool-update-accumulator.ts";
-export { createTaskSubagentTool, createTasksTool } from "./core/tools/delegate.ts";
 export { type EditDiffResult, generateDiffString, generateUnifiedPatch } from "./core/tools/edit-diff.ts";
 // Tools
 export {

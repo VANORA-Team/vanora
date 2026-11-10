@@ -32,7 +32,6 @@ import {
 	type ChildRolePolicy,
 	createChildObserveTool,
 } from "./tools/child-observe.ts";
-import { createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
 import { createOrchestratorMergesTool, type MergeQueue } from "./tools/merges.ts";
 import {
 	buildPacket,
@@ -44,6 +43,7 @@ import {
 } from "./tools/orchestrator.ts";
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
+import { createSubagentTool } from "./tools/subagent.ts";
 import { createValidationTool } from "./tools/validation.ts";
 import { createWorktreeControlSurface, createWorktreeTool, type WorktreeControlSurface } from "./tools/worktree.ts";
 import { WorktreeManager } from "./worktree-manager.ts";
@@ -99,25 +99,22 @@ function getChildRolePolicy(role: AgentRole, getWorkerTools: () => string[]): Ch
 }
 
 /**
- * Whether the root tool selection leaves the `tasks` tool enabled. Interactive mode uses this
- * before loading orchestration bindings; a filtered-out task tool means a normal agent session.
+ * Whether the root tool selection leaves the orchestration command tool enabled. Interactive mode
+ * uses this before loading orchestration bindings; a filtered-out tool means a normal agent session.
  */
 export function isOrchestrationEnabled(options: {
 	tools?: string[];
 	excludeTools?: string[];
 	noTools?: "all" | "builtin";
 }): boolean {
-	const requiredTools = ["tasks", "subagents"];
-	if (options.excludeTools && requiredTools.some(createToolNameMatcher(options.excludeTools))) return false;
+	const requiredTool = "orchestrator_command";
+	if (options.excludeTools && createToolNameMatcher(options.excludeTools)(requiredTool)) return false;
 	const modifiers = options.tools?.some(isToolModifier) ? options.tools : undefined;
 	if (modifiers) {
-		return (
-			options.noTools !== "all" || requiredTools.every((name) => applyToolModifiers([], modifiers).includes(name))
-		);
+		return options.noTools !== "all" || applyToolModifiers([], modifiers).includes(requiredTool);
 	}
 	if (options.tools === undefined) return options.noTools !== "all";
-	const matches = createToolNameMatcher(options.tools);
-	return requiredTools.every(matches);
+	return createToolNameMatcher(options.tools)(requiredTool);
 }
 
 export interface OrchestratorOptions {
@@ -174,9 +171,9 @@ export interface Orchestrator {
 /** Adopt an existing conversation without sharing its history or extension runtime with children. */
 export async function createOrchestrator(options: OrchestratorOptions): Promise<Orchestrator> {
 	const root = options.session;
-	if (!root.isToolAllowed("tasks") || !root.isToolAllowed("subagents")) {
+	if (!root.isToolAllowed("orchestrator_command")) {
 		throw new Error(
-			"createOrchestrator requires the tasks and subagent tools; --tools, --exclude-tools, or --no-tools filtered one out",
+			"createOrchestrator requires the orchestrator_command tool; --tools, --exclude-tools, or --no-tools filtered it out",
 		);
 	}
 	let worktreeManager: WorktreeManager | undefined;
@@ -393,13 +390,15 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	const getWorkerTools = () =>
 		[
 			...new Set([
+				// Children may open their own plain subagents; configureAgent registers their tool.
+				"subagents",
 				...workerTools,
 				...root
 					.getAllTools()
 					.filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred")
 					.map((tool) => tool.name),
 			]),
-		].filter((name) => !["subagents", "delegate", "tasks", "ask", "create_goal"].includes(name));
+		].filter((name) => !["tasks", "ask", "create_goal"].includes(name));
 	const { host } = await createSessionHost({
 		session: root,
 		agentDir: options.agentDir,
@@ -536,6 +535,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
+				// Only roles whose tool policy includes the plain subagent tool (workers today) get one:
+				// its children are hosted under this session, never the root, so task worktree isolation
+				// and the depth limit hold.
+				if (policy.allowedToolNames.includes("subagents"))
+					ensureTool("subagents", () => createSubagentTool(host, agent.sessionId));
 				const tools = new Set(policy.allowedToolNames);
 				const requiredTools = childHostTools(task.request.role);
 				agent.addToolCallGuard((name) => {
@@ -802,10 +806,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				},
 			}),
 		);
-		root.registerCustomTool(
-			createTaskSubagentTool(getScheduler, { requireWorktreeId: worktreeManager !== undefined }),
-		);
-		root.registerCustomTool(createTasksTool(getScheduler));
+		// The root's own plain subagent tool: role routing and task worktree assignment stay in
+		// the scheduler; this only hosts ordinary child agents on the root conversation.
+		root.registerCustomTool(createSubagentTool(host, root.sessionId));
 
 		const capabilityProvider: ChildObserveCapabilityProvider = {
 			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),

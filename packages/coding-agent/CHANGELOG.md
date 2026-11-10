@@ -6,7 +6,7 @@
 
 - Removed Bun runtime and package-manager support, including Bun standalone executable releases. Use Node.js with npm, pnpm, or Yarn.
 - Removed goal token and elapsed-time accounting. `/goal` and `AgentSession.setGoal()` no longer accept goal budgets.
-- Replaced the model-facing `delegate` lifecycle with separate `tasks` and `subagent` tools. `createDelegateTool` is no longer exported; use `tasks.create`, `subagent.create`, and `subagent.send`.
+- Removed the model-facing `delegate` tool. The root and workers spawn subagents with one plain `subagents` tool (`subagents.create`, `subagents.send`); leads keep the orchestration command set. `createDelegateTool`, `createTaskSubagentTool`, and `createTasksTool` are no longer exported.
 
 ### Added
 
@@ -76,6 +76,7 @@
 - Added a review record on the reviewed assignment (`ReviewRecord` with the reviewer assignment id, reviewed attempt, outcome, scope, evidence, and optional validation call) and a `reviewGate` field on the task report, so the root sees whether an assignment is `pending`, `stale`, `failed`, or `passed`.
 - Added the root-only `scout` command to `orchestrator_command`. It starts a standalone scout that is not attached to a task and does not take one of the five task slots; its report is archived to findings like any other scout report.
 - Added optional `context` and `scoutFindings` to task creation. They are persisted with the task and seed the lead's startup packet, so a lead starts from what the user confirmed and what the root already found instead of scouting again.
+- Subagents nest at most three levels past the root, and a worker's own `subagents` tool hosts its children under the worker's session, so nested subtask work stays inside the task's worktree.
 
 ### Changed
 

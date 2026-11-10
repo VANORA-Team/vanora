@@ -275,7 +275,19 @@ export class SessionHost {
 		const parentEntry = this.get(options.parentId);
 		if (parentEntry.closing) throw new Error("Parent session is closing");
 		const parent = parentEntry.session;
-		const cwd = options.cwd ?? parent.sessionManager.getCwd();
+		// Depth limit: a subagent may nest at most three levels past the root (D15). parentDepth
+		// counts the callers from the root down to the immediate parent inclusive, so creating a
+		// fourth nested subagent sees four callers and is rejected.
+		let parentDepth = 1;
+		for (let cursor = parentEntry.parentId; cursor !== undefined; cursor = this.get(cursor).parentId)
+			parentDepth += 1;
+		if (parentDepth > 3) throw new Error("Subagents may nest at most 3 levels deep");
+		// Worktree isolation (D1): a subagent opened by a child always runs in the caller's cwd, so
+		// the model cannot point it at the mainline worktree; only root-spawned agents may choose.
+		const cwd =
+			parentEntry.parentId !== undefined
+				? parent.sessionManager.getCwd()
+				: (options.cwd ?? parent.sessionManager.getCwd());
 		// Child sessions live under the parent session's own directory so listings stay one level deep.
 		const manager = parent.sessionManager.isPersisted()
 			? SessionManager.create(cwd, join(parent.sessionManager.getSessionDir(), parent.sessionId, "children"), {

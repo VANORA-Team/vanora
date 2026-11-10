@@ -34,6 +34,15 @@ async function setup(sessionManager?: SessionManager, childOptions?: HarnessOpti
 }
 
 describe("native child sessions", () => {
+	it("caps subagent nesting at three levels past the root", async () => {
+		const { host, root } = await setup();
+		const rootId = root.session.sessionId;
+		const first = await host.create({ parentId: rootId });
+		const second = await host.create({ parentId: first.id });
+		const third = await host.create({ parentId: second.id });
+		await expect(host.create({ parentId: third.id })).rejects.toThrow("Subagents may nest at most 3 levels deep");
+	});
+
 	it("continues the same conversation after review without recreating its runtime", async () => {
 		const { host, root, children } = await setup();
 		const child = await host.create({ parentId: root.session.sessionId });

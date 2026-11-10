@@ -27,7 +27,6 @@ import {
 	type ResolvedPlannerStep,
 	TASK_ATTEMPT_ENTRY,
 	TASK_ENTRY,
-	TASK_REPORT,
 	type TaskRequest,
 	TaskScheduler,
 } from "../../src/core/task-scheduler.ts";
@@ -214,6 +213,7 @@ async function setup(
 		configureChild?: (child: Harness) => void;
 		initialActiveToolNames?: string[];
 		resolvePlannerStep?: OrchestratorOptions["resolvePlannerStep"];
+		resolveWorktree?: OrchestratorOptions["resolveWorktree"];
 		models?: FauxModelDefinition[];
 		useDefaultChildSessions?: boolean;
 	} = {},
@@ -233,6 +233,7 @@ async function setup(
 		session: root.session,
 		limits: options.limits,
 		resolvePlannerStep: options.resolvePlannerStep,
+		resolveWorktree: options.resolveWorktree,
 		...(options.useDefaultChildSessions
 			? {}
 			: {
@@ -1739,8 +1740,7 @@ describe("orchestrator task scheduling", () => {
 			expect(workerTools).toEqual(
 				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "orchestrator_report"]),
 			);
-			for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal"])
-				expect(workerTools).not.toContain(name);
+			for (const name of ["delegate", "tasks", "ask", "create_goal"]) expect(workerTools).not.toContain(name);
 		},
 	);
 
@@ -1950,7 +1950,7 @@ describe("orchestrator task scheduling", () => {
 		const child = scheduler.host.session(done.agentId!);
 		expect(child.getActiveToolNames()).toContain("write");
 		expect(child.getActiveToolNames()).toContain("orchestrator_report");
-		for (const name of ["delegate", "tasks", "subagents", "ask"])
+		for (const name of ["delegate", "tasks", "ask", "create_goal"])
 			expect(child.getActiveToolNames()).not.toContain(name);
 		root.setResponses([
 			fauxAssistantMessage([fauxToolCall("write", { path: `${file}.forbidden`, content: "root bypass" })], {
@@ -2007,50 +2007,44 @@ describe("orchestrator task scheduling", () => {
 		gate.release();
 	});
 
-	it("exposes task creation and subagent assignment, delivers execution updates, and has no delegate path", async () => {
+	it("creates and sends a plain subagent and has no delegate or task path", async () => {
 		const { scheduler, root } = await setup();
 		root.setResponses([
 			fauxAssistantMessage(
 				[
 					fauxToolCall("subagents", {
 						action: "create",
-						task: "inspect entry",
-						context: ["only inspect"],
-						role: "scout",
-						assignmentPacket: testAssignmentPacket("scout", "inspect entry"),
+						name: "scout-equivalent",
+						systemPrompt: "Inspect the repository.",
 					}),
 				],
 				{ stopReason: "toolUse" },
 			),
 			async () => {
-				const task = scheduler.list()[0];
-				if (!task) throw new Error("Task was not created");
-				return fauxAssistantMessage([fauxToolCall("subagents", { action: "send", taskId: task.id })], {
-					stopReason: "toolUse",
-				});
+				const child = scheduler.host.list(root.session.sessionId)[0];
+				if (!child) throw new Error("Subagent was not created");
+				return fauxAssistantMessage(
+					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "inspect this repository" })],
+					{ stopReason: "toolUse" },
+				);
 			},
 			fauxAssistantMessage("inspection dispatched"),
 			fauxAssistantMessage("evidence received"),
 		]);
 		await root.session.prompt("inspect this repository");
-		await vi.waitFor(() => expect(scheduler.list()[0]?.status).toBe("completed"));
-		await vi.waitFor(() =>
-			expect(
-				root.session.messages.some((message) => message.role === "custom" && message.customType === TASK_REPORT),
-			).toBe(true),
-		);
 		await root.session.waitForIdle();
+		const child = scheduler.host.list(root.session.sessionId)[0];
+		if (!child) throw new Error("Subagent was not created");
+		expect(scheduler.host.inspect(child.id).result?.status).toBe("completed");
 		expect(getToolResult(root, "subagents").isError).toBe(false);
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
+		expect(root.session.getToolDefinition("tasks")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).toContain("subagents");
-		expect(
-			root.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === TASK_ENTRY),
-		).toBe(true);
 		expect(root.session.systemPrompt).not.toMatch(/remaining budget|agent budget/i);
 	});
 
-	it("model-facing create stores an idle assignment and send starts or continues that same agent", async () => {
+	it("model-facing create stores a child without running it and send runs and continues that same agent", async () => {
 		const { root, scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("first run"), fauxAssistantMessage("feedback handled")],
 		});
@@ -2058,77 +2052,144 @@ describe("orchestrator task scheduling", () => {
 		if (!subagent) throw new Error("subagent tool is missing");
 		const created = await subagent.execute(
 			"create",
-			{
-				action: "create",
-				task: "inspect a parser",
-				role: "scout",
-				assignmentPacket: testAssignmentPacket("scout", "inspect a parser"),
-			},
+			{ action: "create", name: "scout-equivalent", systemPrompt: "Inspect a parser." },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		const createdSummary = created.details as {
-			taskId: string;
-			agentId: string;
-			status: string;
-		};
-		expect(createdSummary.status).toBe("created");
-		// taskId is the assignment id; there is no separate assignmentId on the model-facing surface.
+		const createdSummary = created.details as { id: string; execution: string };
+		expect(createdSummary).not.toHaveProperty("status");
 		expect(createdSummary).not.toHaveProperty("assignmentId");
-		expect(createdSummary.taskId).toBe(scheduler.list()[0]?.id);
+		expect(createdSummary.execution).toBe("idle");
 		expect(children).toHaveLength(1);
 		expect(children[0]?.faux.state.callCount).toBe(0);
-		expect(scheduler.inspect(createdSummary.taskId).status).toBe("created");
 
-		// tasks list and inspect key on the same assignment taskId.
-		const tasksTool = root.session.getToolDefinition("tasks");
-		if (!tasksTool) throw new Error("tasks tool is missing");
-		const inspected = await tasksTool.execute(
-			"inspect-task",
-			{ action: "inspect", taskId: createdSummary.taskId },
+		// inspect and list key on the plain child session id.
+		const inspected = await subagent.execute(
+			"inspect",
+			{ action: "inspect", sessionId: createdSummary.id },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		const inspectedTask = inspected.details as { taskId: string; role: string };
-		expect(inspectedTask.taskId).toBe(createdSummary.taskId);
-		expect(inspectedTask.role).toBe("scout");
-		const listedTasks = await tasksTool.execute(
-			"list-tasks",
-			{ action: "list" },
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const listedDetails = listedTasks.details as {
-			items: Array<{ taskId: string }>;
-		};
-		expect(listedDetails.items).toHaveLength(1);
-		expect(listedDetails.items[0]?.taskId).toBe(createdSummary.taskId);
+		const inspectedChild = inspected.details as { id: string };
+		expect(inspectedChild.id).toBe(createdSummary.id);
+		const listed = await subagent.execute("list", { action: "list" }, undefined, undefined, undefined as never);
+		const listedChildren = listed.details as Array<{ id: string }>;
+		expect(listedChildren).toHaveLength(1);
+		expect(listedChildren[0]?.id).toBe(createdSummary.id);
 
-		await subagent.execute(
+		const sent = await subagent.execute(
 			"send",
-			{ action: "send", taskId: createdSummary.taskId },
+			{ action: "send", sessionId: createdSummary.id, message: "inspect a parser" },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		await finished(scheduler, createdSummary.taskId);
-		expect(scheduler.inspect(createdSummary.taskId).agentId).toBe(createdSummary.agentId);
+		expect((sent.details as { status: string }).status).toBe("completed");
 		expect(children[0]?.faux.state.callCount).toBe(1);
 
 		await subagent.execute(
-			"continue",
-			{ action: "send", taskId: createdSummary.taskId, message: "check one edge case" },
+			"send",
+			{ action: "send", sessionId: createdSummary.id, message: "check one edge case" },
 			undefined,
 			undefined,
 			undefined as never,
 		);
-		await finished(scheduler, createdSummary.taskId);
-		expect(scheduler.inspect(createdSummary.taskId).agentId).toBe(createdSummary.agentId);
-		expect(children).toHaveLength(1);
+		expect(scheduler.host.session(createdSummary.id).sessionId).toBe(createdSummary.id);
 		expect(children[0]?.faux.state.callCount).toBe(2);
+	});
+
+	it("keeps the model-facing subagent schema to plain child fields", async () => {
+		const { root } = await setup();
+		const subagent = root.session.getToolDefinition("subagents");
+		if (!subagent) throw new Error("subagent tool is missing");
+		const schema = subagent.parameters as unknown as { properties: Record<string, unknown> };
+		expect(Object.keys(schema.properties).sort()).toEqual(
+			[
+				"action",
+				"background",
+				"behavior",
+				"cwd",
+				"entryId",
+				"excludeTools",
+				"message",
+				"name",
+				"sessionId",
+				"stage",
+				"systemPrompt",
+				"tools",
+			].sort(),
+		);
+		expect(Object.keys(schema.properties)).not.toContain("task");
+		expect(Object.keys(schema.properties)).not.toContain("role");
+		expect(Object.keys(schema.properties)).not.toContain("assignmentPacket");
+		expect(Object.keys(schema.properties)).not.toContain("context");
+	});
+
+	it("keeps orchestration tools and prompt sections out of a subagent child", async () => {
+		const { scheduler, root, children } = await setup();
+		root.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("subagents", { action: "create", name: "plain-helper", systemPrompt: "Help with parsing." })],
+				{ stopReason: "toolUse" },
+			),
+			async () => {
+				const child = scheduler.host.list(root.session.sessionId)[0];
+				if (!child) throw new Error("Subagent was not created");
+				return fauxAssistantMessage(
+					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "start" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("dispatched"),
+			fauxAssistantMessage("result received"),
+		]);
+		await root.session.prompt("help with the parser");
+		await root.session.waitForIdle();
+		const child = children[0];
+		if (!child) throw new Error("Subagent was not created");
+		for (const name of [
+			"orchestrator_read",
+			"orchestrator_command",
+			"orchestrator_report",
+			"tasks",
+			"findings",
+			"planner_plan",
+			"delegate",
+		])
+			expect(child.session.getAllTools().map((tool) => tool.name)).not.toContain(name);
+		expect(
+			child.session.messages.some((message) => message.role === "system" && message.sections?.orchestration),
+		).toBe(false);
+	});
+
+	it("runs a worker's subagent in the task worktree", async () => {
+		const worktree = mkdtempSync(join(tmpdir(), "pi-sched-subagent-worktree-"));
+		temporaryDirs.push(worktree);
+		const { scheduler, root, children } = await setup({
+			resolveWorktree: async (worktreeId) => ({ id: worktreeId, cwd: worktree }),
+		});
+		const task = await scheduler.delegate({ role: "worker", worktreeId: "wt-1", task: "verify the patch" });
+		const done = await finished(scheduler, task.id);
+		const workerChild = scheduler.host.session(done.agentId!);
+		const harness = children.find((item) => item.session.sessionId === done.agentId);
+		if (!harness) throw new Error("Worker harness was not created");
+		expect(workerChild.sessionManager.getCwd()).toBe(worktree);
+		const mainline = root.sessionManager.getCwd();
+		expect(worktree).not.toBe(mainline);
+		const subagent = harness.session.getToolDefinition("subagents");
+		if (!subagent) throw new Error("Worker subagent tool is missing");
+		const created = await subagent.execute(
+			"spawn-inner",
+			{ action: "create", name: "inner-helper", cwd: mainline },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const inner = created.details as { id: string; cwd: string };
+		expect(inner.cwd).toBe(worktree);
+		expect(inner.cwd).not.toBe(mainline);
 	});
 
 	it("passes role model and thinking level to host.create", async () => {

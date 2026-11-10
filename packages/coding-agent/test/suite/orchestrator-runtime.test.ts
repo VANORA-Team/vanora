@@ -186,31 +186,29 @@ function services(root: Harness) {
 }
 
 describe("orchestration tool selection", () => {
-	it("turns interactive orchestration off when task tools are filtered out", () => {
+	it("turns interactive orchestration off when the orchestrator command tool is filtered out", () => {
 		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["tasks"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["orchestrator_command"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "tasks", "subagents"] })).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read", "orchestrator_command"] })).toBe(true);
 		expect(shouldEnableOrchestration("print", {})).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
-		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(false);
-		expect(isOrchestrationEnabled({ excludeTools: ["subagents"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["orchestrator_command"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(true);
 	});
 
-	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["tasks"] }, { excludedToolNames: ["subagents"] }])(
-		"refuses to install orchestration when the session filters tasks: %o",
+	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["orchestrator_command"] }])(
+		"refuses to install orchestration when the session filters tools: %o",
 		async (selection) => {
 			const root = await createHarness(selection);
 			harnesses.push(root);
 			await expect(createOrchestrator({ session: root.session })).rejects.toThrow(
-				"requires the tasks and subagent tools",
+				"requires the orchestrator_command tool",
 			);
-			expect(root.session.getActiveToolNames()).not.toContain("tasks");
-			expect(root.session.getActiveToolNames()).not.toContain("subagents");
+			expect(root.session.getActiveToolNames()).not.toContain("orchestrator_command");
 			expect(root.session.getAllTools().map((tool) => tool.name)).not.toContain("delegate");
 		},
 	);
@@ -881,7 +879,7 @@ describe("interactive orchestration bindings", () => {
 		expect(new Set(leads.map((lead) => lead.worktreeId)).size).toBe(2);
 	});
 
-	it("creates and sends a worker assignment without a delegate path or confirmation ceremony", async () => {
+	it("creates and sends a plain subagent without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });
 		harnesses.push(root);
@@ -893,27 +891,28 @@ describe("interactive orchestration bindings", () => {
 				[
 					fauxToolCall("subagents", {
 						action: "create",
-						task: "fix the parser",
-						role: "worker",
-						skipPlanningReason: "trivial scheduling assertion",
-						assignmentPacket: testAssignmentPacket("worker", "fix the parser"),
+						name: "parser-helper",
+						systemPrompt: "Implement parser fixes.",
 					}),
 				],
 				{ stopReason: "toolUse" },
 			),
 			async () => {
-				const assignment = orchestrator!.scheduler.list()[0];
-				if (!assignment) throw new Error("Task assignment was not created");
-				return fauxAssistantMessage([fauxToolCall("subagents", { action: "send", taskId: assignment.id })], {
-					stopReason: "toolUse",
-				});
+				const child = orchestrator!.scheduler.host.list(root.session.sessionId)[0];
+				if (!child) throw new Error("Subagent was not created");
+				return fauxAssistantMessage(
+					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "fix the parser" })],
+					{ stopReason: "toolUse" },
+				);
 			},
 			fauxAssistantMessage("dispatched"),
 			fauxAssistantMessage("result received"),
 		]);
 		await root.session.prompt("fix the parser");
-		await vi.waitFor(() => expect(orchestrator!.scheduler.list()[0]?.status).toBe("completed"));
 		await root.session.waitForIdle();
+		const child = orchestrator!.scheduler.host.list(root.session.sessionId)[0];
+		if (!child) throw new Error("Subagent was not created");
+		expect(orchestrator!.scheduler.host.inspect(child.id).result?.status).toBe("completed");
 		expect(getToolResult(root, "subagents").isError).toBe(false);
 		expect(ui.setWidget).not.toHaveBeenCalled();
 		expect(ui.setStatus).not.toHaveBeenCalled();
@@ -923,7 +922,6 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("tasks.list");
 		expect(sections).toContain("subagents.create");
 		expect(sections).toContain("subagents.send");
 		expect(sections).toContain("Do not ask children to self-report completion");

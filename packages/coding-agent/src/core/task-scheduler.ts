@@ -327,16 +327,8 @@ const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
 	reviewer: ["read", "grep", "find", "ls", "todo", "child_exec"],
 	worker: [],
 };
-/** Root-only orchestration, inspection, and worktree controls are never available to child agents. */
-export const CHILD_EXCLUDED_TOOLS = [
-	"subagents",
-	"delegate",
-	"tasks",
-	"ask",
-	"create_goal",
-	"child_observe",
-	"worktree",
-];
+/** Root-only orchestration and worktree controls are never available to child agents. */
+export const CHILD_EXCLUDED_TOOLS = ["tasks", "ask", "create_goal", "child_observe", "worktree"];
 
 /**
  * Scouts and reviewers inspect and maintain todos; planners work from findings only and have no
