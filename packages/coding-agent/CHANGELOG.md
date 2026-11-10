@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- The sidebar's worktree rows now follow the live worktree list: a worktree deleted outside or inside the panel stops rendering below its task within one refresh, and worktrees no task claims render as their own selectable groups under the task tree instead of being invisible while any task exists. Before, deleted worktrees kept showing from the task store's stale id and name, and standalone creations never appeared because the grouping view only rendered with zero tasks.
 - A landing whose attempt to move the mainline now retreats coherently: a conflicted fast-forward aborts the half-done rebase on the mainline worktree, drops the landing back to checked with its check and approval times cleared so the next cycle re-raises the user's gate instead of landing on the stale approval, and tells the lead to arrange the conflict resolution in the landing's worktree; the task moves back out of integrating. Any unhandled land failure un-sticks a landing left in `merging` (the fast-forward is idempotent, so the retry resumes) and notifies the lead.
 - A re-delivery no longer reuses the branch of a task that already landed; the user's approval registers a fresh landing for the new attempt.
 - A task lead that fails to start no longer leaves an empty worktree behind: the worktree created for it is removed and the error is reported. A subtask whose agent never starts is recorded failed instead of sitting queued, so the panel does not show work that does not exist.

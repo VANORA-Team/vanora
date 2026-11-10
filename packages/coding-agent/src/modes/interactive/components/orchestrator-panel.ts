@@ -466,6 +466,9 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	const ordered = orderAgentsByStatus(input.agents);
 
 	const expandedTasks = new Set(input.expandedTaskIds ?? []);
+	const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
+	// The live snapshot is the truth about which worktrees exist; store records only remember ownership.
+	const knownWorktrees = input.worktrees ?? [];
 	const agentIndexById = new Map(input.agents.map((agent, index) => [agent.taskId, index]));
 	for (const task of input.tasks ?? []) {
 		const expanded = expandedTasks.has(task.taskId);
@@ -491,6 +494,14 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 		});
 		if (!expanded) continue;
 		for (const worktree of task.worktrees) {
+			// A deleted worktree must stop rendering: the task store keeps `worktreeId` behind, so the
+			// membership check against the snapshot is what drops the row once removal lands.
+			if (
+				worktree.worktreeId !== "root" &&
+				knownWorktrees.length > 0 &&
+				!knownWorktrees.some((known) => known.id === worktree.worktreeId)
+			)
+				continue;
 			// The worktree row is selectable so the delete action and the worktree keys reach it.
 			rows.push({
 				kind: "worktreeGroup",
@@ -516,11 +527,6 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			}
 		}
 	}
-	if ((input.tasks?.length ?? 0) > 0) {
-		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
-		return rows;
-	}
-	const worktrees = input.worktrees ?? [];
 	function emitAgent(agent: OrchestratorPanelAgent, index: number, last: boolean, indent = ""): void {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = selectedAgent !== undefined && agent === selectedAgent;
@@ -562,38 +568,50 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			});
 		}
 	}
+	const emitWorktreeGroup = (group: WorktreeAgentGroup): void => {
+		const selected = input.selectedWorktreeId === group.worktreeId;
+		const expanded = expandedWorktreeIds.has(group.worktreeId);
+		const prefix = selected ? "› " : GROUP_INDENT;
+		// A group can be collapsed while its agents keep working, so the header names the phase
+		// itself instead of only counting running agents.
+		const badge = groupPhaseBadge(group.agentIndices.map((index) => input.agents[index]!));
+		// The badge is budgeted into the label so the header stays on one line at the sidebar width.
+		// Reserving the widest phase keeps the label budget stable as the phase changes.
+		const labelBudget =
+			badge === undefined
+				? MAX_GROUP_LABEL_LENGTH
+				: Math.max(1, GROUP_HEADER_WIDTH - GROUP_HEADER_LEAD - 1 - maxGroupBadgeWidth(group.agentIndices.length));
+		const label = truncateText(group.label, labelBudget);
+		rows.push({
+			kind: "worktreeGroup",
+			worktreeId: group.worktreeId,
+			selected,
+			prefix,
+			badge,
+			text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${label}${badge === undefined ? "" : ` ${badge}`}`,
+		});
+		if (!expanded) return;
+		const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
+		for (const [index, agent] of groupAgents.entries()) {
+			emitAgent(agent, index, index === groupAgents.length - 1, GROUP_INDENT);
+		}
+	};
+	if ((input.tasks?.length ?? 0) > 0) {
+		// The task tree renders each task's worktree row; worktrees no task claims (standalone
+		// creations) would otherwise be invisible, so they get their own group rows here.
+		const claimed = new Set(
+			(input.tasks ?? []).flatMap((task) => task.worktrees.map((worktree) => worktree.worktreeId)),
+		);
+		for (const group of groupAgentsByWorktree(input.agents, knownWorktrees, true)) {
+			if (group.worktreeId === "root" || claimed.has(group.worktreeId)) continue;
+			emitWorktreeGroup(group);
+		}
+		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
+		return rows;
+	}
 	if (input.worktreeGrouping === true) {
-		const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
-		for (const group of groupAgentsByWorktree(input.agents, worktrees, true)) {
-			const selected = input.selectedWorktreeId === group.worktreeId;
-			const expanded = expandedWorktreeIds.has(group.worktreeId);
-			const prefix = selected ? "› " : GROUP_INDENT;
-			// A group can be collapsed while its agents keep working, so the header names the phase
-			// itself instead of only counting running agents.
-			const badge = groupPhaseBadge(group.agentIndices.map((index) => input.agents[index]!));
-			// The badge is budgeted into the label so the header stays on one line at the sidebar width.
-			// Reserving the widest phase keeps the label budget stable as the phase changes.
-			const labelBudget =
-				badge === undefined
-					? MAX_GROUP_LABEL_LENGTH
-					: Math.max(
-							1,
-							GROUP_HEADER_WIDTH - GROUP_HEADER_LEAD - 1 - maxGroupBadgeWidth(group.agentIndices.length),
-						);
-			const label = truncateText(group.label, labelBudget);
-			rows.push({
-				kind: "worktreeGroup",
-				worktreeId: group.worktreeId,
-				selected,
-				prefix,
-				badge,
-				text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${label}${badge === undefined ? "" : ` ${badge}`}`,
-			});
-			if (!expanded) continue;
-			const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
-			for (const [index, agent] of groupAgents.entries()) {
-				emitAgent(agent, index, index === groupAgents.length - 1, GROUP_INDENT);
-			}
+		for (const group of groupAgentsByWorktree(input.agents, knownWorktrees, true)) {
+			emitWorktreeGroup(group);
 		}
 		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint(input.selectedWorktreeId)}` });
 		return rows;
