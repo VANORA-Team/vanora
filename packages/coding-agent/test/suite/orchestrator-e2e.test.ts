@@ -276,15 +276,14 @@ describe("orchestrator e2e", () => {
 				}),
 			);
 			expect(created).toHaveLength(6);
-			for (const started of created.slice(0, 5)) expect(started.assignmentId).toBeDefined();
-			expect(created[5]!.assignmentId).toBeUndefined();
+			for (const started of created) expect(started.assignmentId).toBeDefined();
 			expect(orchestrator.taskTrees!().map((tree) => tree.phase)).toEqual([
 				"drafting",
 				"drafting",
 				"drafting",
 				"drafting",
 				"drafting",
-				"queued",
+				"drafting",
 			]);
 			const taskId = created[0]!.taskId!;
 			const queuedTaskId = created[5]!.taskId!;
@@ -321,7 +320,27 @@ describe("orchestrator e2e", () => {
 			expect(taskTree(orchestrator, taskId).phase).toBe("awaiting_user");
 			await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
 			expect(taskTree(orchestrator, taskId).phase).toBe("ready");
-
+			// Freeze tasks 1..4 to fill the 5 in-flight execution slots, then freeze task 5 so it queues.
+			for (let index = 1; index < 6; index++) {
+				const otherTaskId = created[index]!.taskId!;
+				const otherAssignmentId = created[index]!.assignmentId!;
+				childOf(orchestrator, otherAssignmentId).appendResponses([
+					fauxAssistantMessage("led"),
+					fauxAssistantMessage("led"),
+				]);
+				const otherLead = orchestrator.scheduler.host.session(
+					orchestrator.scheduler.inspect(otherAssignmentId).agentId!,
+				);
+				const otherExpectation = expectTool(otherLead, "orchestrator_expectation");
+				await runCommand(otherExpectation, `draft-${index}`, {
+					taskId: otherTaskId,
+					outcome: `保存按钮任务 ${index} 完成`,
+					done: [{ claim: `保存按钮任务 ${index} 完成`, check: "diff" }],
+					assumptions: ["文案就是按钮上的文字"],
+				});
+				await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
+			}
+			expect(taskTree(orchestrator, queuedTaskId).phase).toBe("queued");
 			// The lead plans inside the task's own worktree; the plan lands on the task.
 			const planned = resultsOf(
 				await runCommand(leadCommand, "plan", {
@@ -383,16 +402,8 @@ describe("orchestrator e2e", () => {
 				state: "succeeded",
 			});
 
-			// The automatic re-check anchors on the task's latest dispatched subtask; keep that anchor
-			// on an implementer so the landing re-check can be created (a reviewer-of-reviewer packet
-			// is refused at review time).
-			const anchorWorker = resultsOf(
-				await runCommand(leadCommand, "anchor-worker", {
-					items: [{ kind: "subtask", role: "worker", taskId, task: "执行 step-1 的收尾", ref: "step-1" }],
-				}),
-			)[0]!;
-			await settled(orchestrator, anchorWorker.assignmentId!, "completed");
-
+			// The automatic re-check anchors on the task's latest reviewable (worker/planner) subtask,
+			// even though a reviewer subtask ran after it.
 			// Deliver cites the reviewer's validation call; only the user records the exit.
 			const validationCallId = lastValidationCallId(childOf(orchestrator, reviewerAssignmentId));
 			const delivered = resultsOf(
@@ -471,7 +482,7 @@ describe("orchestrator e2e", () => {
 
 			// Task done: the lead stopped, the queued task started, and the finished task left the states.
 			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignmentId).status).toBe("cancelled"));
-			await vi.waitFor(() => expect(taskTree(orchestrator, queuedTaskId).phase).toBe("drafting"));
+			await vi.waitFor(() => expect(taskTree(orchestrator, queuedTaskId).phase).toBe("ready"));
 			const states = orchestrator.taskStates!();
 			expect(states.find((row) => row.taskId === taskId)).toBeUndefined();
 			expect(states.some((row) => row.taskId === queuedTaskId)).toBe(true);
@@ -730,7 +741,7 @@ describe("orchestrator e2e", () => {
 			await vi.waitFor(() => expect(subtaskOf(orchestrator, taskId, workerSubtaskId).state).toBe("succeeded"));
 
 			// The paused lead turn may now finish and be continued by its queued resume.
-			for (let index = 0; index < 2; index++)
+			for (let index = 0; index < 4; index++)
 				childOf(orchestrator, leadAssignmentId).appendResponses([fauxAssistantMessage("led")]);
 			releaseLead();
 			await settled(orchestrator, leadAssignmentId, "completed");
@@ -779,7 +790,7 @@ describe("orchestrator e2e", () => {
 			const taskId = created.taskId!;
 			const leadAssignmentId = created.assignmentId!;
 			const lead = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(leadAssignmentId).agentId!);
-			for (let index = 0; index < 4; index++)
+			for (let index = 0; index < 8; index++)
 				childOf(orchestrator, leadAssignmentId).appendResponses([fauxAssistantMessage("led")]);
 			const leadCommand = expectTool(lead, "orchestrator_command");
 			const leadExpectation = expectTool(lead, "orchestrator_expectation");

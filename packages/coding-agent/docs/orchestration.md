@@ -6,39 +6,24 @@ This covers scheduling and the main task's user confirmation. Coordination acros
 
 ## Interactive behavior
 
-The orchestrator has inspection, `todo`, `ask`, `tasks`, `subagent`, `agent_message`, `child_observe`, `findings`, and `planner_plan` tools. In a Git worktree it also has the root-only `worktree` tool. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps both `tasks` and `subagent`. If either is filtered out (for example with `--tools read`, `--tools tasks`, or `--exclude-tools subagent`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
+The root orchestrator has `ask`, `orchestrator_read`, `orchestrator_command`, `subagents`, `child_observe`, `findings`, `planner_plan`, and in a Git repository `worktree` and `orchestrator_merges`. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `orchestrator_command`. If it is filtered out (for example with `--tools read` or `--exclude-tools orchestrator_command`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
 
-The orchestrator delegates code changes and command execution rather than running them itself. It may use `child_observe` when prior child work or session evidence could inform the current request; dispatch does not require an inspection step.
+The orchestrator splits requests into tasks, runs standalone root scouts when needed (`orchestrator_command` with `kind: "scout"`), and arbitrates cross-task conflicts. Creating a task (`orchestrator_command` with `kind: "task"`) creates its isolated Git worktree and starts its dedicated `lead` agent.
 
-One `subagent.create` call creates one task and its agent. The call carries the task text, `title`, `context`, `acceptance`, `dependsOn`, `plannerPath`, and `skipPlanningReason`, plus a role-specific packet with the task's input scope and expected deliverables. Worker assignments must state the confirmed implementation approach, concrete behavior, allowed files or symbols, scope boundaries, acceptance conditions, and verification. Keep implementation unassigned while a required design or scope decision remains open; surface the exact blocker to the user. Workers execute the agreed packet and stop to report missing decisions rather than choosing a design or splitting the work themselves.
-
-Direct worker, where the root records at creation time why no plan is needed:
-
-```text
-subagent({"action":"create","task":"Fix empty-input handling in src/parser.ts","title":"Empty-input handling","context":["Preserve the existing public API"],"acceptance":["The regression test passes"],"role":"worker","skipPlanningReason":"The fix is a one-line guard with a regression test.","assignmentPacket":{"role":"worker","goal":"Handle empty input without changing the public API","files":["src/parser.ts","test/parser.test.ts"],"symbols":["parseInput"],"instructions":"Return the existing empty-input result and add a focused regression test.","scope":["empty-input behavior only"],"constraints":["Preserve the public API"],"acceptance":["The regression test passes"],"verification":[{"command":"node --test test/parser.test.ts","expected":"passes"}]}})
-subagent({"action":"send","taskId":"<taskId returned above>"})
-tasks({"action":"inspect","taskId":"<taskId returned above>"})
-child_observe({"action":"inspect","assignmentId":"<taskId returned above>"})
-subagent({"action":"create","task":"Review empty-input handling","role":"reviewer","worktreeId":"<worker worktreeId>","assignmentPacket":{"role":"reviewer","reviewedAssignmentId":"<worker taskId above>","target":"The worker's empty-input change and its regression test","scope":["empty-input behavior","public API"],"acceptance":["The regression test passes","The public API is unchanged"],"evidenceRequirements":["Test command and its output"],"deliverable":"passed_issues_found_or_incomplete_with_evidence"}})
-subagent({"action":"send","taskId":"<reviewer taskId returned above>"})
-```
-
-The reviewer's report records the verdict; there is no separate review call.
-
-Planner-linked worker, where the creation call carries the plan path and names one plan step:
-
-```text
-subagent({"action":"create","task":"Rework parser diagnostics","plannerPath":"plans/parser-diagnostics.md","role":"worker","planStepId":"report-empty-input"})
-```
-
-`subagent.create` creates one task and persists its child agent history in a child session. It returns the task's `taskId` (the assignment id) and agent id without starting a model run. `subagent.send` starts that task; sending a later message continues the same agent. `tasks.list` and `tasks.inspect` read tasks by `taskId`, and `subagent.stop` and `subagent.close` end execution or release the agent. Independent ready tasks can run concurrently. Optional `dependsOn` names assignment ids and delays execution until those dependencies complete. Their result summaries enter the dependent task's context. A failed or cancelled dependency blocks its dependents instead of starting them with missing evidence. A completed worker or planner dependency still holds its dependents until a review of its current attempt has outcome `passed`; a failed review outcome stalls them. Root-selected `worktreeId` values bind an assignment, its child cwd, and its validation to the same registered worktree.
+A task `lead` drives its task end to end inside that worktree:
+1. Drafts the expectation with `orchestrator_expectation` (an initial draft from the user's words, and a second round with code evidence from scouts). While in `drafting` or `awaiting_user`, the task does not consume one of the 5 in-flight execution slots.
+2. Asks open questions one at a time with context linking the question to the expectation; questions wait in the pending-decisions window without blocking the root conversation.
+3. Waits for the user to confirm and freeze the expectation. Only user confirmation freezes the expectation and moves the task to `ready` (or `queued` when 5 tasks are already executing in `ready`, `active`, or `integrating`). Re-drafting a frozen expectation keeps the code on the branch and resets the expectation freeze for re-confirmation.
+4. Dispatches `scout`, `planner`, `worker`, and `reviewer` subtasks with `orchestrator_command` (`kind: "subtask"`). Subtask completion reports are routed to the task's `lead` rather than waking the root conversation.
+5. Requests delivery with `orchestrator_command` (`kind: "deliver"`), citing passing `validation` call IDs for automatic done items and optional pre-implemented `candidates` for user selection.
+6. Once the user approves delivery, the branch is registered as a `checked` landing and passes through two user merge gates (`landing_request` → rebase onto mainline and automatic reviewer re-check against the latest worker/planner subtask → `landing_land` → fast-forward mainline).
 
 Roles specify tool access and required assignment outputs. The review gate applies to `worker` and `planner`; `scout` and `reviewer` assignments are not reviewed:
 
-- `scout` and `reviewer` are ungated. Both have read access (`read`, `grep`, `find`, `ls`, `todo`) plus peer messaging, findings and plan lookup. Scout packets name a question, targets, evidence requirements, and findings topic; scouts persist findings. Reviewers additionally get the `validation` command allowlist and never get arbitrary bash. Reviewer packets name `reviewedAssignmentId`, the diff or target, review scope, acceptance items, and evidence requirements; reviewers return passed, issues_found, or incomplete with evidence. A reviewer assignment is never itself reviewed.
-- `planner`: `todo` plus peer messaging, findings and plan lookup, and no file-reading tools. Planners alone may write plans. Planner packets name the goal, scope, inputs, and required outputs. A planner produces decision-closed executable steps, not the implementation; unresolved choices become root decisions. Planner assignments are gated on a passing review.
-- `worker`: the configured worker tools, excluding user-interaction and delegation tools, plus peer messaging. Workers run the packet's stated verification commands. A planner-backed worker packet includes the selected step's dependency IDs and is resolved from the plan; a direct worker packet is supplied in full by the root and its task must carry `skipPlanningReason`. Worker assignments are gated on a passing review.
-
+- `lead`: `orchestrator_read`, `orchestrator_command`, `orchestrator_expectation`, `orchestrator_report`, `orchestrator_note`, `findings`, `planner_plan`, and `todo`.
+- `scout` and `reviewer` are ungated. Both have read access (`read`, `grep`, `find`, `ls`, `todo`, `child_exec`, `job_output`, `job_kill`, `job_list`) plus findings and plan lookup. Scouts persist findings. Reviewers additionally get the `validation` command allowlist and report verdicts (`passed`, `issues_found`, or `incomplete`) via `orchestrator_report`.
+- `planner`: `todo` plus findings and plan lookup, and no file-reading tools. Planners alone may write plans. Planner assignments are gated on a passing review.
+- `worker`: the configured worker tools (including `bash`, `job_output`, `job_kill`, `job_list`, and plain `subagents`), excluding user-interaction and root orchestration tools. Workers run the packet's stated verification commands and are gated on a passing review.
 ## Review gate
 
 A worker or planner assignment settles only when a review of its current attempt has outcome `passed`. The gate state is `pending` with no review, `stale` when the review targets an older attempt, `failed` for `issues_found` or `incomplete`, and `passed` for a passing verdict. `scout` and `reviewer` assignments settle on completion and are never reviewed.

@@ -39,6 +39,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	cancelTask?: (requestId: string) => Promise<void>;
 	/** A task is done or abandoned: stop its lead and start the next queued one. */
 	onTaskClosed?: (taskId: string) => Promise<void>;
+	/** Re-drafting an already-frozen task frees its execution slot for the queue head. */
+	onSlotReleased?: () => Promise<void>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
 	createTask?: (input: {
 		title: string;
@@ -211,8 +213,17 @@ function renderExpectation(expectation: Expectation, lease: readonly string[]): 
 		...expectation.assumptions.map((item) => `- ${item}`),
 	];
 	if (expectation.visuals?.length) {
-		lines.push("界面草稿：");
-		lines.push(...expectation.visuals.map((item) => `- ${item.claim}（${item.form}）：${item.sourceQuote}`));
+		lines.push("界面草稿（非阻塞确认）：");
+		lines.push(
+			...expectation.visuals.map((item) => {
+				const capture = item.capture
+					? item.capture === "none" && item.captureSuggestion
+						? `，采集：none — 建议：${item.captureSuggestion}`
+						: `，采集：${item.capture}`
+					: "";
+				return `- ${item.claim}（${item.form}${capture}）：${item.sourceQuote}`;
+			}),
+		);
 	}
 	if (lease.length) lines.push(`拟写入：${lease.join(", ")}`);
 	return lines.join("\n");
@@ -497,15 +508,24 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 											}
 										: {}),
 								});
+								const deliveryOptions = item.candidates?.length
+									? [
+											...item.candidates.map((candidate, optionIndex) => ({
+												id: `o${optionIndex + 1}`,
+												label: `批准：${candidate.label}`,
+											})),
+											{ id: `o${item.candidates.length + 1}`, label: "修改" },
+										]
+									: [
+											{ id: "o1", label: "批准" },
+											{ id: "o2", label: "修改" },
+										];
 								const requested = store.addPending({
 									taskId: task.id,
 									category: "acceptance",
 									kind: "delivery",
 									question: `${item.task.trim()}\n\n${summary}`,
-									options: [
-										{ id: "o1", label: "批准" },
-										{ id: "o2", label: "修改" },
-									],
+									options: deliveryOptions,
 									blocking: "task",
 								});
 								return {
@@ -653,6 +673,16 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 									Type.Literal("sequence"),
 								]),
 								sourceQuote: Type.String({ minLength: 1, maxLength: 4000 }),
+								capture: Type.Optional(
+									Type.Union([
+										Type.Literal("tui"),
+										Type.Literal("webui"),
+										Type.Literal("screenshot"),
+										Type.Literal("text"),
+										Type.Literal("none"),
+									]),
+								),
+								captureSuggestion: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
 							},
 							{ additionalProperties: false },
 						),
@@ -662,6 +692,10 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				lease: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
 				/** One question at a time for the user; it becomes a pending decision and never blocks. */
 				question: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+				/** Context explaining what this question resolves and which expectation item it relates to. */
+				questionContext: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+				/** Optional done-item index that `question` relates to. */
+				questionDoneIndex: Type.Optional(Type.Integer({ minimum: 0 })),
 				options: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 10 })),
 			},
 			{ additionalProperties: false },
@@ -675,15 +709,24 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					.openPending()
 					.some((item) => item.taskId === params.taskId && (item.kind === "question" || item.kind === "blocked"));
 				if (openQuestion) throw new Error("Wait for the user to answer the current question before asking another");
+				const relatedDone =
+					params.questionDoneIndex !== undefined ? params.done[params.questionDoneIndex]?.claim : undefined;
+				const contextLine = params.questionContext?.trim()
+					? `背景：${params.questionContext.trim()}${relatedDone ? `（关联完成标准：${relatedDone}）` : ""}`
+					: relatedDone
+						? `关联完成标准：${relatedDone}`
+						: undefined;
 				host.store.addPending({
 					taskId: params.taskId,
 					category: "acceptance",
 					kind: "question",
-					question: params.question.trim(),
+					question: contextLine ? `${params.question.trim()}\n${contextLine}` : params.question.trim(),
 					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
 					blocking: "task",
 				});
 			}
+			const priorPhase = host.store.requireTask(params.taskId).phase;
+			const wasInFlight = priorPhase === "ready" || priorPhase === "active" || priorPhase === "integrating";
 			try {
 				host.store.setExpectation(
 					params.taskId,
@@ -708,6 +751,21 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				});
 				return result({ taskId: params.taskId, conflict: true, conflictPendingId: pending.id });
 			}
+			for (const visual of params.visuals ?? []) {
+				if (visual.capture === "none" && visual.captureSuggestion?.trim()) {
+					host.store.addPending({
+						taskId: params.taskId,
+						category: "acceptance",
+						kind: "question",
+						question: `界面预览与采集方式确认（${visual.claim}）：当前无法自动采集（capture: none），建议方式：「${visual.captureSuggestion.trim()}」。确认或给出其他方式？\n关联界面预期：${visual.sourceQuote}`,
+						options: [
+							{ id: "o1", label: "按建议方式" },
+							{ id: "o2", label: "无需额外采集" },
+						],
+						blocking: "none",
+					});
+				}
+			}
 			// A newer draft supersedes the older decision waiting for the user.
 			for (const item of host.store.openPending()) {
 				if (item.taskId === params.taskId && item.kind === "expectation")
@@ -726,6 +784,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				blocking: "task",
 			});
 			if (task.phase === "drafting") host.store.moveTask(params.taskId, "awaiting_user");
+			if (wasInFlight) await host.onSlotReleased?.();
 			return result({
 				taskId: params.taskId,
 				phase: host.store.requireTask(params.taskId).phase,

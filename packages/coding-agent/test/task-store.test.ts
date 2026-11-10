@@ -79,11 +79,16 @@ describe("TaskStore", () => {
 		expect(amended.phase).toBe("drafting");
 	});
 
-	it("refuses another round once the expectation is confirmed", () => {
+	it("allows re-drafting an already confirmed expectation, resetting frozenAt and doneResults while keeping branch work", () => {
 		const { store, task } = storeWithTask();
-		expect(() => store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"])).toThrow(/frozen/);
+		store.recordDoneResult(task.id, 0, true);
+		store.moveTask(task.id, "active");
+		const redrafted = store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"]);
+		expect(redrafted.expectation?.outcome).toBe("另一个结果");
+		expect(redrafted.frozenAt).toBe(0);
+		expect(redrafted.phase).toBe("drafting");
+		expect(redrafted.doneResults).toEqual([]);
 	});
-
 	it("refuses a lease another unfinished task already holds", () => {
 		const { store } = storeWithTask(["src/shared.ts"]);
 		const second = store.addTask({ requestId: store.addRequest("另一件事").id, title: "另一件" });
@@ -100,14 +105,24 @@ describe("TaskStore", () => {
 		);
 	});
 
-	it("queues a sixth task and its head waits for a slot", () => {
+	it("does not take a slot while drafting, queues a sixth confirmed task on freeze, and orders the queue head", () => {
 		const store = new TaskStore();
 		const request = store.addRequest("批量");
-		for (let index = 0; index < 5; index += 1) store.addTask({ requestId: request.id, title: `t${index}` });
-		const queued = store.addTask({ requestId: request.id, title: "t6", priority: 2 }, 42);
+		for (let index = 0; index < 5; index += 1) {
+			const created = store.addTask({ requestId: request.id, title: `t${index}` });
+			expect(created.phase).toBe("drafting");
+			store.setExpectation(created.id, expectation(`结果 ${index}`), []);
+			expect(store.freezeExpectation(created.id).phase).toBe("ready");
+		}
+		const sixth = store.addTask({ requestId: request.id, title: "t6", priority: 2 }, 40);
+		expect(sixth.phase).toBe("drafting");
+		store.setExpectation(sixth.id, expectation("结果 6"), []);
+		const queued = store.freezeExpectation(sixth.id, 42);
 		expect(queued.phase).toBe("queued");
 		expect(queued.queuedAt).toBe(42);
-		expect(store.addTask({ requestId: request.id, title: "t7" }, 43).phase).toBe("queued");
+		const seventh = store.addTask({ requestId: request.id, title: "t7" }, 41);
+		store.setExpectation(seventh.id, expectation("结果 7"), []);
+		expect(store.freezeExpectation(seventh.id, 43).phase).toBe("queued");
 		// The queue head is the highest priority, then the one that queued earlier.
 		expect(store.nextQueued()?.title).toBe("t6");
 		// Closing a task releases a slot; the queued head is next.
@@ -140,12 +155,14 @@ describe("TaskStore", () => {
 		expect(store.completeIfReady(task.id)?.phase).toBe("done");
 	});
 
-	it("orders open pending items across tasks", () => {
+	it("orders open pending items across tasks and supersedes opposite plan/acceptance category on the same task", () => {
 		const { store, task } = storeWithTask();
+		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
 		store.addPending(
-			{ taskId: task.id, category: "plan", question: "step-4 拆分吗", options: [], blocking: "none" },
+			{ taskId: second.id, category: "plan", question: "step-4 拆分吗", options: [], blocking: "none" },
 			1,
 		);
+		store.addPending({ taskId: task.id, category: "plan", question: "旧计划确认", options: [], blocking: "task" }, 1);
 		store.addPending(
 			{ taskId: task.id, category: "acceptance", question: "done[3] 范围", options: [], blocking: "task" },
 			2,

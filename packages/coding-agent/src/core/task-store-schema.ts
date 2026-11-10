@@ -28,6 +28,16 @@ const VisualSchema = Type.Object({
 		Type.Literal("sequence"),
 	]),
 	sourceQuote: Type.String(),
+	capture: Type.Optional(
+		Type.Union([
+			Type.Literal("tui"),
+			Type.Literal("webui"),
+			Type.Literal("screenshot"),
+			Type.Literal("text"),
+			Type.Literal("none"),
+		]),
+	),
+	captureSuggestion: Type.Optional(Type.String()),
 });
 
 const ExpectationSchema = Type.Object({

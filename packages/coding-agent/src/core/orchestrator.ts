@@ -28,6 +28,7 @@ import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
 import { inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
+import { createJobKillTool, createJobListTool, createJobOutputTool } from "./tools/jobs.ts";
 import {
 	type ChildObserveCapabilityProvider,
 	type ChildRolePolicy,
@@ -45,6 +46,7 @@ import {
 import { createPlannerPlanTool } from "./tools/planner-plan.ts";
 import { createFindingsTool } from "./tools/scout-findings.ts";
 import { createSubagentTool } from "./tools/subagent.ts";
+import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { createValidationTool } from "./tools/validation.ts";
 import { createWorktreeControlSurface, createWorktreeTool, type WorktreeControlSurface } from "./tools/worktree.ts";
 import { WorktreeManager } from "./worktree-manager.ts";
@@ -85,7 +87,15 @@ function asPlannerArtifact(value: unknown, path: string): PlannerArtifactSnapsho
 }
 
 function childHostTools(role: AgentRole): string[] {
-	return ["orchestrator_report", "findings", "planner_plan", ...(role === "reviewer" ? ["validation"] : [])];
+	return [
+		"orchestrator_report",
+		"findings",
+		"planner_plan",
+		...(role === "reviewer" ? ["validation"] : []),
+		// Host-owned, installed by configureAgent for scout/reviewer; must be forced active here or
+		// the activation union below never contains them (registration alone does not activate a tool).
+		...(role === "scout" || role === "reviewer" ? ["child_exec", "job_output", "job_kill", "job_list"] : []),
+	];
 }
 
 function getChildRolePolicy(role: AgentRole, getWorkerTools: () => string[]): ChildRolePolicy {
@@ -399,7 +409,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}),
 		);
 		ensureChildTool(agent, "orchestrator_expectation", () =>
-			createOrchestratorExpectationTool({ store: taskStore, scopeTaskId: leadTaskId }),
+			createOrchestratorExpectationTool({
+				store: taskStore,
+				scopeTaskId: leadTaskId,
+				onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
+			}),
 		);
 		ensureChildTool(agent, "orchestrator_note", () =>
 			createOrchestratorNoteTool({
@@ -471,6 +485,21 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			root,
 			settingsManager: root.settingsManager,
 			getWorkerTools,
+			resolveNotificationRecipient: (task) => {
+				if (task.request.role === "lead") return root;
+				const subtask = taskStore.subtaskByAssignment(task.id);
+				if (!subtask) return root;
+				try {
+					const parentTask = taskStore.requireTask(subtask.taskId);
+					if (!parentTask.leadAssignmentId) return root;
+					const leadAssignment = scheduler?.inspect(parentTask.leadAssignmentId);
+					if (!leadAssignment?.agentId) return root;
+					if (["cancelled", "failed", "interrupted", "stalled"].includes(leadAssignment.status)) return root;
+					return host.session(leadAssignment.agentId);
+				} catch {
+					return root;
+				}
+			},
 			archiveScoutReport: (task) => {
 				if (!task.agentId || !task.result) return;
 				if (!new Set(["completed", "failed", "cancelled", "interrupted"]).has(task.status)) return;
@@ -559,6 +588,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (task.request.role === "scout" || task.request.role === "reviewer") {
 					const workspace = agent.sessionManager.getCwd();
 					ensureTool("child_exec", () => createChildExecTool(workspace));
+					// Scouts and reviewers dispatch commands through child_exec, which runs slow commands
+					// as background jobs; these let them read, list and stop those jobs.
+					ensureTool("job_output", () => createToolDefinitionFromAgentTool(createJobOutputTool()));
+					ensureTool("job_kill", () => createToolDefinitionFromAgentTool(createJobKillTool()));
+					ensureTool("job_list", () => createToolDefinitionFromAgentTool(createJobListTool()));
 				}
 				if (task.request.role === "lead") {
 					// The lead's task already lives in the global store, bound through leadAssignmentId.
@@ -727,6 +761,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 
 		/**
 		 * One slot is free: the queue's head starts, whether a task just closed or the session restarted.
+		 * A queued task with a lead already has its expectation confirmed and moves straight to `ready`
+		 * while its lead is woken; a legacy queued task without a lead starts its lead in `drafting`.
 		 * Dequeues are serialized so two closes in one batch start two distinct heads, never the same one.
 		 */
 		let dequeue: Promise<unknown> = Promise.resolve();
@@ -735,6 +771,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (inFlight(taskStore.allTasks()).length >= TASK_LIMIT) return undefined;
 				const head = taskStore.nextQueued();
 				if (!head) return undefined;
+				if (head.leadAssignmentId) {
+					taskStore.moveTask(head.id, "ready");
+					await getScheduler().sendAssignment(
+						head.leadAssignmentId,
+						"并发槽位已释放，任务进入 ready。用 orchestrator_command 派 planner 或 worker 开始执行。",
+					);
+					return {
+						taskId: head.id,
+						worktreeId: head.worktreeId ?? "root",
+						assignmentId: head.leadAssignmentId,
+					};
+				}
 				return startTask(head.id);
 			});
 			dequeue = run.then(
@@ -744,15 +792,15 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return run;
 		};
 
-		/** The anchor a re-check reviews: the task's latest dispatched subtask gives the packet. */
+		/** The anchor a re-check reviews: the task's latest reviewable (worker or planner) subtask gives the packet. */
 		const dispatchLandingRecheck = async (landing: Landing) => {
 			const task = taskStore.requireTask(landing.taskId);
 			const anchor = taskStore
 				.subtasksOf(landing.taskId)
 				.reverse()
-				.find((subtask) => subtask.assignmentId);
+				.find((subtask) => subtask.assignmentId && (subtask.role === "worker" || subtask.role === "planner"));
 			if (!anchor?.assignmentId)
-				throw new Error(`Landing ${landing.id} has no dispatched subtask to review against`);
+				throw new Error(`Landing ${landing.id} has no dispatched worker or planner subtask to review against`);
 			return dispatcher.dispatch({
 				taskId: landing.taskId,
 				role: "reviewer",
@@ -865,7 +913,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			},
 		};
-		releaseTaskSlot = (taskId) => deleteHost.onTaskClosed?.(taskId) ?? Promise.resolve();
+		releaseTaskSlot = (taskId) =>
+			taskId ? (deleteHost.onTaskClosed?.(taskId) ?? Promise.resolve()) : startNextQueued().then(() => undefined);
 		root.registerCustomTool(
 			createOrchestratorCommandTool({
 				...deleteHost,
@@ -997,10 +1046,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					const task = taskStore.requireTask(item.taskId);
 					if (!task.leadAssignmentId) return;
 					if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
-						await taskStore.freezeExpectation(item.taskId);
+						const frozen = taskStore.freezeExpectation(item.taskId);
 						await getScheduler().sendAssignment(
 							task.leadAssignmentId,
-							"用户确认了预期并已冻结。用 orchestrator_command 派 planner 或 worker 开始执行。",
+							frozen.phase === "queued"
+								? "用户确认了预期并已冻结；当前 5 个并发执行槽位已满，任务已进入队列，槽位释放后会自动通知你开始执行。"
+								: "用户确认了预期并已冻结。用 orchestrator_command 派 planner 或 worker 开始执行。",
 						);
 						return;
 					}
@@ -1016,12 +1067,26 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (item.kind === "delivery" && item.taskId) {
 					const task = taskStore.requireTask(item.taskId);
 					if (!task.leadAssignmentId) return;
-					if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+					const trimmedAnswer = answer.trim();
+					const chosenCandidateOption = item.options.find(
+						(option) =>
+							option.label.startsWith("批准：") &&
+							(trimmedAnswer === option.label || trimmedAnswer === option.label.slice("批准：".length).trim()),
+					);
+					const chosenCandidate = chosenCandidateOption
+						? chosenCandidateOption.label.slice("批准：".length).trim()
+						: undefined;
+					if (CONFIRM_ANSWERS.has(trimmedAnswer.toLowerCase()) || chosenCandidate !== undefined) {
 						const total = task.expectation?.done.length ?? 0;
 						for (let index = 0; index < total; index++) {
-							taskStore.recordDoneResult(item.taskId, index, true);
+							taskStore.recordDoneResult(
+								item.taskId,
+								index,
+								true,
+								chosenCandidate ? `选用方案：${chosenCandidate}` : undefined,
+							);
 						}
-						let current = task;
+						let current = taskStore.requireTask(item.taskId);
 						if (current.phase === "ready") current = taskStore.moveTask(item.taskId, "active");
 						// One branch, one landing: a re-delivery re-checks the branch it already has
 						// instead of registering a second landing that can never merge.
@@ -1033,7 +1098,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
 						await getScheduler().sendAssignment(
 							task.leadAssignmentId,
-							"用户批准了交付：验收结论已记录，分支已作为 landing 登记（checked）。合并走两道人工闸门。",
+							`用户批准了交付${chosenCandidate ? `（选用方案：${chosenCandidate}）` : ""}：验收结论已记录，分支已作为 landing 登记（checked）。合并走两道人工闸门。`,
 						);
 						return;
 					}

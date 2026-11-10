@@ -231,7 +231,7 @@ export class TaskStore {
 		return existing ?? this.addRequest(text, now);
 	}
 
-	/** Create a task for a confirmed split; a task beyond the five in flight queues for a slot. */
+	/** Create a task in drafting; expectation alignment never takes a concurrency slot. */
 	addTask(
 		input: {
 			requestId: string;
@@ -242,12 +242,11 @@ export class TaskStore {
 		},
 		now = Date.now(),
 	): Task {
-		const admission = admitsTask([...this.tasks.values()]);
 		const task: Task = {
 			id: this.nextId("t"),
 			requestId: input.requestId,
 			title: input.title,
-			phase: admission.admitted ? "drafting" : "queued",
+			phase: "drafting",
 			priority: input.priority ?? 0,
 			frozenAt: 0,
 			lease: [],
@@ -255,7 +254,6 @@ export class TaskStore {
 			doneResults: [],
 			...(input.context?.length ? { context: input.context } : {}),
 			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
-			...(admission.admitted ? {} : { queuedAt: now }),
 			createdAt: now,
 		};
 		this.apply([{ op: "put", kind: "task", record: task }]);
@@ -422,7 +420,8 @@ export class TaskStore {
 
 	/**
 	 * Write an expectation round as a draft. Drafts stay writable so a second round can add what
-	 * the code evidence changed; only the user's answer freezes them (freezeExpectation).
+	 * the code evidence changed; re-drafting an already-frozen task keeps its code on the branch
+	 * and resets `frozenAt` and `doneResults` so the new expectation goes through confirmation again.
 	 */
 	setExpectation(id: string, expectation: Expectation, lease: string[]): Task {
 		const problems = expectationProblems(expectation);
@@ -436,19 +435,31 @@ export class TaskStore {
 				leasesConflict(lease, other.lease),
 		);
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
-		if (task.frozenAt > 0) throw new Error(`The expectation of task ${id} is confirmed and frozen`);
-		const updated: Task = { ...task, expectation, lease };
+		let base = task;
+		if (base.frozenAt > 0 || base.phase === "ready" || base.phase === "active" || base.phase === "integrating") {
+			base = { ...moveTask(base, "drafting"), doneResults: [] };
+		}
+		const updated: Task = { ...base, expectation, lease, frozenAt: 0 };
 		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
 	}
 
-	/** Freeze the draft expectation because the user confirmed it; the model has no tool for this. */
+	/**
+	 * Freeze the draft expectation because the user confirmed it; the model has no tool for this.
+	 * When five tasks are already in flight (`ready`, `active`, `integrating`), the confirmed task
+	 * enters `queued` and moves to `ready` once a slot frees.
+	 */
 	freezeExpectation(id: string, now = Date.now()): Task {
 		const task = this.requireTask(id);
 		if (task.frozenAt > 0) return task;
 		if (!task.expectation) throw new Error(`Task ${id} has no expectation to freeze`);
+		const otherTasks = [...this.tasks.values()].filter((other) => other.id !== id);
+		const admission = admitsTask(otherTasks);
+		const targetPhase: TaskPhase = admission.admitted ? "ready" : "queued";
 		let updated = task;
-		if (updated.phase === "drafting" || updated.phase === "awaiting_user") updated = moveTask(updated, "ready", now);
+		if (updated.phase === "drafting" || updated.phase === "awaiting_user" || updated.phase === "queued") {
+			updated = updated.phase === targetPhase ? updated : moveTask(updated, targetPhase, now);
+		}
 		if (updated.frozenAt === 0) updated = { ...updated, frozenAt: now };
 		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
@@ -476,8 +487,21 @@ export class TaskStore {
 	}
 
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
+		const ops: StoreOp[] = [];
+		if (input.taskId) {
+			for (const existing of this.openPending()) {
+				if (existing.taskId === input.taskId && existing.category !== input.category) {
+					ops.push({
+						op: "put",
+						kind: "pending",
+						record: { ...existing, answer: "superseded", answeredAt: now },
+					});
+				}
+			}
+		}
 		const item: PendingItem = { ...input, id: this.nextId("p"), createdAt: now };
-		this.apply([{ op: "put", kind: "pending", record: item }]);
+		ops.push({ op: "put", kind: "pending", record: item });
+		this.apply(ops);
 		return item;
 	}
 

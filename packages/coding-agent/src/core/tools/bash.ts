@@ -14,7 +14,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { FOREGROUND_LIMIT_MS, startJob } from "../jobs.ts";
+import { FOREGROUND_LIMIT_MS, markJobDelivered, startJob } from "../jobs.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -45,6 +45,12 @@ const bashSchema = Type.Object({
 			exclusiveMinimum: 0,
 			maximum: MAX_TIMEOUT_SECONDS,
 			description: `Timeout in seconds (greater than 0 and at most ${MAX_TIMEOUT_SECONDS}; omit for no timeout)`,
+		}),
+	),
+	background: Type.Optional(
+		Type.Boolean({
+			description:
+				"Start the command in the background and return its job id immediately; result is delivered when it finishes",
 		}),
 	),
 });
@@ -380,7 +386,7 @@ export function createShellToolDefinition(
 					cwd: spawnContext.cwd,
 					...(ctx?.sessionManager ? { sessionId: ctx.sessionManager.getSessionId() } : {}),
 					kill: () => controller.abort(),
-					background: background === true,
+					background: true,
 				});
 				const jobText = (limit: string) =>
 					`job ${job.id} started (${limit}): ${resolvedCommand.split("\n")[0]?.slice(0, 200) ?? ""}`;
@@ -406,16 +412,15 @@ export function createShellToolDefinition(
 						backgroundTimer.unref?.();
 					}
 				});
-				const settleJob = running.then(
-					(result) => job.finish("exited", result.exitCode),
-					(error: unknown) =>
-						job.finish(error instanceof Error && error.message === "aborted" ? "killed" : "exited", null),
-				);
 				try {
 					const outcome = await foreground;
-					if (backgroundTimer) clearTimeout(backgroundTimer);
+					clearTimeout(backgroundTimer);
 					if (background === true || outcome.kind === "limit") {
-						void settleJob;
+						void running.then(
+							(result) => job.finish("exited", result.exitCode),
+							(error: unknown) =>
+								job.finish(error instanceof Error && error.message === "aborted" ? "killed" : "exited", null),
+						);
 						signal?.removeEventListener("abort", abortForeground);
 						return {
 							content: [
@@ -428,6 +433,12 @@ export function createShellToolDefinition(
 						};
 					}
 					signal?.removeEventListener("abort", abortForeground);
+					markJobDelivered(job.id);
+					await running.then(
+						(result) => job.finish("exited", result.exitCode),
+						(error: unknown) =>
+							job.finish(error instanceof Error && error.message === "aborted" ? "killed" : "exited", null),
+					);
 					if (outcome.kind === "error") throw outcome.error;
 					exitCode = outcome.result.exitCode;
 				} catch (err) {

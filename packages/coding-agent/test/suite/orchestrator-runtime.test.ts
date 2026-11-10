@@ -297,8 +297,7 @@ describe("interactive orchestration bindings", () => {
 		});
 		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
 		expect(results).toHaveLength(6);
-		for (const started of results.slice(0, 5)) expect(started.assignmentId).toBeDefined();
-		expect(results[5]?.assignmentId).toBeUndefined();
+		for (const started of results) expect(started.assignmentId).toBeDefined();
 		const trees = () => orchestrator.taskTrees?.() ?? [];
 		expect(trees().map((tree) => tree.phase)).toEqual([
 			"drafting",
@@ -306,8 +305,29 @@ describe("interactive orchestration bindings", () => {
 			"drafting",
 			"drafting",
 			"drafting",
-			"queued",
+			"drafting",
 		]);
+		for (let index = 0; index < 6; index++) {
+			const leadEntry = orchestrator.scheduler.inspect(results[index]!.assignmentId!);
+			const leadSession = orchestrator.scheduler.host.session(leadEntry.agentId!);
+			const leadHarness = harnesses.find((item) => item.session.sessionId === leadEntry.agentId);
+			leadHarness?.appendResponses([fauxAssistantMessage("led"), fauxAssistantMessage("led")]);
+			await leadSession.getToolDefinition("orchestrator_expectation")!.execute(
+				`draft-${index}`,
+				{
+					taskId: results[index]!.taskId,
+					outcome: `done ${index}`,
+					done: [{ claim: `done ${index}`, check: "manual" }],
+					assumptions: ["ok"],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
+			await orchestrator.answerPending!(pending.id, "确认");
+		}
+		expect(trees().map((tree) => tree.phase)).toEqual(["ready", "ready", "ready", "ready", "ready", "queued"]);
 		// createAssignment configures the child before the creator knows the assignment id; binding
 		// happens afterwards, so the lead tools must be installed by the creator.
 		const firstLead = orchestrator.scheduler.inspect(results[0]!.assignmentId!);
@@ -328,7 +348,7 @@ describe("interactive orchestration bindings", () => {
 		// Closing a task frees a slot; the queue head starts with a lead of its own.
 		const queuedId = results[5]!.taskId;
 		await execute({ items: [{ kind: "cancel", taskId: results[0]!.taskId }] });
-		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("drafting"));
+		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("ready"));
 		const started = orchestrator.scheduler
 			.list()
 			.find((item) => item.request.role === "lead" && item.request.task === "queue task 5");
@@ -859,10 +879,60 @@ describe("interactive orchestration bindings", () => {
 		});
 		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
 		expect(results).toHaveLength(7);
-		expect(results.slice(0, 5).every((started) => started.assignmentId)).toBe(true);
-		expect(results[5]?.assignmentId).toBeUndefined();
-		expect(results[6]?.assignmentId).toBeUndefined();
+		expect(results.every((started) => started.assignmentId)).toBe(true);
 		const trees = () => orchestrator.taskTrees?.() ?? [];
+		// Freeze the first five expectations to fill the five execution slots; the rest queue on freeze.
+		for (let index = 0; index < 5; index++) {
+			const leadAssignmentId = results[index]!.assignmentId!;
+			harnesses
+				.find((item) => item.session.sessionId === orchestrator.scheduler.inspect(leadAssignmentId).agentId)
+				?.appendResponses([fauxAssistantMessage("led"), fauxAssistantMessage("led")]);
+			const leadSession = orchestrator.scheduler.host.session(
+				orchestrator.scheduler.inspect(leadAssignmentId).agentId!,
+			);
+			await leadSession.getToolDefinition("orchestrator_expectation")!.execute(
+				`draft-${index}`,
+				{
+					taskId: results[index]!.taskId,
+					outcome: `race ${index} done`,
+					done: [{ claim: `race ${index} done`, check: "manual" }],
+					assumptions: ["ok"],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
+			await orchestrator.answerPending!(pending.id, "确认");
+		}
+		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("drafting");
+		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("drafting");
+		// Freeze the last two expectations too; with all 5 slots full, both queue.
+		for (const index of [5, 6]) {
+			const leadAssignmentId = results[index]!.assignmentId!;
+			harnesses
+				.find((item) => item.session.sessionId === orchestrator.scheduler.inspect(leadAssignmentId).agentId)
+				?.appendResponses([fauxAssistantMessage("led"), fauxAssistantMessage("led")]);
+			const leadSession = orchestrator.scheduler.host.session(
+				orchestrator.scheduler.inspect(leadAssignmentId).agentId!,
+			);
+			await leadSession.getToolDefinition("orchestrator_expectation")!.execute(
+				`draft-${index}`,
+				{
+					taskId: results[index]!.taskId,
+					outcome: `race ${index} done`,
+					done: [{ claim: `race ${index} done`, check: "manual" }],
+					assumptions: ["ok"],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
+			await orchestrator.answerPending!(pending.id, "确认");
+		}
+		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("queued");
+		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("queued");
 		// Two closes run concurrently under the command's Promise.all; each must start its own head.
 		await execute({
 			items: [
@@ -871,14 +941,9 @@ describe("interactive orchestration bindings", () => {
 			],
 		});
 		await vi.waitFor(() => {
-			expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("drafting");
-			expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("drafting");
+			expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("ready");
+			expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("ready");
 		});
-		const leads = orchestrator.scheduler
-			.list()
-			.filter((item) => item.request.role === "lead" && ["race task 5", "race task 6"].includes(item.request.task));
-		expect(leads).toHaveLength(2);
-		expect(new Set(leads.map((lead) => lead.worktreeId)).size).toBe(2);
 	});
 
 	it("creates and sends a plain subagent without a delegate path or confirmation ceremony", async () => {

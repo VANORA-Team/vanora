@@ -294,6 +294,11 @@ export interface TaskSchedulerOptions {
 	resolveWorktree?: (worktreeId: string) => Promise<{ id: string; cwd: string } | undefined>;
 	/** Resolve a planner step by stable artifact path and step ID. A missing result must fail closed. */
 	resolvePlannerStep?: (path: string, stepId: string) => Promise<ResolvedPlannerStep | undefined>;
+	/**
+	 * Optional target session for an assignment's completion report. When a subtask belongs to a
+	 * task lead, the report wakes the lead rather than bubbling noise up to the root conversation.
+	 */
+	resolveNotificationRecipient?: (task: Assignment) => AgentSession | undefined;
 }
 
 export type TaskSchedulerEvent =
@@ -322,9 +327,9 @@ const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
 		"planner_plan",
 		"todo",
 	],
-	scout: ["read", "grep", "find", "ls", "todo", "child_exec"],
+	scout: ["read", "grep", "find", "ls", "todo", "child_exec", "job_output", "job_kill", "job_list"],
 	planner: ["todo"],
-	reviewer: ["read", "grep", "find", "ls", "todo", "child_exec"],
+	reviewer: ["read", "grep", "find", "ls", "todo", "child_exec", "job_output", "job_kill", "job_list"],
 	worker: [],
 };
 /** Root-only orchestration and worktree controls are never available to child agents. */
@@ -1687,12 +1692,14 @@ export class TaskScheduler {
 			reviewGate === "pending" || reviewGate === "stale"
 				? " This assignment requires a passing review before dependents release or the main task can be submitted."
 				: "";
-		// Do not await the parent's entire run while holding a worker slot.
-		void this.root
+		const content = `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.${reviewNotice}\n${JSON.stringify(summary)}`;
+		// Route subtask reports to their owning lead when one exists; do not await the recipient's run.
+		const recipient = this.options.resolveNotificationRecipient?.(task) ?? this.root;
+		void recipient
 			.sendCustomMessage(
 				{
 					customType: TASK_REPORT,
-					content: `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.${reviewNotice}\n${JSON.stringify(summary)}`,
+					content,
 					display: true,
 					details: { ...summary, attempt: task.attempt, deliveryId: result?.deliveryId },
 				},

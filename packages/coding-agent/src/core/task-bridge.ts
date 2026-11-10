@@ -55,10 +55,12 @@ export class TaskDispatcher {
 		assignmentId: string;
 	}> {
 		const task = this.store.requireTask(input.taskId);
-		// The hard entry (5.3): workers implement a confirmed expectation; scouts, planners and
-		// reviewers may still run while the lead drafts.
+		// The hard entry (5.3): workers implement a confirmed expectation that has an active slot;
+		// scouts, planners and reviewers may still run while the lead drafts.
 		if (input.role === "worker" && task.frozenAt === 0)
 			throw new Error(`Task ${task.id} has no confirmed expectation; a worker waits for the user to freeze it`);
+		if (input.role === "worker" && task.phase === "queued")
+			throw new Error(`Task ${task.id} is queued waiting for an execution slot; a worker cannot start yet`);
 		if (input.worktreeId && task.worktreeId && input.worktreeId !== task.worktreeId)
 			throw new Error(
 				`Subtask worktree ${input.worktreeId} does not match task ${task.id}'s worktree ${task.worktreeId}`,

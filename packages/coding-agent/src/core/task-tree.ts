@@ -36,6 +36,9 @@ export interface Visual {
 	claim: string;
 	form: "ascii" | "wireframe" | "reference" | "text" | "sequence";
 	sourceQuote: string;
+	/** How the UI change is captured for confirmation; `none` requires a project-appropriate `captureSuggestion`. */
+	capture?: "tui" | "webui" | "screenshot" | "text" | "none";
+	captureSuggestion?: string;
 }
 
 export interface Expectation {
@@ -109,14 +112,15 @@ export interface Subtask {
 }
 
 const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
-	// A queued task starts when a slot frees, or falls out of the queue on cancel.
-	queued: ["drafting", "abandoned"],
-	// Confirming the expectation can freeze a task straight from drafting.
-	drafting: ["awaiting_user", "ready", "abandoned"],
-	awaiting_user: ["drafting", "ready", "abandoned"],
-	ready: ["active", "abandoned"],
-	active: ["integrating", "abandoned"],
-	integrating: ["done", "active", "abandoned"],
+	// A queued task is already frozen and enters ready once a slot frees, or falls out on cancel.
+	queued: ["drafting", "ready", "abandoned"],
+	// Confirming the expectation freezes a task into ready, or queues it when five slots are full.
+	drafting: ["awaiting_user", "ready", "queued", "abandoned"],
+	awaiting_user: ["drafting", "ready", "queued", "abandoned"],
+	// Re-drafting an expectation keeps the code on the branch and re-runs the expectation flow.
+	ready: ["drafting", "awaiting_user", "active", "abandoned"],
+	active: ["drafting", "awaiting_user", "integrating", "abandoned"],
+	integrating: ["drafting", "awaiting_user", "done", "active", "abandoned"],
 	done: [],
 	abandoned: [],
 };
@@ -139,9 +143,16 @@ export function canMoveTask(from: TaskPhase, to: TaskPhase): boolean {
 /** Move a task, refusing a transition its phase does not allow. */
 export function moveTask(task: Task, to: TaskPhase, now = Date.now()): Task {
 	if (!canMoveTask(task.phase, to)) throw new Error(`A task cannot move from ${task.phase} to ${to}`);
-	const frozenAt = to === "ready" && task.frozenAt === 0 ? now : task.frozenAt;
+	const unfreezing = to === "drafting" || to === "awaiting_user";
+	const frozenAt = unfreezing ? 0 : (to === "ready" || to === "queued") && task.frozenAt === 0 ? now : task.frozenAt;
 	const settledAt = to === "done" || to === "abandoned" ? now : undefined;
-	return { ...task, phase: to, frozenAt, ...(settledAt !== undefined ? { settledAt } : {}) };
+	const queuedAt = to === "queued" ? (task.queuedAt ?? now) : undefined;
+	const next: Task = { ...task, phase: to, frozenAt };
+	if (settledAt !== undefined) next.settledAt = settledAt;
+	else delete next.settledAt;
+	if (queuedAt !== undefined) next.queuedAt = queuedAt;
+	else delete next.queuedAt;
+	return next;
 }
 
 /** Whether a subtask may move from one state to another. */
@@ -166,6 +177,11 @@ export function expectationProblems(expectation: Expectation): string[] {
 		if (!CHECK_KINDS.has(item.check)) problems.push(`done[${index}] has an unknown check: ${String(item.check)}`);
 	});
 	if (expectation.assumptions.length === 0) problems.push("assumptions is empty; write the premises you filled in");
+	expectation.visuals?.forEach((visual, index) => {
+		if (visual.capture === "none" && !visual.captureSuggestion?.trim()) {
+			problems.push(`visuals[${index}] has capture "none" without a captureSuggestion for user confirmation`);
+		}
+	});
 	return problems;
 }
 
@@ -174,9 +190,14 @@ export function unfinished(tasks: readonly Task[]): Task[] {
 	return tasks.filter((task) => task.phase !== "done" && task.phase !== "abandoned");
 }
 
-/** Tasks occupying a slot: everything unfinished except the ones queueing for one. */
+/**
+ * Tasks occupying a concurrency slot: only confirmed work (`ready`, `active`, `integrating`) counts.
+ * Expectation alignment (`drafting`, `awaiting_user`) and `queued` tasks never take a slot.
+ */
 export function inFlight(tasks: readonly Task[]): Task[] {
-	return unfinished(tasks).filter((task) => task.phase !== "queued");
+	return unfinished(tasks).filter(
+		(task) => task.phase === "ready" || task.phase === "active" || task.phase === "integrating",
+	);
 }
 
 /** Whether one more task may run now; a sixth waits in the queue. */

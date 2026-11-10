@@ -65,6 +65,8 @@ export interface OrchestratorPanelInput {
 	selectedIndex: number;
 	/** Whether the main session row, not an agent, is the highlighted entry. */
 	mainSelected?: boolean;
+	/** Whether the pending-decisions row owns the cursor. */
+	pendingSelected?: boolean;
 	maxTodosPerAgent?: number;
 	/** Single-view grouping switch; enabled by the host when a worktree provider exists. */
 	worktreeGrouping?: boolean;
@@ -449,7 +451,12 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	];
 	const pending = input.pendingCount ?? 0;
 	if (pending > 0) {
-		rows.push({ kind: "pending", prefix: "  ", text: `  ${t("orchestrator.panel.pending", { count: pending })}` });
+		rows.push({
+			kind: "pending",
+			selected: input.pendingSelected === true,
+			prefix: "  ",
+			text: `${input.pendingSelected === true ? "›" : " "} ${t("orchestrator.panel.pending", { count: pending })}`,
+		});
 	}
 	if (input.agents.length === 0 && (input.tasks?.length ?? 0) === 0) {
 		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
@@ -462,14 +469,20 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	// The selection names an input agent, while the rows are emitted in status-tier order. A selected
 	// group header owns the cursor, so no agent row is marked in that case.
 	const selectedAgent =
-		input.mainSelected === true || input.selectedWorktreeId !== undefined ? undefined : input.agents[selectedIndex];
+		input.mainSelected === true ||
+		input.pendingSelected === true ||
+		input.selectedWorktreeId !== undefined ||
+		input.selectedTaskTreeId !== undefined
+			? undefined
+			: input.agents[selectedIndex];
 	const ordered = orderAgentsByStatus(input.agents);
 
 	const expandedTasks = new Set(input.expandedTaskIds ?? []);
 	const agentIndexById = new Map(input.agents.map((agent, index) => [agent.taskId, index]));
 	for (const task of input.tasks ?? []) {
 		const expanded = expandedTasks.has(task.taskId);
-		const selected = input.mainSelected !== true && input.selectedTaskTreeId === task.taskId;
+		const selected =
+			input.mainSelected !== true && input.pendingSelected !== true && input.selectedTaskTreeId === task.taskId;
 		// The row counts the agents' todos, which is what the user checks against the task.
 		const taskAgents = task.worktrees
 			.flatMap((worktree) => worktree.subtasks.map((subtask) => subtask.assignmentId))
@@ -651,7 +664,13 @@ export function nextSelectableRowIndex(
 ): number {
 	for (let index = fromIndex + direction; index >= 0 && index < rows.length; index += direction) {
 		const row = rows[index];
-		if (row?.kind === "main" || row?.kind === "worktreeGroup" || row?.kind === "agent" || row?.kind === "task")
+		if (
+			row?.kind === "main" ||
+			row?.kind === "pending" ||
+			row?.kind === "worktreeGroup" ||
+			row?.kind === "agent" ||
+			row?.kind === "task"
+		)
 			return index;
 	}
 	return -1;
@@ -773,6 +792,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private worktrees: WorktreeSnapshot[] = [];
 	/** True while the main session row, not an agent row, is the highlighted entry. */
 	private mainSelected = false;
+	private pendingSelected = false;
 	private _focused = false;
 	private metrics: OrchestratorPanelMetrics | undefined;
 	private tasks: OrchestratorPanelTask[] = [];
@@ -956,12 +976,16 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	refresh(): void {
-		if (this.dataProvider) this.applyAgents(this.dataProvider());
 		this.tasks = this.taskProvider?.() ?? [];
 		const taskIds = new Set(this.tasks.map((task) => task.taskId));
 		for (const id of [...this.expandedTaskIds]) if (!taskIds.has(id)) this.expandedTaskIds.delete(id);
 		if (this.selectedTaskTreeId && !taskIds.has(this.selectedTaskTreeId)) this.selectedTaskTreeId = undefined;
 		this.pendingCount = this.pendingProvider?.() ?? 0;
+		if (this.pendingCount <= 0 && this.pendingSelected) {
+			this.pendingSelected = false;
+			this.mainSelected = true;
+		}
+		if (this.dataProvider) this.applyAgents(this.dataProvider());
 		if (this.metricsProvider) {
 			const metrics = this.metricsProvider();
 			if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
@@ -991,6 +1015,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		const previousAgent = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
 		const previousAgentGroup = previousAgent ? (previousAgent.worktreeId ?? "root") : undefined;
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
+		if (this.pendingSelected || this.selectedTaskTreeId !== undefined) return;
 		const groupingEnabled = this.worktreeProvider !== undefined;
 		if (!groupingEnabled) {
 			this.expandedWorktreeIds.clear();
@@ -1083,6 +1108,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	/** Row index of the selected entry in an already-built row list, or -1 when there is none. */
 	private selectedRowIndex(rows: readonly OrchestratorPanelRow[]): number {
+		if (this.pendingSelected) {
+			const pendingIndex = rows.findIndex((row) => row.kind === "pending");
+			if (pendingIndex >= 0) return pendingIndex;
+		}
 		if (this.selectedTaskTreeId !== undefined) {
 			const taskIndex = rows.findIndex((row) => row.kind === "task" && row.taskId === this.selectedTaskTreeId);
 			if (taskIndex >= 0) return taskIndex;
@@ -1108,6 +1137,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				agents: this.agents,
 				selectedIndex: Math.max(0, this.selectedAgentIndex()),
 				mainSelected: this.mainSelected,
+				pendingSelected: this.pendingSelected,
 				// Grouping is enabled by the host wiring a provider, not by how many worktrees exist yet.
 				worktreeGrouping: this.worktreeProvider !== undefined,
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
@@ -1227,6 +1257,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				this.onOpenMain?.();
 				return;
 			}
+			if (this.pendingSelected) {
+				this.onOpenPending?.();
+				return;
+			}
 			if (this.selectedTaskTreeId !== undefined) {
 				const row = this.selectionRows().find(
 					(row) => row.kind === "task" && row.taskId === this.selectedTaskTreeId,
@@ -1326,7 +1360,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		// A row that opens another view hands the keyboard to that view, so the panel must not take
 		// focus back after the click dispatched the action.
-		const navigates = row?.kind === "main" || (row?.kind === "agent" && row.taskId !== undefined);
+		const navigates =
+			row?.kind === "main" || row?.kind === "pending" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "main") this.onOpenMain?.();
 		if (row?.kind === "pending") this.onOpenPending?.();
 		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
@@ -1339,6 +1374,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private setMainSelected(): void {
 		this.mainSelected = true;
+		this.pendingSelected = false;
 		this.selectedTaskId = undefined;
 		this.selectedWorktreeId = undefined;
 		this.selectedTaskTreeId = undefined;
@@ -1365,38 +1401,61 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.setMainSelected();
 			return true;
 		}
+		if (row.kind === "pending") {
+			if (this.pendingSelected) return false;
+			this.pendingSelected = true;
+			this.mainSelected = false;
+			this.selectedTaskId = undefined;
+			this.selectedWorktreeId = undefined;
+			this.selectedTaskTreeId = undefined;
+			this.selectionChanged();
+			return true;
+		}
 		if (row.kind === "task") {
 			if (row.taskId === undefined) return false;
-			if (this.selectedTaskTreeId === row.taskId && !this.mainSelected) return false;
+			if (this.selectedTaskTreeId === row.taskId && !this.mainSelected && !this.pendingSelected) return false;
 			this.selectedTaskTreeId = row.taskId;
 			this.selectedTaskId = undefined;
 			this.selectedWorktreeId = undefined;
 			this.mainSelected = false;
+			this.pendingSelected = false;
 			this.selectionChanged();
 			return true;
 		}
 		if (row.kind === "worktreeGroup") {
 			if (row.worktreeId === undefined) return false;
 			// Selection never changes expansion; the click handler toggles it separately.
-			if (this.selectedWorktreeId === row.worktreeId && !this.mainSelected && this.selectedTaskId === undefined) {
+			if (
+				this.selectedWorktreeId === row.worktreeId &&
+				!this.mainSelected &&
+				!this.pendingSelected &&
+				this.selectedTaskId === undefined
+			) {
 				return false;
 			}
 			this.selectedWorktreeId = row.worktreeId;
 			this.selectedTaskId = undefined;
 			this.selectedTaskTreeId = undefined;
 			this.mainSelected = false;
+			this.pendingSelected = false;
 			this.selectionChanged();
 			return true;
 		}
 		// Todo rows carry their parent taskId, so clicking one selects the agent without opening it.
 		if (row.agentIndex === undefined || row.taskId === undefined) return false;
-		if (row.taskId === this.selectedTaskId && !this.mainSelected && this.selectedWorktreeId === undefined) {
+		if (
+			row.taskId === this.selectedTaskId &&
+			!this.mainSelected &&
+			!this.pendingSelected &&
+			this.selectedWorktreeId === undefined
+		) {
 			return false;
 		}
 		this.selectedTaskId = row.taskId;
 		this.selectedWorktreeId = undefined;
 		this.selectedTaskTreeId = undefined;
 		this.mainSelected = false;
+		this.pendingSelected = false;
 		this.selectionChanged();
 		return true;
 	}
@@ -1431,7 +1490,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				lines.push(...this.renderAgentRow(row, row.status, lineWidth));
 				continue;
 			}
-			if (row.kind === "main") {
+			if (row.kind === "main" || row.kind === "pending") {
 				lines.push(...this.renderMainRow(row, lineWidth));
 				continue;
 			}
