@@ -81,6 +81,7 @@
 - Added the root-only `scout` command to `orchestrator_command`. It starts a standalone scout that is not attached to a task and does not take one of the five task slots; its report is archived to findings like any other scout report.
 - Added optional `context` and `scoutFindings` to task creation. They are persisted with the task and seed the lead's startup packet, so a lead starts from what the user confirmed and what the root already found instead of scouting again.
 - Subagents nest at most three levels past the root, and a worker's own `subagents` tool hosts its children under the worker's session, so nested subtask work stays inside the task's worktree.
+- Added end-to-end orchestration tests on the faux harness: the full path from seeds through planner, worker, reviewer, delivery and both merge gates to a landed task that starts the queued next task; refusals for forged deliveries, direct merging and unknown landings; cross-task lease arbitration; interruption across a restart that only explicit resumes continue; and a worker subagent running inside the task's worktree.
 
 ### Changed
 
