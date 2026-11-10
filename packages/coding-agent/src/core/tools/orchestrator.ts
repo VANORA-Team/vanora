@@ -6,6 +6,7 @@ import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import type { TaskStore } from "../task-store.ts";
 import type { Expectation, Subtask, Task } from "../task-tree.ts";
+import { raiseLandingApproval } from "./merges.ts";
 
 export interface OrchestratorToolHost extends DeleteNodeHost {
 	store: TaskStore;
@@ -32,10 +33,6 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	cancelTask?: (requestId: string) => Promise<void>;
 	/** A task is done or abandoned: stop its lead and start the next queued one. */
 	onTaskClosed?: (taskId: string) => Promise<void>;
-	/** The two landing gates and the rebase between them. */
-	requestLanding?: (landingId: string) => Promise<void>;
-	rebaseLanding?: (landingId: string) => Promise<{ state: string }>;
-	approveLanding?: (landingId: string) => Promise<{ commit: string }>;
 	/** Create a task: its worktree and the lead that runs it in that worktree. */
 	createTask?: (input: {
 		title: string;
@@ -112,10 +109,6 @@ const commandItem = Type.Object(
 		taskId: Type.Optional(Type.String({ minLength: 1 })),
 		subtaskId: Type.Optional(Type.String({ minLength: 1 })),
 		landingId: Type.Optional(Type.String({ minLength: 1 })),
-		/** Older name for landingId; kept so an existing caller still lands. */
-		prId: Type.Optional(Type.String({ minLength: 1 })),
-		/** Which landing gate: admit, rebase, or land. */
-		gate: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("rebase"), Type.Literal("land")])),
 		question: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 		targets: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
 		findingsTopic: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
@@ -343,7 +336,7 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 		name: "orchestrator_command",
 		label: "Orchestrator command",
 		description:
-			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `approve` lands a reviewed branch.",
+			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `approve` asks the user to approve a landing's next merge gate.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ items: Type.Array(commandItem, { minItems: 1, maxItems: 20 }) },
@@ -558,22 +551,16 @@ export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolD
 								return { index, kind: item.kind, phase };
 							}
 							case "approve": {
-								// The second human gate: land the branch the queue already checked.
-								const landingId = item.landingId ?? item.prId;
-								if (!landingId) throw new Error("approve needs landingId");
-								if (item.gate === "request") {
-									if (!host.requestLanding) throw new Error("This session cannot admit branches");
-									await host.requestLanding(landingId);
-									return { index, kind: item.kind, approved: landingId, gate: "request" };
-								}
-								if (item.gate === "rebase") {
-									if (!host.rebaseLanding) throw new Error("This session cannot rebase branches");
-									const rebased = await host.rebaseLanding(landingId);
-									return { index, kind: item.kind, approved: landingId, gate: "rebase", state: rebased.state };
-								}
-								if (!host.approveLanding) throw new Error("This session cannot land branches");
-								const landed = await host.approveLanding(landingId);
-								return { index, kind: item.kind, approved: landingId, gate: "land", commit: landed.commit };
+								// The two merge gates are the user's: raise the decision, never execute.
+								if (!item.landingId) throw new Error("approve needs landingId");
+								const pending = raiseLandingApproval(host.store, item.landingId);
+								return {
+									index,
+									kind: item.kind,
+									approved: item.landingId,
+									gate: pending.kind,
+									pendingId: pending.id,
+								};
 							}
 							case "task": {
 								if (!item.task?.trim()) throw new Error("task needs the request text");

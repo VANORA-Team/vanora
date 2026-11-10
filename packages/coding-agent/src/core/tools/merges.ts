@@ -1,7 +1,9 @@
-/** One tool for the merge queue: list what may land, and land it. */
+/** One tool for the merge queue: list what may land, and ask the user to approve it. */
 import { Type } from "typebox";
 import { type AgentToolResult, defineTool } from "../extensions/types.ts";
-import { canLand, canRebase, canRequest, type MergeCandidate, mergeOrder } from "../merges.ts";
+import { canLand, canRequest, type MergeCandidate, mergeOrder } from "../merges.ts";
+import type { TaskStore } from "../task-store.ts";
+import type { PendingItem } from "../task-tree.ts";
 
 export interface MergeQueue {
 	candidates(): MergeCandidate[];
@@ -13,18 +15,55 @@ export interface MergeQueue {
 	land(landingId: string): Promise<{ commit: string }>;
 }
 
-export function createOrchestratorMergesTool(queue: MergeQueue) {
+/**
+ * Ask the user to approve a landing's next gate; nothing executes until they answer. Which gate
+ * follows is decided by the landing, not the caller: a branch the user never admitted asks for
+ * `landing_request`, a branch that re-checked after its rebase asks for `landing_land`.
+ */
+export function raiseLandingApproval(store: TaskStore, landingId: string): PendingItem {
+	const landing = store.requireLanding(landingId);
+	for (const open of store.openPending()) {
+		if (open.landingId === landingId && (open.kind === "landing_request" || open.kind === "landing_land"))
+			throw new Error(`Landing ${landingId} is already waiting for the user's approval`);
+	}
+	const kind = landing.requestedAt ? "landing_land" : "landing_request";
+	const candidate: MergeCandidate = {
+		landingId: landing.id,
+		taskId: landing.taskId,
+		priority: store.requireTask(landing.taskId).priority,
+		checkedAt: landing.checkedAt,
+		state: landing.state,
+	};
+	const admission = kind === "landing_request" ? canRequest(candidate) : canLand(candidate);
+	if (!admission.admitted) throw new Error(admission.reason);
+	const task = store.requireTask(landing.taskId);
+	return store.addPending({
+		taskId: landing.taskId,
+		category: "acceptance",
+		kind,
+		landingId: landing.id,
+		question:
+			kind === "landing_request"
+				? `第一道合并闸门：批准把任务「${task.title}」的分支（landing ${landing.id}）纳入合并流程？批准后会自动 rebase 并派 reviewer 复查。`
+				: `第二道合并闸门：任务「${task.title}」的分支（landing ${landing.id}）复查已通过，批准合并进主线？`,
+		options: [
+			{ id: "o1", label: "批准" },
+			{ id: "o2", label: "修改" },
+		],
+		blocking: "task",
+	});
+}
+
+export function createOrchestratorMergesTool(queue: MergeQueue, store: TaskStore) {
 	return defineTool({
 		name: "orchestrator_merges",
 		label: "Orchestrator merges",
 		description:
-			"List the branches waiting to land, or act on one. `gate: request` admits a reviewed branch to the landing flow, `gate: rebase` moves it onto the current mainline so it can be reviewed again, and `gate: land` fast-forwards the mainline onto a branch reviewed on that mainline. Landing refuses a branch that was not checked after its rebase.",
+			"List the branches waiting to land, or ask the user to approve one. Approval is a decision the user makes, not something this tool executes: `approve` raises the pending decision for the landing's next gate. Once approved, the flow runs on its own — rebase, a reviewer re-check, then the second approval that lands the branch.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("list"), Type.Literal("approve")]),
-				/** Which gate: admit the branch, move it onto the mainline, or land it. */
-				gate: Type.Optional(Type.Union([Type.Literal("request"), Type.Literal("rebase"), Type.Literal("land")])),
 				landingId: Type.Optional(Type.String({ minLength: 1 })),
 			},
 			{ additionalProperties: false },
@@ -35,33 +74,10 @@ export function createOrchestratorMergesTool(queue: MergeQueue) {
 				return { content: [{ type: "text", text: JSON.stringify({ items: order }) }], details: { items: order } };
 			}
 			if (!params.landingId) throw new Error("approve needs landingId");
-			const landingId = params.landingId;
-			const candidate = queue.candidates().find((item) => item.landingId === landingId);
-			const gate = params.gate ?? "land";
-			if (gate === "request") {
-				const admission = canRequest(candidate);
-				if (!admission.admitted) throw new Error(admission.reason);
-				await queue.request(landingId);
-				return {
-					content: [{ type: "text", text: JSON.stringify({ landingId, gate }) }],
-					details: { landingId, gate },
-				};
-			}
-			if (gate === "rebase") {
-				const admission = canRebase(candidate);
-				if (!admission.admitted) throw new Error(admission.reason);
-				const rebased = await queue.rebase(landingId);
-				return {
-					content: [{ type: "text", text: JSON.stringify({ landingId, gate, state: rebased.state }) }],
-					details: { landingId, gate, ...rebased },
-				};
-			}
-			const admission = canLand(candidate);
-			if (!admission.admitted) throw new Error(admission.reason);
-			const landed = await queue.land(landingId);
+			const pending = raiseLandingApproval(store, params.landingId);
 			return {
-				content: [{ type: "text", text: JSON.stringify({ landingId, commit: landed.commit }) }],
-				details: landed,
+				content: [{ type: "text", text: JSON.stringify({ landingId: pending.landingId, gate: pending.kind }) }],
+				details: { landingId: pending.landingId, gate: pending.kind, pendingId: pending.id },
 			};
 		},
 	});

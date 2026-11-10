@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
+import {
+	type FauxResponseFactory,
+	type FauxResponseStep,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type ToolCall,
+	type TranscriptContext,
+} from "vanora/ai/compat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
@@ -614,6 +621,219 @@ describe("interactive orchestration bindings", () => {
 		).task;
 		expect(taskRecord.doneResults).toEqual([expect.objectContaining({ index: 0, passed: true })]);
 		expect(taskRecord.landings).toHaveLength(1);
+	});
+
+	it("lands an approved branch only through both merge gates", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-gates-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		// The reviewer runs its own diff-check first; the verdict cites that tool call's id.
+		const reviewerVerdict: FauxResponseFactory = (context: TranscriptContext) => {
+			const ids: string[] = [];
+			for (const message of context.messages) {
+				if (message.role !== "assistant") continue;
+				for (const block of message.content) {
+					if (block.type === "toolCall" && block.name === "validation") ids.push((block as ToolCall).id);
+				}
+			}
+			const validationCallId = ids.at(-1);
+			if (!validationCallId) throw new Error("Reviewer script ran before its validation call");
+			return fauxAssistantMessage(
+				[
+					fauxToolCall("orchestrator_report", {
+						state: "ready",
+						summary: "复查通过",
+						verdict: "passed",
+						scope: ["rebased branch"],
+						evidence: [{ claim: "diff-check clean after the rebase", validationCallId }],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			);
+		};
+		const attachReviewer = () =>
+			createOrchestrator({
+				session: root.session,
+				createChildSession: async ({ sessionManager, role }) => {
+					const child = await createHarness({ sessionManager });
+					harnesses.push(child);
+					child.setResponses(
+						role === "reviewer"
+							? [
+									fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+										stopReason: "toolUse",
+									}),
+									reviewerVerdict,
+									fauxAssistantMessage("reviewed"),
+								]
+							: [fauxAssistantMessage("evidence ready")],
+					);
+					return child.session;
+				},
+			});
+		const orchestrator = await attachReviewer();
+		orchestrators.push(orchestrator);
+		const command = root.session.getToolDefinition("orchestrator_command");
+		if (!command) throw new Error("Root orchestrator_command tool is missing");
+		const mergesTool = root.session.getToolDefinition("orchestrator_merges");
+		if (!mergesTool) throw new Error("Root orchestrator_merges tool is missing");
+		const created = await command.execute(
+			"freeze",
+			{ items: [{ kind: "task", task: "wire the exporter" }] } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the exporter");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+		// Answers and delivery approval all land on the lead later; steady the scripted turns.
+		leadHarness.appendResponses([
+			fauxAssistantMessage("steered"),
+			fauxAssistantMessage("steered again"),
+			fauxAssistantMessage("closing"),
+		]);
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		leadHarness.appendResponses([fauxAssistantMessage("drafting"), fauxAssistantMessage("steered")]);
+		await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "导出可用",
+				done: [{ claim: "导出 CSV", check: "manual" }],
+				assumptions: ["CSV 来自 stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+
+		// The lead runs the work as a planner subtask so the re-check has an anchor to review.
+		const leadCommand = lead.getToolDefinition("orchestrator_command");
+		if (!leadCommand) throw new Error("Lead orchestrator_command tool is missing");
+		await leadCommand.execute(
+			"plan",
+			{ items: [{ kind: "subtask", role: "planner", taskId, task: "实现导出" }] } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
+		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
+
+		const deliver = () =>
+			leadCommand.execute(
+				"deliver",
+				{
+					items: [{ kind: "deliver", taskId, task: "导出可用", done: [{ index: 0, detail: "手工核对过导出" }] }],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+		await deliver();
+		const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		if (!delivery) throw new Error("No delivery decision was raised");
+		await orchestrator.answerPending!(delivery.id, "批准");
+		expect(tree()?.phase).toBe("integrating");
+
+		// The approved delivery registered one checked landing in the task's own worktree.
+		const readTasks = root.session.getToolDefinition("orchestrator_read")!;
+		const page = await readTasks.execute(
+			"page",
+			{ resource: `task/${taskId}` } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const taskRecord = (page.details as { task: { landings: string[] } }).task;
+		expect(taskRecord.landings).toHaveLength(1);
+		const landingId = taskRecord.landings[0];
+		const listLandingState = async () => {
+			const listed = await mergesTool.execute(
+				"merges",
+				{ action: "list" } as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const items = (listed.details as { items: Array<{ landingId: string; state: string }> }).items;
+			return items.find((item) => item.landingId === landingId)?.state;
+		};
+		expect(await listLandingState()).toBe("checked");
+
+		// Gate one: approve is a decision, not an execution. A non-answer only steers the lead.
+		const approve = async () => {
+			const asked = await command.execute(
+				"gate",
+				{ items: [{ kind: "approve", landingId }] } as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const entry = (asked.details as { results: Array<{ gate?: string; pendingId?: string }> }).results[0];
+			if (!entry?.pendingId) throw new Error("No merge-gate decision was raised");
+			return entry;
+		};
+		const gateOne = await approve();
+		expect(gateOne.gate).toBe("landing_request");
+		await orchestrator.answerPending!(gateOne.pendingId!, "先不");
+		const leadSteered = () => orchestrator.scheduler.inspect(leadAssignment.id);
+		await vi.waitFor(() => {
+			const record = leadSteered();
+			expect(
+				record.delivered?.some((item) => item.message.includes("用户没有批准合并")) ||
+					record.message?.includes("用户没有批准合并"),
+			).toBe(true);
+		});
+		expect(tree()?.phase).toBe("integrating");
+		expect(await listLandingState()).toBe("checked");
+
+		// 批准 admits the branch: the queue rebases it and dispatches the reviewer re-check.
+		const reRaised = await approve();
+		expect(reRaised.gate).toBe("landing_request");
+		await orchestrator.answerPending!(reRaised.pendingId!, "批准");
+
+		// A passing re-check raises the second gate on its own; it can only exist once the
+		// landing went through "rebased" and the reviewer's verdict checked it again.
+		const gateTwo = await vi.waitFor(() => {
+			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "landing_land")?.item;
+			if (!pending) throw new Error("No landing_land decision was raised");
+			expect(pending.landingId).toBe(landingId);
+			return pending;
+		});
+		await vi.waitFor(async () => expect(await listLandingState()).toBe("checked"));
+		const reviewerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.role === "reviewer");
+		await vi.waitFor(() => expect(reviewerAssignment()?.status).toBe("completed"));
+
+		// 批准 lands the branch and closes the task; the lead stops and the worktree survives.
+		await orchestrator.answerPending!(gateTwo.id, "批准");
+		await vi.waitFor(() => expect(tree()?.phase).toBe("done"));
+		// The merged branch left the landing queue; the list only shows what still waits.
+		await vi.waitFor(async () => expect(await listLandingState()).toBeUndefined());
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("cancelled"));
 	});
 
 	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {

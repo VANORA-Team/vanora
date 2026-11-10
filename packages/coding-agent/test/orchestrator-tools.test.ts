@@ -572,26 +572,24 @@ describe("orchestrator_read", () => {
 		expect(pending.items[0]?.question).toBe("要 CSV 吗？");
 	});
 
-	it("lands an approved branch through the queue and reports the new commit", async () => {
-		const { store, command } = setup();
-		const landing = store.addLanding({
-			taskId: store.addTask({ requestId: store.addRequest("导出").id, title: "导出" }).id,
-			worktreeId: "wt-1",
-		});
+	it("asks the user to approve a landing's next gate instead of executing", async () => {
+		const { store, task, command } = setup();
+		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
 		store.updateLanding(landing.id, { checkedAt: 5 });
-		const landed: string[] = [];
-		const withMerge = createOrchestratorCommandTool({
-			store,
-			approveLanding: async (id) => {
-				landed.push(id);
-				return { commit: "abc123" };
-			},
-		});
-		const outcome = (await run(withMerge, { items: [{ kind: "approve", prId: landing.id }] })) as {
-			results: { commit?: string }[];
+		const outcome = (await run(command, { items: [{ kind: "approve", landingId: landing.id }] })) as {
+			results: { approved?: string; gate?: string; pendingId?: string }[];
 		};
-		expect(landed).toEqual([landing.id]);
-		expect(outcome.results[0]?.commit).toBe("abc123");
-		void command;
+		// The tool raises the decision; the queue does not move until the user answers it.
+		expect(outcome.results[0]).toMatchObject({ approved: landing.id, gate: "landing_request" });
+		const pending = store.openPending().find((item) => item.id === outcome.results[0]?.pendingId);
+		expect(pending).toMatchObject({ kind: "landing_request", landingId: landing.id, blocking: "task" });
+
+		// Once the first gate is settled, a re-checked branch asks to land instead.
+		store.answerPending(pending!.id, "superseded");
+		store.updateLanding(landing.id, { requestedAt: 5 });
+		const second = (await run(command, { items: [{ kind: "approve", landingId: landing.id }] })) as {
+			results: { gate?: string }[];
+		};
+		expect(second.results[0]?.gate).toBe("landing_land");
 	});
 });

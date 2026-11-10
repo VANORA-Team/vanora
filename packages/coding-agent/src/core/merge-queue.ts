@@ -30,7 +30,7 @@ export function createMergeQueue(options: {
 	const { worktrees, mainlineId } = options;
 	return {
 		async request(landingId) {
-			store.updateLanding(landingId, { state: "requested" });
+			store.updateLanding(landingId, { state: "requested", requestedAt: Date.now() });
 		},
 		async rebase(landingId) {
 			const landing = store.requireLanding(landingId);

@@ -87,6 +87,8 @@ export interface Landing {
 	state: "checked" | "requested" | "rebased" | "merging" | "merged";
 	/** When its check on the current mainline finished; 0 while unchecked. */
 	checkedAt: number;
+	/** When the user admitted it to the merge flow; a re-checked branch lands instead. */
+	requestedAt?: number;
 }
 
 /** One execution of a task's work by a single agent session. */
@@ -207,6 +209,8 @@ export interface PendingItem {
 	question: string;
 	options: { id: string; label: string }[];
 	blocking: "global" | "task" | "none";
+	/** The landing whose gate this asks the user to approve, for landing kinds. */
+	landingId?: string;
 	createdAt: number;
 	answer?: string;
 	answeredAt?: number;

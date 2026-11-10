@@ -25,7 +25,7 @@ import {
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
-import { inFlight, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
+import { inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
@@ -35,6 +35,7 @@ import {
 import { createTaskSubagentTool, createTasksTool } from "./tools/delegate.ts";
 import { createOrchestratorMergesTool, type MergeQueue } from "./tools/merges.ts";
 import {
+	buildPacket,
 	createOrchestratorCommandTool,
 	createOrchestratorExpectationTool,
 	createOrchestratorNoteTool,
@@ -560,12 +561,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			if (!pending) return;
 			pendingVerdicts.delete(event.task.id);
 			try {
+				// A report carries its validation inside the evidence objects; the scheduler's
+				// recorded-call check reads the top-level id, so pass the last cited call.
+				let evidenceCallId: string | undefined;
+				for (let i = pending.evidence.length - 1; i >= 0; i -= 1) {
+					const item = pending.evidence[i];
+					if (typeof item !== "string" && item.validationCallId) {
+						evidenceCallId = item.validationCallId;
+						break;
+					}
+				}
 				scheduler!.recordReviewOutcome(
 					event.task.id,
 					pending.verdict,
 					pending.scope,
 					pending.evidence,
 					pending.notRun,
+					evidenceCallId,
 				);
 				// A passing review of a rebased branch is exactly what the landing gate waits for.
 				if (pending.verdict === "passed") {
@@ -573,6 +585,19 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					for (const landing of taskStore.listLandings()) {
 						if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
+						// The second gate raises itself: a re-checked branch waits for the user's land.
+						taskStore.addPending({
+							taskId: reviewed.taskId,
+							category: "acceptance",
+							kind: "landing_land",
+							landingId: landing.id,
+							question: `复查已通过：任务「${taskStore.requireTask(reviewed.taskId).title}」的分支（landing ${landing.id}）可以合并进主线。批准？`,
+							options: [
+								{ id: "o1", label: "批准" },
+								{ id: "o2", label: "修改" },
+							],
+							blocking: "task",
+						});
 					}
 				}
 			} catch (error) {
@@ -639,11 +664,78 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return run;
 		};
 
+		/** The anchor a re-check reviews: the task's latest dispatched subtask gives the packet. */
+		const dispatchLandingRecheck = async (landing: Landing) => {
+			const task = taskStore.requireTask(landing.taskId);
+			const anchor = taskStore
+				.subtasksOf(landing.taskId)
+				.reverse()
+				.find((subtask) => subtask.assignmentId);
+			if (!anchor?.assignmentId)
+				throw new Error(`Landing ${landing.id} has no dispatched subtask to review against`);
+			return dispatcher.dispatch({
+				taskId: landing.taskId,
+				role: "reviewer",
+				task: `复查 landing ${landing.id}：分支已 rebase 到主线，重新检查「${task.title}」的实现`,
+				...(landing.worktreeId ? { worktreeId: landing.worktreeId } : {}),
+				ref: anchor.id,
+				packet: buildPacket({
+					role: "reviewer",
+					ref: anchor.assignmentId,
+					task: `重新检查 rebase 后的「${task.title}」`,
+				}),
+			});
+		};
+
+		/** The first gate confirmed: admit the branch, rebase it onto the mainline, then re-check. */
+		const admitLanding = async (landingId: string) => {
+			if (!mergeQueue) throw new Error("Admitting a branch needs worktrees");
+			const landing = taskStore.requireLanding(landingId);
+			const task = taskStore.requireTask(landing.taskId);
+			await mergeQueue.request(landingId);
+			try {
+				await mergeQueue.rebase(landingId);
+			} catch (error) {
+				// A conflict sends the branch back to work: the landing retreats and the task reopens.
+				taskStore.updateLanding(landingId, { state: "checked", checkedAt: 0 });
+				if (taskStore.requireTask(landing.taskId).phase === "integrating")
+					taskStore.moveTask(landing.taskId, "active");
+				const message = error instanceof Error ? error.message : String(error);
+				await dispatcher.dispatch({
+					taskId: landing.taskId,
+					role: "worker",
+					task: `解决 landing ${landingId} 与主线的 rebase 冲突：${message}`,
+					...(landing.worktreeId ? { worktreeId: landing.worktreeId } : {}),
+				});
+				if (task.leadAssignmentId)
+					await getScheduler().sendAssignment(
+						task.leadAssignmentId,
+						"用户批准纳入合并，但 rebase 冲突：landing 已回退，已派 worker 解决冲突。解决后请重新请求交付。",
+					);
+				return;
+			}
+			await dispatchLandingRecheck(landing);
+		};
+
+		/** The second gate confirmed: land the checked branch, then complete and dequeue the queue. */
+		const landLanding = async (landingId: string) => {
+			if (!mergeQueue) throw new Error("Landing a branch needs worktrees");
+			const task = taskStore.requireTask(taskStore.requireLanding(landingId).taskId);
+			const landed = await mergeQueue.land(landingId);
+			const entry = taskStore.completeIfReady(task.id);
+			if (!task.leadAssignmentId) return;
+			await getScheduler().sendAssignment(
+				task.leadAssignmentId,
+				`用户批准合并：landing ${landingId} 已落主线（${landed.commit}）。${
+					entry ? "任务完成，请收尾。" : "任务还有未完成项或未落地的分支，请继续。"
+				}`,
+			);
+			// Task done: stop the lead and let the next queued task in; the worktree stays.
+			if (entry) await deleteHost.onTaskClosed?.(task.id);
+		};
+
 		const deleteHost: DeleteNodeHost & {
 			onTaskClosed?: (taskId: string) => Promise<void>;
-			requestLanding: (landingId: string) => Promise<void>;
-			rebaseLanding: (landingId: string) => Promise<{ state: string }>;
-			approveLanding: (landingId: string) => Promise<{ commit: string }>;
 		} = {
 			store: taskStore,
 			// Only the lead's session stops; its worktree survives for review and landing.
@@ -677,20 +769,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				) {
 					await getScheduler().cancel(requestId);
 				}
-			},
-			// Two human gates: admit the reviewed branch, rebase it, then land the re-reviewed tree.
-			requestLanding: async (landingId) => {
-				if (!mergeQueue) throw new Error("Admitting a branch needs worktrees");
-				await mergeQueue.request(landingId);
-			},
-			rebaseLanding: async (landingId) => {
-				if (!mergeQueue) throw new Error("Rebasing a branch needs worktrees");
-				const rebased = await mergeQueue.rebase(landingId);
-				return { state: rebased.state };
-			},
-			approveLanding: async (landingId) => {
-				if (!mergeQueue) throw new Error("Landing a branch needs worktrees");
-				return mergeQueue.land(landingId);
 			},
 		};
 		root.registerCustomTool(
@@ -768,7 +846,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				isWorktreeInUse: (id) => getScheduler().isWorktreeInUse(id),
 			});
 			root.registerCustomTool(createWorktreeTool(worktrees));
-			root.registerCustomTool(createOrchestratorMergesTool(mergeQueue!));
+			root.registerCustomTool(createOrchestratorMergesTool(mergeQueue!, taskStore));
 		}
 		refreshTools();
 		await scheduler.restore();
@@ -820,8 +898,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						}
 						let current = task;
 						if (current.phase === "ready") current = taskStore.moveTask(item.taskId, "active");
-						const landing = taskStore.addLanding({ taskId: item.taskId, worktreeId: task.worktreeId ?? "root" });
-						taskStore.updateLanding(landing.id, { checkedAt: Date.now() });
+						// One branch, one landing: a re-delivery re-checks the branch it already has
+						// instead of registering a second landing that can never merge.
+						const existing = taskStore
+							.listLandings()
+							.find((landing) => landing.taskId === item.taskId && landing.state === "checked");
+						const landing =
+							existing ?? taskStore.addLanding({ taskId: item.taskId, worktreeId: task.worktreeId ?? "root" });
+						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
 						await getScheduler().sendAssignment(
 							task.leadAssignmentId,
 							"用户批准了交付：验收结论已记录，分支已作为 landing 登记（checked）。合并走两道人工闸门。",
@@ -832,6 +916,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						task.leadAssignmentId,
 						`用户没有批准交付，回答是：「${answer}」。请修改工作后再次请求交付。`,
 					);
+					return;
+				}
+				// The merge gates are the user's: the first admits the branch to the flow, the second
+				// lands it. Anything else goes back to the lead as a change request.
+				if ((item.kind === "landing_request" || item.kind === "landing_land") && item.landingId) {
+					if (!CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+						const landing = taskStore.requireLanding(item.landingId);
+						const task = taskStore.requireTask(landing.taskId);
+						if (task.leadAssignmentId)
+							await getScheduler().sendAssignment(
+								task.leadAssignmentId,
+								`用户没有批准合并，回答是：「${answer}」。请修改后重新请求。`,
+							);
+						return;
+					}
+					if (item.kind === "landing_land") await landLanding(item.landingId);
+					else await admitLanding(item.landingId);
 					return;
 				}
 				// No task scopes it: the arbitration happens in the root conversation itself.

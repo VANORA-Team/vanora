@@ -109,6 +109,7 @@ export const LandingSchema = Type.Object({
 		Type.Literal("merged"),
 	]),
 	checkedAt: Type.Integer(),
+	requestedAt: Type.Optional(Type.Integer()),
 });
 
 export const PendingItemSchema = Type.Object({
@@ -129,6 +130,7 @@ export const PendingItemSchema = Type.Object({
 	question: Type.String(),
 	options: Type.Array(Type.Object({ id: Type.String(), label: Type.String() })),
 	blocking: Type.Union([Type.Literal("global"), Type.Literal("task"), Type.Literal("none")]),
+	landingId: Type.Optional(Type.String()),
 	createdAt: Type.Integer(),
 	answer: Type.Optional(Type.String()),
 	answeredAt: Type.Optional(Type.Integer()),
