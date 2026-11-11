@@ -189,9 +189,7 @@ function subtaskOf(orchestrator: Orchestrator, taskId: string, subtaskId: string
 	return subtask;
 }
 
-interface CommandResults {
-	index: number;
-	kind: string;
+interface ToolResult {
 	taskId?: string;
 	assignmentId?: string;
 	subtaskId?: string;
@@ -200,12 +198,27 @@ interface CommandResults {
 	deliveryPendingId?: string;
 	gate?: string;
 	pendingId?: string;
-	refused?: string;
 }
 
-function resultsOf(execution: { details: unknown }): CommandResults[] {
-	return (execution.details as { results: CommandResults[] }).results;
+/** Run one orchestration tool on a session and return its single result object. */
+async function call(
+	parent: Parameters<typeof expectTool>[0],
+	name: string,
+	id: string,
+	params: unknown,
+): Promise<ToolResult> {
+	return (await runCommand(expectTool(parent, name), id, params)).details as ToolResult;
 }
+
+/** A direct-implementation worker; the expectation gate refuses it before the user freezes. */
+const DIRECT_WORKER = {
+	role: "worker",
+	objective: "改文案",
+	instructions: "把保存按钮文案改成 Save。",
+	scope: ["src/button.ts"],
+	acceptance: ["保存按钮显示 Save"],
+	verification: [{ command: "git diff --check", expected: "exit code 0" }],
+};
 
 /** The child harness that runs a scheduler assignment. */
 function childOf(orchestrator: Orchestrator, assignmentId: string): Harness {
@@ -264,17 +277,16 @@ describe("orchestrator e2e", () => {
 			const { root } = await bootstrapRepo("main");
 			const orchestrator = await attach(root);
 
-			const command = expectTool(root, "orchestrator_command");
-			const created = resultsOf(
-				await runCommand(command, "seed-six", {
-					items: Array.from({ length: 6 }, (_, index) => ({
-						kind: "task",
-						task: `保存按钮任务 ${index}`,
+			const created: ToolResult[] = [];
+			for (let index = 0; index < 6; index++)
+				created.push(
+					await call(root, "orchestrator_task_create", `seed-${index}`, {
+						title: `保存按钮任务 ${index}`,
+						request: `保存按钮任务 ${index}`,
 						context: [`任务 ${index} 的用户背景`],
 						scoutFindings: ["按钮文案位于 src/button.ts"],
-					})),
-				}),
-			);
+					}),
+				);
 			expect(created).toHaveLength(6);
 			for (const started of created) expect(started.assignmentId).toBeDefined();
 			expect(orchestrator.taskTrees!().map((tree) => tree.phase)).toEqual([
@@ -296,18 +308,13 @@ describe("orchestrator e2e", () => {
 			const leadHarness = childOf(orchestrator, leadAssignmentId);
 			// Steers reach the lead at arbitrary points; keep turns available all through the run.
 			for (let index = 0; index < 16; index++) leadHarness.appendResponses([fauxAssistantMessage("led")]);
-			const leadCommand = expectTool(lead, "orchestrator_command");
 			const leadExpectation = expectTool(lead, "orchestrator_expectation");
 			const leadRead = expectTool(lead, "orchestrator_read");
 
 			// A worker cannot start before the user freezes the expectation.
-			expect(
-				resultsOf(
-					await runCommand(leadCommand, "early-worker", {
-						items: [{ kind: "subtask", role: "worker", taskId, task: "改文案", ref: "step-1" }],
-					}),
-				)[0]!.refused,
-			).toMatch(/no confirmed expectation/);
+			await expect(
+				call(lead, "orchestrator_subtask_create", "early-worker", { ...DIRECT_WORKER, taskId }),
+			).rejects.toThrow(/no confirmed expectation/);
 
 			// The lead drafts; only the user's answer freezes that draft.
 			const drafted = await runCommand(leadExpectation, "draft", {
@@ -342,11 +349,11 @@ describe("orchestrator e2e", () => {
 			}
 			expect(taskTree(orchestrator, queuedTaskId).phase).toBe("queued");
 			// The lead plans inside the task's own worktree; the plan lands on the task.
-			const planned = resultsOf(
-				await runCommand(leadCommand, "plan", {
-					items: [{ kind: "subtask", role: "planner", taskId, task: "为文案修改写规划" }],
-				}),
-			)[0]!;
+			const planned = await call(lead, "orchestrator_subtask_create", "plan", {
+				taskId,
+				role: "planner",
+				objective: "为文案修改写规划",
+			});
 			await settled(orchestrator, planned.assignmentId!, "completed");
 			const plannedPage = await runCommand(leadRead, "page", { resource: `task/${taskId}` });
 			expect((plannedPage.details as { task: { plannerPath?: string } }).task.plannerPath).toMatch(
@@ -354,11 +361,12 @@ describe("orchestrator e2e", () => {
 			);
 
 			// The worker executes the planner's step in the task worktree and turns the task active.
-			const workerDispatch = resultsOf(
-				await runCommand(leadCommand, "worker", {
-					items: [{ kind: "subtask", role: "worker", taskId, task: "执行 step-1", ref: "step-1" }],
-				}),
-			)[0]!;
+			const workerDispatch = await call(lead, "orchestrator_subtask_create", "worker", {
+				taskId,
+				role: "worker",
+				objective: "执行 step-1",
+				ref: "step-1",
+			});
 			const workerSubtaskId = workerDispatch.subtaskId!;
 			const workerAssignmentId = workerDispatch.assignmentId!;
 			await settled(orchestrator, workerAssignmentId, "completed");
@@ -369,27 +377,23 @@ describe("orchestrator e2e", () => {
 			});
 
 			// An automatic done item is graded: a forged validation call id is refused.
-			expect(
-				resultsOf(
-					await runCommand(leadCommand, "forged-deliver", {
-						items: [
-							{
-								kind: "deliver",
-								taskId,
-								task: "保存按钮显示 Save",
-								done: [{ index: 0, validationCallId: "test-validation-bogus" }],
-							},
-						],
-					}),
-				)[0]!.refused,
-			).toContain("is not on this task's subtasks");
+			await expect(
+				call(lead, "orchestrator_deliver", "forged-deliver", {
+					taskId,
+					summary: "保存按钮显示 Save",
+					done: [{ index: 0, validationCallId: "test-validation-bogus" }],
+				}),
+			).rejects.toThrow("is not on this task's subtasks");
 
 			// The reviewer re-checks the worker and records its own validation.
-			const reviewed = resultsOf(
-				await runCommand(leadCommand, "review", {
-					items: [{ kind: "subtask", role: "reviewer", taskId, task: "复查 step-1", ref: workerSubtaskId }],
-				}),
-			)[0]!;
+			const reviewed = await call(lead, "orchestrator_subtask_create", "review", {
+				taskId,
+				role: "reviewer",
+				objective: "复查 step-1",
+				ref: workerSubtaskId,
+				scope: ["src/button.ts"],
+				acceptance: ["保存按钮显示 Save"],
+			});
 			const reviewerSubtaskId = reviewed.subtaskId!;
 			const reviewerAssignmentId = reviewed.assignmentId!;
 			await settled(orchestrator, reviewerAssignmentId, "completed");
@@ -406,18 +410,11 @@ describe("orchestrator e2e", () => {
 			// even though a reviewer subtask ran after it.
 			// Deliver cites the reviewer's validation call; only the user records the exit.
 			const validationCallId = lastValidationCallId(childOf(orchestrator, reviewerAssignmentId));
-			const delivered = resultsOf(
-				await runCommand(leadCommand, "deliver", {
-					items: [
-						{
-							kind: "deliver",
-							taskId,
-							task: "保存按钮显示 Save",
-							done: [{ index: 0, validationCallId }],
-						},
-					],
-				}),
-			)[0]!;
+			const delivered = await call(lead, "orchestrator_deliver", "deliver", {
+				taskId,
+				summary: "保存按钮显示 Save",
+				done: [{ index: 0, validationCallId }],
+			});
 			const deliveryDecision = orchestrator.pendingItems!()
 				.map((entry) => entry.item)
 				.find((item) => item.id === delivered.deliveryPendingId)!;
@@ -435,20 +432,17 @@ describe("orchestrator e2e", () => {
 			expect(approvedTask.doneResults).toEqual([expect.objectContaining({ index: 0, passed: true })]);
 
 			// Landing is root-only and decision-only.
-			expect(lead.getToolDefinition("orchestrator_merges")).toBeUndefined();
-			const mergesTool = expectTool(root, "orchestrator_merges");
+			expect(lead.getToolDefinition("orchestrator_approve")).toBeUndefined();
 			const landingId = approvedTask.landings[0]!;
 			const listState = async () => {
-				const listed = await runCommand(mergesTool, "list", { action: "list" });
+				const listed = await runCommand(expectTool(root, "orchestrator_read"), "list", { resource: "merges" });
 				const items = (listed.details as { items: Array<{ landingId: string; state: string }> }).items;
 				return items.find((item) => item.landingId === landingId)?.state;
 			};
 			expect(await listState()).toBe("checked");
 
 			// The first gate is the user's decision: 先不 steers the lead, 批准 admits the branch.
-			const firstGate = resultsOf(
-				await runCommand(command, "gate-one", { items: [{ kind: "approve", landingId }] }),
-			)[0]!;
+			const firstGate = await call(root, "orchestrator_approve", "gate-one", { landingId });
 			expect(firstGate.gate).toBe("landing_request");
 			const attemptBefore = orchestrator.scheduler.inspect(leadAssignmentId).attempt;
 			await orchestrator.answerPending!(firstGate.pendingId!, "先不");
@@ -463,9 +457,7 @@ describe("orchestrator e2e", () => {
 			expect(taskTree(orchestrator, taskId).phase).toBe("integrating");
 			expect(await listState()).toBe("checked");
 
-			const secondAsk = resultsOf(
-				await runCommand(command, "gate-one-again", { items: [{ kind: "approve", landingId }] }),
-			)[0]!;
+			const secondAsk = await call(root, "orchestrator_approve", "gate-one-again", { landingId });
 			expect(secondAsk.gate).toBe("landing_request");
 			await orchestrator.answerPending!(secondAsk.pendingId!, "批准");
 
@@ -492,26 +484,21 @@ describe("orchestrator e2e", () => {
 	it("refuses forged deliveries, model-side merging, and unknown landings", { timeout: 120_000 }, async () => {
 		const { root } = await bootstrapRepo("counterexamples");
 		const orchestrator = await attach(root);
-		const command = expectTool(root, "orchestrator_command");
-		const created = resultsOf(
-			await runCommand(command, "task", { items: [{ kind: "task", task: "导出 CSV 应可下载" }] }),
-		)[0]!;
+		const created = await call(root, "orchestrator_task_create", "task", {
+			title: "导出 CSV 应可下载",
+			request: "导出 CSV 应可下载",
+		});
 		const taskId = created.taskId!;
 		const leadAssignmentId = created.assignmentId!;
 		const lead = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(leadAssignmentId).agentId!);
 		for (let index = 0; index < 4; index++)
 			childOf(orchestrator, leadAssignmentId).appendResponses([fauxAssistantMessage("led")]);
-		const leadCommand = expectTool(lead, "orchestrator_command");
 		const leadExpectation = expectTool(lead, "orchestrator_expectation");
 
 		// A worker before the user's freeze is refused at the entry gate.
-		expect(
-			resultsOf(
-				await runCommand(leadCommand, "early-worker", {
-					items: [{ kind: "subtask", role: "worker", taskId, task: "改文案", ref: "step-1" }],
-				}),
-			)[0]!.refused,
-		).toMatch(/no confirmed expectation/);
+		await expect(
+			call(lead, "orchestrator_subtask_create", "early-worker", { ...DIRECT_WORKER, taskId }),
+		).rejects.toThrow(/no confirmed expectation/);
 
 		await runCommand(leadExpectation, "draft", {
 			taskId,
@@ -523,31 +510,19 @@ describe("orchestrator e2e", () => {
 		expect(orchestrator.pendingItems!().filter((entry) => entry.item.kind === "expectation")).toHaveLength(0);
 
 		// The automatic done item is graded against this task's subtasks; a forged id is refused.
-		expect(
-			resultsOf(
-				await runCommand(leadCommand, "forged-deliver", {
-					items: [
-						{
-							kind: "deliver",
-							taskId,
-							task: "导出按钮可用",
-							done: [{ index: 0, validationCallId: "test-validation-bogus" }],
-						},
-					],
-				}),
-			)[0]!.refused,
-		).toContain("is not on this task's subtasks");
-
-		// Merging is root-only and decision-only.
-		expect(lead.getToolDefinition("orchestrator_merges")).toBeUndefined();
-		const mergesTool = expectTool(root, "orchestrator_merges");
 		await expect(
-			runCommand(mergesTool, "approve-unknown", { action: "approve", landingId: "pr-does-not-exist" }),
+			call(lead, "orchestrator_deliver", "forged-deliver", {
+				taskId,
+				summary: "导出按钮可用",
+				done: [{ index: 0, validationCallId: "test-validation-bogus" }],
+			}),
+		).rejects.toThrow("is not on this task's subtasks");
+
+		// Merging is root-only and decision-only: approval only raises the user's gate.
+		expect(lead.getToolDefinition("orchestrator_approve")).toBeUndefined();
+		await expect(
+			call(root, "orchestrator_approve", "approve-unknown", { landingId: "pr-does-not-exist" }),
 		).rejects.toThrow(/Unknown branch/);
-		const actionUnion = (
-			mergesTool.parameters as unknown as { properties: { action: { anyOf?: Array<{ const?: string }> } } }
-		).properties.action;
-		expect((actionUnion.anyOf ?? []).map((variant) => variant.const).sort()).toEqual(["approve", "list"]);
 	});
 
 	it(
@@ -556,15 +531,16 @@ describe("orchestrator e2e", () => {
 		async () => {
 			const { root } = await bootstrapRepo("leases");
 			const orchestrator = await attach(root);
-			const command = expectTool(root, "orchestrator_command");
-			const created = resultsOf(
-				await runCommand(command, "two-tasks", {
-					items: [
-						{ kind: "task", task: "任务甲 更新配置面板" },
-						{ kind: "task", task: "任务乙 更新配置面板" },
-					],
+			const created = [
+				await call(root, "orchestrator_task_create", "task-a", {
+					title: "任务甲 更新配置面板",
+					request: "任务甲 更新配置面板",
 				}),
-			);
+				await call(root, "orchestrator_task_create", "task-b", {
+					title: "任务乙 更新配置面板",
+					request: "任务乙 更新配置面板",
+				}),
+			];
 			const [taskA, taskB] = created;
 			if (!taskA?.taskId || !taskB?.taskId) throw new Error("Both tasks should exist");
 			for (const started of [taskA, taskB]) {
@@ -603,7 +579,9 @@ describe("orchestrator e2e", () => {
 				.map((entry) => entry.item)
 				.find((item) => item.id === conflict.conflictPendingId)!;
 			expect(arbitration).toMatchObject({ kind: "blocked", blocking: "global" });
-			expect(arbitration.question.startsWith("Lease conflicts with task")).toBe(true);
+			expect(
+				arbitration.question.startsWith(`任务 ${taskB.taskId}「任务乙 更新配置面板」：Lease conflicts with task`),
+			).toBe(true);
 			const arbitrationSpy = vi.fn();
 			root.session.sendCustomMessage = arbitrationSpy as never;
 			await orchestrator.answerPending!(conflict.conflictPendingId, "src/shared.ts 归任务乙");
@@ -670,14 +648,13 @@ describe("orchestrator e2e", () => {
 					],
 				},
 			});
-			const command = expectTool(root, "orchestrator_command");
-			const created = resultsOf(
-				await runCommand(command, "task", { items: [{ kind: "task", task: "中断后继续执行" }] }),
-			)[0]!;
+			const created = await call(root, "orchestrator_task_create", "task", {
+				title: "中断后继续执行",
+				request: "中断后继续执行",
+			});
 			const taskId = created.taskId!;
 			const leadAssignmentId = created.assignmentId!;
 			const lead = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(leadAssignmentId).agentId!);
-			const leadCommand = expectTool(lead, "orchestrator_command");
 			const leadExpectation = expectTool(lead, "orchestrator_expectation");
 
 			// Freeze; the lead's answering turn pauses on the lead gate while the work runs.
@@ -693,17 +670,18 @@ describe("orchestrator e2e", () => {
 			await vi.waitFor(() => expect(childOf(orchestrator, leadAssignmentId).faux.state.callCount).toBe(2), {
 				timeout: 20_000,
 			});
-			const planned = resultsOf(
-				await runCommand(leadCommand, "plan", {
-					items: [{ kind: "subtask", role: "planner", taskId, task: "为文案修改写规划" }],
-				}),
-			)[0]!;
+			const planned = await call(lead, "orchestrator_subtask_create", "plan", {
+				taskId,
+				role: "planner",
+				objective: "为文案修改写规划",
+			});
 			await settled(orchestrator, planned.assignmentId!, "completed");
-			const dispatched = resultsOf(
-				await runCommand(leadCommand, "worker", {
-					items: [{ kind: "subtask", role: "worker", taskId, task: "执行 step-1", ref: "step-1" }],
-				}),
-			)[0]!;
+			const dispatched = await call(lead, "orchestrator_subtask_create", "worker", {
+				taskId,
+				role: "worker",
+				objective: "执行 step-1",
+				ref: "step-1",
+			});
 			const workerSubtaskId = dispatched.subtaskId!;
 			const workerAssignmentId = dispatched.assignmentId!;
 			await vi.waitFor(() => expect(childOf(orchestrator, workerAssignmentId).faux.state.callCount).toBe(1));
@@ -720,20 +698,18 @@ describe("orchestrator e2e", () => {
 			expect(stateRow.phase).toBe("active");
 
 			// The user names where to pick up; the lead is queued again for its same agent.
-			const resumedTask = resultsOf(
-				await runCommand(command, "resume-task", {
-					items: [{ kind: "resume", taskId, task: "从步骤 2 继续" }],
-				}),
-			)[0]!;
+			const resumedTask = await call(root, "orchestrator_task_resume", "resume-task", {
+				taskId,
+				message: "从步骤 2 继续",
+			});
 			expect(resumedTask.phase).toBe("active");
 			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignmentId).status).toBe("queued"));
 
 			// The lead resumes its store subtask in the subtask's same session.
-			const resumedSubtask = resultsOf(
-				await runCommand(leadCommand, "resume-subtask", {
-					items: [{ kind: "resume", subtaskId: workerSubtaskId, task: "继续实现" }],
-				}),
-			)[0]!;
+			const resumedSubtask = await call(lead, "orchestrator_subtask_resume", "resume-subtask", {
+				subtaskId: workerSubtaskId,
+				message: "继续实现",
+			});
 			expect(resumedSubtask.state).toBe("running");
 
 			releaseWorker();
@@ -783,16 +759,15 @@ describe("orchestrator e2e", () => {
 					],
 				},
 			});
-			const command = expectTool(root, "orchestrator_command");
-			const created = resultsOf(
-				await runCommand(command, "task", { items: [{ kind: "task", task: "打磨保存按钮" }] }),
-			)[0]!;
+			const created = await call(root, "orchestrator_task_create", "task", {
+				title: "打磨保存按钮",
+				request: "打磨保存按钮",
+			});
 			const taskId = created.taskId!;
 			const leadAssignmentId = created.assignmentId!;
 			const lead = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(leadAssignmentId).agentId!);
 			for (let index = 0; index < 8; index++)
 				childOf(orchestrator, leadAssignmentId).appendResponses([fauxAssistantMessage("led")]);
-			const leadCommand = expectTool(lead, "orchestrator_command");
 			const leadExpectation = expectTool(lead, "orchestrator_expectation");
 
 			await runCommand(leadExpectation, "draft", {
@@ -802,17 +777,18 @@ describe("orchestrator e2e", () => {
 				assumptions: ["样式由帮助代理给出"],
 			});
 			await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
-			const planned = resultsOf(
-				await runCommand(leadCommand, "plan", {
-					items: [{ kind: "subtask", role: "planner", taskId, task: "为打磨写规划" }],
-				}),
-			)[0]!;
+			const planned = await call(lead, "orchestrator_subtask_create", "plan", {
+				taskId,
+				role: "planner",
+				objective: "为打磨写规划",
+			});
 			await settled(orchestrator, planned.assignmentId!, "completed");
-			const dispatched = resultsOf(
-				await runCommand(leadCommand, "worker", {
-					items: [{ kind: "subtask", role: "worker", taskId, task: "执行 step-1", ref: "step-1" }],
-				}),
-			)[0]!;
+			const dispatched = await call(lead, "orchestrator_subtask_create", "worker", {
+				taskId,
+				role: "worker",
+				objective: "执行 step-1",
+				ref: "step-1",
+			});
 			await settled(orchestrator, dispatched.assignmentId!, "completed");
 			const workerRows = subtasksOf(orchestrator, taskId);
 

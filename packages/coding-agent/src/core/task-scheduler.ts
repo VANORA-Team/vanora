@@ -5,13 +5,14 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
-import { HealthBoard } from "./health.ts";
+import { HealthBoard, processHealth } from "./health.ts";
 import { ProgressTracker } from "./progress.ts";
-import type { SessionHost, SubagentResult } from "./session-host.ts";
+import type { SessionHost, SessionHostEvent, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
-import { buildStatus, writeStatusFile } from "./status.ts";
+import { buildStatus, removeStatusFile, STATUS_HEARTBEAT_MS, writeStatusFile } from "./status.ts";
+import type { HealthFact } from "./supervisor.ts";
 
 export const TASK_ENTRY = "vanora.orchestrator.task";
 /**
@@ -284,8 +285,10 @@ export interface TaskSchedulerOptions {
 	settingsManager: SettingsManager;
 	maxDispatches?: number;
 	maxMessages?: number;
-	/** Directory the status report is written to; omitted means no report is persisted. */
+	/** Agent directory this session's status report is written under; omitted means no report is persisted. */
 	statusDir?: string;
+	/** Where things are stuck, carried in the status report; the orchestrator wires its supervisor's facts. */
+	healthFacts?: () => HealthFact[];
 	/** Called for newly created and restored children, before any work is scheduled. */
 	configureAgent?: (agent: AgentSession, task: Assignment) => void;
 	getWorkerTools: () => string[];
@@ -309,7 +312,15 @@ export type TaskSchedulerEvent =
 const ROOT_TOOLS = new Set([
 	"ask",
 	"orchestrator_read",
-	"orchestrator_command",
+	"orchestrator_task_create",
+	"orchestrator_task_amend",
+	"orchestrator_task_cancel",
+	"orchestrator_task_resume",
+	"orchestrator_scout",
+	"orchestrator_approve",
+	"orchestrator_delete",
+	"orchestrator_subtask_stop",
+	"orchestrator_subtask_resume",
 	"subagents",
 	"child_observe",
 	"findings",
@@ -317,11 +328,15 @@ const ROOT_TOOLS = new Set([
 	"worktree",
 ]);
 const ROLE_TOOLS: Record<AgentRole, readonly string[]> = {
+	// A lead runs one task; it never creates, abandons, amends, deletes or approves tasks.
 	lead: [
 		"orchestrator_read",
-		"orchestrator_command",
+		"orchestrator_subtask_create",
+		"orchestrator_subtask_stop",
+		"orchestrator_subtask_resume",
+		"orchestrator_deliver",
+		"orchestrator_propose",
 		"orchestrator_expectation",
-		"orchestrator_report",
 		"orchestrator_note",
 		"findings",
 		"planner_plan",
@@ -459,9 +474,15 @@ export class TaskScheduler {
 	readonly root: AgentSession;
 	/** Health entries this scheduler owns; read by the status command and the panel. */
 	readonly health = new HealthBoard();
+	/** Errors once session storage fails: this runtime can no longer persist anything. */
+	private readonly runtimeHealth = this.health.claim("runtime");
+	/** Errors when the host fails to run a child; the next settled child execution clears it. */
 	private readonly childrenHealth = this.health.claim("children");
-	/** Observable progress per subtask, fed by every persisted change. */
+	/** What each running attempt's child session last did, fed by the host's session events. */
 	readonly progress = new ProgressTracker();
+	/** The assignment each child agent runs, so the host's session events reach its progress. */
+	private readonly assignmentByAgent = new Map<string, string>();
+	private statusHeartbeat?: NodeJS.Timeout;
 	readonly settingsManager: SettingsManager;
 	private readonly options: TaskSchedulerOptions;
 	private readonly tasks = new Map<string, Assignment>();
@@ -509,7 +530,8 @@ export class TaskScheduler {
 		this.maxDispatches = options.maxDispatches ?? 256;
 		this.maxMessages = options.maxMessages ?? 256;
 		this.health.claim("scheduler").set("ready");
-		this.childrenHealth.set("paused");
+		this.runtimeHealth.set("ready");
+		this.childrenHealth.set("ready");
 		for (const limit of [this.maxDispatches, this.maxMessages]) {
 			if (!Number.isSafeInteger(limit) || limit < 1)
 				throw new Error("Scheduler safety limits must be positive integers");
@@ -532,11 +554,53 @@ export class TaskScheduler {
 				if (entry.customType === TASK_DISPATCH) this.dispatchCount++;
 			}
 		}
-		this.unsubscribe = this.root.subscribe((event) => {
-			if (event.type === "agent_settled" && event.aborted) {
-				void this.stopAll().catch((error: unknown) => this.reportError(error));
-			}
-		});
+		// Interrupting the root's turn leaves leads and subtasks running: the root never blocks its tasks.
+		this.unsubscribe = this.host.subscribe((event) => this.observeHost(event));
+		if (options.statusDir) {
+			// The heartbeat proves the process is alive between saves; a stale report means it is not.
+			this.statusHeartbeat = setInterval(() => this.writeStatus(), STATUS_HEARTBEAT_MS);
+			this.statusHeartbeat.unref?.();
+			this.writeStatus();
+		}
+	}
+
+	/** Child session events feed the running attempt's progress; host failures mark the children part. */
+	private observeHost(event: SessionHostEvent): void {
+		if (event.type === "session_event") {
+			const assignmentId = this.assignmentByAgent.get(event.sessionId);
+			if (assignmentId) this.progress.observe(assignmentId, event.event);
+		} else if (event.type === "session_state") {
+			const assignmentId = this.assignmentByAgent.get(event.session.id);
+			if (assignmentId) this.progress.setAlive(assignmentId, !event.session.closed);
+		} else if (event.type === "session_error") {
+			if (event.sessionId !== this.root.sessionId) this.childrenHealth.set("error");
+		} else if (event.type === "subagent_result") {
+			this.childrenHealth.set("ready");
+		}
+	}
+
+	/** Persist this session's status report; diagnostics never break scheduling. */
+	private writeStatus(): void {
+		const statusDir = this.options.statusDir;
+		if (!statusDir || this.disposed) return;
+		try {
+			const model = this.root.model;
+			writeStatusFile(
+				statusDir,
+				buildStatus(
+					{
+						health: { ...processHealth.snapshot(), ...this.health.snapshot() },
+						awaitingSetup: !model || !this.root.modelRuntime.hasConfiguredAuth(model.provider),
+						facts: this.options.healthFacts?.() ?? [],
+					},
+					{ pid: process.pid, sessionId: this.root.sessionId, now: Date.now() },
+				),
+			);
+		} catch (error) {
+			this.reportError(
+				`Could not write the status report: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	/** Restore identities and histories, but never replay queued or interrupted work automatically. */
@@ -1245,6 +1309,9 @@ export class TaskScheduler {
 		if (this.disposal) return this.disposal;
 		this.disposed = true;
 		this.unsubscribe();
+		clearInterval(this.statusHeartbeat);
+		// A clean shutdown takes its report away; only a crashed session leaves one behind.
+		if (this.options.statusDir) removeStatusFile(this.options.statusDir, this.root.sessionId);
 		this.disposal = (async () => {
 			try {
 				await this.stopAll();
@@ -1405,7 +1472,7 @@ export class TaskScheduler {
 
 	private childSystemPrompt(role: AgentRole): string {
 		const roleInstructions: Record<AgentRole, string> = {
-			lead: "You run one task end to end. The flow is fixed: (1) draft its expectation with orchestrator_expectation — an initial round from the user's own words before any code evidence, then a second round with what a scout found; (2) ask whatever only the user can settle through that tool's `question`, one question at a time; (3) the expectation is frozen only when the user confirms it — you cannot freeze it yourself, and workers cannot start before it is frozen; (4) after the freeze, dispatch planner, worker, and reviewer subtasks with orchestrator_command, every one inside this task's own worktree, and record a validation for each automatic done item; (5) deliver with orchestrator_command deliver and cite a validation call id for every automatic item — the user's approval records the outcome, not your report; (6) when blocked, report blocked with the concrete missing prerequisite instead of a bare failure. Do not edit files yourself. If an assignment was interrupted, continue it with orchestrator_command resume instead of re-dispatching it from scratch.",
+			lead: "You run one task end to end inside its own worktree; you absorb its noise so the root and the user do not see it. (1) Expectation, two rounds: draft it with orchestrator_expectation first from the user's own words, then again after a scout (orchestrator_subtask_create role scout) gathered code evidence. Ask what only the user can settle through that tool's `question`: one question at a time, never a batch, each with `questionContext` saying what it resolves and which done item it touches; the window holds one open question per task, so wait for the answer before the next. Without `question` the draft goes to the user for confirmation; only the user freezes it, and nothing is written before the freeze. (2) A frozen expectation is final: orchestrator_expectation refuses it, and you never change the user's items — changes reach you from the root as an amendment. (3) After the freeze, start planner, worker and reviewer subtasks with orchestrator_subtask_create; a worker runs a ready plan step (`ref`) or a direct implementation with instructions, scope (the files it writes), acceptance and verification. Below the contract, rework silently: same branch, same lease, no report upward. (4) An ambiguity is yours to settle: build at most 3 candidates, check every done item on each, and let the user choose at delivery. (5) Deliver with orchestrator_deliver: a conclusion for every done item, each automatic one citing a passing validationCallId from this task's subtasks; the summary has three parts — the checks, the candidate choice, and changes outside the expectation. The user's approval records the outcome, not your report. (6) Use orchestrator_subtask_resume for an interrupted subtask instead of creating it again, orchestrator_note to hand a running subtask a fact, orchestrator_read for state and history. You never create, cancel, amend or delete tasks, never talk to the user directly, and never arbitrate across tasks; do not edit files yourself.",
 			scout: "Investigate the packet's question and named targets read-only. Do not edit files. Record concrete paths, symbols, and evidence, then persist findings with findings under the requested topic. Report missing evidence or unresolved questions to the orchestrator.",
 			planner:
 				"You have no file-reading tools. Work from the root request, the assignment packet, and findings. Do not edit code. Produce a decision-closed plan with concrete targets, outputs, allowed files or symbols, behavior, scope boundaries, dependencies, acceptance, and verification. Plan steps must be executable without worker design choices: each step records its goal, exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification commands. Record every unresolved choice as a root decision with why blocked, the action required from root, required input, and evidence; mark the step needs_root_decision and keep it and dependent steps unassigned until the root resolves the decision and a revised snapshot is saved. Do not present blocked steps as executable.",
@@ -1520,6 +1587,7 @@ export class TaskScheduler {
 				} catch (persistenceError) {
 					// A queued snapshot may remain on disk: only a new runtime may restore it.
 					this.storageFailed = true;
+					this.runtimeHealth.set("error");
 					this.suspended = true;
 					this.reportError(persistenceError);
 				}
@@ -1629,6 +1697,7 @@ export class TaskScheduler {
 		} catch (error) {
 			const current = this.list().find((item) => item.id === id);
 			if (!current || current.status !== "running" || !this.isAttemptBindingCurrent(binding)) return;
+			this.childrenHealth.set("error");
 			this.save({ ...current, status: "failed", error: error instanceof Error ? error.message : String(error) });
 			if (!this.suspended && !this.disposed) this.notify(this.inspect(id));
 		}
@@ -1742,16 +1811,11 @@ export class TaskScheduler {
 		if (["completed", "failed", "cancelled", "interrupted", "stalled"].includes(snapshot.status)) {
 			this.claims.delete(task.id);
 		}
-		this.progress.setAttempt(task.id, snapshot.attempt);
-		this.progress.setAlive(task.id, !["cancelled", "interrupted"].includes(snapshot.status));
-		this.childrenHealth.set(["cancelled", "interrupted"].includes(snapshot.status) ? "paused" : "ready");
-		this.progress.record(task.id);
-		if (this.options.statusDir) {
-			writeStatusFile(
-				this.options.statusDir,
-				buildStatus({ health: this.health.snapshot(), progress: this.progress.all() }),
-			);
-		}
+		if (snapshot.agentId) this.assignmentByAgent.set(snapshot.agentId, snapshot.id);
+		// Progress belongs to a running attempt: a new attempt starts a clean record, any other status ends it.
+		if (snapshot.status === "running") this.progress.start(snapshot.id, snapshot.attempt);
+		else this.progress.drop(snapshot.id);
+		this.writeStatus();
 		this.emit({ type: "task", task: structuredClone(snapshot) });
 	}
 

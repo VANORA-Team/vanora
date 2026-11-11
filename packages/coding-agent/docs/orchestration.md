@@ -1,29 +1,76 @@
-# Orchestrator scheduling
+# Orchestration
 
-Interactive Vanora uses the root conversation as the user-facing orchestrator. It delegates work to independent, persistent child agents. Print and RPC mode keep their existing behavior; SDK callers can opt in with `createOrchestrator()`.
+Interactive Vanora turns the root conversation into a user-facing orchestrator that runs work as tasks. Print and RPC mode keep their existing behavior; SDK callers opt in with `createOrchestrator()`.
 
-This covers scheduling and the main task's user confirmation. Coordination across multiple root conversations is not implemented yet. A root can use its current worktree directly or create Git worktrees for isolated task areas; a separate integration worktree is optional. An assignment is the logical task: it stores the request and owns one agent execution. Feedback sent to an assignment continues its existing child agent. An execution ending as completed is a scheduler fact; it does not require a child self-report or a root completion call. Worker and planner assignments are not settled by completion alone: they require a passing review of their current attempt before dependents release. Scout and reviewer assignments are not reviewed. User acceptance remains a separate decision.
+The design is hard at both ends and loose in the middle: the entry (an expectation the user confirmed) and the exit (evidence that can be checked) are enforced by the harness; how a task is split, dispatched and parallelized is left to the models.
 
-## Interactive behavior
+## Object model
 
-The root orchestrator has `ask`, `orchestrator_read`, `orchestrator_command`, `subagents`, `child_observe`, `findings`, `planner_plan`, and in a Git repository `worktree` and `orchestrator_merges`. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `orchestrator_command`. If it is filtered out (for example with `--tools read` or `--exclude-tools orchestrator_command`), the root remains an ordinary agent: it keeps its normal tool loadout, and no orchestration tools or prompt section are added.
+- **Request**: the user's own words. The root splits one request into one or more tasks.
+- **Task**: one expectation, one file lease, one worktree with one branch, one lead, and at most one open pending decision. A task may name a `parentTaskId` (lineage) and, once replaced, its `supersededBy`.
+- **Subtask**: one unit of work inside a task (`scout`, `planner`, `worker`, `reviewer`). `subtaskId` is stable; the `agentId` running it may change when the harness reruns it (attempt + 1). Tool parameters use `subtaskId`; `agentId` appears only in results and records.
 
-The orchestrator splits requests into tasks, runs standalone root scouts when needed (`orchestrator_command` with `kind: "scout"`), and arbitrates cross-task conflicts. Creating a task (`orchestrator_command` with `kind: "task"`) creates its isolated Git worktree and starts its dedicated `lead` agent.
+Phases: `queued` → `drafting` → `awaiting_user` → `ready` → `active` → `integrating` → `done`, or `abandoned`. Only confirmed work (`ready`, `active`, `integrating`) takes one of the 5 execution slots; drafting tasks never do. A sixth confirmed task queues (user priority, then freeze time) and starts when a slot frees.
 
-A task `lead` drives its task end to end inside that worktree:
-1. Drafts the expectation with `orchestrator_expectation` (an initial draft from the user's words, and a second round with code evidence from scouts). While in `drafting` or `awaiting_user`, the task does not consume one of the 5 in-flight execution slots.
-2. Asks open questions one at a time with context linking the question to the expectation; questions wait in the pending-decisions window without blocking the root conversation.
-3. Waits for the user to confirm and freeze the expectation. Only user confirmation freezes the expectation and moves the task to `ready` (or `queued` when 5 tasks are already executing in `ready`, `active`, or `integrating`). Re-drafting a frozen expectation keeps the code on the branch and resets the expectation freeze for re-confirmation.
-4. Dispatches `scout`, `planner`, `worker`, and `reviewer` subtasks with `orchestrator_command` (`kind: "subtask"`). Subtask completion reports are routed to the task's `lead` rather than waking the root conversation.
-5. Requests delivery with `orchestrator_command` (`kind: "deliver"`), citing passing `validation` call IDs for automatic done items and optional pre-implemented `candidates` for user selection.
-6. Once the user approves delivery, the branch is registered as a `checked` landing and passes through two user merge gates (`landing_request` → rebase onto mainline and automatic reviewer re-check against the latest worker/planner subtask → `landing_land` → fast-forward mainline).
+## Tools
 
-Roles specify tool access and required assignment outputs. The review gate applies to `worker` and `planner`; `scout` and `reviewer` assignments are not reviewed:
+All orchestration tools are flat: one tool does one thing, required parameters are required in the schema, and role- or state-specific requirements are checked at run time with a clear refusal.
 
-- `lead`: `orchestrator_read`, `orchestrator_command`, `orchestrator_expectation`, `orchestrator_report`, `orchestrator_note`, `findings`, `planner_plan`, and `todo`.
-- `scout` and `reviewer` are ungated. Both have read access (`read`, `grep`, `find`, `ls`, `todo`, `child_exec`, `job_output`, `job_kill`, `job_list`) plus findings and plan lookup. Scouts persist findings. Reviewers additionally get the `validation` command allowlist and report verdicts (`passed`, `issues_found`, or `incomplete`) via `orchestrator_report`.
-- `planner`: `todo` plus findings and plan lookup, and no file-reading tools. Planners alone may write plans. Planner assignments are gated on a passing review.
-- `worker`: the configured worker tools (including `bash`, `job_output`, `job_kill`, `job_list`, and plain `subagents`), excluding user-interaction and root orchestration tools. Workers run the packet's stated verification commands and are gated on a passing review.
+Root (`ask` plus): `orchestrator_read`, `orchestrator_task_create`, `orchestrator_task_amend`, `orchestrator_task_cancel`, `orchestrator_task_resume`, `orchestrator_scout`, `orchestrator_approve`, `orchestrator_delete`, `orchestrator_subtask_stop`, `orchestrator_subtask_resume`, and `subagents`, `child_observe`, `findings`, `planner_plan`, and in a Git repository `worktree`. These tools follow the same `--tools`, `--exclude-tools`, and `--no-tools` selection as every other tool. Interactive orchestration is enabled only when that selection keeps `orchestrator_task_create`; otherwise the root stays an ordinary agent.
+
+Lead (scoped to its own task; `taskId` may be omitted): `orchestrator_read`, `orchestrator_subtask_create`, `orchestrator_subtask_stop`, `orchestrator_subtask_resume`, `orchestrator_deliver`, `orchestrator_propose`, `orchestrator_expectation`, `orchestrator_note`, `findings`, `planner_plan`, `todo`. A lead never creates, cancels, amends, deletes or approves tasks.
+
+Child roles report with `orchestrator_report`.
+
+`orchestrator_read` resources: `tasks`, `subtasks`, `pending`, `merges` (unlanded branches in landing order with their state and next gate), `health` (supervisor facts, root only), and `task/<id>`.
+
+## Root
+
+The root never implements. It uses `ask` to clarify a request and split it into tasks, starts standalone scouts with `orchestrator_scout`, and creates each task with `orchestrator_task_create` (title, the user's words, confirmed context, scout findings, optional priority and `parentTaskId` for a related new request). Creating a task creates its worktree and starts its lead. The root arbitrates across tasks (lease conflicts arrive as global pending items), routes every expectation change through `orchestrator_task_amend`, and asks the user to approve merge gates with `orchestrator_approve`.
+
+## Expectation
+
+A lead drafts the expectation in two rounds with `orchestrator_expectation`: first from the user's words, then with code evidence from a scout. It holds `outcome`, `done[]` (each with `test`, `check`, `diff` or `manual` and an optional target), required `assumptions[]`, optional `visuals[]`, and the `lease` of files the task will write.
+
+- With `question`, the draft is stored and only the question goes to the pending window; one question at a time, each with context saying what it resolves.
+- Without `question`, the draft goes to the user as the confirmation decision; `capture: none` visuals and their suggested capture are shown inside it.
+- Only the user's confirmation freezes the expectation. A frozen expectation is final: `orchestrator_expectation` and `TaskStore.setExpectation` refuse it and point at the root's `orchestrator_task_amend`. Workers cannot start before the freeze.
+
+`orchestrator_task_amend` routes the user's addition or correction:
+
+- No worker was ever dispatched: the task returns to `drafting` (frees its slot if it held one), the stale confirmation is superseded, answered questions are kept, and the lead is told the user's words, the questions already answered, and to ask only new or conflicting items.
+- A worker already ran (or the task is `active`/`integrating`): a new task carries the amendment with `parentTaskId` set; its worktree branches from the old branch's HEAD commit. The old task's live subtasks and lead stop and it becomes `abandoned` with `supersededBy`.
+
+## Pending decisions
+
+A pending item has `id`, `taskId`, `category`, `kind`, `question`, `options[]` (`label`, optional `effect` and pre-built `branch`), `blocking`, `blocksWhat[]`, `createdAt`, and `answer`. A task has at most one unanswered item: a newer item of the same kind supersedes it, another kind is refused until it is answered. `blocksWhat` names what the answer gates: `开工` for a confirmation, `预期确认` for an expectation question, `合入` for a delivery, `合入主线` for merge gates, and the blocked subtask id for a blocked report. Answers take effect in the harness and go straight to the lead; cross-task answers reach the root as a hidden message that starts a turn.
+
+## Subtasks and leases
+
+`orchestrator_subtask_create` takes `role` and `objective` plus role fields. A worker either names a ready plan step with `ref`, or is a direct implementation with `instructions`, `scope` (the files it writes), `acceptance` and `verification`. The worker's lease is the plan step's `files[]` or the direct `scope[]`; creation is refused when any of those files is in another unfinished task's lease, in addition to the scheduler's one-writer-per-file check. Claims release when the subtask ends. A reviewer names the reviewed subtask in `ref`.
+
+`orchestrator_report` from a child: `blocked` requires `missing` (`human`, `permission`, `dependency`, `decision`) and the `question`; it becomes the task's pending item and is also sent to the lead. A reviewer's verdict cites, for every evidence item, a `validationCallId` recorded on its own assignment; `passed` needs at least one cited call that exited 0 on a stable snapshot.
+
+The supervisor reruns a subtask whose session died while marked running: the old assignment is cancelled, a new one with the same request binds to the same `subtaskId` (new agent, attempt + 1), and the code in the worktree stays. Other anomalies become facts for the root (`orchestrator_read health`); one left unhandled twice is a notice for the user.
+
+## Delivery and landing
+
+`orchestrator_deliver` carries the summary and a conclusion for every done item: automatic items cite a passing validation (exited, exit code 0, stable snapshot) from this task's subtasks; manual items are confirmed by the user. Up to 3 `candidates` describe variants the lead built for an ambiguity; each is graded on every done item the same way. The user sees three parts: the checks, the candidate choice (summary, files, branch, checks), and changes outside the lease. Options are one `批准：<label>` per candidate (or `批准`) plus `修改`.
+
+Approval records every done item, registers the task's branch as a `checked` landing, and starts the two user gates: `landing_request` → rebase the mainline into the branch → reviewer re-check of the changed part → `landing_land` → fast-forward the mainline. A task is done when every done item passed and every branch landed.
+
+## Deletion
+
+`orchestrator_delete` (and the sidebar) deletes a `task` (only `done` or `abandoned`; its worktree and subtasks go with it), a `worktree` (its subtasks go with it; uncommitted changes refuse; the root worktree stays) or a `subtask`. Nothing is cleaned up automatically: a lead that fails to start leaves its worktree, and a restarted task reuses it.
+
+## Plans, findings and worktrees
+
+Planner writes create a Markdown snapshot at `.vanora/plans/<goal-slug>.md` under the project working directory. Writing the same title overwrites its snapshot; a different title that normalizes to the same filename gets a numeric suffix. There is no separate append-only plan database or opaque plan ID. `planner_plan` list returns paginated file references, and inspect reads one full plan. Each step records readiness, exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. A step with unresolved evidence or intent names its `rootDecisionIds` and has `needs_root_decision` readiness; that step and its dependent steps cannot be dispatched. Independent `ready` steps remain executable even when another step is blocked. The root resolves each blocker and writes a revised snapshot before dispatching the affected work. Planners must record uncertainty as a root decision instead of asking workers to choose an implementation. Legacy plans without the closed step fields are readable but treated as blocked.
+
+Scout findings are stored as Markdown files under `.vanora/findings/`, so they remain available across session branches and new sessions in the same project. Each file keeps its finding and source task, agent, attempt, and status. List and search return concise paths and titles; inspect reads one full finding. Same-title findings get numeric filename suffixes, and repeated automatic archives with the same archive key reuse the existing file.
+
+The root chooses whether worktree isolation is useful and assigns each agent to a task and registered worktree. Worktree creation is optional: agents can work in the root worktree (often on `main`), and no integration step is needed for that work. `worktree.create` starts a new branch at the selected base ref; multiple tasks may work in the same worktree, and each task's worktree scope is that one assignment. Since rebasing requires commits, include a scoped commit in implementation packets or assign a bounded commit task in that worktree. To integrate an isolated source directly into the root, call `worktree.integrate` with the source worktree as `sourceId` and `root` as `targetId`; this rebases the root branch onto the source branch without a merge commit. For several isolated sources, the root may integrate each source into itself or create a separate integration worktree when that makes coordination easier, then rebase the root onto the integration branch. Integration refuses active or dirty worktrees. Resolve conflicts in the target worktree and continue its rebase there. Worktree removal keeps the branch and refuses uncommitted or ignored files.
+
 ## Review gate
 
 A worker or planner assignment settles only when a review of its current attempt has outcome `passed`. The gate state is `pending` with no review, `stale` when the review targets an older attempt, `failed` for `issues_found` or `incomplete`, and `passed` for a passing verdict. `scout` and `reviewer` assignments settle on completion and are never reviewed.
@@ -32,29 +79,26 @@ While a review is pending or stale, dependents of the assignment stay queued. A 
 
 A reviewer packet requires `reviewedAssignmentId` naming the worker or planner assignment, `target`, `scope`, `acceptance`, `evidenceRequirements`, and the reviewer assignment must use the reviewed assignment's worktree. Creating a reviewer for an unknown assignment, a scout or reviewer assignment, or a different worktree fails. The verdict is recorded on the reviewer assignment from the reviewer's completion report; recording requires a completed reviewer assignment whose `reviewedAssignmentId` target is also completed, and it rejects a target that has moved to another attempt.
 
-The loop after a non-passing review is: send the reviewer's evidence back to the same assignment with `subagent.send`, then create a new reviewer assignment and record its verdict. Any new attempt increments the assignment attempt and clears the stored review, so a passing verdict from an earlier attempt can never release reworked assignments.
+After a non-passing review the lead reworks silently: it resumes or recreates the worker inside the same task, branch and lease, then creates a new reviewer subtask. Any new attempt clears the stored review, so a passing verdict from an earlier attempt can never release reworked work.
 
 Previously persisted completed worker or planner assignments are gated retroactively: they have no review record, so they report as `pending` until a passing review is recorded. There is no exemption and no backfill.
 
-Planning is a choice, but the choice must be recorded at creation time. Before dispatching a direct worker, decide whether planning is needed. If it is not, set `skipPlanningReason` on the `subagent.create` call. If it is, pass `plannerPath` and the selected `planStepId` instead. A direct worker task created with neither is rejected with `A direct worker assignment requires either a planner-backed planStepId or an explicit skipPlanningReason on the task`. This check runs only at creation time; it is not repeated on resume, and existing tasks are left alone. There is no mandatory scout → planner → worker pipeline. A planner can save a Markdown plan with `planner_plan`; put its path on `subagent.create` to bind a worker task to a concrete plan step. The scheduler rejects blocked steps and steps whose dependencies are not complete. When multiple tasks target one planner step, every task already created for that step must be completed before a dependent step can be assigned. If a dependency is incomplete, creating its downstream assignment fails; create that assignment after its dependencies complete. The root resolves open choices and blockers before assigning workers. Asking the user is reserved for decisions or missing requirements that cannot be resolved from the task and repository evidence.
 
-Only the orchestrator can create tasks and their agents. Children cannot recursively create agents or ask the user directly. They return execution results, decisions, and blockers to the orchestrator.
-
-Planner writes create a Markdown snapshot at `.vanora/plans/<goal-slug>.md` under the project working directory. Writing the same title overwrites its snapshot; a different title that normalizes to the same filename gets a numeric suffix. There is no separate append-only plan database or opaque plan ID. `planner_plan` list returns paginated file references, and inspect reads one full plan. Each step records readiness, exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. A step with unresolved evidence or intent names its `rootDecisionIds` and has `needs_root_decision` readiness; that step and its dependent steps cannot be dispatched. Independent `ready` steps remain executable even when another step is blocked. The root resolves each blocker and writes a revised snapshot before dispatching the affected work. Planners must record uncertainty as a root decision instead of asking workers to choose an implementation. Legacy plans without the closed step fields are readable but treated as blocked.
-
-Scout findings are stored as Markdown files under `.vanora/findings/`, so they remain available across session branches and new sessions in the same project. Each file keeps its finding and source task, agent, attempt, and status. List and search return concise paths and titles; inspect reads one full finding. Same-title findings get numeric filename suffixes, and repeated automatic archives with the same archive key reuse the existing file.
-
-The root chooses whether worktree isolation is useful and assigns each agent to a task and registered worktree. Worktree creation is optional: agents can work in the root worktree (often on `main`), and no integration step is needed for that work. `worktree.create` starts a new branch at the selected base ref; multiple tasks may work in the same worktree, and each task's worktree scope is that one assignment. Since rebasing requires commits, include a scoped commit in implementation packets or assign a bounded commit task in that worktree. To integrate an isolated source directly into the root, call `worktree.integrate` with the source worktree as `sourceId` and `root` as `targetId`; this rebases the root branch onto the source branch without a merge commit. For several isolated sources, the root may integrate each source into itself or create a separate integration worktree when that makes coordination easier, then rebase the root onto the integration branch. Integration refuses active or dirty worktrees. Resolve conflicts in the target worktree and continue its rebase there. Worktree removal keeps the branch and refuses uncommitted or ignored files.
-
-`/tasks` displays task IDs, roles, statuses, and errors. `/tasks stop` cancels running and queued work. Aborting an active orchestrator run also stops its children; if the root is already idle while children work, use `/tasks stop`.
+`/tasks` displays task IDs, roles, statuses, and errors. `/tasks stop` cancels running and queued work. Interrupting the orchestrator's turn (Escape) leaves leads and subtasks running; cancel one sub agent with `app.orchestrator.cancelAgent` or everything with `/tasks stop`.
 
 Completion reports wake the orchestrator automatically. The model should finish its turn after dispatch rather than poll. Results include the task ID and agent ID. A large report is capped in the model-facing notification; the original result and child transcript remain available.
 
 ## Panel and transcript
 
-The right sidebar shows the orchestration tree: an orchestrator row, one row per assignment with its role, truncated task text, and status, and that assignment's todo list (up to four items, followed by an `… N more` row). The footer is a fixed three-cell line for the session you are currently viewing: `TTFT` in milliseconds, context usage as `CTX` percent, and output speed as `TPS`. In the main view the footer follows the root conversation; while a child's read-only transcript is open it follows that child. Moving the panel selection alone does not change the footer. An unavailable value renders as `—`.
+The right sidebar shows, in order: the orchestrator row (the root session's own state, running or idle, and how many tasks are working, `▶1/3`); the pending row `Pending N ▶` (always shown, also at 0; `· N need you` while some decision actually blocks work); a one-line `Stuck:` health line when the watchdog reports dead, retrying, silent or stalled-landing work (where, and for how long); then the tree. The tree starts with the root worktree and its unassigned agents, then one row per task (`✓done/total` counts the todos of its lead and subtask agents, `✓0/0` without todos; then tokens including the lead, elapsed time and attempts, red above `orchestration.costRedTokens` / `costRedMinutes`), then worktrees no task claims. Expanding a task shows its worktree rows by name; expanding a worktree shows its sub agents and their todos. Worktree ids never appear: an unknown name reads `unnamed worktree`. The footer is a fixed four-cell line — `TTFT`, `CTX`, `TPS`, `CACHE` — for the session you are viewing; when it does not fit, the labels go and all four values stay. In the main view the footer follows the root conversation; while a child's read-only transcript is open it follows that child. The panel has no hint row; its contextual keys show as a status line when it takes focus.
 
-Switch focus between the input, the panel, and the conversation with `app.focus.next` (`ctrl+alt+right` by default) and `app.focus.previous` (`ctrl+alt+left` by default). Focus cycles input → panel → conversation → input, skips a hidden panel, and each pane tints its own border while it owns focus. Clicking a pane also moves focus there. Escape from the panel or conversation cancels the running turn and keeps that pane open; use `app.session.toggleSidebar` (`ctrl+shift+h` by default) to show or hide the panel. Below 100 terminal columns that binding opens the session selector instead. In the panel, up/down selects an agent, Enter (`tui.select.confirm`) opens that child agent read-only, `app.orchestrator.cancelAgent` (`x` by default) cancels the selected task, and Ctrl+C (`tui.select.cancel`) closes the panel. The read-only transcript accepts only the back binding (`app.orchestrator.agentView.back`) and the standard cancel binding (`tui.select.cancel`, Escape or Ctrl+C by default), and Escape returns to the main conversation instead of cancelling the turn while this view is open. Every other key is swallowed there, so it cannot submit prompts, abort work, or start model runs; the copy shortcut (`app.message.copy`, `ctrl+x` by default) is the exception, because it stays with the conversation pane and copies the selection you made in the read-only transcript. If the back binding is unbound, the cancel binding still closes the view and returns focus to the input.
+Keys: up/down select, Enter opens (orchestrator row → main conversation, pending row → pending view, task → its lead's read-only session, worktree → expand/collapse, agent → read-only transcript), `app.orchestrator.expand`/`app.orchestrator.collapse` (`right`/`left`) expand and collapse task and worktree rows, `app.orchestrator.cancelAgent` (`x`) cancels the selected sub agent, `app.orchestrator.delete` (`shift+d`) deletes the selected task, worktree or sub agent directly. Escape always interrupts the orchestrator's current turn, from the input, the panel and the conversation pane; it never cancels a sub agent. A click on a task's `▸/▾` toggles it, a click elsewhere on the row opens its lead. Selection and expansion survive refreshes; the cursor only moves when its row disappears.
+
+The pending view opens in the conversation pane like a read-only transcript; the orchestrator keeps running. Left: tasks with an open question (cross-task decisions pinned first), by blocking level then waiting time. Right: that task's answered questions, then its one open question with options (`label — effect`, plus a pre-built branch when there is one) and what the answer blocks. The answer field spans both columns; type an answer or an option number. Each answer is delivered at once. "Same as previous" offers the last answer to a question of the same kind. Escape returns to the conversation; the draft, selected task and previous answers are kept.
+
+Notifications: a desktop notification (subject to the task-completion notification mode) fires when a task's decision starts blocking work — an expectation, question, blocked report, delivery or landing gate whose `blocksWhat` is non-empty while the task has nothing running (global items always) — and once per watchdog notice. One notice per task; it is withdrawn when the task works again or the item is answered. The terminal's blocked status mirrors open notices. A settling root turn does not notify during orchestration.
+
+Switch focus between the input, the panel, and the conversation with `app.focus.next` (`ctrl+alt+right` by default) and `app.focus.previous` (`ctrl+alt+left` by default). Focus cycles input → panel → conversation → input, skips a hidden panel, and each pane tints its own border while it owns focus. Clicking a pane also moves focus there. Use `app.session.toggleSidebar` (`ctrl+shift+h` by default) to show or hide the panel; below 100 terminal columns that binding opens the session selector instead. Ctrl+C (`tui.select.cancel`) closes the panel. The read-only transcript accepts only the back binding (`app.orchestrator.agentView.back`) and the standard cancel binding (`tui.select.cancel`, Escape or Ctrl+C by default), and Escape returns to the main conversation instead of cancelling the turn while this view is open. Every other key is swallowed there, so it cannot submit prompts, abort work, or start model runs; the copy shortcut (`app.message.copy`, `ctrl+x` by default) is the exception, because it stays with the conversation pane and copies the selection you made in the read-only transcript. If the back binding is unbound, the cancel binding still closes the view and returns focus to the input.
 
 Root chat hides orchestration plumbing: `tasks`, `subagent`, and `todo` tool rows and assignment updates do not appear; the panel shows each assignment's status instead. Peer agent messages are compressed to one line, for example `Agent 11111111 → 22222222: parser edge case confirmed`. Other tool calls, user messages, and assistant output render normally. Child transcripts apply the same tool and message rules.
 
@@ -62,15 +106,15 @@ Root chat hides orchestration plumbing: `tasks`, `subagent`, and `todo` tool row
 
 Child sessions are stored under the parent session's directory: `<sessionDir>/<parentSessionId>/children/`, with the child file named `<timestamp>_<childSessionId>.jsonl`. Child sessions that create their own children use the same layout one level deeper: `<sessionDir>/<parentSessionId>/children/<childSessionId>/children/`. Session listings scan only the top level, so child sessions do not appear in the session list. A fork is written to the session directory of the session it branches from: forking a root session produces a top-level file and appears in listings, while forking inside a child session writes into that `children/` directory and stays hidden.
 
-Assignment status describes one execution, not the agent's lifetime. Finishing, failing, cancelling, interrupting, or blocking an assignment does not close its agent. `subagent.close` can close an assignment's agent independently; when its saved session is available, later feedback reopens that same child agent. Cancelling stops work but does not delete the agent history. The host closes its owned child agents when the root session ends: session replacement, shutdown, or `orchestrator.dispose()` stops outstanding work and disposes the children.
+Subtask status describes one execution, not the agent's lifetime. Cancelling stops work but does not delete the agent history. The host closes its owned child agents when the root session ends: session replacement, shutdown, or `orchestrator.dispose()` stops outstanding work and disposes the children.
 
 Deleting a parent session file also removes `<sessionDir>/<parentSessionId>/children/` (trash first, then recursive removal) after the session file is deleted. If that leaves `<sessionDir>/<parentSessionId>/` empty, the directory is removed too. Cleanup is best effort and does not change the deletion result; a non-empty identity directory stays in place.
 
 ## Conversation reuse and context
 
-An assignment is the logical task and owns exactly one child agent. `child_observe` is optional and only reads child history and tool metadata. Historical declarations and root candidates are not guarantees that a child runtime can use a tool: role policy, live active/callable names, last recorded declarations, and per-call guards are reported separately. Use `subagent.send` on an existing assignment for feedback or retries; use `subagent.create` when another independent task should cover related work. No text-matching or mandatory inspection gate is applied.
+`child_observe` is optional and only reads child history and tool metadata. Historical declarations and root candidates are not guarantees that a child runtime can use a tool: role policy, live active/callable names, last recorded declarations, and per-call guards are reported separately. Continue an interrupted subtask with `orchestrator_subtask_resume` and give a running one a fact with `orchestrator_note`; create a new subtask only for independent work.
 
-To give review feedback or retry a particular child agent, call `subagent.send` with its `taskId` and the new message. The task and agent IDs, and the child session history, are preserved.
+A resumed subtask keeps its `subtaskId`, agent and session history; a harness rerun keeps the `subtaskId` and history of the worktree but starts a new agent.
 
 Children receive only the explicit task packet, dependency reports, applicable project resources, and their own history. They do not inherit the full user conversation. Extensions and model runtimes are recreated independently for each child.
 
@@ -80,11 +124,32 @@ Agents can list peers and send direct messages with `agent_message`. The runtime
 
 Task requests, assignment snapshots, and child references are stored in session entries. Resuming restores agent identities and histories, but never automatically repeats queued or interrupted work. Send a new message explicitly to resume an assignment. The task list follows the root's active branch. A fork does not adopt the original root's tasks or agents.
 
-If both an assignment's starting-state write and its failure-state write fail, the current scheduler closes dispatch. Further `subagent.create` and `subagent.send` calls reject with `Scheduler storage failure; restore storage and recreate the runtime before dispatching work`. Restoring storage or cancelling tasks does not reopen dispatch. After storage is writable, dispose the old runtime and recreate it with the saved root session; restored work never runs automatically and requires an explicit message to resume. If cancellation or disposal cannot persist state, their promises reject; await or catch them before recreating the runtime.
+If both an assignment's starting-state write and its failure-state write fail, the current scheduler closes dispatch. Further subtask creation and resumes reject with `Scheduler storage failure; restore storage and recreate the runtime before dispatching work`. Restoring storage or cancelling tasks does not reopen dispatch. After storage is writable, dispose the old runtime and recreate it with the saved root session; restored work never runs automatically and requires an explicit resume. If cancellation or disposal cannot persist state, their promises reject; await or catch them before recreating the runtime.
 
 Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are backed by persistent child sessions, so navigating a root branch does not rewind an existing child session's history.
 
 Task scheduling has no cumulative agent-creation quota or concurrency cap. Every independent ready task can start; dependencies, approval gates, and per-child single-run protection still control execution. A dispatch safety fuse allows 256 task dispatches/continuations per root conversation; reaching it rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These are runtime safeguards, not a concurrency budget to optimize.
+
+## Supervision and status
+
+The supervisor reports facts; it never decides that a silence is too long. Every 5 minutes it scans running assignments:
+
+1. **Dead session, status still running.** The child session is gone, closed, or no longer executing while its assignment says `running`. The harness ends that attempt and reruns the same subtask with a new agent (attempt + 1); the code in the worktree stays. A rerun that dies again before making any progress is not rerun; the user is asked instead. A dead lead is reported to the root and not rerun.
+2. **Alive, no progress.** No tool call boundary or finished reply since the previous scan, or stuck in model retries. The root gets one fact per episode: last action, time since progress, retry attempt and error. Progress, a note from above, or any change to the attempt ends the episode.
+3. **Same anomaly, unhandled twice.** If the next scan sees the same anomaly with nothing handled in between, the user is notified once and a global blocking item joins the pending decisions.
+
+The root's read view (`orchestrator_read` resource `health`) shows every fact: silent, retrying or dead subtasks; landings waiting in `requested`, `rebased` or `merging`; the pending backlog (count and oldest age); and worktrees that no unfinished task owns. Each fact carries its source and sampling time. The sidebar's `Stuck:` line shows the dead, retrying, silent and stalled-landing facts.
+
+`vanora status` reads the report each running session keeps under `~/.vanora/agent/status/` (`VANORA_AGENT_DIR` overrides). Reports are rewritten on every change and every minute, and removed on a clean shutdown. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | healthy |
+| 1 | no live process, stale heartbeat, or runtime error |
+| 2 | a component failed |
+| 3 | waiting for setup (no model or credentials) |
+
+With several sessions the worst code wins. `--json` prints the full report. For an external check, run `scripts/vanora-watchdog.sh` from cron every 30 minutes (`*/30 * * * *`). It prints the report and pipes it to `VANORA_WATCHDOG_NOTIFY` when the status is not 0. It never restarts anything.
 
 ## SDK
 
@@ -106,31 +171,23 @@ try {
 }
 ```
 
-The scheduler exposes `createAssignment`, `sendAssignment`, `inspect`, `list`, `cancel`, `message`, `stopAll`, and `subscribe` for host-owned integrations. Its `delegate` convenience method remains internal to integrations; model-facing orchestration uses the explicit `subagent.create/send` lifecycle and reads tasks with `tasks`. `createOrchestrator()` requires the session's tool selection to keep both `tasks` and `subagent`. `OrchestratorOptions.resolveWorktree` can resolve assignment worktree IDs to child working directories; missing worktrees fail closed. `AgentSessionRuntime` accepts an optional `orchestrator` in its factory result and disposes it when replacing the root or shutting down. CLI UI bindings are separate from the SDK scheduler.
+The scheduler exposes `createAssignment`, `sendAssignment`, `inspect`, `list`, `cancel`, `message`, `stopAll`, and `subscribe` for host-owned integrations. Model-facing orchestration goes through the `orchestrator_*` tools above. `createOrchestrator()` requires the session's tool selection to keep `orchestrator_task_create`. `OrchestratorOptions.resolveWorktree` can resolve worktree IDs to child working directories; missing worktrees fail closed. The `Orchestrator` facade also exposes `taskTrees`, `taskStates` (with `working`), `pendingItems`, `answeredPending`, `answerPending`, `healthFacts`, and `subscribeNotices`. `AgentSessionRuntime` accepts an optional `orchestrator` in its factory result and disposes it when replacing the root or shutting down. CLI UI bindings are separate from the SDK scheduler.
 
 ## ID naming contract
 
-There is one id space. A task is an assignment, and `taskId` is that assignment's id everywhere on the model-facing surface. `agentId` identifies the task's child agent, `worktreeId` its registered worktree, and `planStepId` its planner step. The table below lists the authoritative mapping.
+| Id | Names | Model-facing |
+| --- | --- | --- |
+| `taskId` (`t-N`) | a task in the task store | yes |
+| `subtaskId` (`s-N`) | a subtask; stable across reruns | yes (tool parameters) |
+| `agentId` | the child session currently running a subtask | results only |
+| `assignmentId` | the scheduler assignment behind a subtask or lead | results only |
+| `landingId` (`pr-N`) | a branch waiting to land | yes |
+| `pendingId` (`p-N`) | a pending decision | results only |
+| `worktreeId` | a registered worktree; people see its name | `orchestrator_delete` only |
 
-| Surface | Parameter or field | Meaning | Model-facing | Persisted |
-| --- | --- | --- | --- | --- |
-| `subagent` create | `taskId` (returned) | assignment id | yes | yes |
-| `subagent` send | `taskId` | assignment id | yes | yes |
-| `subagent` stop | `taskId` | assignment id | yes | yes |
-| `subagent` close | `taskId` | assignment id | yes | yes |
-| `tasks` list | `taskId` (per entry) | assignment id | yes | yes |
-| `tasks` inspect | `taskId` | assignment id | yes | yes |
-| `tasks` dependency entry | `taskId` | assignment id | no | yes |
-| `child_observe` inspect | `assignmentId` | assignment id | yes | no |
-| `child_observe` list | `assignmentId` (returned) | assignment id | yes | no |
-| `validation` identity | `assignmentId` | assignment id | no (orchestrator-injected) | yes |
-| `findings` identity | `assignmentId` | assignment id | no (orchestrator-injected) | yes, as `sourceTaskId` |
-| `planner_plan` identity | `assignmentId` | assignment id | no (orchestrator-injected) | yes, as `sourceTaskId` |
-| `TASK_DISPATCH` entry | `taskId` | assignment id | no | yes |
-| `TASK_ATTEMPT_ENTRY` entry | `taskId` | assignment id | no | yes |
-| `TASK_REPORT` message | `taskId` | assignment id | yes | yes |
+Scheduler entries and messages store the assignment id under a literal `taskId` key, and findings and plan provenance store it as `sourceTaskId`.
 
-Persisted keys and `customType` strings are frozen and are not renamed. Entry and message records store the assignment id under a literal `taskId` key, and findings and plan provenance store it as `sourceTaskId`.
+Persisted keys and `customType` strings are frozen and are not renamed.
 
 Sessions written before the removal may still contain legacy task-group records. They load read-only: restore copies their `plannerPath` and `skipPlanningReason` onto the group's assignments and expands a `dependsOn` that names a group id to that group's assignment ids. The legacy records are then ignored.
 

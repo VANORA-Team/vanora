@@ -239,6 +239,7 @@ export class TaskStore {
 			priority?: number;
 			context?: string[];
 			scoutFindings?: string[];
+			parentTaskId?: string;
 		},
 		now = Date.now(),
 	): Task {
@@ -254,6 +255,7 @@ export class TaskStore {
 			doneResults: [],
 			...(input.context?.length ? { context: input.context } : {}),
 			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
+			...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
 			createdAt: now,
 		};
 		this.apply([{ op: "put", kind: "task", record: task }]);
@@ -289,6 +291,21 @@ export class TaskStore {
 
 	setSubtaskAssignment(subtaskId: string, assignmentId: string): Subtask {
 		const updated = { ...this.requireSubtask(subtaskId), assignmentId };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
+		return updated;
+	}
+
+	/**
+	 * Bind a subtask to the fresh agent that reruns it: the subtask id stays, the assignment and
+	 * agent change, and the attempt counts one more run.
+	 */
+	rebindSubtask(subtaskId: string, assignmentId: string, agentId?: string): Subtask {
+		const current = this.requireSubtask(subtaskId);
+		if (current.state === "succeeded" || current.state === "cancelled")
+			throw new Error(`Subtask ${subtaskId} is ${current.state}; only unfinished or failed work reruns`);
+		const updated: Subtask = { ...current, assignmentId, state: "running", attempt: current.attempt + 1 };
+		if (agentId) updated.agentId = agentId;
+		else delete updated.agentId;
 		this.apply([{ op: "put", kind: "subtask", record: updated }]);
 		return updated;
 	}
@@ -418,15 +435,25 @@ export class TaskStore {
 		return moved;
 	}
 
+	/** Abandon a task for the one that replaces it; the old branch stays as the successor's base. */
+	supersedeTask(id: string, successorId: string, now = Date.now()): Task {
+		this.requireTask(successorId);
+		const moved: Task = { ...moveTask(this.requireTask(id), "abandoned", now), supersededBy: successorId };
+		this.apply([{ op: "put", kind: "task", record: moved }]);
+		return moved;
+	}
+
 	/**
 	 * Write an expectation round as a draft. Drafts stay writable so a second round can add what
-	 * the code evidence changed; re-drafting an already-frozen task keeps its code on the branch
-	 * and resets `frozenAt` and `doneResults` so the new expectation goes through confirmation again.
+	 * the code evidence changed; once the user froze it, the expectation is final and only the
+	 * root's amendment can change it.
 	 */
 	setExpectation(id: string, expectation: Expectation, lease: string[]): Task {
+		const task = this.requireTask(id);
+		if (task.frozenAt > 0)
+			throw new Error(`Task ${id}'s expectation is frozen; changes go through the root's orchestrator_task_amend`);
 		const problems = expectationProblems(expectation);
 		if (problems.length) throw new Error(`Invalid expectation: ${problems.join("; ")}`);
-		const task = this.requireTask(id);
 		const conflicting = [...this.tasks.values()].find(
 			(other) =>
 				other.id !== id &&
@@ -435,13 +462,19 @@ export class TaskStore {
 				leasesConflict(lease, other.lease),
 		);
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
-		let base = task;
-		if (base.frozenAt > 0 || base.phase === "ready" || base.phase === "active" || base.phase === "integrating") {
-			base = { ...moveTask(base, "drafting"), doneResults: [] };
-		}
-		const updated: Task = { ...base, expectation, lease, frozenAt: 0 };
+		const updated: Task = { ...task, expectation, lease };
 		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
+	}
+
+	/** The unfinished task other than `taskId` whose lease holds one of `files`, if any. */
+	leaseHolder(taskId: string, files: readonly string[]): { task: Task; file: string } | undefined {
+		for (const other of this.tasks.values()) {
+			if (other.id === taskId || other.phase === "done" || other.phase === "abandoned") continue;
+			const file = files.find((candidate) => other.lease.includes(candidate));
+			if (file) return { task: other, file };
+		}
+		return undefined;
 	}
 
 	/**
@@ -486,17 +519,24 @@ export class TaskStore {
 		return moved;
 	}
 
+	/**
+	 * Raise one decision for the user. A task has at most one unanswered item: a newer item of the
+	 * same kind supersedes the open one, an item of another kind is refused until it is answered.
+	 */
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
 		const ops: StoreOp[] = [];
 		if (input.taskId) {
 			for (const existing of this.openPending()) {
-				if (existing.taskId === input.taskId && existing.category !== input.category) {
-					ops.push({
-						op: "put",
-						kind: "pending",
-						record: { ...existing, answer: "superseded", answeredAt: now },
-					});
-				}
+				if (existing.taskId !== input.taskId) continue;
+				if (existing.kind !== input.kind)
+					throw new Error(
+						`Task ${input.taskId} already waits on the user for ${existing.kind ?? "a decision"} (${existing.id}); one open question per task`,
+					);
+				ops.push({
+					op: "put",
+					kind: "pending",
+					record: { ...existing, answer: "superseded", answeredAt: now },
+				});
 			}
 		}
 		const item: PendingItem = { ...input, id: this.nextId("p"), createdAt: now };
@@ -515,6 +555,18 @@ export class TaskStore {
 
 	openPending(): PendingItem[] {
 		return pendingOrder([...this.pending.values()]);
+	}
+
+	/** Answered decisions oldest first, optionally for one task; superseded items are not answers. */
+	answeredPending(taskId?: string): PendingItem[] {
+		return [...this.pending.values()]
+			.filter(
+				(item) =>
+					item.answer !== undefined &&
+					item.answer !== "superseded" &&
+					(taskId === undefined || item.taskId === taskId),
+			)
+			.sort((a, b) => (a.answeredAt ?? 0) - (b.answeredAt ?? 0) || a.createdAt - b.createdAt);
 	}
 
 	unfinishedTasks(): Task[] {

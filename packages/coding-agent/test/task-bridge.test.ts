@@ -8,7 +8,13 @@ function setup() {
 	const created: { role: string; task: string; worktreeId?: string; plannerPath?: string }[] = [];
 	const sent: string[] = [];
 	const cancelled: string[] = [];
+	let next = 0;
 	const gateway: AssignmentGateway = {
+		recreate: async (id) => {
+			cancelled.push(id);
+			next += 1;
+			return { id: `a-re${next}`, agentId: `agent-re${next}` };
+		},
 		createAssignment: async (input) => {
 			created.push({
 				role: input.role,
@@ -174,5 +180,19 @@ describe("TaskDispatcher", () => {
 		expect(store.requireTask(task.id).phase).toBe("ready");
 		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
 		expect(store.requireTask(task.id).phase).toBe("active");
+	});
+
+	it("reruns a subtask with a new agent under the same subtask id", async () => {
+		const { task, dispatcher, store, cancelled, sent } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		const rerun = await dispatcher.rerun(subtask.id, "子会话已死");
+		expect(rerun.subtask.id).toBe(subtask.id);
+		expect(rerun.assignmentId).toBe("a-re1");
+		expect(rerun.subtask).toMatchObject({ agentId: "agent-re1", state: "running", attempt: subtask.attempt + 1 });
+		expect(cancelled).toEqual(["a1"]);
+		expect(sent.at(-1)).toBe("a-re1");
+		// The retired assignment's late cancel event no longer touches the subtask.
+		dispatcher.finish({ id: "a1", status: "cancelled" });
+		expect(store.requireSubtask(subtask.id).state).toBe("running");
 	});
 });

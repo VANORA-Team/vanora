@@ -17,6 +17,9 @@ function recorder() {
 		async cancel(id: string) {
 			cancelled.push(id);
 		},
+		inspect(id: string) {
+			return { status: id === "live" ? "running" : "failed", request: requests[0]! };
+		},
 	}));
 	return { gateway, requests, sent, cancelled };
 }
@@ -72,5 +75,14 @@ describe("scheduler gateway", () => {
 		const { gateway, cancelled } = recorder();
 		await gateway.cancel("assignment-1");
 		expect(cancelled).toEqual(["assignment-1"]);
+	});
+
+	it("recreates a live assignment with the same request after cancelling it", async () => {
+		const { gateway, requests, cancelled } = recorder();
+		await gateway.createAssignment({ role: "scout", task: "look around", worktreeId: "wt-9" });
+		const recreated = await gateway.recreate("live");
+		expect(cancelled).toEqual(["live"]);
+		expect(recreated).toEqual({ id: "assignment-2", agentId: "agent-1" });
+		expect(requests[1]).toEqual(requests[0]);
 	});
 });

@@ -17,6 +17,11 @@ export interface AssignmentGateway {
 	}): Promise<{ id: string; agentId?: string }>;
 	sendAssignment(id: string, message?: string): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
+	/**
+	 * Start a fresh assignment carrying the same request as `id`, cancelling `id` first if it is
+	 * still live; the worktree and its code are untouched.
+	 */
+	recreate(id: string): Promise<{ id: string; agentId?: string }>;
 }
 
 /** Scheduler statuses that end a subtask, and the state each one leaves it in. */
@@ -36,6 +41,8 @@ const TERMINAL: Readonly<Record<string, Subtask["state"] | undefined>> = {
 export class TaskDispatcher {
 	private readonly store: TaskStore;
 	private readonly gateway: AssignmentGateway;
+	/** Assignments a rerun replaced; their late terminal events no longer describe the subtask. */
+	private readonly retired = new Set<string>();
 
 	constructor(store: TaskStore, gateway: AssignmentGateway) {
 		this.store = store;
@@ -50,6 +57,8 @@ export class TaskDispatcher {
 		worktreeId?: string;
 		packet?: unknown;
 		plannerPath?: string;
+		/** Files this subtask writes; another unfinished task's lease on any of them refuses it. */
+		claims?: string[];
 	}): Promise<{
 		subtask: Subtask;
 		assignmentId: string;
@@ -65,6 +74,13 @@ export class TaskDispatcher {
 			throw new Error(
 				`Subtask worktree ${input.worktreeId} does not match task ${task.id}'s worktree ${task.worktreeId}`,
 			);
+		if (input.claims?.length) {
+			const held = this.store.leaseHolder(task.id, input.claims);
+			if (held)
+				throw new Error(
+					`File ${held.file} is in the lease of unfinished task ${held.task.id}（${held.task.title}）; wait until it releases or ask the root to arbitrate`,
+				);
+		}
 		const worktreeId = input.worktreeId ?? task.worktreeId;
 		// A worker runs a step of the plan its planner wrote; the lead does not repeat the path.
 		const plannerPath = input.plannerPath ?? (input.role === "worker" && input.ref ? task.plannerPath : undefined);
@@ -121,6 +137,26 @@ export class TaskDispatcher {
 		return this.store.moveSubtask(subtaskId, "running");
 	}
 
+	/**
+	 * Run the same subtask again with a new agent: the dead attempt's assignment is retired, a new
+	 * one carries the same request, and the subtask keeps its id with attempt + 1.
+	 */
+	async rerun(subtaskId: string, reason: string): Promise<{ subtask: Subtask; assignmentId: string }> {
+		const subtask = this.store.requireSubtask(subtaskId);
+		if (!subtask.assignmentId) throw new Error(`Subtask ${subtaskId} has no scheduler assignment to rerun`);
+		if (subtask.state === "succeeded" || subtask.state === "cancelled")
+			throw new Error(`Subtask ${subtaskId} is ${subtask.state}; only unfinished or failed work reruns`);
+		const previous = subtask.assignmentId;
+		this.retired.add(previous);
+		const created = await this.gateway.recreate(previous);
+		const rebound = this.store.rebindSubtask(subtaskId, created.id, created.agentId);
+		await this.gateway.sendAssignment(
+			created.id,
+			`上一次执行已终止并由新的 agent 接手（原因：${reason}）。代码保留在同一 worktree，先检查现状再继续。`,
+		);
+		return { subtask: rebound, assignmentId: created.id };
+	}
+
 	/** The subtask a child session runs, when that session was started here. */
 	subtaskByAgent(agentId: string): Subtask | undefined {
 		return this.store.subtaskByAgent(agentId);
@@ -141,6 +177,7 @@ export class TaskDispatcher {
 	 * ignored: a reported child is still working until it stops.
 	 */
 	finish(assignment: { id: string; status: string; agentId?: string }): Subtask | undefined {
+		if (this.retired.has(assignment.id)) return undefined;
 		const subtaskId = this.store.subtaskByAssignment(assignment.id)?.id;
 		if (!subtaskId) return undefined;
 		const state = TERMINAL[assignment.status];

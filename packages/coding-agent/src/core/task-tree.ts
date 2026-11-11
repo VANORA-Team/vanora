@@ -78,6 +78,10 @@ export interface Task {
 	queuedAt?: number;
 	/** When the task reached a terminal phase (done or abandoned); those phases have no way back, so it is stamped once. */
 	settledAt?: number;
+	/** The task this one continues: an amendment after work started, or a related new request. */
+	parentTaskId?: string;
+	/** The task that replaced this abandoned one when its expectation changed after work started. */
+	supersededBy?: string;
 	createdAt: number;
 }
 
@@ -117,10 +121,11 @@ const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
 	// Confirming the expectation freezes a task into ready, or queues it when five slots are full.
 	drafting: ["awaiting_user", "ready", "queued", "abandoned"],
 	awaiting_user: ["drafting", "ready", "queued", "abandoned"],
-	// Re-drafting an expectation keeps the code on the branch and re-runs the expectation flow.
-	ready: ["drafting", "awaiting_user", "active", "abandoned"],
-	active: ["drafting", "awaiting_user", "integrating", "abandoned"],
-	integrating: ["drafting", "awaiting_user", "done", "active", "abandoned"],
+	// An amendment before any worker ran sends a confirmed task back to drafting; once work started,
+	// a changed expectation abandons the task for a successor instead.
+	ready: ["drafting", "active", "abandoned"],
+	active: ["integrating", "abandoned"],
+	integrating: ["done", "active", "abandoned"],
 	done: [],
 	abandoned: [],
 };
@@ -223,6 +228,14 @@ export type PendingCategory = "acceptance" | "plan";
 /** What the answer decides; the orchestrator routes a answered item by this. */
 export type PendingKind = "expectation" | "question" | "delivery" | "landing_request" | "landing_land" | "blocked";
 
+/** One answer the user can pick; `effect` says what picking it does, `branch` names a pre-built variant. */
+export interface PendingOption {
+	id: string;
+	label: string;
+	effect?: string;
+	branch?: string;
+}
+
 /** A question that waits for the user; the orchestrator never blocks on it. */
 export interface PendingItem {
 	id: string;
@@ -230,8 +243,10 @@ export interface PendingItem {
 	category: PendingCategory;
 	kind?: PendingKind;
 	question: string;
-	options: { id: string; label: string }[];
+	options: PendingOption[];
 	blocking: "global" | "task" | "none";
+	/** What this answer gates, in the user's words, e.g. ["开工"] or ["合入主线"]. */
+	blocksWhat?: string[];
 	/** The landing whose gate this asks the user to approve, for landing kinds. */
 	landingId?: string;
 	createdAt: number;

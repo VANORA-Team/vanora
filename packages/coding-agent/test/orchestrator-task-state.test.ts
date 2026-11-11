@@ -19,7 +19,9 @@ function createHarness(options: {
 		done: number;
 		total: number;
 		leadInterrupted: boolean;
+		working: boolean;
 	}[];
+	subtasks: { id: string; role: string; state: string; ref?: string }[];
 	pendingDecisions: number;
 }) {
 	let handler: ((event: BeforeAgentStartEvent, ctx: ExtensionContext) => unknown) | undefined;
@@ -36,6 +38,13 @@ function createHarness(options: {
 		refreshTools: () => {},
 		scheduler,
 		taskStates: () => options.taskStates,
+		taskTrees: () =>
+			options.taskStates.map((state) => ({
+				taskId: state.taskId,
+				title: state.title,
+				phase: state.phase,
+				worktrees: [{ worktreeId: "wt-1", subtasks: options.subtasks }],
+			})),
 		pendingDecisions: () => options.pendingDecisions,
 	} as unknown as Orchestrator;
 	createOrchestratorExtension(() => orchestrator)(pi);
@@ -68,7 +77,13 @@ const harnessOptions = () => ({
 			done: 1,
 			total: 2,
 			leadInterrupted: false,
+			working: true,
 		},
+	],
+	subtasks: [
+		{ id: "s-1", role: "worker", state: "succeeded" },
+		{ id: "s-2", role: "worker", state: "succeeded" },
+		{ id: "s-3", role: "reviewer", state: "running", ref: "s-2" },
 	],
 	pendingDecisions: 2,
 });
@@ -107,6 +122,12 @@ describe("orchestrator task state", () => {
 				done: 1,
 				total: 2,
 				leadInterrupted: false,
+				working: true,
+				// Unfinished subtasks plus the finished one a live reviewer still reviews.
+				subtasks: [
+					{ id: "s-2", role: "worker", state: "succeeded" },
+					{ id: "s-3", role: "reviewer", state: "running" },
+				],
 			},
 		]);
 		expect(state.scouts).toEqual([{ assignmentId: "s1", status: "running", task: "查调用链" }]);
@@ -117,5 +138,14 @@ describe("orchestrator task state", () => {
 		const harness = createHarness(harnessOptions());
 		harness.run(false);
 		expect(harness.run(false).result).toBeUndefined();
+	});
+
+	it("re-sets an unchanged task_state section every turn and re-emits after a capability flip", () => {
+		const harness = createHarness(harnessOptions());
+		const first = harness.run(true).event.systemPromptOptions.sections.task_state;
+		expect(harness.run(true).event.systemPromptOptions.sections.task_state).toBe(first);
+		expect(harness.run(false).result?.message?.customType).toBe("orchestrator.task_state");
+		expect(harness.run(true).event.systemPromptOptions.sections.task_state).toBe(first);
+		expect(harness.run(false).result?.message?.customType).toBe("orchestrator.task_state");
 	});
 });

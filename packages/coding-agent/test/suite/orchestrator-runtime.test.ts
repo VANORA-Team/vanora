@@ -185,30 +185,44 @@ function services(root: Harness) {
 	};
 }
 
+type ToolSession = Harness["session"];
+
+/** Run one orchestration tool on a session and return its single result object. */
+async function runTool<T = Record<string, unknown>>(
+	session: ToolSession,
+	name: string,
+	params: Record<string, unknown>,
+): Promise<T> {
+	const tool = session.getToolDefinition(name);
+	if (!tool) throw new Error(`${name} tool is missing`);
+	const executed = await tool.execute(name, params as never, undefined, undefined, undefined as never);
+	return executed.details as T;
+}
+
 describe("orchestration tool selection", () => {
-	it("turns interactive orchestration off when the orchestrator command tool is filtered out", () => {
+	it("turns interactive orchestration off when the orchestrator task-create tool is filtered out", () => {
 		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["orchestrator_command"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["orchestrator_task_create"] })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "orchestrator_command"] })).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read", "orchestrator_task_create"] })).toBe(true);
 		expect(shouldEnableOrchestration("print", {})).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
-		expect(isOrchestrationEnabled({ excludeTools: ["orchestrator_command"] })).toBe(false);
+		expect(isOrchestrationEnabled({ excludeTools: ["orchestrator_task_create"] })).toBe(false);
 		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(true);
 	});
 
-	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["orchestrator_command"] }])(
+	it.each([{ allowedToolNames: ["read"] }, { excludedToolNames: ["orchestrator_task_create"] }])(
 		"refuses to install orchestration when the session filters tools: %o",
 		async (selection) => {
 			const root = await createHarness(selection);
 			harnesses.push(root);
 			await expect(createOrchestrator({ session: root.session })).rejects.toThrow(
-				"requires the orchestrator_command tool",
+				"requires the orchestrator_task_create tool",
 			);
-			expect(root.session.getActiveToolNames()).not.toContain("orchestrator_command");
+			expect(root.session.getActiveToolNames()).not.toContain("orchestrator_task_create");
 			expect(root.session.getAllTools().map((tool) => tool.name)).not.toContain("delegate");
 		},
 	);
@@ -288,15 +302,15 @@ describe("interactive orchestration bindings", () => {
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
 		const orchestrator = await attach(root);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const execute = (params: unknown) =>
-			command.execute("queue", params as never, undefined, undefined, undefined as never);
-		const created = await execute({
-			items: Array.from({ length: 6 }, (_, index) => ({ kind: "task", task: `queue task ${index}` })),
-		});
-		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
-		expect(results).toHaveLength(6);
+		const results: Array<{ taskId: string; assignmentId?: string }> = [];
+		for (let index = 0; index < 6; index++) {
+			results.push(
+				await runTool(root.session, "orchestrator_task_create", {
+					title: `queue task ${index}`,
+					request: `queue task ${index}`,
+				}),
+			);
+		}
 		for (const started of results) expect(started.assignmentId).toBeDefined();
 		const trees = () => orchestrator.taskTrees?.() ?? [];
 		expect(trees().map((tree) => tree.phase)).toEqual([
@@ -335,7 +349,8 @@ describe("interactive orchestration bindings", () => {
 		const lead = orchestrator.scheduler.host.session(firstLead.agentId);
 		for (const name of [
 			"orchestrator_read",
-			"orchestrator_command",
+			"orchestrator_subtask_create",
+			"orchestrator_deliver",
 			"orchestrator_expectation",
 			"orchestrator_note",
 		]) {
@@ -344,17 +359,17 @@ describe("interactive orchestration bindings", () => {
 		}
 		// Restoring reconfigures a lead whose binding is already in the store.
 		await orchestrator.scheduler.restore();
-		expect(lead.getToolDefinition("orchestrator_command")).toBeDefined();
+		expect(lead.getToolDefinition("orchestrator_subtask_create")).toBeDefined();
 		// Closing a task frees a slot; the queue head starts with a lead of its own.
 		const queuedId = results[5]!.taskId;
-		await execute({ items: [{ kind: "cancel", taskId: results[0]!.taskId }] });
+		await runTool(root.session, "orchestrator_task_cancel", { taskId: results[0]!.taskId, reason: "free a slot" });
 		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("ready"));
 		const started = orchestrator.scheduler
 			.list()
 			.find((item) => item.request.role === "lead" && item.request.task === "queue task 5");
 		if (!started?.agentId) throw new Error("Queue head did not start a lead");
 		expect(
-			orchestrator.scheduler.host.session(started.agentId).getToolDefinition("orchestrator_command"),
+			orchestrator.scheduler.host.session(started.agentId).getToolDefinition("orchestrator_subtask_create"),
 		).toBeDefined();
 	});
 
@@ -362,16 +377,9 @@ describe("interactive orchestration bindings", () => {
 		const root = await createHarness();
 		harnesses.push(root);
 		const orchestrator = await attach(root, "scout evidence");
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const details = await command.execute(
-			"scout",
-			{ items: [{ kind: "scout", task: "inspect the parser" }] } as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const result = (details.details as { results: Array<{ assignmentId: string; state: string }> }).results[0]!;
+		const result = await runTool<{ assignmentId: string; state: string }>(root.session, "orchestrator_scout", {
+			question: "inspect the parser",
+		});
 		// A root scout is not attached to a task, so no task tree appears and no slot is taken.
 		expect(orchestrator.taskTrees?.() ?? []).toHaveLength(0);
 		expect(orchestrator.scheduler.inspect(result.assignmentId).request.role).toBe("scout");
@@ -403,25 +411,12 @@ describe("interactive orchestration bindings", () => {
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
 		const orchestrator = await attach(root);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const created = await command.execute(
-			"seed",
-			{
-				items: [
-					{
-						kind: "task",
-						task: "wire the parser",
-						context: ["the user wants CSV input"],
-						scoutFindings: ["parser.ts:12 holds the entry point"],
-					},
-				],
-			} as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const assignmentId = (created.details as { results: Array<{ assignmentId?: string }> }).results[0]?.assignmentId;
+		const { assignmentId } = await runTool<{ assignmentId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the parser",
+			request: "wire the parser",
+			context: ["the user wants CSV input"],
+			scoutFindings: ["parser.ts:12 holds the entry point"],
+		});
 		if (!assignmentId) throw new Error("Task did not start a lead");
 		const lead = orchestrator.scheduler.inspect(assignmentId);
 		expect(JSON.parse(lead.message)).toMatchObject({
@@ -444,16 +439,10 @@ describe("interactive orchestration bindings", () => {
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
 		const orchestrator = await attach(root);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const created = await command.execute(
-			"freeze",
-			{ items: [{ kind: "task", task: "wire the parser" }] } as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the parser",
+			request: "wire the parser",
+		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
 		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
@@ -540,16 +529,10 @@ describe("interactive orchestration bindings", () => {
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
 		const orchestrator = await attach(root);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const created = await command.execute(
-			"freeze",
-			{ items: [{ kind: "task", task: "wire the parser" }] } as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the parser",
+			request: "wire the parser",
+		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
 		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
@@ -582,28 +565,13 @@ describe("interactive orchestration bindings", () => {
 
 		// The lead delivers with a conclusion for every expectation item; the tool only raises
 		// the decision and never records the exit.
-		const leadCommand = lead.getToolDefinition("orchestrator_command");
-		if (!leadCommand) throw new Error("Lead orchestrator_command tool is missing");
 		const deliver = () =>
-			leadCommand.execute(
-				"deliver",
-				{
-					items: [
-						{
-							kind: "deliver",
-							taskId,
-							task: "导出可用",
-							done: [{ index: 0, detail: "手工核对过导出界面" }],
-						},
-					],
-				} as never,
-				undefined,
-				undefined,
-				undefined as never,
-			);
-		const delivered = await deliver();
-		const deliveryPendingId = (delivered.details as { results: Array<{ deliveryPendingId?: string }> }).results[0]
-			?.deliveryPendingId;
+			runTool<{ deliveryPendingId?: string }>(lead, "orchestrator_deliver", {
+				taskId,
+				summary: "导出可用",
+				done: [{ index: 0, detail: "手工核对过导出界面" }],
+			});
+		const { deliveryPendingId } = await deliver();
 		if (!deliveryPendingId) throw new Error("No delivery decision was raised");
 		const decision = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
 		expect(decision).toMatchObject({ taskId, blocking: "task" });
@@ -702,18 +670,10 @@ describe("interactive orchestration bindings", () => {
 			});
 		const orchestrator = await attachReviewer();
 		orchestrators.push(orchestrator);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const mergesTool = root.session.getToolDefinition("orchestrator_merges");
-		if (!mergesTool) throw new Error("Root orchestrator_merges tool is missing");
-		const created = await command.execute(
-			"freeze",
-			{ items: [{ kind: "task", task: "wire the exporter" }] } as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const taskId = (created.details as { results: Array<{ taskId?: string }> }).results[0]?.taskId;
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the exporter",
+			request: "wire the exporter",
+		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
 		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
@@ -751,28 +711,16 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
 
 		// The lead runs the work as a planner subtask so the re-check has an anchor to review.
-		const leadCommand = lead.getToolDefinition("orchestrator_command");
-		if (!leadCommand) throw new Error("Lead orchestrator_command tool is missing");
-		await leadCommand.execute(
-			"plan",
-			{ items: [{ kind: "subtask", role: "planner", taskId, task: "实现导出" }] } as never,
-			undefined,
-			undefined,
-			undefined as never,
-		);
+		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
 		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
 		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
 
 		const deliver = () =>
-			leadCommand.execute(
-				"deliver",
-				{
-					items: [{ kind: "deliver", taskId, task: "导出可用", done: [{ index: 0, detail: "手工核对过导出" }] }],
-				} as never,
-				undefined,
-				undefined,
-				undefined as never,
-			);
+			runTool(lead, "orchestrator_deliver", {
+				taskId,
+				summary: "导出可用",
+				done: [{ index: 0, detail: "手工核对过导出" }],
+			});
 		await deliver();
 		const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
 		if (!delivery) throw new Error("No delivery decision was raised");
@@ -792,29 +740,21 @@ describe("interactive orchestration bindings", () => {
 		expect(taskRecord.landings).toHaveLength(1);
 		const landingId = taskRecord.landings[0];
 		const listLandingState = async () => {
-			const listed = await mergesTool.execute(
-				"merges",
-				{ action: "list" } as never,
-				undefined,
-				undefined,
-				undefined as never,
+			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
+				root.session,
+				"orchestrator_read",
+				{ resource: "merges" },
 			);
-			const items = (listed.details as { items: Array<{ landingId: string; state: string }> }).items;
 			return items.find((item) => item.landingId === landingId)?.state;
 		};
 		expect(await listLandingState()).toBe("checked");
 
 		// Gate one: approve is a decision, not an execution. A non-answer only steers the lead.
 		const approve = async () => {
-			const asked = await command.execute(
-				"gate",
-				{ items: [{ kind: "approve", landingId }] } as never,
-				undefined,
-				undefined,
-				undefined as never,
-			);
-			const entry = (asked.details as { results: Array<{ gate?: string; pendingId?: string }> }).results[0];
-			if (!entry?.pendingId) throw new Error("No merge-gate decision was raised");
+			const entry = await runTool<{ gate?: string; pendingId?: string }>(root.session, "orchestrator_approve", {
+				landingId,
+			});
+			if (!entry.pendingId) throw new Error("No merge-gate decision was raised");
 			return entry;
 		};
 		const gateOne = await approve();
@@ -870,15 +810,15 @@ describe("interactive orchestration bindings", () => {
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
 		const orchestrator = await attach(root);
-		const command = root.session.getToolDefinition("orchestrator_command");
-		if (!command) throw new Error("Root orchestrator_command tool is missing");
-		const execute = (params: unknown) =>
-			command.execute("queue-race", params as never, undefined, undefined, undefined as never);
-		const created = await execute({
-			items: Array.from({ length: 7 }, (_, index) => ({ kind: "task", task: `race task ${index}` })),
-		});
-		const results = (created.details as { results: Array<{ taskId: string; assignmentId?: string }> }).results;
-		expect(results).toHaveLength(7);
+		const results: Array<{ taskId: string; assignmentId?: string }> = [];
+		for (let index = 0; index < 7; index++) {
+			results.push(
+				await runTool(root.session, "orchestrator_task_create", {
+					title: `race task ${index}`,
+					request: `race task ${index}`,
+				}),
+			);
+		}
 		expect(results.every((started) => started.assignmentId)).toBe(true);
 		const trees = () => orchestrator.taskTrees?.() ?? [];
 		// Freeze the first five expectations to fill the five execution slots; the rest queue on freeze.
@@ -933,13 +873,12 @@ describe("interactive orchestration bindings", () => {
 		}
 		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("queued");
 		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("queued");
-		// Two closes run concurrently under the command's Promise.all; each must start its own head.
-		await execute({
-			items: [
-				{ kind: "cancel", taskId: results[0]!.taskId },
-				{ kind: "cancel", taskId: results[1]!.taskId },
-			],
-		});
+		// Two closes run concurrently; each must start its own head.
+		await Promise.all(
+			[results[0]!.taskId, results[1]!.taskId].map((taskId) =>
+				runTool(root.session, "orchestrator_task_cancel", { taskId, reason: "free a slot" }),
+			),
+		);
 		await vi.waitFor(() => {
 			expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("ready");
 			expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("ready");
@@ -989,17 +928,17 @@ describe("interactive orchestration bindings", () => {
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("ask the user before doing anything else");
-		expect(sections).toContain("dispatch a scout first with orchestrator_command");
-		expect(sections).toContain("a small, fully specified request may go straight to creating a task");
-		expect(sections).toContain("explicit title, the user's context, and the scout conclusions");
+		expect(sections).toContain("Use ask to clarify the request with the user");
+		expect(sections).toContain("start a standalone scout with orchestrator_scout first");
+		expect(sections).toContain("Create each task with orchestrator_task_create");
+		expect(sections).toContain("an explicit title, the user's own words as request, the context they confirmed");
 		expect(sections).toContain("Arbitrate across tasks yourself");
-		expect(sections).toContain("the user approves every merge");
-		expect(sections).toContain("orchestrator_command resume");
+		expect(sections).toContain("approve a landing's merge gate with orchestrator_approve");
+		expect(sections).toContain("orchestrator_task_resume or orchestrator_subtask_resume");
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("orchestrator_read");
-		expect(root.session.getActiveToolNames()).toContain("orchestrator_command");
+		expect(root.session.getActiveToolNames()).toContain("orchestrator_task_create");
 		expect(root.session.getActiveToolNames()).not.toContain("orchestrator_expectation");
 		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).not.toContain("create_goal");

@@ -10,6 +10,9 @@ export interface CandidateChoice {
 	label: string;
 	summary: string;
 	files: string[];
+	/** The branch holding this variant, when the lead built it separately. */
+	branch?: string;
+	/** Every done item graded on this variant, like the main checks. */
 	checked: CheckedItem[];
 	/** Rendered result, when the project can capture one. */
 	render?: string;
@@ -34,7 +37,13 @@ export function formatDelivery(summary: DeliverySummary): string {
 		lines.push("choices:");
 		for (const candidate of summary.candidates) {
 			lines.push(`  ${candidate.label}: ${candidate.summary}`);
+			if (candidate.branch) lines.push(`    branch: ${candidate.branch}`);
 			if (candidate.files.length) lines.push(`    files: ${candidate.files.join(", ")}`);
+			for (const check of candidate.checked) {
+				lines.push(
+					`    ${check.passed ? "pass" : "FAIL"} ${check.claim}${check.detail ? ` — ${check.detail}` : ""}`,
+				);
+			}
 			if (candidate.render) lines.push(`    render: ${candidate.render}`);
 		}
 	}

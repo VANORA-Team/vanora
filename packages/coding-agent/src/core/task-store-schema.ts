@@ -85,6 +85,10 @@ export const TaskSchema = Type.Object({
 	queuedAt: Type.Optional(Type.Integer()),
 	/** When the task reached a terminal phase (done or abandoned); absent while it can still run. */
 	settledAt: Type.Optional(Type.Integer()),
+	/** The task this one continues; set for amendments after work started and related new requests. */
+	parentTaskId: Type.Optional(Type.String()),
+	/** The task that replaced this abandoned one. */
+	supersededBy: Type.Optional(Type.String()),
 	createdAt: Type.Integer(),
 });
 
@@ -139,8 +143,16 @@ export const PendingItemSchema = Type.Object({
 		]),
 	),
 	question: Type.String(),
-	options: Type.Array(Type.Object({ id: Type.String(), label: Type.String() })),
+	options: Type.Array(
+		Type.Object({
+			id: Type.String(),
+			label: Type.String(),
+			effect: Type.Optional(Type.String()),
+			branch: Type.Optional(Type.String()),
+		}),
+	),
 	blocking: Type.Union([Type.Literal("global"), Type.Literal("task"), Type.Literal("none")]),
+	blocksWhat: Type.Optional(Type.Array(Type.String())),
 	landingId: Type.Optional(Type.String()),
 	createdAt: Type.Integer(),
 	answer: Type.Optional(Type.String()),

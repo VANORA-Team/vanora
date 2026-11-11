@@ -1,12 +1,26 @@
-/** The six model-facing orchestration tools; each one is flat and validated at runtime. */
+/**
+ * The model-facing orchestration tools. Each tool does one thing with flat parameters; what a
+ * role or state additionally requires is checked at run time with a clear refusal.
+ */
 import { Type } from "typebox";
 import { type DeleteNodeHost, type DeleteTarget, deleteNode } from "../delete-node.ts";
-import { type CheckedItem, formatDelivery, uncoveredChanges } from "../delivery.ts";
+import { type CandidateChoice, type CheckedItem, formatDelivery, uncoveredChanges } from "../delivery.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
+import { landingCandidate, raiseLandingApproval } from "../merge-queue.ts";
+import { type MergeState, mergeOrder } from "../merges.ts";
 import type { TaskStore } from "../task-store.ts";
-import type { Expectation, Subtask, Task } from "../task-tree.ts";
-import { raiseLandingApproval } from "./merges.ts";
+import type { Expectation, PendingOption, Subtask, Task } from "../task-tree.ts";
+
+type SubtaskRole = Subtask["role"];
+
+/** One validation fact recorded on an assignment; evidence is graded against these. */
+export interface ValidationFact {
+	callId: string;
+	termination: string;
+	exitCode: number | null;
+	snapshotStable: boolean;
+}
 
 export interface OrchestratorToolHost extends DeleteNodeHost {
 	store: TaskStore;
@@ -17,42 +31,43 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	/** Starts the agent that runs a subtask; a subtask without it is refused. */
 	dispatch?: (input: {
 		taskId: string;
-		role: "scout" | "planner" | "worker" | "reviewer";
+		role: SubtaskRole;
 		task: string;
 		ref?: string;
 		worktreeId?: string;
 		packet?: unknown;
 		plannerPath?: string;
-	}) => Promise<{ subtask: { id: string; state: string }; assignmentId: string }>;
+		claims?: string[];
+	}) => Promise<{ subtask: { id: string; state: string; agentId?: string }; assignmentId: string }>;
+	/** The files one plan step writes; a planner-backed worker leases exactly these. */
+	stepFiles?: (plannerPath: string, stepId: string) => Promise<string[] | undefined>;
 	/** Start a standalone scout for the root: no task, no slot, findings archived on completion. */
 	scout?: (input: { task: string; packet?: unknown }) => Promise<{ assignmentId: string; state: string }>;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	/** Send a note to the agent running an assignment, between its tool calls. */
 	steer?: (assignmentId: string, text: string) => Promise<void>;
 	/** Continue an interrupted subtask or task lead, with a message that names where to pick up. */
-	resume?: (input: {
-		subtaskId?: string;
-		taskId?: string;
-		message: string;
-	}) => Promise<{ state?: string; phase?: string }>;
-	removeWorktree?: (worktreeId: string) => Promise<void>;
-	cancelTask?: (requestId: string) => Promise<void>;
+	resume?: (input: { subtaskId?: string; taskId?: string; message: string }) => Promise<{
+		state?: string;
+		phase?: string;
+	}>;
 	/** A task is done or abandoned: stop its lead and start the next queued one. */
 	onTaskClosed?: (taskId: string) => Promise<void>;
-	/** Re-drafting an already-frozen task frees its execution slot for the queue head. */
+	/** A confirmed task went back to drafting: its slot frees for the queue head. */
 	onSlotReleased?: () => Promise<void>;
-	/** Create a task: its worktree and the lead that runs it in that worktree. */
+	/**
+	 * Create a task: its worktree and the lead that runs it. `baseTaskId` names the task whose
+	 * branch HEAD the new worktree starts from.
+	 */
 	createTask?: (input: {
 		title: string;
-		request?: string;
-		worktreeId?: string;
+		request: string;
 		context?: string[];
 		scoutFindings?: string[];
-	}) => Promise<{
-		taskId: string;
-		worktreeId?: string;
-		assignmentId?: string;
-	}>;
+		priority?: number;
+		parentTaskId?: string;
+		baseTaskId?: string;
+	}) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
 	recordVerdict?: (input: {
 		subtaskId: string;
@@ -61,20 +76,20 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		evidence: { claim: string; validationCallId?: string }[];
 		notRun: string[];
 	}) => void;
-	/** Validation facts recorded on one assignment; delivery evidence is graded against these. */
-	assignmentValidations?: (
-		assignmentId: string,
-	) =>
-		| readonly { callId: string; termination: string; exitCode: number | null; snapshotStable: boolean }[]
-		| undefined;
+	/** Validation facts recorded on one assignment. */
+	assignmentValidations?: (assignmentId: string) => readonly ValidationFact[] | undefined;
 	/** Files the task's branch changed against the mainline; delivery only touches this when called. */
 	deliverChangedFiles?: (worktreeId: string) => Promise<string[]>;
+	/** Supervisor facts: what is stuck and where. */
+	healthFacts?: () => readonly unknown[];
 }
 
 /** Resolve one task and refuse it when this session is scoped to another task.
  * A scoped session that omits the id names its own task: the lead leads exactly one task. */
-function requireTaskInScope(host: OrchestratorToolHost, taskId: string): Task {
-	const task = host.store.requireTask(taskId || host.scopeTaskId || "");
+function requireTaskInScope(host: OrchestratorToolHost, taskId: string | undefined): Task {
+	const id = taskId || host.scopeTaskId;
+	if (!id) throw new Error("taskId is required");
+	const task = host.store.requireTask(id);
 	if (host.scopeTaskId && task.id !== host.scopeTaskId)
 		throw new Error(`Task ${task.id} is outside this session's scope`);
 	return task;
@@ -92,6 +107,15 @@ function result(value: unknown): AgentToolResult<unknown> {
 	return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
 }
 
+function passed(fact: ValidationFact): boolean {
+	return fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable;
+}
+
+const LIVE_SUBTASK: Record<string, true> = { queued: true, running: true, interrupted: true };
+
+const text = (maxLength: number) => Type.String({ minLength: 1, maxLength });
+const list = (maxLength: number, maxItems = 50) => Type.Array(text(maxLength), { maxItems });
+
 const ROLE = Type.Union([
 	Type.Literal("scout"),
 	Type.Literal("planner"),
@@ -99,108 +123,25 @@ const ROLE = Type.Union([
 	Type.Literal("reviewer"),
 ]);
 
-const commandItem = Type.Object(
-	{
-		kind: Type.Union([
-			Type.Literal("subtask"),
-			Type.Literal("scout"),
-			Type.Literal("stop"),
-			Type.Literal("cancel"),
-			Type.Literal("approve"),
-			Type.Literal("deliver"),
-			Type.Literal("propose"),
-			Type.Literal("resume"),
-			Type.Literal("delete"),
-			Type.Literal("task"),
-		]),
-		role: Type.Optional(ROLE),
-		task: Type.Optional(Type.String({ minLength: 1, maxLength: 16000 })),
-		ref: Type.Optional(Type.String({ minLength: 1 })),
-		taskId: Type.Optional(Type.String({ minLength: 1 })),
-		subtaskId: Type.Optional(Type.String({ minLength: 1 })),
-		landingId: Type.Optional(Type.String({ minLength: 1 })),
-		question: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
-		targets: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		findingsTopic: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
-		goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
-		scopeItems: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		inputs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		requiredOutputs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		acceptanceItems: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		evidenceRequirements: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		target: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
-		plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-		instructions: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
-		files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 })),
-		symbols: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 100 })),
-		constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 50 })),
-		verification: Type.Optional(
-			Type.Array(
-				Type.Object(
-					{
-						command: Type.String({ minLength: 1, maxLength: 1000 }),
-						expected: Type.String({ minLength: 1, maxLength: 1000 }),
-					},
-					{ additionalProperties: false },
-				),
-				{ maxItems: 50 },
-			),
-		),
-		verdict: Type.Optional(
-			Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
-		),
-		scope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-		evidence: Type.Optional(
-			Type.Array(
-				Type.Object(
-					{
-						claim: Type.String({ minLength: 1, maxLength: 4000 }),
-						validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-					},
-					{ additionalProperties: false },
-				),
-				{ maxItems: 100 },
-			),
-		),
-		notRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 100 })),
-		done: Type.Optional(
-			Type.Array(
-				Type.Object(
-					{
-						index: Type.Integer({ minimum: 0 }),
-						/** The validation call that checked this item; a manual item needs none. */
-						validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-						detail: Type.Optional(Type.String({ maxLength: 2000 })),
-					},
-					{ additionalProperties: false },
-				),
-				{ maxItems: 100 },
-			),
-		),
-		/** The ambiguous choices the lead made while working, shown with the delivery. */
-		candidates: Type.Optional(
-			Type.Array(
-				Type.Object(
-					{
-						label: Type.String({ minLength: 1, maxLength: 200 }),
-						summary: Type.String({ minLength: 1, maxLength: 2000 }),
-						files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
-					},
-					{ additionalProperties: false },
-				),
-				{ maxItems: 10 },
-			),
-		),
-		reason: Type.Optional(Type.String({ maxLength: 1000 })),
-		dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 50 })),
-		worktreeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
-		context: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 50 })),
-		scoutFindings: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 16000 }), { maxItems: 50 })),
-	},
-	{ additionalProperties: false },
+const VERIFICATION = Type.Array(
+	Type.Object({ command: text(1000), expected: text(1000) }, { additionalProperties: false }),
+	{ maxItems: 50 },
 );
 
-const RESOURCES = ["tasks", "subtasks", "pending", "merges"];
+const DONE_CONCLUSIONS = Type.Array(
+	Type.Object(
+		{
+			index: Type.Integer({ minimum: 0 }),
+			/** The validation call that checked this item; a manual item needs none. */
+			validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+			detail: Type.Optional(Type.String({ maxLength: 2000 })),
+		},
+		{ additionalProperties: false },
+	),
+	{ maxItems: 100 },
+);
+
+type DoneConclusion = { index: number; validationCallId?: string; detail?: string };
 
 /** The human-readable draft the user sees in the pending window; answering 确认 freezes it. */
 function renderExpectation(expectation: Expectation, lease: readonly string[]): string {
@@ -234,85 +175,173 @@ function resourceTaskId(resource: string): string | undefined {
 	return resource.startsWith("task/") ? resource.slice("task/".length) || undefined : undefined;
 }
 
-type CommandItem = {
-	role?: "scout" | "planner" | "worker" | "reviewer";
-	task?: string;
+/** What a landing waits for next, in the order the flow runs. */
+function nextGate(state: MergeState, requestedAt: number | undefined, checkedAt: number): string {
+	switch (state) {
+		case "checked":
+			if (checkedAt === 0) return "recheck";
+			return requestedAt ? "landing_land" : "landing_request";
+		case "requested":
+			return "rebase";
+		case "rebased":
+			return "review";
+		case "merging":
+			return "landing";
+		case "merged":
+			return "none";
+	}
+}
+
+/** Every parameter a subtask may carry; which ones are required depends on the role. */
+export interface SubtaskInput {
+	role: SubtaskRole;
+	objective: string;
 	ref?: string;
-	question?: string;
+	files?: string[];
+	scope?: string[];
+	symbols?: string[];
+	instructions?: string;
+	constraints?: string[];
+	acceptance?: string[];
+	verification?: { command: string; expected: string }[];
 	targets?: string[];
+	question?: string;
 	findingsTopic?: string;
+	evidenceRequirements?: string[];
 	goal?: string;
-	scopeItems?: string[];
 	inputs?: string[];
 	requiredOutputs?: string[];
-	acceptanceItems?: string[];
-	evidenceRequirements?: string[];
-	target?: string;
-	plannerPath?: string;
-	instructions?: string;
-	files?: string[];
-	symbols?: string[];
-	constraints?: string[];
-	verification?: { command: string; expected: string }[];
-	verdict?: "passed" | "issues_found" | "incomplete";
-	scope?: string[];
-	evidence?: { claim: string; validationCallId?: string }[];
-	notRun?: string[];
-	done?: { index: number; validationCallId?: string; detail?: string }[];
-	candidates?: { label: string; summary: string; files?: string[] }[];
-	context?: string[];
-	scoutFindings?: string[];
-};
+}
 
-/** The role-matched contract a lead derives; a worker's contract comes from its plan step. */
-export function buildPacket(item: CommandItem): unknown {
-	const task = item.task ?? "";
-	switch (item.role) {
+/**
+ * The role-matched contract a lead derives. A planner-backed worker (`ref` names its plan step)
+ * carries no packet: the step is its contract. A direct-implementation worker must spell out its
+ * instructions, scope (the files it writes), acceptance and verification.
+ */
+export function buildPacket(input: SubtaskInput): unknown {
+	const objective = input.objective.trim();
+	switch (input.role) {
 		case "scout":
 			return {
 				role: "scout",
-				question: item.question?.trim() || task,
-				targets: item.targets?.length ? item.targets : [task],
-				evidenceRequirements: item.evidenceRequirements?.length
-					? item.evidenceRequirements
+				question: input.question?.trim() || objective,
+				targets: input.targets?.length ? input.targets : [objective],
+				evidenceRequirements: input.evidenceRequirements?.length
+					? input.evidenceRequirements
 					: ["cite concrete paths and what they show"],
-				findingsTopic: item.findingsTopic?.trim() || task.slice(0, 80),
+				findingsTopic: input.findingsTopic?.trim() || objective.slice(0, 80),
 				deliverable: "persistent_findings_with_concrete_evidence",
 			};
 		case "planner":
 			return {
 				role: "planner",
-				goal: item.goal?.trim() || task,
-				scope: item.scopeItems?.length ? item.scopeItems : [task],
-				inputs: item.inputs?.length ? item.inputs : ["the task text"],
-				requiredOutputs: item.requiredOutputs?.length ? item.requiredOutputs : ["decision-closed plan steps"],
+				goal: input.goal?.trim() || objective,
+				scope: input.scope?.length ? input.scope : [objective],
+				inputs: input.inputs?.length ? input.inputs : ["the task text"],
+				requiredOutputs: input.requiredOutputs?.length ? input.requiredOutputs : ["decision-closed plan steps"],
 			};
 		case "reviewer":
-			if (!item.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
+			if (!input.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
 			return {
 				role: "reviewer",
-				reviewedAssignmentId: item.ref,
-				target: item.target?.trim() || task,
-				scope: item.scopeItems?.length ? item.scopeItems : [task],
-				acceptance: item.acceptanceItems?.length ? item.acceptanceItems : ["the attempt matches its packet"],
-				evidenceRequirements: item.evidenceRequirements?.length
-					? item.evidenceRequirements
+				reviewedAssignmentId: input.ref,
+				target: objective,
+				scope: input.scope?.length ? input.scope : [objective],
+				acceptance: input.acceptance?.length ? input.acceptance : ["the attempt matches its packet"],
+				evidenceRequirements: input.evidenceRequirements?.length
+					? input.evidenceRequirements
 					: ["cite the concrete result or validation evidence"],
 				deliverable: "passed_issues_found_or_incomplete_with_evidence",
 			};
-		case "worker":
-			return undefined;
-		default:
-			throw new Error("subtask needs a known role");
+		case "worker": {
+			if (input.ref) return undefined;
+			const missing = [
+				...(input.instructions?.trim() ? [] : ["instructions"]),
+				...(input.scope?.length ? [] : ["scope (the files it writes)"]),
+				...(input.acceptance?.length ? [] : ["acceptance"]),
+				...(input.verification?.length ? [] : ["verification"]),
+			];
+			if (missing.length)
+				throw new Error(`worker needs ref to a plan step, or a direct implementation with ${missing.join(", ")}`);
+			return {
+				role: "worker",
+				goal: input.goal?.trim() || objective,
+				files: input.files?.length ? input.files : input.scope,
+				symbols: input.symbols ?? [],
+				instructions: input.instructions!.trim(),
+				scope: input.scope,
+				constraints: input.constraints ?? [],
+				acceptance: input.acceptance,
+				verification: input.verification,
+			};
+		}
 	}
 }
+
+/** Find a validation call on any of this task's subtasks. */
+function taskValidation(host: OrchestratorToolHost, task: Task, callId: string): ValidationFact | undefined {
+	for (const subtask of host.store.subtasksOf(task.id)) {
+		if (!subtask.assignmentId) continue;
+		const found = host.assignmentValidations?.(subtask.assignmentId)?.find((fact) => fact.callId === callId);
+		if (found) return found;
+	}
+	return undefined;
+}
+
+/**
+ * Grade one set of done conclusions against the frozen expectation: every item needs one, and
+ * each automatic item cites a passing validation call recorded on this task's subtasks.
+ */
+function gradeDone(host: OrchestratorToolHost, task: Task, done: readonly DoneConclusion[], where: string) {
+	const expectation = task.expectation!;
+	for (let goal = 0; goal < expectation.done.length; goal++) {
+		if (!done.some((item) => item.index === goal))
+			throw new Error(`${where} lacks a conclusion for done item ${goal}`);
+	}
+	const checks: CheckedItem[] = [];
+	for (const item of done) {
+		const entry = expectation.done[item.index];
+		if (!entry) throw new Error(`${where} names done item ${item.index}, which the expectation does not have`);
+		if (entry.check === "manual") {
+			checks.push({ claim: entry.claim, passed: true, detail: item.detail ?? "manual，交付批准时由用户确认" });
+			continue;
+		}
+		if (!item.validationCallId)
+			throw new Error(
+				`${where}: done item ${item.index}（${entry.claim}，${entry.check}）must cite a validationCallId`,
+			);
+		const fact = taskValidation(host, task, item.validationCallId);
+		if (!fact) throw new Error(`${where}: validation call ${item.validationCallId} is not on this task's subtasks`);
+		if (!passed(fact))
+			throw new Error(
+				`${where}: validation call ${fact.callId} did not pass: ${fact.termination}, exit ${fact.exitCode ?? "unknown"}, snapshot ${fact.snapshotStable ? "stable" : "unstable"}`,
+			);
+		checks.push({ claim: entry.claim, passed: true, detail: item.detail ?? `validation ${fact.callId}` });
+	}
+	return checks;
+}
+
+/** Stop every live subtask of a task; a host without a stop path only records the cancel. */
+async function stopLiveSubtasks(host: OrchestratorToolHost, taskId: string): Promise<string[]> {
+	const stopped: string[] = [];
+	for (const subtask of host.store.subtasksOf(taskId)) {
+		if (!LIVE_SUBTASK[subtask.state]) continue;
+		if (host.stopSubtask) await host.stopSubtask(subtask.id).catch(() => undefined);
+		else host.store.moveSubtask(subtask.id, "cancelled");
+		stopped.push(subtask.id);
+	}
+	return stopped;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared tools
 
 export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 	return defineTool({
 		name: "orchestrator_read",
 		label: "Orchestrator read",
 		description:
-			"Read orchestration state. `resource` is one of `tasks`, `subtasks`, `pending` or `merges`, or a `task/<id>` page. Paged by `offset` and `limit`.",
+			"Read orchestration state. `resource` is `tasks`, `subtasks`, `pending`, `merges` (branches waiting to land, in landing order, each with its state and next gate), `health` (supervisor facts: what is stuck and where), or a `task/<id>` page with its expectation, subtasks and open decision. Lists page by `offset` and `limit`. A lead sees only its own task.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -333,16 +362,45 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 					pending: host.store.openPending().filter((item) => item.taskId === task.id),
 				});
 			}
-			if (!RESOURCES.includes(params.resource)) throw new Error(`Unknown resource: ${params.resource}`);
+			const inScope = (id: string | undefined) => !scoped || id === scoped;
 			const tasks = scoped ? [host.store.requireTask(scoped)] : host.store.allTasks();
-			const items =
-				params.resource === "tasks"
-					? tasks
-					: params.resource === "pending"
-						? host.store.openPending().filter((item) => !scoped || item.taskId === scoped)
-						: params.resource === "subtasks"
-							? tasks.flatMap((task) => host.store.subtasksOf(task.id))
-							: [];
+			let items: unknown[];
+			switch (params.resource) {
+				case "tasks":
+					items = tasks;
+					break;
+				case "subtasks":
+					items = tasks.flatMap((task) => host.store.subtasksOf(task.id));
+					break;
+				case "pending":
+					items = host.store.openPending().filter((item) => inScope(item.taskId));
+					break;
+				case "merges": {
+					const landings = host.store
+						.listLandings()
+						.filter((landing) => landing.state !== "merged" && inScope(landing.taskId));
+					const ordered = mergeOrder(landings.map((landing) => landingCandidate(host.store, landing.id)));
+					const rank = new Map(ordered.map((candidate, index) => [candidate.landingId, index]));
+					items = [...landings]
+						.sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size))
+						.map((landing) => ({
+							landingId: landing.id,
+							taskId: landing.taskId,
+							worktreeId: landing.worktreeId,
+							state: landing.state,
+							checkedAt: landing.checkedAt,
+							position: rank.get(landing.id),
+							nextGate: nextGate(landing.state, landing.requestedAt, landing.checkedAt),
+						}));
+					break;
+				}
+				case "health":
+					if (scoped) throw new Error("health is the root's view");
+					items = [...(host.healthFacts?.() ?? [])];
+					break;
+				default:
+					throw new Error(`Unknown resource: ${params.resource}`);
+			}
 			const offset = params.offset ?? 0;
 			const limit = params.limit ?? 20;
 			return result({ items: items.slice(offset, offset + limit), total: items.length });
@@ -350,284 +408,449 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 	});
 }
 
-export function createOrchestratorCommandTool(host: OrchestratorToolHost): ToolDefinition<any, unknown> {
+export function createOrchestratorSubtaskStopTool(host: OrchestratorToolHost) {
 	return defineTool({
-		name: "orchestrator_command",
-		label: "Orchestrator command",
+		name: "orchestrator_subtask_stop",
+		label: "Stop subtask",
+		description: "Stop one running subtask. Its code stays in the task's worktree.",
+		exposure: "model-only",
+		parameters: Type.Object({ subtaskId: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const subtask = requireSubtaskInScope(host, params.subtaskId);
+			if (!host.stopSubtask) throw new Error("This session cannot stop subtasks");
+			await host.stopSubtask(subtask.id);
+			return result({ subtaskId: subtask.id, state: host.store.requireSubtask(subtask.id).state });
+		},
+	});
+}
+
+export function createOrchestratorSubtaskResumeTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_subtask_resume",
+		label: "Resume subtask",
 		description:
-			"Run orchestration commands in one call. Each item is validated and answered on its own; a refused item leaves the others running. `subtask` starts a subtask (worker needs `ref` to a plan step, reviewer needs `ref` to the reviewed subtask), `scout` starts a standalone scout for the root, `task` creates a task and its lead, `stop` ends a subtask, `cancel` ends a task, `resume` continues an interrupted subtask or task lead in its same agent (`task` may carry the message naming where it left off), `approve` asks the user to approve a landing's next merge gate.",
+			"Continue an interrupted subtask in its same agent; `message` names where it left off. Use this instead of creating the subtask again.",
 		exposure: "model-only",
 		parameters: Type.Object(
-			{ items: Type.Array(commandItem, { minItems: 1, maxItems: 20 }) },
+			{ subtaskId: Type.String({ minLength: 1 }), message: text(8000) },
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			const results = await Promise.all(
-				params.items.map(async (item, index) => {
-					try {
-						switch (item.kind) {
-							case "subtask": {
-								if (!item.role || !item.task?.trim()) throw new Error("subtask needs role and task");
-								if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
-								const task = requireTaskInScope(host, item.taskId ?? "");
-								if (item.role === "worker" || item.role === "reviewer") {
-									if (!item.ref) throw new Error(`${item.role} needs ref`);
-								}
-								// The reviewer names a subtask; the scheduler only knows assignment ids.
-								let packet: unknown;
-								if (item.role === "reviewer") {
-									if (!item.ref) throw new Error("reviewer needs ref");
-									const reviewed = requireSubtaskInScope(host, item.ref);
-									if (!reviewed.assignmentId)
-										throw new Error(`reviewer ref ${item.ref} names no dispatched subtask`);
-									packet = buildPacket({ ...item, ref: reviewed.assignmentId });
-								} else {
-									packet = buildPacket(item);
-								}
-								const dispatched = await host.dispatch({
-									taskId: task.id,
-									role: item.role,
-									task: item.task,
-									...(item.ref ? { ref: item.ref } : {}),
-									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
-									...(packet !== undefined ? { packet } : {}),
-									...(item.plannerPath ? { plannerPath: item.plannerPath } : {}),
-								});
-								return {
-									index,
-									kind: item.kind,
-									subtaskId: dispatched.subtask.id,
-									assignmentId: dispatched.assignmentId,
-									state: dispatched.subtask.state,
-								};
-							}
-							case "scout": {
-								if (!item.task?.trim()) throw new Error("scout needs the question to investigate");
-								if (!host.scout) throw new Error("This session cannot start scouts");
-								const packet = buildPacket({ ...item, role: "scout" });
-								const started = await host.scout({ task: item.task, packet });
-								return {
-									index,
-									kind: item.kind,
-									assignmentId: started.assignmentId,
-									state: started.state,
-								};
-							}
-							case "stop": {
-								if (!item.subtaskId) throw new Error("stop needs subtaskId");
-								const subtask = requireSubtaskInScope(host, item.subtaskId);
-								if (!host.stopSubtask) throw new Error("This session cannot stop subtasks");
-								await host.stopSubtask(subtask.id);
-								return {
-									index,
-									kind: item.kind,
-									state: host.store.requireSubtask(subtask.id).state,
-								};
-							}
-							case "deliver": {
-								if (!item.taskId || !item.task) throw new Error("deliver needs taskId and summary");
-								const store = host.store;
-								const task = requireTaskInScope(host, item.taskId);
-								if (task.frozenAt === 0) throw new Error("deliver needs an expectation frozen by the user");
-								const expectation = task.expectation!;
-								const doneItems = item.done ?? [];
-								// The user decides the exit, so every expectation item carries a conclusion here.
-								for (let goal = 0; goal < expectation.done.length; goal++) {
-									if (!doneItems.some((done) => done.index === goal))
-										throw new Error(`deliver lacks a conclusion for done item ${goal}`);
-								}
-								// Evidence is graded, not claimed: each automatic item cites a validation call one
-								// of this task's subtasks recorded, and that call must have passed.
-								const checks: CheckedItem[] = [];
-								for (const done of doneItems) {
-									const entry = expectation.done[done.index]!;
-									if (entry.check === "manual") {
-										checks.push({
-											claim: entry.claim,
-											passed: true,
-											detail: done.detail ?? "manual，交付批准时由用户确认",
-										});
-										continue;
-									}
-									if (!done.validationCallId)
-										throw new Error(
-											`done item ${done.index}（${entry.claim}，${entry.check}）must cite a validationCallId`,
-										);
-									let fact:
-										| {
-												callId: string;
-												termination: string;
-												exitCode: number | null;
-												snapshotStable: boolean;
-										  }
-										| undefined;
-									for (const subtask of store.subtasksOf(task.id)) {
-										if (!subtask.assignmentId) continue;
-										const found = host
-											.assignmentValidations?.(subtask.assignmentId)
-											?.find((candidate) => candidate.callId === done.validationCallId);
-										if (found) {
-											fact = found;
-											break;
-										}
-									}
-									if (!fact)
-										throw new Error(
-											`validation call ${done.validationCallId} is not on this task's subtasks`,
-										);
-									if (!(fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable))
-										throw new Error(
-											`validation call ${fact.callId} did not pass: ${fact.termination}, exit ${fact.exitCode ?? "unknown"}`,
-										);
-									checks.push({
-										claim: entry.claim,
-										passed: true,
-										detail: done.detail ?? `validation ${fact.callId}`,
-									});
-								}
-								// A newer delivery request supersedes the older one waiting for the user.
-								for (const open of store.openPending()) {
-									if (open.taskId === task.id && open.kind === "delivery")
-										store.answerPending(open.id, "superseded");
-								}
-								// Uncovered files come from the branch itself, not from the lead's words.
-								const changed = host.deliverChangedFiles
-									? await host.deliverChangedFiles(task.worktreeId ?? "root")
-									: [];
-								const summary = formatDelivery({
-									checks,
-									uncoveredFiles: uncoveredChanges(task.lease, changed),
-									...(item.candidates?.length
-										? {
-												candidates: item.candidates.map((candidate) => ({
-													label: candidate.label,
-													summary: candidate.summary,
-													files: candidate.files ?? [],
-													checked: [],
-												})),
-											}
-										: {}),
-								});
-								const deliveryOptions = item.candidates?.length
-									? [
-											...item.candidates.map((candidate, optionIndex) => ({
-												id: `o${optionIndex + 1}`,
-												label: `批准：${candidate.label}`,
-											})),
-											{ id: `o${item.candidates.length + 1}`, label: "修改" },
-										]
-									: [
-											{ id: "o1", label: "批准" },
-											{ id: "o2", label: "修改" },
-										];
-								const requested = store.addPending({
-									taskId: task.id,
-									category: "acceptance",
-									kind: "delivery",
-									question: `${item.task.trim()}\n\n${summary}`,
-									options: deliveryOptions,
-									blocking: "task",
-								});
-								return {
-									index,
-									kind: item.kind,
-									taskId: task.id,
-									deliveryPendingId: requested.id,
-									requested: true,
-								};
-							}
-							case "resume": {
-								// An interrupted agent keeps its context; a message names where to pick up.
-								const message = item.task?.trim() || "Continue the interrupted work from where it left off.";
-								if (item.subtaskId) {
-									if (!host.resume) throw new Error("This session cannot resume subtasks");
-									const subtask = requireSubtaskInScope(host, item.subtaskId);
-									const state = (await host.resume({ subtaskId: subtask.id, message })).state;
-									return { index, kind: item.kind, subtaskId: subtask.id, ...(state ? { state } : {}) };
-								}
-								if (item.taskId) {
-									if (!host.resume) throw new Error("This session cannot resume tasks");
-									const task = requireTaskInScope(host, item.taskId);
-									const phase = (await host.resume({ taskId: task.id, message })).phase;
-									return { index, kind: item.kind, taskId: task.id, ...(phase ? { phase } : {}) };
-								}
-								throw new Error("resume needs subtaskId or taskId");
-							}
-							case "propose": {
-								if (!item.taskId || !item.task) throw new Error("propose needs taskId and summary");
-								const store = host.store;
-								const task = requireTaskInScope(host, item.taskId);
-								store.addPending({
-									taskId: task.id,
-									category: "plan",
-									question: item.ref ? `${item.task.trim()}（计划：${item.ref}）` : item.task.trim(),
-									options: [],
-									blocking: "task",
-								});
-								return { index, kind: item.kind, taskId: task.id, requested: true };
-							}
-							case "delete": {
-								let target: DeleteTarget | undefined;
-								if (item.taskId) target = { taskId: item.taskId };
-								else if (item.subtaskId) target = { subtaskId: item.subtaskId };
-								else if (item.worktreeId) target = { worktreeId: item.worktreeId };
-								if (!target) throw new Error("delete needs taskId, subtaskId or worktreeId");
-								if ("taskId" in target) requireTaskInScope(host, target.taskId);
-								if ("subtaskId" in target) requireSubtaskInScope(host, target.subtaskId);
-								const deleted = await deleteNode(host, target);
-								return { index, kind: item.kind, ...deleted };
-							}
-							case "cancel": {
-								if (!item.taskId) throw new Error("cancel needs taskId");
-								requireTaskInScope(host, item.taskId);
-								// Stop the live agents first, then release the slot so the queue can advance.
-								for (const subtask of host.store.subtasksOf(item.taskId)) {
-									if (
-										subtask.state !== "running" &&
-										subtask.state !== "queued" &&
-										subtask.state !== "interrupted"
-									)
-										continue;
-									if (host.stopSubtask) await host.stopSubtask(subtask.id).catch(() => undefined);
-									else host.store.moveSubtask(subtask.id, "cancelled");
-								}
-								const phase = host.store.moveTask(item.taskId, "abandoned").phase;
-								await host.onTaskClosed?.(item.taskId);
-								return { index, kind: item.kind, phase };
-							}
-							case "approve": {
-								// The two merge gates are the user's: raise the decision, never execute.
-								if (!item.landingId) throw new Error("approve needs landingId");
-								const pending = raiseLandingApproval(host.store, item.landingId);
-								return {
-									index,
-									kind: item.kind,
-									approved: item.landingId,
-									gate: pending.kind,
-									pendingId: pending.id,
-								};
-							}
-							case "task": {
-								if (!item.task?.trim()) throw new Error("task needs the request text");
-								if (!host.createTask) throw new Error("This session cannot create tasks");
-								const created = await host.createTask({
-									title: item.task.slice(0, 120),
-									request: item.task,
-									...(item.worktreeId ? { worktreeId: item.worktreeId } : {}),
-									...(item.context?.length ? { context: item.context } : {}),
-									...(item.scoutFindings?.length ? { scoutFindings: item.scoutFindings } : {}),
-								});
-								return { index, kind: item.kind, ...created };
-							}
-							default:
-								throw new Error(`Unknown command kind: ${String(item.kind)}`);
-						}
-					} catch (error) {
-						return { index, kind: item.kind, refused: error instanceof Error ? error.message : String(error) };
-					}
-				}),
-			);
-			return result({ results });
+			const subtask = requireSubtaskInScope(host, params.subtaskId);
+			if (!host.resume) throw new Error("This session cannot resume subtasks");
+			const state = (await host.resume({ subtaskId: subtask.id, message: params.message.trim() })).state;
+			return result({ subtaskId: subtask.id, ...(state ? { state } : {}) });
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Root tools
+
+export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_task_create",
+		label: "Create task",
+		description:
+			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. The lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				title: text(120),
+				request: text(16000),
+				context: Type.Optional(list(4000)),
+				scoutFindings: Type.Optional(list(16000)),
+				priority: Type.Optional(Type.Integer({ minimum: 0, maximum: 100 })),
+				parentTaskId: Type.Optional(Type.String({ minLength: 1 })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			if (!host.createTask) throw new Error("This session cannot create tasks");
+			if (params.parentTaskId) host.store.requireTask(params.parentTaskId);
+			const created = await host.createTask({
+				title: params.title.trim(),
+				request: params.request.trim(),
+				...(params.context?.length ? { context: params.context } : {}),
+				...(params.scoutFindings?.length ? { scoutFindings: params.scoutFindings } : {}),
+				...(params.priority !== undefined ? { priority: params.priority } : {}),
+				...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
+			});
+			return result(created);
+		},
+	});
+}
+
+export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_task_amend",
+		label: "Amend task",
+		description:
+			"Route the user's addition or correction to one task's expectation; `text` is the user's words. Before any worker ran, the task pauses and its lead redrafts, asking only what is new or conflicting. Once work started, the task is replaced: a new task carries the amendment with lineage (its branch starts from the old branch's HEAD) and the old one is abandoned.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{ taskId: Type.String({ minLength: 1 }), text: text(16000) },
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const store = host.store;
+			const task = store.requireTask(params.taskId);
+			if (task.phase === "done" || task.phase === "abandoned")
+				throw new Error(`Task ${task.id} is ${task.phase}; create a new task with parentTaskId instead`);
+			const amendment = params.text.trim();
+			const started =
+				task.phase === "active" ||
+				task.phase === "integrating" ||
+				store.subtasksOf(task.id).some((subtask) => subtask.role === "worker" && subtask.assignmentId);
+			if (!started) {
+				const heldSlot = task.phase === "ready";
+				if (task.phase !== "drafting") store.moveTask(task.id, "drafting");
+				// The draft under confirmation is stale; answered questions stay as history.
+				for (const open of store.openPending()) {
+					if (open.taskId === task.id && open.kind === "expectation") store.answerPending(open.id, "superseded");
+				}
+				if (heldSlot) await host.onSlotReleased?.();
+				const answered = store.answeredPending(task.id).filter((item) => item.kind === "question");
+				const lead = store.requireTask(task.id).leadAssignmentId;
+				if (lead && host.steer)
+					await host.steer(
+						lead,
+						[
+							`用户追加/修正了预期：「${amendment}」`,
+							"任务已暂停派工，回到预期草拟。",
+							answered.length
+								? `已回答过的问题（不要重复问）：\n${answered.map((item) => `- ${item.question} → ${item.answer}`).join("\n")}`
+								: "此前没有已回答的问题。",
+							"只就新增项与冲突项逐条提问，然后用 orchestrator_expectation 重新提交预期草稿。",
+						].join("\n"),
+					);
+				return result({ taskId: task.id, phase: store.requireTask(task.id).phase, redrafting: true });
+			}
+			if (!host.createTask) throw new Error("This session cannot create tasks");
+			const successor = await host.createTask({
+				title: task.title,
+				request: amendment,
+				context: [
+					...(task.context ?? []),
+					`延续任务 ${task.id}「${task.title}」，代码随分支保留；本次变更：${amendment}`,
+				],
+				...(task.scoutFindings?.length ? { scoutFindings: task.scoutFindings } : {}),
+				priority: task.priority,
+				parentTaskId: task.id,
+				baseTaskId: task.id,
+			});
+			const stopped = await stopLiveSubtasks(host, task.id);
+			for (const open of store.openPending()) {
+				if (open.taskId === task.id) store.answerPending(open.id, "superseded");
+			}
+			store.supersedeTask(task.id, successor.taskId);
+			await host.onTaskClosed?.(task.id);
+			return result({ taskId: task.id, phase: "abandoned", supersededBy: successor.taskId, stopped, successor });
+		},
+	});
+}
+
+export function createOrchestratorTaskCancelTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_task_cancel",
+		label: "Cancel task",
+		description:
+			"Abandon one task on the user's behalf: its live subtasks and lead stop and its slot frees. `reason` records why. The worktree stays until the user deletes it.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{ taskId: Type.String({ minLength: 1 }), reason: text(1000) },
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const task = host.store.requireTask(params.taskId);
+			if (task.phase === "done" || task.phase === "abandoned")
+				throw new Error(`Task ${task.id} is already ${task.phase}`);
+			const stopped = await stopLiveSubtasks(host, task.id);
+			for (const open of host.store.openPending()) {
+				if (open.taskId === task.id) host.store.answerPending(open.id, "superseded");
+			}
+			const phase = host.store.moveTask(task.id, "abandoned").phase;
+			await host.onTaskClosed?.(task.id);
+			return result({ taskId: task.id, phase, stopped, reason: params.reason.trim() });
+		},
+	});
+}
+
+export function createOrchestratorTaskResumeTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_task_resume",
+		label: "Resume task",
+		description: "Continue an interrupted task lead in its same agent; `message` names where it left off.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{ taskId: Type.String({ minLength: 1 }), message: text(8000) },
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const task = host.store.requireTask(params.taskId);
+			if (!host.resume) throw new Error("This session cannot resume tasks");
+			const phase = (await host.resume({ taskId: task.id, message: params.message.trim() })).phase;
+			return result({ taskId: task.id, ...(phase ? { phase } : {}) });
+		},
+	});
+}
+
+export function createOrchestratorScoutTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_scout",
+		label: "Scout",
+		description:
+			"Start a standalone scout for the root before tasks exist: it investigates `question` read-only and archives its findings. It belongs to no task and takes no slot.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				question: text(4000),
+				targets: Type.Optional(list(1000)),
+				findingsTopic: Type.Optional(text(200)),
+				evidenceRequirements: Type.Optional(list(1000)),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			if (!host.scout) throw new Error("This session cannot start scouts");
+			const question = params.question.trim();
+			const packet = buildPacket({
+				role: "scout",
+				objective: question,
+				question,
+				...(params.targets ? { targets: params.targets } : {}),
+				...(params.findingsTopic ? { findingsTopic: params.findingsTopic } : {}),
+				...(params.evidenceRequirements ? { evidenceRequirements: params.evidenceRequirements } : {}),
+			});
+			return result(await host.scout({ task: question, packet }));
+		},
+	});
+}
+
+export function createOrchestratorApproveTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_approve",
+		label: "Approve landing",
+		description:
+			"Ask the user to approve a landing's next merge gate. Approval is the user's decision, not something this executes: it raises the pending decision, and once answered the flow runs on its own — rebase, a reviewer re-check, then the second gate that lands the branch. `orchestrator_read merges` lists what waits.",
+		exposure: "model-only",
+		parameters: Type.Object({ landingId: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const pending = raiseLandingApproval(host.store, params.landingId);
+			return result({ landingId: params.landingId, gate: pending.kind, pendingId: pending.id });
+		},
+	});
+}
+
+export function createOrchestratorDeleteTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_delete",
+		label: "Delete node",
+		description:
+			"Delete one node on the user's order: a `task` (only done or abandoned; its worktree and subtasks go with it), a `worktree` (refused with uncommitted changes; the root worktree stays; its subtasks go with it), or a `subtask`.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				node: Type.Union([Type.Literal("task"), Type.Literal("worktree"), Type.Literal("subtask")]),
+				id: Type.String({ minLength: 1 }),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const target: DeleteTarget =
+				params.node === "task"
+					? { taskId: params.id }
+					: params.node === "subtask"
+						? { subtaskId: params.id }
+						: { worktreeId: params.id };
+			return result(await deleteNode(host, target));
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lead tools
+
+export function createOrchestratorSubtaskCreateTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_subtask_create",
+		label: "Create subtask",
+		description:
+			"Start one subtask inside this task's worktree. `objective` says what it is for. scout: `question`, `targets`, `findingsTopic`, `evidenceRequirements`. planner: `goal`, `scope`, `inputs`, `requiredOutputs`. worker: either `ref` naming a ready plan step, or a direct implementation with `instructions`, `scope` (the files it writes), `acceptance`, `verification` (and optionally `files`, `symbols`, `constraints`); workers start only after the user froze the expectation. reviewer: `ref` naming the reviewed subtask, `scope`, `acceptance`. The files a worker writes are leased: one writer per file across tasks.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				taskId: Type.Optional(Type.String({ minLength: 1 })),
+				role: ROLE,
+				objective: text(16000),
+				ref: Type.Optional(Type.String({ minLength: 1 })),
+				files: Type.Optional(list(1000, 100)),
+				scope: Type.Optional(list(1000, 100)),
+				symbols: Type.Optional(list(500, 100)),
+				instructions: Type.Optional(text(8000)),
+				constraints: Type.Optional(list(1000)),
+				acceptance: Type.Optional(list(1000)),
+				verification: Type.Optional(VERIFICATION),
+				targets: Type.Optional(list(1000)),
+				question: Type.Optional(text(4000)),
+				findingsTopic: Type.Optional(text(200)),
+				evidenceRequirements: Type.Optional(list(1000)),
+				goal: Type.Optional(text(4000)),
+				inputs: Type.Optional(list(1000)),
+				requiredOutputs: Type.Optional(list(1000)),
+				plannerPath: Type.Optional(text(1000)),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
+			const task = requireTaskInScope(host, params.taskId);
+			const { taskId: _taskId, plannerPath: _plannerPath, ...input } = params;
+			let packet: unknown;
+			let claims: string[] | undefined;
+			if (params.role === "reviewer") {
+				if (!params.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
+				// The reviewer names a subtask; the scheduler only knows assignment ids.
+				const reviewed = requireSubtaskInScope(host, params.ref);
+				if (!reviewed.assignmentId) throw new Error(`reviewer ref ${params.ref} names no dispatched subtask`);
+				packet = buildPacket({ ...input, ref: reviewed.assignmentId });
+			} else {
+				packet = buildPacket(input);
+			}
+			if (params.role === "worker") {
+				if (params.ref) {
+					const plannerPath = params.plannerPath ?? task.plannerPath;
+					if (!plannerPath)
+						throw new Error(`worker ref ${params.ref} needs a plan: this task has no planner path`);
+					claims = (await host.stepFiles?.(plannerPath, params.ref)) ?? [];
+				} else {
+					claims = params.files?.length ? params.files : params.scope;
+				}
+			}
+			const dispatched = await host.dispatch({
+				taskId: task.id,
+				role: params.role,
+				task: params.objective,
+				...(params.ref ? { ref: params.ref } : {}),
+				...(packet !== undefined ? { packet } : {}),
+				...(params.plannerPath ? { plannerPath: params.plannerPath } : {}),
+				...(claims?.length ? { claims } : {}),
+			});
+			const subtask = host.store.requireSubtask(dispatched.subtask.id);
+			return result({
+				subtaskId: subtask.id,
+				state: subtask.state,
+				assignmentId: dispatched.assignmentId,
+				...(subtask.agentId ? { agentId: subtask.agentId } : {}),
+			});
+		},
+	});
+}
+
+export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_deliver",
+		label: "Deliver",
+		description:
+			"Ask the user to accept this task's work. `done` gives a conclusion for every done item: automatic items cite a passing validationCallId from this task's subtasks, manual items need none. `candidates` (at most 3) lists the variants you built for an ambiguity, each graded on every done item the same way; the user picks one. The summary the user sees has three parts: the checks, the candidate choice, and changes outside the expectation.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				taskId: Type.Optional(Type.String({ minLength: 1 })),
+				summary: text(8000),
+				done: DONE_CONCLUSIONS,
+				candidates: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								label: text(200),
+								summary: text(2000),
+								files: list(1000, 200),
+								branch: Type.Optional(text(400)),
+								done: DONE_CONCLUSIONS,
+							},
+							{ additionalProperties: false },
+						),
+						{ maxItems: 3 },
+					),
+				),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const store = host.store;
+			const task = requireTaskInScope(host, params.taskId);
+			if (task.frozenAt === 0) throw new Error("deliver needs an expectation frozen by the user");
+			const checks = gradeDone(host, task, params.done, "deliver");
+			const candidates: CandidateChoice[] = (params.candidates ?? []).map((candidate) => ({
+				label: candidate.label,
+				summary: candidate.summary,
+				files: candidate.files,
+				...(candidate.branch ? { branch: candidate.branch } : {}),
+				checked: gradeDone(host, task, candidate.done, `candidate「${candidate.label}」`),
+			}));
+			// Uncovered files come from the branch itself, not from the lead's words.
+			const changed = host.deliverChangedFiles ? await host.deliverChangedFiles(task.worktreeId ?? "root") : [];
+			const rendered = formatDelivery({
+				checks,
+				uncoveredFiles: uncoveredChanges(task.lease, changed),
+				...(candidates.length ? { candidates } : {}),
+			});
+			const options: PendingOption[] = candidates.length
+				? [
+						...candidates.map((candidate, index) => ({
+							id: `o${index + 1}`,
+							label: `批准：${candidate.label}`,
+							effect: `采用「${candidate.label}」，记录验收结论并登记分支等待合入闸门`,
+							...(candidate.branch ? { branch: candidate.branch } : {}),
+						})),
+						{ id: `o${candidates.length + 1}`, label: "修改", effect: "退回 lead，按你的回答修改后重新交付" },
+					]
+				: [
+						{ id: "o1", label: "批准", effect: "记录验收结论并登记分支等待合入闸门" },
+						{ id: "o2", label: "修改", effect: "退回 lead，按你的回答修改后重新交付" },
+					];
+			const requested = store.addPending({
+				taskId: task.id,
+				category: "acceptance",
+				kind: "delivery",
+				question: `${params.summary.trim()}\n\n${rendered}`,
+				options,
+				blocking: "task",
+				blocksWhat: ["合入"],
+			});
+			return result({ taskId: task.id, deliveryPendingId: requested.id, requested: true });
+		},
+	});
+}
+
+export function createOrchestratorProposeTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_propose",
+		label: "Propose plan",
+		description:
+			"Show the user a plan for this task as a non-blocking decision; `plannerPath` names the plan artifact.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				taskId: Type.Optional(Type.String({ minLength: 1 })),
+				summary: text(8000),
+				plannerPath: Type.Optional(text(1000)),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const task = requireTaskInScope(host, params.taskId);
+			const pending = host.store.addPending({
+				taskId: task.id,
+				category: "plan",
+				question: params.plannerPath
+					? `${params.summary.trim()}（计划：${params.plannerPath}）`
+					: params.summary.trim(),
+				options: [],
+				blocking: "none",
+			});
+			return result({ taskId: task.id, pendingId: pending.id, requested: true });
 		},
 	});
 }
@@ -637,16 +860,16 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Draft one round of the task's expectation; the model never freezes it — the user does, by answering the decision this raises. Call it before any code evidence exists from the user's words, then again with what a scout found; each draft stays amendable by another round. Each round carries one outcome, the done items that decide completion, and the premises you filled in. Pass `question` for anything only the user can settle; one question waits at a time, and a second one is refused until the first is answered.",
+			"Draft one round of the task's expectation; the user freezes it by confirming, never you. Draft first from the user's words, then again with what a scout found. With `question`, the draft is stored and only the question goes to the user — one question at a time, with `questionContext` saying what it resolves; without `question`, the draft goes to the user for confirmation. A frozen expectation is final: changes go through the root's orchestrator_task_amend.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
-				taskId: Type.String({ minLength: 1 }),
-				outcome: Type.String({ minLength: 1, maxLength: 4000 }),
+				taskId: Type.Optional(Type.String({ minLength: 1 })),
+				outcome: text(4000),
 				done: Type.Array(
 					Type.Object(
 						{
-							claim: Type.String({ minLength: 1, maxLength: 4000 }),
+							claim: text(4000),
 							check: Type.Union([
 								Type.Literal("test"),
 								Type.Literal("check"),
@@ -664,7 +887,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					Type.Array(
 						Type.Object(
 							{
-								claim: Type.String({ minLength: 1, maxLength: 4000 }),
+								claim: text(4000),
 								form: Type.Union([
 									Type.Literal("ascii"),
 									Type.Literal("wireframe"),
@@ -672,7 +895,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 									Type.Literal("text"),
 									Type.Literal("sequence"),
 								]),
-								sourceQuote: Type.String({ minLength: 1, maxLength: 4000 }),
+								sourceQuote: text(4000),
 								capture: Type.Optional(
 									Type.Union([
 										Type.Literal("tui"),
@@ -682,59 +905,45 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 										Type.Literal("none"),
 									]),
 								),
-								captureSuggestion: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+								captureSuggestion: Type.Optional(text(2000)),
 							},
 							{ additionalProperties: false },
 						),
 						{ maxItems: 20 },
 					),
 				),
-				lease: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 200 })),
+				lease: Type.Optional(list(1000, 200)),
 				/** One question at a time for the user; it becomes a pending decision and never blocks. */
-				question: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-				/** Context explaining what this question resolves and which expectation item it relates to. */
-				questionContext: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
+				question: Type.Optional(text(1000)),
+				/** What this question resolves and which expectation item it relates to. */
+				questionContext: Type.Optional(text(1000)),
 				/** Optional done-item index that `question` relates to. */
 				questionDoneIndex: Type.Optional(Type.Integer({ minimum: 0 })),
-				options: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 10 })),
+				options: Type.Optional(Type.Array(text(200), { maxItems: 10 })),
 			},
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			// Drafts and questions change a task's fate, so they honor the session's scope.
-			if (host.scopeTaskId && params.taskId !== host.scopeTaskId)
-				throw new Error(`Task ${params.taskId} is outside this session's scope`);
-			if (params.question?.trim()) {
-				const openQuestion = host.store
-					.openPending()
-					.some((item) => item.taskId === params.taskId && (item.kind === "question" || item.kind === "blocked"));
-				if (openQuestion) throw new Error("Wait for the user to answer the current question before asking another");
-				const relatedDone =
-					params.questionDoneIndex !== undefined ? params.done[params.questionDoneIndex]?.claim : undefined;
-				const contextLine = params.questionContext?.trim()
-					? `背景：${params.questionContext.trim()}${relatedDone ? `（关联完成标准：${relatedDone}）` : ""}`
-					: relatedDone
-						? `关联完成标准：${relatedDone}`
-						: undefined;
-				host.store.addPending({
-					taskId: params.taskId,
-					category: "acceptance",
-					kind: "question",
-					question: contextLine ? `${params.question.trim()}\n${contextLine}` : params.question.trim(),
-					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
-					blocking: "task",
-				});
-			}
-			const priorPhase = host.store.requireTask(params.taskId).phase;
-			const wasInFlight = priorPhase === "ready" || priorPhase === "active" || priorPhase === "integrating";
+			const store = host.store;
+			const task = requireTaskInScope(host, params.taskId);
+			if (task.frozenAt > 0)
+				throw new Error(
+					`Task ${task.id}'s expectation is frozen; changes go through the root's orchestrator_task_amend`,
+				);
+			// One open question per task: a stale draft confirmation gives way, anything else waits.
+			const open = store.openPending().find((item) => item.taskId === task.id);
+			if (open && open.kind !== "expectation")
+				throw new Error(
+					`Wait for the user to answer the current ${open.kind ?? "decision"} (${open.id}) before drafting again`,
+				);
 			try {
-				host.store.setExpectation(
-					params.taskId,
+				store.setExpectation(
+					task.id,
 					{
 						outcome: params.outcome,
 						done: params.done,
 						assumptions: params.assumptions,
-						...(params.visuals ? { visuals: params.visuals } : {}),
+						...(params.visuals?.length ? { visuals: params.visuals } : {}),
 					},
 					params.lease ?? [],
 				);
@@ -742,138 +951,58 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				const message = error instanceof Error ? error.message : String(error);
 				// Who keeps the file is the root's call: raise a cross-task decision instead of failing.
 				if (!message.startsWith("Lease conflicts with task")) throw error;
-				const pending = host.store.addPending({
+				const pending = store.addPending({
 					category: "plan",
 					kind: "blocked",
-					question: message,
+					question: `任务 ${task.id}「${task.title}」：${message}`,
 					options: [],
 					blocking: "global",
+					blocksWhat: ["预期确认"],
 				});
-				return result({ taskId: params.taskId, conflict: true, conflictPendingId: pending.id });
+				return result({ taskId: task.id, conflict: true, conflictPendingId: pending.id });
 			}
-			for (const visual of params.visuals ?? []) {
-				if (visual.capture === "none" && visual.captureSuggestion?.trim()) {
-					host.store.addPending({
-						taskId: params.taskId,
-						category: "acceptance",
-						kind: "question",
-						question: `界面预览与采集方式确认（${visual.claim}）：当前无法自动采集（capture: none），建议方式：「${visual.captureSuggestion.trim()}」。确认或给出其他方式？\n关联界面预期：${visual.sourceQuote}`,
-						options: [
-							{ id: "o1", label: "按建议方式" },
-							{ id: "o2", label: "无需额外采集" },
-						],
-						blocking: "none",
-					});
-				}
+			if (open) store.answerPending(open.id, "superseded");
+			const drafted = store.requireTask(task.id);
+			let pendingId: string;
+			if (params.question?.trim()) {
+				const relatedDone =
+					params.questionDoneIndex !== undefined ? params.done[params.questionDoneIndex]?.claim : undefined;
+				const contextLine = params.questionContext?.trim()
+					? `背景：${params.questionContext.trim()}${relatedDone ? `（关联完成标准：${relatedDone}）` : ""}`
+					: relatedDone
+						? `关联完成标准：${relatedDone}`
+						: undefined;
+				pendingId = store.addPending({
+					taskId: task.id,
+					category: "acceptance",
+					kind: "question",
+					question: contextLine ? `${params.question.trim()}\n${contextLine}` : params.question.trim(),
+					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
+					blocking: "task",
+					blocksWhat: ["预期确认"],
+				}).id;
+			} else {
+				pendingId = store.addPending({
+					taskId: task.id,
+					category: "acceptance",
+					kind: "expectation",
+					question: renderExpectation(drafted.expectation!, drafted.lease),
+					options: [
+						{ id: "o1", label: "确认", effect: "冻结预期，任务可以开工" },
+						{ id: "o2", label: "修改", effect: "把你的回答转给 lead 修改草稿" },
+					],
+					blocking: "task",
+					blocksWhat: ["开工"],
+				}).id;
 			}
-			// A newer draft supersedes the older decision waiting for the user.
-			for (const item of host.store.openPending()) {
-				if (item.taskId === params.taskId && item.kind === "expectation")
-					host.store.answerPending(item.id, "superseded");
-			}
-			const task = host.store.requireTask(params.taskId);
-			const expectationPending = host.store.addPending({
-				taskId: params.taskId,
-				category: "acceptance",
-				kind: "expectation",
-				question: renderExpectation(task.expectation!, task.lease),
-				options: [
-					{ id: "o1", label: "确认" },
-					{ id: "o2", label: "修改" },
-				],
-				blocking: "task",
-			});
-			if (task.phase === "drafting") host.store.moveTask(params.taskId, "awaiting_user");
-			if (wasInFlight) await host.onSlotReleased?.();
+			if (drafted.phase === "drafting") store.moveTask(task.id, "awaiting_user");
 			return result({
-				taskId: params.taskId,
-				phase: host.store.requireTask(params.taskId).phase,
-				frozenAt: task.frozenAt,
-				expectationPendingId: expectationPending.id,
+				taskId: task.id,
+				phase: store.requireTask(task.id).phase,
+				frozenAt: drafted.frozenAt,
+				pendingId,
+				asked: params.question?.trim() ? "question" : "confirmation",
 			});
-		},
-	});
-}
-
-export function createOrchestratorReportTool(host: OrchestratorToolHost) {
-	return defineTool({
-		name: "orchestrator_report",
-		label: "Orchestrator report",
-		description:
-			"Report a subtask's state: `progress` while working, `ready` when done, `blocked` when a concrete external condition is missing (include `question`), `dropped` when nothing needs doing. Report what is missing instead of a bare failure.",
-		exposure: "model-only",
-		parameters: Type.Object(
-			{
-				subtaskId: Type.Optional(Type.String({ minLength: 1 })),
-				state: Type.Union([
-					Type.Literal("progress"),
-					Type.Literal("ready"),
-					Type.Literal("blocked"),
-					Type.Literal("dropped"),
-				]),
-				summary: Type.String({ minLength: 1, maxLength: 8000 }),
-				question: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-				verdict: Type.Optional(
-					Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
-				),
-				scope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-				evidence: Type.Optional(
-					Type.Array(
-						Type.Object(
-							{
-								claim: Type.String({ minLength: 1, maxLength: 4000 }),
-								validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-							},
-							{ additionalProperties: false },
-						),
-						{ maxItems: 100 },
-					),
-				),
-				notRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 100 })),
-			},
-			{ additionalProperties: false },
-		),
-		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			const subtaskId = params.subtaskId ?? host.resolveSubtaskId?.();
-			if (!subtaskId) throw new Error("report needs subtaskId");
-			const store = host.store;
-			let current = requireSubtaskInScope(host, subtaskId);
-			if (params.state === "blocked" && !params.question?.trim())
-				throw new Error("blocked needs the concrete question or missing prerequisite");
-			// A report can arrive before the run was marked as started; take that step first, and a
-			// repeated progress or blocked report leaves the running subtask alone.
-			if (params.verdict) {
-				if (current.role !== "reviewer") throw new Error("Only a reviewer reports a verdict");
-				if (params.state !== "ready") throw new Error("A verdict travels with a ready report");
-				if (!host.recordVerdict) throw new Error("This session cannot record a verdict");
-				host.recordVerdict({
-					subtaskId,
-					verdict: params.verdict,
-					scope: params.scope ?? [],
-					evidence: params.evidence ?? [],
-					notRun: params.notRun ?? [],
-				});
-			}
-			if (current.state === "queued") current = store.moveSubtask(subtaskId, "running");
-			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
-			const subtask = current.state === reportState ? current : store.moveSubtask(subtaskId, reportState);
-			if (params.state === "blocked") {
-				const question = params.question!.trim();
-				const known = store
-					.openPending()
-					.some((item) => item.taskId === subtask.taskId && item.question === question);
-				if (!known) {
-					store.addPending({
-						...(subtask.taskId ? { taskId: subtask.taskId } : {}),
-						category: "acceptance",
-						kind: "blocked",
-						question,
-						options: [],
-						blocking: "task",
-					});
-				}
-			}
-			return result({ subtaskId: subtask.id, state: params.state });
 		},
 	});
 }
@@ -886,21 +1015,177 @@ export function createOrchestratorNoteTool(host: OrchestratorToolHost) {
 			"Give one running subtask a fact from other work, at most 100 words. A note is context: it grants no permission and is not an instruction to widen scope.",
 		exposure: "model-only",
 		parameters: Type.Object(
-			{ agentId: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1, maxLength: 2000 }) },
+			{ subtaskId: Type.String({ minLength: 1 }), text: text(2000) },
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const words = params.text.trim().split(/\s+/);
 			if (words.length > 100) throw new Error(`A note is at most 100 words; this one has ${words.length}`);
-			const subtask = host.store.subtaskByAgent(params.agentId);
-			if (!subtask) throw new Error(`Unknown agent: ${params.agentId}`);
-			if (host.scopeTaskId && subtask.taskId !== host.scopeTaskId)
-				throw new Error(`Agent ${params.agentId} is outside this session's scope`);
-			if (!subtask.assignmentId) throw new Error(`Agent ${params.agentId} has no assignment to steer`);
+			const subtask = requireSubtaskInScope(host, params.subtaskId);
+			if (!subtask.assignmentId) throw new Error(`Subtask ${subtask.id} has no agent to note`);
 			if (!host.steer) throw new Error("This session cannot send notes to subtasks");
-			if (subtask.state === "queued") host.store.moveSubtask(subtask.id, "running");
 			await host.steer(subtask.assignmentId, params.text.trim());
-			return result({ agentId: params.agentId, subtaskId: subtask.id, noted: true });
+			return result({
+				subtaskId: subtask.id,
+				...(subtask.agentId ? { agentId: subtask.agentId } : {}),
+				noted: true,
+			});
 		},
 	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child tools
+
+export function createOrchestratorReportTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_report",
+		label: "Orchestrator report",
+		description:
+			"Report your subtask's state: `progress` while working, `ready` when done, `blocked` when something concrete is missing — name `missing` (human, permission, dependency or decision) and the `question` that would unblock you — and `dropped` when nothing needs doing. A reviewer's `ready` carries its `verdict`; every evidence item cites a validationCallId from your own validation runs, and `passed` needs at least one that exited 0 on a stable snapshot.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				subtaskId: Type.Optional(Type.String({ minLength: 1 })),
+				state: Type.Union([
+					Type.Literal("progress"),
+					Type.Literal("ready"),
+					Type.Literal("blocked"),
+					Type.Literal("dropped"),
+				]),
+				summary: text(8000),
+				missing: Type.Optional(
+					Type.Union([
+						Type.Literal("human"),
+						Type.Literal("permission"),
+						Type.Literal("dependency"),
+						Type.Literal("decision"),
+					]),
+				),
+				question: Type.Optional(text(1000)),
+				verdict: Type.Optional(
+					Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
+				),
+				scope: Type.Optional(list(4000, 100)),
+				evidence: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{ claim: text(4000), validationCallId: Type.Optional(Type.String({ minLength: 1 })) },
+							{ additionalProperties: false },
+						),
+						{ maxItems: 100 },
+					),
+				),
+				notRun: Type.Optional(list(2000, 100)),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			const subtaskId = params.subtaskId ?? host.resolveSubtaskId?.();
+			if (!subtaskId) throw new Error("report needs subtaskId");
+			const store = host.store;
+			let current = requireSubtaskInScope(host, subtaskId);
+			if (params.state === "blocked" && (!params.missing || !params.question?.trim()))
+				throw new Error(
+					"blocked needs `missing` (human, permission, dependency or decision) and the concrete `question`",
+				);
+			if (params.verdict) {
+				if (current.role !== "reviewer") throw new Error("Only a reviewer reports a verdict");
+				if (params.state !== "ready") throw new Error("A verdict travels with a ready report");
+				if (!host.recordVerdict) throw new Error("This session cannot record a verdict");
+				// Each claim points at a real call of this review attempt; a pass needs a passing one.
+				const facts = current.assignmentId ? (host.assignmentValidations?.(current.assignmentId) ?? []) : [];
+				const evidence = params.evidence ?? [];
+				const cited: ValidationFact[] = [];
+				for (const item of evidence) {
+					if (!item.validationCallId)
+						throw new Error(
+							`Evidence「${item.claim}」must cite the validationCallId of one of your validation runs`,
+						);
+					const fact = facts.find((candidate) => candidate.callId === item.validationCallId);
+					if (!fact)
+						throw new Error(`validation call ${item.validationCallId} is not recorded on this review attempt`);
+					cited.push(fact);
+				}
+				if (params.verdict === "passed" && !cited.some(passed))
+					throw new Error(
+						"A passed verdict needs at least one cited validation that exited 0 on a stable snapshot",
+					);
+				host.recordVerdict({
+					subtaskId,
+					verdict: params.verdict,
+					scope: params.scope ?? [],
+					evidence,
+					notRun: params.notRun ?? [],
+				});
+			}
+			// A report can arrive before the run was marked as started; take that step first, and a
+			// repeated progress or blocked report leaves the running subtask alone.
+			if (current.state === "queued") current = store.moveSubtask(subtaskId, "running");
+			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
+			const subtask = current.state === reportState ? current : store.moveSubtask(subtaskId, reportState);
+			let pendingId: string | undefined;
+			if (params.state === "blocked") {
+				const question = `[${params.missing}] ${params.question!.trim()}`;
+				const known = store
+					.openPending()
+					.find((item) => item.taskId === subtask.taskId && item.question === question);
+				pendingId = known?.id;
+				if (!known) {
+					try {
+						pendingId = store.addPending({
+							taskId: subtask.taskId,
+							category: "acceptance",
+							kind: "blocked",
+							question,
+							options: [],
+							blocking: "task",
+							blocksWhat: [subtask.id],
+						}).id;
+					} catch {
+						// The task already waits on the user for something else; the lead still hears it.
+					}
+					const lead = store.requireTask(subtask.taskId).leadAssignmentId;
+					if (lead && host.steer)
+						await host
+							.steer(
+								lead,
+								`子任务 ${subtask.id}（${subtask.role}）受阻，缺${params.missing}：${params.question!.trim()}${pendingId ? "（已进入待决定窗口）" : "（待决定窗口已有本任务未答问题，未能登记）"}`,
+							)
+							.catch(() => undefined);
+				}
+			}
+			return result({ subtaskId: subtask.id, state: params.state, ...(pendingId ? { pendingId } : {}) });
+		},
+	});
+}
+
+/** The root's orchestration tools: tasks, scouts, landings, deletion and cross-task subtask control. */
+export function createRootOrchestratorTools(host: OrchestratorToolHost): ToolDefinition[] {
+	return [
+		createOrchestratorReadTool(host),
+		createOrchestratorTaskCreateTool(host),
+		createOrchestratorTaskAmendTool(host),
+		createOrchestratorTaskCancelTool(host),
+		createOrchestratorTaskResumeTool(host),
+		createOrchestratorScoutTool(host),
+		createOrchestratorApproveTool(host),
+		createOrchestratorDeleteTool(host),
+		createOrchestratorSubtaskStopTool(host),
+		createOrchestratorSubtaskResumeTool(host),
+	] as ToolDefinition[];
+}
+
+/** A lead's tools, scoped to its task: it never creates, abandons, amends, deletes or approves. */
+export function createLeadOrchestratorTools(host: OrchestratorToolHost): ToolDefinition[] {
+	return [
+		createOrchestratorReadTool(host),
+		createOrchestratorSubtaskCreateTool(host),
+		createOrchestratorSubtaskStopTool(host),
+		createOrchestratorSubtaskResumeTool(host),
+		createOrchestratorDeliverTool(host),
+		createOrchestratorProposeTool(host),
+		createOrchestratorExpectationTool(host),
+		createOrchestratorNoteTool(host),
+	] as ToolDefinition[];
 }

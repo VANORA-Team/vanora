@@ -79,16 +79,14 @@ describe("TaskStore", () => {
 		expect(amended.phase).toBe("drafting");
 	});
 
-	it("allows re-drafting an already confirmed expectation, resetting frozenAt and doneResults while keeping branch work", () => {
+	it("refuses to rewrite a frozen expectation and points at the root's amendment", () => {
 		const { store, task } = storeWithTask();
-		store.recordDoneResult(task.id, 0, true);
-		store.moveTask(task.id, "active");
-		const redrafted = store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"]);
-		expect(redrafted.expectation?.outcome).toBe("另一个结果");
-		expect(redrafted.frozenAt).toBe(0);
-		expect(redrafted.phase).toBe("drafting");
-		expect(redrafted.doneResults).toEqual([]);
+		expect(() => store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"])).toThrow(
+			/frozen; changes go through the root's orchestrator_task_amend/,
+		);
+		expect(store.requireTask(task.id).expectation?.outcome).toBe("按钮文案改为 Save");
 	});
+
 	it("refuses a lease another unfinished task already holds", () => {
 		const { store } = storeWithTask(["src/shared.ts"]);
 		const second = store.addTask({ requestId: store.addRequest("另一件事").id, title: "另一件" });
@@ -155,24 +153,55 @@ describe("TaskStore", () => {
 		expect(store.completeIfReady(task.id)?.phase).toBe("done");
 	});
 
-	it("orders open pending items across tasks and supersedes opposite plan/acceptance category on the same task", () => {
+	it("orders open pending items across tasks and keeps one open item per task", () => {
 		const { store, task } = storeWithTask();
 		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
 		store.addPending(
 			{ taskId: second.id, category: "plan", question: "step-4 拆分吗", options: [], blocking: "none" },
 			1,
 		);
-		store.addPending({ taskId: task.id, category: "plan", question: "旧计划确认", options: [], blocking: "task" }, 1);
 		store.addPending(
-			{ taskId: task.id, category: "acceptance", question: "done[3] 范围", options: [], blocking: "task" },
+			{
+				taskId: task.id,
+				category: "acceptance",
+				kind: "question",
+				question: "旧问题",
+				options: [],
+				blocking: "task",
+			},
+			1,
+		);
+		// The same kind supersedes the open item.
+		store.addPending(
+			{
+				taskId: task.id,
+				category: "acceptance",
+				kind: "question",
+				question: "done[3] 范围",
+				options: [],
+				blocking: "task",
+			},
 			2,
 		);
+		// Another kind waits until the open one is answered.
+		expect(() =>
+			store.addPending({
+				taskId: task.id,
+				category: "acceptance",
+				kind: "delivery",
+				question: "交付",
+				options: [],
+				blocking: "task",
+			}),
+		).toThrow(/one open question per task/);
 		const answered = store.addPending(
 			{ category: "acceptance", question: "全局", options: [], blocking: "global" },
 			3,
 		);
 		store.answerPending(answered.id, "ok");
 		expect(store.openPending().map((item) => item.question)).toEqual(["done[3] 范围", "step-4 拆分吗"]);
+		expect(store.answeredPending(task.id)).toEqual([]);
+		expect(store.answeredPending().map((item) => item.question)).toEqual(["全局"]);
 	});
 });
 

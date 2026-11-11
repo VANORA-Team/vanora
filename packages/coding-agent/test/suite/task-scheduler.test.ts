@@ -1990,21 +1990,19 @@ describe("orchestrator task scheduling", () => {
 		expect(recovered.root.faux.state.callCount).toBe(0);
 	});
 
-	// ESC now cancels the selected agent through scheduler.cancel(id) and never calls session.abort(),
-	// so this test covers the programmatic root abort path only: aborting the root run still stops
-	// every child through the scheduler's root agent_settled{aborted:true} -> stopAll() hook.
-	it("cancels all workers after an explicit root abort", async () => {
+	// The root never blocks its tasks: interrupting the root's turn leaves running children alone.
+	it("keeps workers running after a root abort", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
 		const task = await scheduler.delegate({ role: "scout", task: "background inspection" });
 		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
-		root.setResponses([gate.response]);
+		root.setResponses([fauxAssistantMessage("waiting")]);
 		const prompt = root.session.prompt("wait for my instructions");
-		await vi.waitFor(() => expect(root.faux.state.callCount).toBe(1));
 		await root.session.abort();
 		await prompt;
-		await finished(scheduler, task.id, "cancelled");
+		expect(scheduler.inspect(task.id).status).toBe("running");
 		gate.release();
+		await finished(scheduler, task.id, "completed");
 	});
 
 	it("creates and sends a plain subagent and has no delegate or task path", async () => {
@@ -2151,7 +2149,8 @@ describe("orchestrator task scheduling", () => {
 		if (!child) throw new Error("Subagent was not created");
 		for (const name of [
 			"orchestrator_read",
-			"orchestrator_command",
+			"orchestrator_task_create",
+			"orchestrator_subtask_create",
 			"orchestrator_report",
 			"tasks",
 			"findings",

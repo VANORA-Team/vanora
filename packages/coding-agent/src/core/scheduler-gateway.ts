@@ -8,9 +8,16 @@ export interface SchedulerSurface {
 	createAssignment(request: TaskRequest): Promise<{ id: string; agentId?: string }>;
 	sendAssignment(id: string, message?: string): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
+	inspect(id: string): { status: string; request: TaskRequest };
 }
 
-/** A worker runs a plan step; every other role carries the packet the lead derived. */
+/** Scheduler statuses whose agent may still be running and must be stopped before a rerun. */
+const LIVE_STATUS: Record<string, true> = { created: true, queued: true, running: true, reported: true, stalled: true };
+
+/**
+ * A worker runs a plan step or, for direct implementation, the packet the lead wrote; every other
+ * role carries the packet the lead derived.
+ */
 export function createSchedulerGateway(getScheduler: () => SchedulerSurface): AssignmentGateway {
 	return {
 		async createAssignment(input) {
@@ -26,6 +33,8 @@ export function createSchedulerGateway(getScheduler: () => SchedulerSurface): As
 				request.skipPlanningReason = "Planner-backed step";
 			} else if (input.packet !== undefined) {
 				request.assignmentPacket = input.packet as TaskRequest["assignmentPacket"];
+				if (input.role === "worker")
+					request.skipPlanningReason = "Direct implementation the lead specified within the frozen expectation";
 			}
 			const assignment = await getScheduler().createAssignment(request);
 			return { id: assignment.id, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) };
@@ -35,6 +44,13 @@ export function createSchedulerGateway(getScheduler: () => SchedulerSurface): As
 		},
 		cancel(id) {
 			return getScheduler().cancel(id);
+		},
+		async recreate(id) {
+			const scheduler = getScheduler();
+			const previous = scheduler.inspect(id);
+			if (LIVE_STATUS[previous.status]) await scheduler.cancel(id);
+			const assignment = await scheduler.createAssignment(structuredClone(previous.request));
+			return { id: assignment.id, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) };
 		},
 	};
 }
