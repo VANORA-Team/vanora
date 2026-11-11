@@ -20,6 +20,9 @@
 - Subtask completion reports reach their lead as steered messages instead of follow-ups.
 - Only a redraft (`expectation`, `delivery`) supersedes the open pending item of its task; any other item of the same kind (a question, a blocked report, a plan, a merge gate) is refused until the open one is answered, so an unanswered question is never dropped. `orchestrator_propose` items have the new kind `plan` with `blocksWhat`, and a plan proposal reaches the user like an open question.
 - The orchestrator facade replaces `subscribeNotices` and `subtaskForAssignment` with `subscribePendingChanges` and `deletedAgents()`; `deleteNode` also takes `{assignmentId}`. `SupervisorOptions.notifyHuman` is replaced by `onPendingChanged`. `AggregateStatus` gains `stale` and dead-pid reports no longer appear in `sessions`.
+- The subagent git guard also refuses `update-ref`, `git restore` (except `--staged` alone), `git branch` with `-d`/`-D`/`-f`/`-m`/`-M`/`-C`/`--delete`/`--force`/`--move` and `git tag` with `-d`/`-f`/`--delete`/`--force`, and it now checks every tool call that carries a command (`command`/`script` strings such as `powershell`, or an `argv` array), not only `bash`.
+- A finished background job of an orchestration child no longer starts a turn in that child: it arrives in the assignment's inbox as a new `job` message kind (steered into a running attempt, otherwise kept for the next run the scheduler starts) and stays out of the delivery summary. Plain sessions still start a turn for it.
+- `MergeWorktrees` requires `abortRebase`, `reapplyOnto` and `commitAll`, and `MergeQueue.rebase` returns a `RebaseOutcome` that can be `conflict` (with the conflicted files) instead of throwing on a conflict.
 
 ### Added
 
@@ -225,6 +228,12 @@
 - Fixed root scouts and other sub agents without a subtask not being deletable from the sidebar; a deleted sub agent's session is closed and its row leaves the sidebar.
 - Fixed plain subagents opened by an orchestration child escaping the irreversible-git guard; they carry the same guard, also after a restart.
 - Fixed a scout or reviewer command reverting a live worker's edits in the same worktree: while a worker runs there, `child_exec` records the changed files without reverting them.
+- Fixed a conflicting rebase at merge admission stranding the task branch mid-rebase on a detached HEAD, where no child may continue it and a harness commit would orphan the work: the rebase is aborted and the branch's change is reapplied onto the mainline as uncommitted edits (committed right away when it applies cleanly, otherwise left with conflict markers for a worker); the previous head stays at `refs/vanora/reapplied/<worktreeId>`. `WorktreeManager.commitAll` refuses a detached HEAD and a rebase, merge, cherry-pick or revert in progress.
+- Fixed deleting a task or worktree right after its subtasks were stopped failing with "still used by a running assignment": removal waits for runs already asked to stop, and an amendment's handover waits for every run to end (`TaskScheduler.whenSettled`) before committing and reading the branch HEAD.
+- Fixed the confirmed UI capture declaration being written to the session's cwd and leaving an untracked file that blocked every landing: it is written to the repository root's project settings, kept out of Git through `info/exclude`, and a tracked settings file falls back to a session-only declaration.
+- Fixed a scout or reviewer command recording a violation and writing back files that a concurrent harness commit of a worker cleaned.
+- Fixed inbox trimming dropping the oldest unread message once 100 unread entries piled up; unread entries are never dropped.
+- Fixed peer messages between plain subagents being lost on restart and their resend being swallowed as a duplicate: the recipient persists the text, redelivers it when reopened, and delivers a resend whose original never arrived.
 
 ## [1.4.0] - 2026-10-21
 

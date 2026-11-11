@@ -4,13 +4,16 @@ import type { Subtask } from "./task-tree.ts";
 
 export interface DeleteNodeHost {
 	store: TaskStore;
+	/** Ask a subtask's agent to stop; returns without waiting for its run to end. */
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	/**
 	 * Throws why a worktree cannot be removed (in use by anything but the `stopping` assignments,
 	 * uncommitted changes, ...), before anything is stopped.
 	 */
 	checkWorktreeRemovable?: (worktreeId: string, stopping: readonly string[]) => Promise<void>;
+	/** Remove a worktree once every run already asked to stop in it has ended; live work refuses it. */
 	removeWorktree?: (worktreeId: string) => Promise<void>;
+	/** Ask a task's lead to stop; returns without waiting for its run to end. */
 	cancelTask?: (requestId: string) => Promise<void>;
 	/** Close an agent's session and drop it from every listing; its assignment stays on record. */
 	removeAgent?: (assignmentId: string) => Promise<void>;
@@ -66,9 +69,10 @@ export async function deleteNode(host: DeleteNodeHost, target: DeleteTarget): Pr
 			requireNoUnfinishedOwner(host, worktreeId);
 			await host.checkWorktreeRemovable?.(worktreeId, stopping);
 		}
+		// Every agent of the task is asked to stop first; removal then waits for those runs to end.
 		for (const subtask of subtasks) if (LIVE_SUBTASK[subtask.state]) await host.stopSubtask?.(subtask.id);
-		for (const worktreeId of worktrees) await host.removeWorktree?.(worktreeId);
 		await host.cancelTask?.(task.leadAssignmentId ?? task.requestId);
+		for (const worktreeId of worktrees) await host.removeWorktree?.(worktreeId);
 		host.store.removeTask(task.id);
 		return { deleted: true, taskId: task.id };
 	}

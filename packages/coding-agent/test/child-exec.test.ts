@@ -152,6 +152,35 @@ describe("runChildExec", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not flag or rewrite a dirty file that a concurrent harness commit cleaned", async () => {
+		const dir = repo();
+		// The handshake files live outside the worktree, so the command itself changes nothing there.
+		const signals = mkdtempSync(join(tmpdir(), "child-exec-signals-"));
+		const violations: unknown[] = [];
+		try {
+			writeFileSync(join(dir, "tracked.txt"), "worker edit\n");
+			const running = runChildExec({
+				argv: ["sh", "-c", 'touch "$1/started"; while [ ! -f "$1/committed" ]; do sleep 0.05; done', "sh", signals],
+				cwd: dir,
+				onViolation: (violation) => violations.push(violation),
+			});
+			// While the reviewer's command runs, the worker succeeds and the harness commits its edit.
+			await vi.waitFor(() => expect(existsSync(join(signals, "started"))).toBe(true));
+			execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-am", "worker"], {
+				cwd: dir,
+			});
+			writeFileSync(join(signals, "committed"), "");
+			const result = await running;
+			expect(result.changed).toEqual([]);
+			expect(violations).toEqual([]);
+			expect(execFileSync("git", ["status", "--porcelain"], { cwd: dir, encoding: "utf8" })).toBe("");
+			expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe("worker edit\n");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+			rmSync(signals, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("runChildExecJobbed", () => {

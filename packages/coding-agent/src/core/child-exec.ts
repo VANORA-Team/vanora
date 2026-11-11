@@ -92,6 +92,8 @@ interface DirtyFile {
 interface WorktreeState {
 	entries: StatusEntry[];
 	files: Map<string, DirtyFile>;
+	/** The worktree's HEAD commit; undefined before the first commit. */
+	head?: string;
 }
 
 async function readDirty(cwd: string, path: string): Promise<Buffer | null> {
@@ -114,6 +116,7 @@ async function worktreeState(cwd: string): Promise<WorktreeState | undefined> {
 		30_000,
 	);
 	if (status.exitCode !== 0) return undefined;
+	const head = await spawnCollect(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd, new AbortController(), 30_000);
 	const entries = parseStatusEntries(status.output);
 	const files = new Map<string, DirtyFile>();
 	let budget = MAX_SNAPSHOT_BYTES;
@@ -123,7 +126,7 @@ async function worktreeState(cwd: string): Promise<WorktreeState | undefined> {
 		if (content && keep) budget -= content.length;
 		files.set(path, keep ? { hash: hashOf(content), content } : { hash: hashOf(content) });
 	}
-	return { entries, files };
+	return { entries, files, ...(head.exitCode === 0 ? { head: head.output.trim() } : {}) };
 }
 
 /** Remove a file the command created, and the directories it leaves empty, up to the worktree. */
@@ -175,9 +178,13 @@ async function auditAndRevert(cwd: string, before: WorktreeState | undefined, re
 			} else restoreFromHead.push(path);
 		}
 	}
-	// A dirty file the command cleaned (for example with `git checkout`) is lost work too.
-	for (const path of before.files.keys()) {
+	// A dirty file the command cleaned (for example with `git checkout`) is lost work too. A file that
+	// went clean with its content intact, or while HEAD moved, was committed — by the harness settling
+	// a worker in the same worktree — and the command neither changed nor may restore it.
+	const committed = after.head !== before.head;
+	for (const [path, earlier] of before.files) {
 		if (after.files.has(path)) continue;
+		if (committed || earlier.hash === hashOf(await readDirty(cwd, path))) continue;
 		changed.add(path);
 		putBack.push(path);
 	}

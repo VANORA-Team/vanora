@@ -289,6 +289,44 @@ describe("WorktreeManager", () => {
 		expect(await readFile(join(repo, "shared.txt"), "utf8")).toContain("<<<<<<< HEAD");
 	});
 
+	it("refuses to commit inside a half-done rebase, and reapplies a conflicted branch as plain edits on the mainline", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const feature = await manager.create({ name: "Conflicting task" });
+		await writeFile(join(feature.path, "shared.txt"), "feature\n");
+		await writeFile(join(feature.path, "added.txt"), "new file\n");
+		git(feature.path, ["add", "shared.txt", "added.txt"]);
+		git(feature.path, ["commit", "-m", "feature edit"]);
+		const featureHead = git(feature.path, ["rev-parse", "HEAD"]);
+		await writeFile(join(repo, "shared.txt"), "main\n");
+		git(repo, ["commit", "-am", "main edit"]);
+		const mainHead = git(repo, ["rev-parse", "HEAD"]);
+
+		const conflicted = await manager.integrate("root", feature.id);
+		expect(conflicted.state).toBe("conflict");
+		// Mid-rebase the HEAD is detached: a harness commit there would orphan the work.
+		await writeFile(join(feature.path, "shared.txt"), "resolved\n");
+		await expect(manager.commitAll(feature.id, "inside the rebase")).rejects.toThrow(/detached|rebase/);
+
+		await manager.abortRebase(feature.id);
+		expect(git(feature.path, ["rev-parse", "HEAD"])).toBe(featureHead);
+		const { conflicts } = await manager.reapplyOnto(feature.id, mainHead);
+		expect(conflicts).toEqual(["shared.txt"]);
+		// The branch now sits on the mainline, nothing is in progress, the old head stays reachable.
+		expect(git(feature.path, ["rev-parse", "HEAD"])).toBe(mainHead);
+		expect(git(feature.path, ["rev-parse", `refs/vanora/reapplied/${feature.id}`])).toBe(featureHead);
+		expect(await readFile(join(feature.path, "shared.txt"), "utf8")).toContain("<<<<<<<");
+		expect(await readFile(join(feature.path, "added.txt"), "utf8")).toBe("new file\n");
+
+		await writeFile(join(feature.path, "shared.txt"), "main and feature\n");
+		const sha = await manager.commitAll(feature.id, "resolve the reapplied conflict");
+		expect(sha).toBeDefined();
+		expect(git(feature.path, ["symbolic-ref", "HEAD"])).toMatch(/^refs\/heads\//);
+		expect(git(feature.path, ["rev-parse", "HEAD~1"])).toBe(mainHead);
+		expect(git(feature.path, ["status", "--porcelain"])).toBe("");
+		expect((await manager.integrate("root", feature.id)).state).toBe("already_integrated");
+	});
+
 	it("keeps tool output compact and refuses to remove a worktree assigned to an active task", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");

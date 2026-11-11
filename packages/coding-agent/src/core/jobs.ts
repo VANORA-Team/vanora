@@ -40,11 +40,28 @@ interface Job extends JobSnapshot {
 const jobs = new Map<string, Job>();
 const jobsHealth = processHealth.claim("jobs");
 const sessionDeliveries = new Map<string, (job: JobSnapshot) => void>();
+/** Owners that take over delivery for a session, such as the scheduler for its child agents. */
+const jobRoutes = new Map<string, (job: JobSnapshot) => void>();
 
 /** Register how a session receives the results of its finished background jobs. */
 export function setJobSessionDelivery(sessionId: string, deliver: ((job: JobSnapshot) => void) | undefined): void {
 	if (deliver) sessionDeliveries.set(sessionId, deliver);
 	else sessionDeliveries.delete(sessionId);
+}
+
+/**
+ * Route a session's finished background jobs to its owner instead of the session's own delivery.
+ * A route outlives the session object, so a reopened session stays routed.
+ */
+export function routeJobResults(sessionId: string, deliver: ((job: JobSnapshot) => void) | undefined): void {
+	if (deliver) jobRoutes.set(sessionId, deliver);
+	else jobRoutes.delete(sessionId);
+}
+
+/** The text a finished background job is reported with. */
+export function jobResultText(job: JobSnapshot): string {
+	const status = job.status === "exited" ? `exit ${job.exitCode ?? "unknown"}` : job.status;
+	return `Background job ${job.id} finished (${status}): ${job.command}\n\n${job.output.slice(-4000)}`;
 }
 
 function snapshot(job: Job): JobSnapshot {
@@ -105,7 +122,9 @@ export function startJob(start: JobStart): {
 		job.exitCode = exitCode;
 		job.finishedAt = new Date().toISOString();
 		clearTimeout(job.timer);
-		const deliver = job.sessionId ? sessionDeliveries.get(job.sessionId) : undefined;
+		const deliver = job.sessionId
+			? (jobRoutes.get(job.sessionId) ?? sessionDeliveries.get(job.sessionId))
+			: undefined;
 		if (!job.delivered && deliver) {
 			job.delivered = true;
 			deliver(snapshot(job));

@@ -758,4 +758,39 @@ describe("native child sessions", () => {
 		expect(texts.filter((text) => text.includes("entry is src/parser.ts:80"))).toHaveLength(1);
 		await expect(host.message(sender.id, stranger.id, "hello")).rejects.toThrow("Unknown child session");
 	});
+
+	it("redelivers a queued peer message after a restart, exactly once, and never swallows its resend", async () => {
+		const initial = await createHarness();
+		harnesses.push(initial);
+		const manager = SessionManager.create(initial.tempDir, join(initial.tempDir, "sessions"));
+		const { host, root, children } = await setup(manager);
+		const rootId = root.session.sessionId;
+		const sender = await host.create({ parentId: rootId, name: "scout-a" });
+		const recipient = await host.create({ parentId: rootId, name: "scout-b" });
+		children[1].setResponses([fauxAssistantMessage("first pass")]);
+		await host.send(recipient.id, "start reviewing");
+		await host.wait(recipient.id);
+		expect(await host.message(sender.id, recipient.id, "entry is src/lexer.ts:12", { messageId: "m-9" })).toEqual({
+			messageId: "m-9",
+		});
+		// The process stops before the recipient's next turn: the in-memory queue is gone.
+		await host.dispose();
+
+		const restored = await setup(SessionManager.open(manager.getSessionFile()!));
+		await restored.host.restore(restored.root.session.sessionId);
+		const reopened = restored.children.find((child) => child.session.sessionId === recipient.id)!;
+		// Reopening queued it again, so a resend now is the duplicate it is.
+		expect(
+			await restored.host.message(sender.id, recipient.id, "entry is src/lexer.ts:12", { messageId: "m-9" }),
+		).toEqual({ messageId: "m-9", duplicate: true });
+		reopened.setResponses([fauxAssistantMessage("checked line 12")]);
+		await restored.host.send(recipient.id, "continue");
+		await restored.host.wait(recipient.id);
+		const texts = reopened.session.messages.map(getMessageText);
+		expect(texts.filter((text) => text.includes("entry is src/lexer.ts:12"))).toHaveLength(1);
+		// Delivered now, a later resend stays a duplicate.
+		expect(
+			await restored.host.message(sender.id, recipient.id, "entry is src/lexer.ts:12", { messageId: "m-9" }),
+		).toEqual({ messageId: "m-9", duplicate: true });
+	});
 });

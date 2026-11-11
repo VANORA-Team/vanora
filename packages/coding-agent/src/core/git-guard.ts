@@ -6,7 +6,9 @@
 
 /**
  * Subcommands that move branches, rewrite history or discard work. `pull` merges or rebases,
- * `am` applies and commits, `cherry-pick` and `revert` commit: they are the same operations.
+ * `am` applies and commits, `cherry-pick` and `revert` commit, `update-ref` moves any ref: they
+ * are the same operations. `restore`, `branch` and `tag` are refused only in the forms that discard
+ * work or move refs (see `conditionalRefusal`).
  */
 const DENIED_GIT: Readonly<Record<string, true>> = {
 	push: true,
@@ -23,7 +25,42 @@ const DENIED_GIT: Readonly<Record<string, true>> = {
 	am: true,
 	"cherry-pick": true,
 	revert: true,
+	"update-ref": true,
 };
+
+/** Long options of `git branch` that delete, force-move or rename a branch. */
+const BRANCH_REF_OPTIONS: Readonly<Record<string, true>> = {
+	"--delete": true,
+	"--force": true,
+	"--move": true,
+};
+
+/** Whether a word is a short-flag cluster (`-df`) holding any of the letters in `flags`. */
+function hasShortFlag(word: string, flags: string): boolean {
+	return /^-[A-Za-z]+$/.test(word) && [...word.slice(1)].some((flag) => flags.includes(flag));
+}
+
+/** Why `restore`, `branch` or `tag` with these arguments discards work or moves refs; undefined otherwise. */
+function conditionalRefusal(subcommand: string, args: readonly string[]): string | undefined {
+	const options = args.slice(0, args.includes("--") ? args.indexOf("--") : undefined);
+	if (subcommand === "restore") {
+		// Only `--staged` alone touches nothing but the index; the working tree is where work lives.
+		const staged = options.some((word) => word === "--staged" || hasShortFlag(word, "S"));
+		const worktree = options.some((word) => word === "--worktree" || hasShortFlag(word, "W"));
+		return staged && !worktree ? undefined : refusal("restore", "it overwrites working-tree files");
+	}
+	if (subcommand === "branch") {
+		const moves = options.some(
+			(word) => BRANCH_REF_OPTIONS[word.split("=")[0]!] === true || hasShortFlag(word, "dDfmMC"),
+		);
+		return moves ? refusal("branch with -d/-D/-f/-m/-M/-C", "it deletes, moves or overwrites a branch") : undefined;
+	}
+	if (subcommand === "tag") {
+		const moves = options.some((word) => word === "--delete" || word === "--force" || hasShortFlag(word, "df"));
+		return moves ? refusal("tag with -d/-f", "it deletes or moves a tag") : undefined;
+	}
+	return undefined;
+}
 
 /** Git global options that take the next word as their value. */
 const GIT_VALUE_OPTIONS: Readonly<Record<string, true>> = {
@@ -127,8 +164,8 @@ function executableName(word: string): string {
 	return base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
 }
 
-function refusal(subcommand: string): string {
-	return `git ${subcommand} is refused for subagents: it moves branches, rewrites history or discards work. The harness commits a succeeded worker's changes itself; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available.`;
+function refusal(subcommand: string, why = "it moves branches, rewrites history or discards work"): string {
+	return `git ${subcommand} is refused for subagents: ${why}. The harness commits a succeeded worker's changes itself; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available.`;
 }
 
 /** Skip a wrapper's options and positionals; the rest is the command it runs. */
@@ -164,6 +201,8 @@ function checkGit(args: readonly string[], depth: number): string | undefined {
 	const subcommand = args[index];
 	if (!subcommand) return undefined;
 	if (DENIED_GIT[subcommand] === true) return refusal(subcommand);
+	const conditional = conditionalRefusal(subcommand, args.slice(index + 1));
+	if (conditional) return conditional;
 	if (subcommand === "submodule") {
 		const rest = args.slice(index + 1);
 		const foreach = rest.indexOf("foreach");
@@ -272,10 +311,26 @@ export function deniedShellReason(script: string, depth = 0): string | undefined
 	return undefined;
 }
 
-/** The tool-call guard of every child session with a shell: a `bash` call that runs irreversible git is refused. */
+/**
+ * The tool-call guard of every child session: any tool call that carries a command — a `command`
+ * or `script` string such as `bash` or `powershell` take, or an `argv` array — is refused when it
+ * runs irreversible git. PowerShell's backtick escapes are read through as well.
+ */
 export function shellToolGuard(toolName: string, args: unknown): string | undefined {
-	if (toolName !== "bash" || !args || typeof args !== "object" || !("command" in args)) return undefined;
-	return typeof args.command === "string" ? deniedShellReason(args.command) : undefined;
+	if (!args || typeof args !== "object") return undefined;
+	const record = args as Record<string, unknown>;
+	if (Array.isArray(record.argv) && record.argv.every((word) => typeof word === "string")) {
+		const reason = deniedGitReason(record.argv as string[]);
+		if (reason) return reason;
+	}
+	for (const key of ["command", "script"]) {
+		const script = record[key];
+		if (typeof script !== "string") continue;
+		const reason =
+			deniedShellReason(script) ?? (toolName === "bash" ? undefined : deniedShellReason(script.replaceAll("`", "")));
+		if (reason) return reason;
+	}
+	return undefined;
 }
 
 /** The content of a `$( ... )` starting after its opening parenthesis, and the index past its close. */

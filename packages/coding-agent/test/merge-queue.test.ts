@@ -2,6 +2,19 @@ import { describe, expect, it } from "vitest";
 import { createMergeQueue } from "../src/core/merge-queue.ts";
 import { TaskStore } from "../src/core/task-store.ts";
 
+/** The worktree operations a test does not exercise; they must not be reached. */
+const untouched = {
+	async abortRebase(): Promise<void> {
+		throw new Error("unexpected abortRebase");
+	},
+	async reapplyOnto(): Promise<{ conflicts: string[] }> {
+		throw new Error("unexpected reapplyOnto");
+	},
+	async commitAll(): Promise<string | undefined> {
+		throw new Error("unexpected commitAll");
+	},
+};
+
 function setup() {
 	const store = new TaskStore();
 	const request = store.addRequest("land two changes");
@@ -15,6 +28,7 @@ function setup() {
 		store,
 		mainlineId: "root",
 		worktrees: {
+			...untouched,
 			async integrate(sourceId, targetId) {
 				calls.push(`${sourceId}->${targetId}`);
 				return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
@@ -67,6 +81,7 @@ describe("merge queue", () => {
 			store,
 			mainlineId: "root",
 			worktrees: {
+				...untouched,
 				async integrate() {
 					return { state: "conflict", sourceSha: "main-sha", message: "Rebase conflict in main: a.ts" };
 				},
@@ -94,6 +109,7 @@ describe("merge queue", () => {
 			store,
 			mainlineId: "root",
 			worktrees: {
+				...untouched,
 				async integrate() {
 					throw new Error("git exploded");
 				},
@@ -122,6 +138,7 @@ describe("merge queue", () => {
 			},
 			cwdOf: async () => "/repo",
 			worktrees: {
+				...untouched,
 				async integrate() {
 					return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
 				},
@@ -143,6 +160,7 @@ describe("merge queue", () => {
 			run: async () => ({ exitCode: 1, output: "1 failing test" }),
 			cwdOf: async () => "/repo",
 			worktrees: {
+				...untouched,
 				async integrate() {
 					return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
 				},
@@ -174,5 +192,72 @@ describe("merge queue", () => {
 		await expect(queue.land(first.id)).rejects.toThrow(/needs a review/);
 		store.updateLanding(first.id, { state: "checked", checkedAt: 30 });
 		expect(await queue.land(first.id)).toEqual({ commit: "abc123" });
+	});
+
+	it("never leaves a conflicted rebase in the task worktree: it is aborted and the branch reapplied as edits", async () => {
+		const { store, second } = setup();
+		const calls: string[] = [];
+		const queue = createMergeQueue({
+			store,
+			mainlineId: "root",
+			worktrees: {
+				...untouched,
+				async integrate() {
+					return { state: "conflict", sourceSha: "main-sha", message: "Rebase conflict in wt: a.ts" };
+				},
+				async headCommit() {
+					return "unused";
+				},
+				async abortRebase(id) {
+					calls.push(`abort ${id}`);
+				},
+				async reapplyOnto(id, onto) {
+					calls.push(`reapply ${id} ${onto}`);
+					return { conflicts: ["a.ts"] };
+				},
+			},
+		});
+		await queue.request(second.id);
+		const outcome = await queue.rebase(second.id);
+		expect(calls).toEqual(["abort feature", "reapply feature main-sha"]);
+		expect(outcome).toMatchObject({ state: "conflict", conflicts: ["a.ts"] });
+		// No `git rebase --continue` is asked of anyone: what is left are files with markers.
+		expect(outcome.message).not.toContain("rebase --continue");
+		expect(store.requireLanding(second.id)).toMatchObject({
+			state: "checked",
+			checkedAt: 0,
+			requestedAt: 0,
+			baseSha: "main-sha",
+		});
+	});
+
+	it("commits a reapplied branch whose combined change applies cleanly and counts it as rebased", async () => {
+		const { store, second } = setup();
+		const committed: string[] = [];
+		const queue = createMergeQueue({
+			store,
+			mainlineId: "root",
+			worktrees: {
+				...untouched,
+				async integrate() {
+					return { state: "conflict", sourceSha: "main-sha", message: "Rebase conflict in wt: a.ts" };
+				},
+				async headCommit() {
+					return "unused";
+				},
+				async abortRebase() {},
+				async reapplyOnto() {
+					return { conflicts: [] };
+				},
+				async commitAll(id, message) {
+					committed.push(`${id}: ${message.split("\n")[0]}`);
+					return "new-sha";
+				},
+			},
+		});
+		await queue.request(second.id);
+		expect(await queue.rebase(second.id)).toMatchObject({ state: "rebased" });
+		expect(committed).toEqual(["feature: chore(task): reapply 骨架 onto main-sha"]);
+		expect(store.requireLanding(second.id)).toMatchObject({ state: "rebased", checkedAt: 0, baseSha: "main-sha" });
 	});
 });

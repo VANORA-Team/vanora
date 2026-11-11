@@ -4,12 +4,23 @@ import { canLand, canRequest, type MergeCandidate } from "./merges.ts";
 import type { TaskStore } from "./task-store.ts";
 import type { PendingItem } from "./task-tree.ts";
 
+/** What rebasing an admitted branch onto the mainline did. */
+export type RebaseOutcome =
+	| { state: "rebased" | "already_integrated"; message: string }
+	| { state: "conflict"; message: string; conflicts: string[] };
+
 export interface MergeQueue {
 	candidates(): MergeCandidate[];
 	/** First gate: admit the branch to the landing flow. */
 	request(landingId: string): Promise<void>;
-	/** Rebase the admitted branch onto the current mainline; it then needs its own review. */
-	rebase(landingId: string): Promise<{ state: "rebased" | "already_integrated"; message: string }>;
+	/**
+	 * Rebase the admitted branch onto the current mainline; it then needs its own review. A rebase
+	 * that conflicts never stays half-done: it is aborted and the branch's changes are laid onto the
+	 * mainline as plain edits. When they apply cleanly the harness commits them and the branch counts
+	 * as rebased; otherwise the conflicted files keep their markers, uncommitted, and the landing
+	 * retreats past the first gate.
+	 */
+	rebase(landingId: string): Promise<RebaseOutcome>;
 	/** Second gate: land a branch reviewed on the current mainline; returns the new commit. */
 	land(landingId: string): Promise<{ commit: string }>;
 }
@@ -77,8 +88,12 @@ export interface MergeWorktrees {
 		message: string;
 	}>;
 	headCommit(id: string): Promise<string>;
-	/** Ends a half-done rebase in the worktree; optional so test queues need not fake it. */
-	abortRebase?(worktreeId: string): Promise<void>;
+	/** Ends a half-done rebase in the worktree. */
+	abortRebase(worktreeId: string): Promise<void>;
+	/** Lays the worktree branch's own changes onto `ontoSha` as uncommitted edits; returns the conflicted paths. */
+	reapplyOnto(worktreeId: string, ontoSha: string): Promise<{ conflicts: string[] }>;
+	/** Commits every change in the worktree on its branch; undefined when nothing changed. */
+	commitAll(worktreeId: string, message: string): Promise<string | undefined>;
 }
 
 export function createMergeQueue(options: {
@@ -105,7 +120,39 @@ export function createMergeQueue(options: {
 			// Bring the mainline's new commits into the branch. The mainline itself does not move, so a
 			// slow review never blocks it.
 			const integrated = await worktrees.integrate(mainlineId, landing.worktreeId);
-			if (integrated.state === "conflict") throw new Error(integrated.message);
+			if (integrated.state === "conflict") {
+				// No agent may run `git rebase`, so a rebase left in progress could only be finished by
+				// hand, and a commit made inside it would land on a detached HEAD. Drop it, and lay the
+				// branch's changes onto the mainline as plain edits instead.
+				await worktrees.abortRebase(landing.worktreeId);
+				const { conflicts } = await worktrees.reapplyOnto(landing.worktreeId, integrated.sourceSha);
+				const onto = integrated.sourceSha.slice(0, 12);
+				if (conflicts.length === 0) {
+					const title = store.requireTask(landing.taskId).title.split("\n")[0]!.trim();
+					await worktrees.commitAll(
+						landing.worktreeId,
+						`chore(task): reapply ${title.length > 60 ? `${title.slice(0, 59)}…` : title} onto ${onto}\n\nThe rebase onto the mainline conflicted commit by commit; the branch's combined change applied cleanly.`,
+					);
+					store.updateLanding(landingId, { state: "rebased", checkedAt: 0, baseSha: integrated.sourceSha });
+					return {
+						state: "rebased",
+						message: `Reapplied the branch's changes onto mainline ${onto} as one commit`,
+					};
+				}
+				// The branch now sits on the mainline with its conflicts uncommitted; the approval was for
+				// a tree that no longer exists, so the landing retreats past the first gate.
+				store.updateLanding(landingId, {
+					state: "checked",
+					checkedAt: 0,
+					requestedAt: 0,
+					baseSha: integrated.sourceSha,
+				});
+				return {
+					state: "conflict",
+					conflicts,
+					message: `The branch's changes were laid onto mainline ${onto} as uncommitted edits; conflict markers remain in ${conflicts.join(", ")}`,
+				};
+			}
 			// The tree moved, so the previous review no longer describes it; the branch now sits on
 			// the mainline commit it was rebased onto.
 			store.updateLanding(landingId, {
@@ -129,7 +176,7 @@ export function createMergeQueue(options: {
 				if (integrated.state === "conflict") {
 					// The mainline moved past the branch since admission. Drop the half-done rebase,
 					// retreat past both gates, and let the next cycle redo the whole admit flow.
-					await worktrees.abortRebase?.(mainlineId);
+					await worktrees.abortRebase(mainlineId);
 					store.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
 					throw new Error(integrated.message);
 				}

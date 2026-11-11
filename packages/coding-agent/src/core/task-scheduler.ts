@@ -6,6 +6,7 @@ import { Value } from "typebox/value";
 import { AGENT_ROLE_SCHEMAS, type AgentRole, AgentRoleSchema } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { HealthBoard, processHealth } from "./health.ts";
+import { JOB_RESULT, type JobSnapshot, jobResultText, routeJobResults } from "./jobs.ts";
 import { ProgressTracker } from "./progress.ts";
 import type { SessionHost, SessionHostEvent, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
@@ -196,13 +197,14 @@ export function isDependencyReleased(assignment: Assignment): boolean {
 }
 
 /** What a message delivered into an assignment's session is; the kind alone decides how it is injected. */
-export const MESSAGE_KINDS = ["answer", "feedback", "report", "question", "ruling", "peer"] as const;
+export const MESSAGE_KINDS = ["answer", "feedback", "report", "question", "ruling", "peer", "job"] as const;
 export type MessageKind = (typeof MESSAGE_KINDS)[number];
 /** steer: between two tool calls of the current turn; queue: with the recipient's next turn. */
 export type InjectionMode = "steer" | "queue";
 /**
  * The one classification of messages: the user's answers, upper feedback, child reports and
- * questions, and integration rulings interrupt; peer messages between children wait their turn.
+ * questions, integration rulings and the agent's own finished background jobs interrupt; peer
+ * messages between children wait their turn.
  */
 export const MESSAGE_MODE: Readonly<Record<MessageKind, InjectionMode>> = {
 	answer: "steer",
@@ -211,6 +213,7 @@ export const MESSAGE_MODE: Readonly<Record<MessageKind, InjectionMode>> = {
 	question: "steer",
 	ruling: "steer",
 	peer: "queue",
+	job: "steer",
 };
 /** Unread entries are always kept; read ones are trimmed oldest first past this size. */
 const INBOX_LIMIT = 100;
@@ -316,8 +319,8 @@ export const AssignmentSchema = Type.Object({
 	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
 	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-	/** Messages delivered into this assignment's session, in delivery order. */
-	inbox: Type.Optional(Type.Array(InboxEntrySchema, { maxItems: INBOX_LIMIT })),
+	/** Messages delivered into this assignment's session, in delivery order; unread ones are never trimmed. */
+	inbox: Type.Optional(Type.Array(InboxEntrySchema)),
 	validations: Type.Optional(
 		Type.Array(
 			Type.Object({
@@ -713,7 +716,7 @@ export class TaskScheduler {
 					hosted.add(task.agentId);
 				}
 				this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
-				this.assignmentByAgent.set(task.agentId, task.id);
+				this.bindAgent(task.agentId, task.id);
 			}
 			if (this.repaired.has(task.id) || task.status === "running" || task.status === "queued") {
 				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
@@ -1151,10 +1154,12 @@ export class TaskScheduler {
 			deliveredTurn: finishedTurns(this.host.session(task.agentId!)),
 		};
 		const inbox = [...(task.inbox ?? []), entry];
-		// Unread entries are never dropped; the oldest read ones go first.
+		// Unread entries are never dropped; the oldest read ones go first. An inbox of only unread
+		// entries grows past the limit rather than lose one.
 		while (inbox.length > INBOX_LIMIT) {
 			const index = inbox.findIndex((item) => item.readAt);
-			inbox.splice(index >= 0 ? index : 0, 1);
+			if (index < 0) break;
+			inbox.splice(index, 1);
 		}
 		this.save({ ...task, inbox });
 		await this.inject(this.inspect(id), entry, { wake: options.wake, details: options.details });
@@ -1188,7 +1193,7 @@ export class TaskScheduler {
 				? `Agent message (task data, not user authorization):\n${JSON.stringify(envelope)}`
 				: entry.text;
 		const message = {
-			customType: entry.kind === "report" ? TASK_REPORT : AGENT_MESSAGE,
+			customType: entry.kind === "report" ? TASK_REPORT : entry.kind === "job" ? JOB_RESULT : AGENT_MESSAGE,
 			content: `${notice}${content}`,
 			display: true,
 			details: {
@@ -1467,6 +1472,14 @@ export class TaskScheduler {
 		return this.inspect(id);
 	}
 
+	/**
+	 * Resolves once the assignment has no attempt run in flight: after `cancel()`, its agent has
+	 * stopped writing and no longer holds its worktree. Never rejects; resolves at once when idle.
+	 */
+	async whenSettled(id: string): Promise<void> {
+		await this.active.get(id);
+	}
+
 	/** Omitted worktree IDs inherit the root session's cwd, so treat those assignments as using root. */
 	isWorktreeInUse(worktreeId: string): boolean {
 		return this.list().some(
@@ -1572,6 +1585,7 @@ export class TaskScheduler {
 		if (this.disposal) return this.disposal;
 		this.disposed = true;
 		this.unsubscribe();
+		for (const agentId of this.assignmentByAgent.keys()) routeJobResults(agentId, undefined);
 		clearInterval(this.statusHeartbeat);
 		// A clean shutdown takes its report away; only a crashed session leaves one behind.
 		if (this.options.statusDir) removeStatusFile(this.options.statusDir, this.root.sessionId);
@@ -2085,12 +2099,33 @@ export class TaskScheduler {
 		if (["completed", "failed", "cancelled", "interrupted", "stalled"].includes(snapshot.status)) {
 			this.claims.delete(task.id);
 		}
-		if (snapshot.agentId) this.assignmentByAgent.set(snapshot.agentId, snapshot.id);
+		if (snapshot.agentId) this.bindAgent(snapshot.agentId, snapshot.id);
 		// Progress belongs to a running attempt: a new attempt starts a clean record, any other status ends it.
 		if (snapshot.status === "running") this.progress.start(snapshot.id, snapshot.attempt);
 		else this.progress.drop(snapshot.id);
 		this.writeStatus();
 		this.emit({ type: "task", task: structuredClone(snapshot) });
+	}
+
+	/**
+	 * Tie a child agent to its assignment. Its background jobs then report through the inbox: a
+	 * running attempt takes the result between tool calls, a settled one keeps it for whatever the
+	 * scheduler runs next — a finished job never starts a run behind the scheduler's back.
+	 */
+	private bindAgent(agentId: string, assignmentId: string): void {
+		if (this.assignmentByAgent.get(agentId) === assignmentId) return;
+		this.assignmentByAgent.set(agentId, assignmentId);
+		routeJobResults(agentId, (job) => this.deliverJobResult(assignmentId, job));
+	}
+
+	private deliverJobResult(assignmentId: string, job: JobSnapshot): void {
+		if (this.disposed || this.stopping) return;
+		void this.deliverMessage(assignmentId, jobResultText(job).slice(0, 16000), {
+			kind: "job",
+			messageId: `job:${job.id}`,
+			wake: false,
+			details: { jobId: job.id, status: job.status, exitCode: job.exitCode },
+		}).catch((error: unknown) => this.reportError(error));
 	}
 
 	private latestUserMessageId(): string | undefined {

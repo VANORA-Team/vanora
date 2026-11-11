@@ -1,6 +1,7 @@
+import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { getAgentDir } from "../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import type { AgentRole } from "./agent-roles.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { runChildExec } from "./child-exec.ts";
@@ -9,13 +10,13 @@ import type { ToolDefinition } from "./extensions/types.ts";
 import { shellToolGuard } from "./git-guard.ts";
 import { commitTaskWork, settleWorkerSubtask } from "./harness-commit.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
-import { createMergeQueue, type MergeQueue, raiseLandingApproval } from "./merge-queue.ts";
+import { createMergeQueue, type MergeQueue, type RebaseOutcome, raiseLandingApproval } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
 import { HOST_CHILD_DELETED } from "./session-host-state.ts";
-import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
+import { applyToolModifiers, isToolModifier, SettingsManager } from "./settings-manager.ts";
 import { createSupervisor, type HealthFact, type Supervisor } from "./supervisor.ts";
 import { TaskDispatcher } from "./task-bridge.ts";
 import type { TaskSchedulerEvent } from "./task-scheduler.ts";
@@ -55,6 +56,7 @@ import {
 	CAPTURE_BLOCKS,
 	type CaptureMode,
 	captureFromAnswer,
+	excludeFromGit,
 	findRepoRoot,
 	removeScratch,
 	suggestCapture,
@@ -242,7 +244,19 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	const managedWorktrees = worktreeManager;
 	/** The repository root: AGENTS.md and manifests are read here, and drafts live under its `.vanora/scratch/`. */
 	const projectRoot = await findRepoRoot(root.sessionManager.getCwd());
-	/** A capture the user confirmed this session when project settings could not be written (untrusted project). */
+	/**
+	 * The capture declaration is project settings bound to the repository root, not to wherever the
+	 * session started: from a subdirectory the root's own `.vanora/settings.json` is read and written.
+	 */
+	const sessionProjectDir = root.settingsManager.getProjectResourceRoot() ?? root.sessionManager.getCwd();
+	const captureSettings =
+		(await realpath(sessionProjectDir).catch(() => sessionProjectDir)) ===
+		(await realpath(projectRoot).catch(() => projectRoot))
+			? root.settingsManager
+			: SettingsManager.create(projectRoot, options.agentDir ?? getAgentDir(), {
+					projectTrusted: root.settingsManager.isProjectTrusted(),
+				});
+	/** A capture the user confirmed this session when project settings could not be written. */
 	let sessionCapture: { mode: CaptureMode } | undefined;
 	const resolveWorktree =
 		options.resolveWorktree ?? (managedWorktrees ? (id: string) => managedWorktrees.resolveWorktree(id) : undefined);
@@ -428,7 +442,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				return undefined;
 			}
 		},
-		// Delivery discloses what the task's agents were told but never read.
+		// Delivery discloses what the task's agents were told but never read; a finished background
+		// job's result is not a message and stays out of the summary.
 		unreadMessages: (taskId) => {
 			const task = taskStore.requireTask(taskId);
 			const recipients = new Map<string, string>();
@@ -437,6 +452,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				if (subtask.assignmentId) recipients.set(subtask.assignmentId, subtask.id);
 			return getScheduler()
 				.unreadMessages([...recipients.keys()])
+				.filter(({ entry }) => entry.kind !== "job")
 				.map(({ assignmentId, entry }) => ({
 					recipient: recipients.get(assignmentId) ?? assignmentId,
 					kind: entry.kind,
@@ -464,8 +480,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					// An assignment or session the host no longer knows has no run left to stop.
 				}
 			}
-			// Cancelling only asks a run to stop; the work is committed once every run has stopped writing.
-			await Promise.all(agents.map((agentId) => scheduler.host.stop(agentId).catch(() => undefined)));
+			// Cancelling only asks a run to stop; the work is committed and HEAD read once every run
+			// has ended, so no agent is still mid-tool-call writing into the worktree.
+			await Promise.all([
+				...agents.map((agentId) => scheduler.host.stop(agentId).catch(() => undefined)),
+				...assignments.map((assignmentId) => scheduler.whenSettled(assignmentId)),
+			]);
 			if (!worktreeManager) return [];
 			return commitTaskWork({
 				store: taskStore,
@@ -488,7 +508,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					return worktreeManager.diffFiles(worktreeId, base);
 				}
 			: undefined,
-		captureDeclaration: () => root.settingsManager.getOrchestrationCapture() ?? sessionCapture,
+		captureDeclaration: () => captureSettings.getOrchestrationCapture() ?? sessionCapture,
 		suggestCapture: () => suggestCapture(projectRoot),
 		writeVisualDraft: (taskId, index, visual) =>
 			writeVisualDraft({
@@ -1026,23 +1046,33 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			const landing = taskStore.requireLanding(landingId);
 			const task = taskStore.requireTask(landing.taskId);
 			await mergeQueue.request(landingId);
-			try {
-				await mergeQueue.rebase(landingId);
-			} catch (error) {
-				// A conflict sends the branch back to work: the landing retreats past the first gate,
-				// so the next cycle re-raises "landing_request" instead of reusing the stale approval.
+			const sendBack = async (text: string) => {
+				// The landing retreats past the first gate, so the next cycle re-raises "landing_request"
+				// instead of reusing the stale approval.
 				taskStore.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
 				if (taskStore.requireTask(landing.taskId).phase === "integrating")
 					taskStore.moveTask(landing.taskId, "active");
-				const message = error instanceof Error ? error.message : String(error);
 				// Only the lead knows which worker can resolve this; an unscheduled packetless dispatch
-				// would be rejected outright, so the conflict resolution is the lead's to arrange.
+				// would be rejected outright, so the resolution is the lead's to arrange.
 				if (task.leadAssignmentId)
-					await getScheduler().sendAssignment(
-						task.leadAssignmentId,
-						`用户批准纳入合并，但 rebase 冲突：landing 已回退。请自行安排 worker 解决冲突（${message}），解决后重新请求交付。`,
-						{ kind: "ruling", continueIdle: true },
-					);
+					await getScheduler().sendAssignment(task.leadAssignmentId, text, { kind: "ruling", continueIdle: true });
+			};
+			let rebased: RebaseOutcome;
+			try {
+				rebased = await mergeQueue.rebase(landingId);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				await sendBack(
+					`用户批准纳入合并，但把分支移到主线上失败：landing 已回退，分支保持原样（${message}）。处理后重新请求交付。`,
+				);
+				return;
+			}
+			if (rebased.state === "conflict") {
+				// The harness already aborted the rebase and laid the branch's changes onto the mainline;
+				// what is left is ordinary file editing that a worker can do.
+				await sendBack(
+					`用户批准纳入合并，但 rebase 冲突：harness 已中止 rebase，并把本分支的改动作为未提交的修改重放到主线之上（原分支头保存在 refs/vanora/reapplied/${landing.worktreeId}）。冲突文件里留有冲突标记：${rebased.conflicts.join("、")}。请派 worker 只编辑这些文件、去掉冲突标记并合出正确内容（不要运行任何 git 命令）；worker 成功后由 harness 提交，然后重新请求交付。`,
+				);
 				return;
 			}
 			await dispatchLandingRecheck(landing);
@@ -1104,6 +1134,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 				await startNextQueued();
 			},
+			// Stopping returns at once (root tools share this host); removal waits for the runs to end.
 			stopSubtask: async (subtaskId) => {
 				await dispatcher.stop(subtaskId).catch(() => undefined);
 			},
@@ -1126,7 +1157,20 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				: undefined,
 			removeWorktree: worktreeManager
 				? async (worktreeId) => {
-						if (getScheduler().isWorktreeInUse(worktreeId))
+						const scheduler = getScheduler();
+						// A run that was already told to stop (a cancelled subtask of an abandoned task) still
+						// holds the worktree until it ends; wait for those, refuse only live work.
+						await Promise.all(
+							scheduler
+								.list()
+								.filter(
+									(assignment) =>
+										assignment.worktreeId === worktreeId &&
+										!["created", "queued", "running"].includes(assignment.status),
+								)
+								.map((assignment) => scheduler.whenSettled(assignment.id)),
+						);
+						if (scheduler.isWorktreeInUse(worktreeId))
 							throw new Error(`Worktree ${worktreeId} is still used by a running assignment`);
 						await worktreeManager.remove(worktreeId);
 					}
@@ -1354,9 +1398,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					});
 					return;
 				}
-				let stored = "已写入项目配置";
+				let stored = "已写入仓库根的项目配置";
 				try {
-					root.settingsManager.setProjectOrchestrationCapture({
+					// The settings file sits in the root worktree; an untracked file there would block
+					// every landing, so it is kept out of Git first (a tracked one is refused instead).
+					await excludeFromGit(projectRoot, `${CONFIG_DIR_NAME}/settings.json`);
+					captureSettings.setProjectOrchestrationCapture({
 						mode: confirmed.mode,
 						source: confirmed.source,
 						confirmedAt: new Date().toISOString(),

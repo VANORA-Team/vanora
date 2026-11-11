@@ -4,8 +4,8 @@
  * draft and an actual render.
  */
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { appendFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
 import { truncateToWidth, visibleWidth } from "@vanora/tui";
 import { stripAnsi } from "../utils/ansi.ts";
 import type { OrchestrationCapture } from "./settings-schema.ts";
@@ -184,22 +184,41 @@ export function captureFromAnswer(
 	return fromOption(options.find((option) => option.label === named)) ?? { mode: named, source: "user" };
 }
 
-/** The repository root holding `cwd`, or `cwd` itself outside Git. */
-export function findRepoRoot(cwd: string): Promise<string> {
-	const { promise, resolve: resolveRoot } = Promise.withResolvers<string>();
-	const child = spawn("git", ["rev-parse", "--show-toplevel"], {
-		cwd,
-		shell: false,
-		windowsHide: true,
-		stdio: ["ignore", "pipe", "ignore"],
-	});
-	let output = "";
+/** Run git and collect its exit code and stdout; a git that cannot start reports code -1. */
+function runGit(cwd: string, args: readonly string[]): Promise<{ code: number; stdout: string }> {
+	const { promise, resolve: settle } = Promise.withResolvers<{ code: number; stdout: string }>();
+	const child = spawn("git", args, { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+	let stdout = "";
 	child.stdout?.on("data", (chunk: Buffer | string) => {
-		output += chunk.toString();
+		stdout += chunk.toString();
 	});
-	child.once("error", () => resolveRoot(cwd));
-	child.once("close", (code) => resolveRoot(code === 0 && output.trim() ? output.trim() : cwd));
+	child.once("error", () => settle({ code: -1, stdout }));
+	child.once("close", (code) => settle({ code: code ?? -1, stdout }));
 	return promise;
+}
+
+/** The repository root holding `cwd`, or `cwd` itself outside Git. */
+export async function findRepoRoot(cwd: string): Promise<string> {
+	const top = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+	return top.code === 0 && top.stdout.trim() ? top.stdout.trim() : cwd;
+}
+
+/**
+ * Keep a harness-written file at `path` (relative to the repository root, `/`-separated) out of
+ * Git, so writing it never leaves the root worktree dirty: an untracked file is added to the
+ * repository's `info/exclude`, which lives outside every worktree. A file Git already tracks cannot
+ * be ignored, so writing it would dirty the checkout: that throws. Outside Git nothing happens.
+ */
+export async function excludeFromGit(repoRoot: string, path: string): Promise<void> {
+	const exclude = await runGit(repoRoot, ["rev-parse", "--git-path", "info/exclude"]);
+	if (exclude.code !== 0 || !exclude.stdout.trim()) return;
+	if ((await runGit(repoRoot, ["ls-files", "--error-unmatch", "--", path])).code === 0)
+		throw new Error(`${path} is tracked by Git; writing it would leave the root worktree with uncommitted changes`);
+	if ((await runGit(repoRoot, ["check-ignore", "-q", "--no-index", "--", path])).code === 0) return;
+	const file = resolve(repoRoot, exclude.stdout.trim());
+	await mkdir(dirname(file), { recursive: true });
+	const existing = await readFile(file, "utf8").catch(() => "");
+	await appendFile(file, `${existing && !existing.endsWith("\n") ? "\n" : ""}/${path}\n`);
 }
 
 /** `<repo>/.vanora/scratch`: drafts of every session, ignored by Git through its own `.gitignore`. */

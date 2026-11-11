@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -870,6 +871,96 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(tree(successorId)?.worktrees[0]?.worktreeId).not.toBe("root"));
 		const successorWorktree = await orchestrator.worktrees!.inspect(tree(successorId)!.worktrees[0]!.worktreeId);
 		expect(successorWorktree.head).toBe(amendedHead);
+	});
+
+	it("deletes an abandoned task whose worker is still stopping once that run has ended", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-delete-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		let workerStarted = false;
+		// The worker's model call stays in flight until the test lets it end, abort or not: the
+		// window between "asked to stop" and "stopped" is held open on purpose.
+		const runEnd = Promise.withResolvers<void>();
+		const untilReleased: FauxResponseStep = async () => {
+			workerStarted = true;
+			await runEnd.promise;
+			return fauxAssistantMessage("stopped");
+		};
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager, role }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				child.setResponses(
+					role === "worker" ? [untilReleased] : Array.from({ length: 8 }, () => fauxAssistantMessage("done")),
+				);
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "write notes",
+			request: "write notes",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = (id: string) => orchestrator.taskTrees?.().find((item) => item.taskId === id);
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler.list().find((item) => item.request.role === "lead");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		await runTool(lead, "orchestrator_expectation", {
+			taskId,
+			outcome: "notes 存在",
+			done: [{ claim: "notes.txt 存在", check: "manual" }],
+			assumptions: ["纯文本"],
+			lease: ["notes.txt"],
+		});
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("ready"));
+		const worktreeId = tree(taskId)!.worktrees[0]!.worktreeId;
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "worker",
+			objective: "写 notes",
+			instructions: "write notes.txt",
+			scope: ["notes.txt"],
+			acceptance: ["notes.txt exists"],
+			verification: [{ command: "cat notes.txt", expected: "notes" }],
+		});
+		await vi.waitFor(() => expect(workerStarted).toBe(true));
+
+		// Cancelling returns before the worker's run has ended; deleting right after must wait for it.
+		await runTool(root.session, "orchestrator_task_cancel", { taskId, reason: "用户不要了" });
+		expect(orchestrator.scheduler.isWorktreeInUse(worktreeId)).toBe(true);
+		let outcome: string | undefined;
+		const deleting = orchestrator.deleteNode({ taskId }).then(
+			(value) => {
+				outcome = "deleted";
+				return value;
+			},
+			(error: unknown) => {
+				outcome = error instanceof Error ? error.message : String(error);
+				throw error;
+			},
+		);
+		// The deletion neither fails on the still-running worker nor finishes while it runs.
+		for (let tick = 0; tick < 20; tick++) await setImmediate();
+		expect(outcome).toBeUndefined();
+		runEnd.resolve();
+		await expect(deleting).resolves.toEqual({ deleted: true, taskId });
+		expect(orchestrator.scheduler.isWorktreeInUse(worktreeId)).toBe(false);
+		expect(runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain("worktrees");
 	});
 
 	it("asks for the project's capture before the first visual draft and writes the answer to project settings", async () => {

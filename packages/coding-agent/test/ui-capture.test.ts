@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +9,8 @@ import {
 	captureQuestion,
 	declaredCapture,
 	ensureScratchDir,
+	excludeFromGit,
+	findRepoRoot,
 	normalizeGolden,
 	removeScratch,
 	sideBySide,
@@ -78,6 +81,44 @@ describe("capture declaration", () => {
 			};
 			expect(written.orchestration?.capture?.mode).toBe("tui");
 		});
+	});
+
+	it("binds to the repository root from a subdirectory and keeps the written settings out of Git", async () => {
+		const root = temp();
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" });
+		git("init", "-q");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
+		mkdirSync(join(root, "packages", "app"), { recursive: true });
+		const repoRoot = await findRepoRoot(join(root, "packages", "app"));
+		expect(realpathSync(repoRoot)).toBe(realpathSync(root));
+
+		await excludeFromGit(repoRoot, ".vanora/settings.json");
+		await excludeFromGit(repoRoot, ".vanora/settings.json");
+		// The agent directory sits inside .git so nothing it creates shows up in the status below.
+		const settings = SettingsManager.create(repoRoot, join(root, ".git", "vanora-agent"));
+		settings.setProjectOrchestrationCapture({
+			mode: "text",
+			source: "user",
+			confirmedAt: "2026-11-11T00:00:00.000Z",
+		});
+		await settings.flush();
+		expect(existsSync(join(root, ".vanora", "settings.json"))).toBe(true);
+		// The root worktree stays clean, so landings that require it still run; the entry is written once.
+		expect(git("status", "--porcelain", "--untracked-files=all")).toBe("");
+		expect(readFileSync(join(root, ".git", "info", "exclude"), "utf8").split("\n")).toContain(
+			"/.vanora/settings.json",
+		);
+		expect(
+			readFileSync(join(root, ".git", "info", "exclude"), "utf8")
+				.split("\n")
+				.filter((line) => line === "/.vanora/settings.json"),
+		).toHaveLength(1);
+
+		// A settings file the repository tracks cannot be ignored: writing it would dirty the checkout.
+		writeFileSync(join(root, "tracked.json"), "{}\n");
+		git("add", "tracked.json");
+		await expect(excludeFromGit(repoRoot, "tracked.json")).rejects.toThrow(/tracked by Git/);
 	});
 });
 

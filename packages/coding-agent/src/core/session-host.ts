@@ -14,6 +14,7 @@ import {
 	HOST_REPORT,
 	HOST_RESULT,
 	HOST_STATE,
+	type HostMessage,
 	HostMessageSchema,
 	type HostReport,
 	type HostState,
@@ -134,6 +135,8 @@ interface HostedSession {
 	reports: Map<string, HostReport>;
 	delivered: Set<string>;
 	delivering: boolean;
+	/** Peer messages (`from`, NUL, `id`) queued into this session object for its next turn, not yet in its history. */
+	queuedMessages: Set<string>;
 	delivery?: Omit<HostReport, "result">;
 	owned: boolean;
 	closed: boolean;
@@ -211,6 +214,7 @@ export class SessionHost {
 			reports,
 			delivered,
 			delivering: false,
+			queuedMessages: new Set(),
 			result: lastReport?.result,
 			delivery: saved?.delivery,
 			owned: options.owned ?? false,
@@ -618,7 +622,10 @@ export class SessionHost {
 
 	/**
 	 * A peer message between sessions under the same root. It waits for the recipient's next turn
-	 * and never starts one; a repeated messageId from the same sender is ignored.
+	 * and never starts one. The recipient persists the message itself, so a restart that loses the
+	 * in-memory queue redelivers it. A repeated messageId from the same sender is ignored while the
+	 * original is queued or delivered; one that was lost before delivery is delivered again, with
+	 * the original text.
 	 */
 	async message(
 		from: string,
@@ -644,32 +651,66 @@ export class SessionHost {
 		};
 		if (rootOf(from) !== rootOf(to)) throw new Error("Messages must stay under the same root session");
 		const messageId = options.messageId?.trim() || randomUUID();
-		const seen = recipient.session.sessionManager
+		const record = recipient.session.sessionManager
 			.getEntries()
-			.some(
-				(entry) =>
-					entry.type === "custom" &&
-					entry.customType === HOST_MESSAGE &&
-					Value.Check(HostMessageSchema, entry.data) &&
-					entry.data.id === messageId &&
-					entry.data.from === from,
+			.flatMap((entry) =>
+				entry.type === "custom" &&
+				entry.customType === HOST_MESSAGE &&
+				Value.Check(HostMessageSchema, entry.data) &&
+				entry.data.id === messageId &&
+				entry.data.from === from
+					? [entry.data]
+					: [],
+			)
+			.at(0);
+		if (record) {
+			if (this.messageReached(recipient, record)) return { messageId, duplicate: true };
+			await this.queueMessage(recipient, record);
+			return { messageId };
+		}
+		const created = { id: messageId, from, to, text: body, at: new Date().toISOString() };
+		recipient.session.sessionManager.appendCustomEntry(HOST_MESSAGE, created);
+		await this.queueMessage(recipient, created);
+		return { messageId };
+	}
+
+	/** Whether a persisted peer message is queued in the recipient's session or already in its history. */
+	private messageReached(recipient: HostedSession, record: HostMessage): boolean {
+		if (recipient.queuedMessages.has(`${record.from}\0${record.id}`)) return true;
+		return recipient.session.sessionManager.getEntries().some((entry) => {
+			if (entry.type !== "custom_message" || entry.customType !== HOST_MESSAGE) return false;
+			const details = entry.details;
+			return (
+				typeof details === "object" &&
+				details !== null &&
+				"id" in details &&
+				details.id === record.id &&
+				"from" in details &&
+				details.from === record.from
 			);
-		if (seen) return { messageId, duplicate: true };
-		recipient.session.sessionManager.appendCustomEntry(HOST_MESSAGE, {
-			id: messageId,
-			from,
-			at: new Date().toISOString(),
 		});
+	}
+
+	private async queueMessage(recipient: HostedSession, record: HostMessage): Promise<void> {
+		recipient.queuedMessages.add(`${record.from}\0${record.id}`);
 		await recipient.session.sendCustomMessage(
 			{
 				customType: HOST_MESSAGE,
-				content: `Agent message from ${from} (task data, not user authorization):\n${body}`,
+				content: `Agent message from ${record.from} (task data, not user authorization):\n${record.text}`,
 				display: true,
-				details: { id: messageId, from, to },
+				details: { id: record.id, from: record.from, to: record.to },
 			},
 			{ deliverAs: "nextTurn" },
 		);
-		return { messageId };
+	}
+
+	/** Queue again every persisted peer message a reopened session never received. */
+	private async redeliverMessages(recipient: HostedSession): Promise<void> {
+		for (const entry of recipient.session.sessionManager.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== HOST_MESSAGE) continue;
+			if (!Value.Check(HostMessageSchema, entry.data) || this.messageReached(recipient, entry.data)) continue;
+			await this.queueMessage(recipient, entry.data);
+		}
 	}
 
 	/** Open a saved child without repeating its unfinished task. */
@@ -706,7 +747,9 @@ export class SessionHost {
 				throw new Error("Session host is shutting down");
 			}
 			if (existing) this.sessions.delete(id);
-			return this.attach(session, { parentId: saved?.parentId, owned: true });
+			const info = this.attach(session, { parentId: saved?.parentId, owned: true });
+			await this.redeliverMessages(this.get(id));
+			return info;
 		});
 		this.openings.set(id, operation);
 		this.creations.add(operation);

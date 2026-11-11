@@ -74,6 +74,55 @@ describe("shellToolGuard", () => {
 	it("refuses a worker's bash call that runs irreversible git and lets the rest through", () => {
 		expect(shellToolGuard("bash", { command: "npm test && git commit -am wip" })).toContain("git commit");
 		expect(shellToolGuard("bash", { command: "git diff --stat" })).toBeUndefined();
-		expect(shellToolGuard("read", { command: "git push" })).toBeUndefined();
+		expect(shellToolGuard("read", { path: "src/git-push.ts" })).toBeUndefined();
+	});
+
+	it("guards every tool that carries a command, not only bash", () => {
+		expect(shellToolGuard("powershell", { command: "git reset --hard HEAD~1" })).toContain("git reset");
+		expect(shellToolGuard("powershell", { command: "& git push origin main" })).toContain("git push");
+		// PowerShell's backtick escape does not hide the subcommand.
+		expect(shellToolGuard("powershell", { command: "git re`set --hard" })).toContain("git reset");
+		expect(shellToolGuard("powershell", { command: "git status; Get-ChildItem" })).toBeUndefined();
+		expect(shellToolGuard("some_exec", { argv: ["git", "stash"] })).toContain("git stash");
+		expect(shellToolGuard("some_exec", { script: "git clean -fdx" })).toContain("git clean");
+	});
+});
+
+describe("work-discarding and ref-moving forms of otherwise safe verbs", () => {
+	it("refuses git restore unless it only unstages", () => {
+		expect(deniedShellReason("git restore .")).toContain("git restore");
+		expect(deniedShellReason("git restore --source=HEAD~1 src/a.ts")).toContain("git restore");
+		expect(deniedShellReason("git restore --staged --worktree a.ts")).toContain("git restore");
+		expect(deniedShellReason("git restore -SW a.ts")).toContain("git restore");
+		expect(deniedShellReason("git restore --staged a.ts")).toBeUndefined();
+		expect(deniedShellReason("git restore -S -- a.ts")).toBeUndefined();
+	});
+
+	it("refuses branch and tag deletion or force moves, and update-ref, but allows listing and creating", () => {
+		for (const command of [
+			"git branch -D feature",
+			"git branch -d feature",
+			"git branch --delete feature",
+			"git branch -f main HEAD~3",
+			"git branch --force main HEAD~3",
+			"git branch -m old new",
+			"git branch -M new",
+			"git branch -C main copy",
+			"git branch -vD feature",
+			"git tag -d v1",
+			"git tag -f v1 HEAD",
+			"git update-ref refs/heads/main HEAD~1",
+		])
+			expect(deniedShellReason(command), command).toBeDefined();
+		for (const command of [
+			"git branch",
+			"git branch -a -vv",
+			"git branch --merged main",
+			"git branch --list 'feat*'",
+			"git branch new-branch",
+			"git tag -l",
+			"git tag v2",
+		])
+			expect(deniedShellReason(command), command).toBeUndefined();
 	});
 });

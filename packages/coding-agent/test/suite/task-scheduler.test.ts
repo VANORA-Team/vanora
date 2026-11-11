@@ -13,6 +13,7 @@ import {
 } from "vanora/ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
+import { startJob } from "../../src/core/jobs.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
 import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
 import { HOST_CHILD } from "../../src/core/session-host-state.ts";
@@ -2730,8 +2731,54 @@ describe("full-duplex inbox", () => {
 		expect(scheduler.isWorktreeInUse("root")).toBe(true);
 		expect(settledStatuses).toEqual([]);
 		release();
-		await vi.waitFor(() => expect(settledStatuses).toEqual(["cancelled"]));
+		await scheduler.whenSettled(task.id);
+		// whenSettled resolves only once the run has ended: the worktree is free and the event is out.
+		expect(settledStatuses).toEqual(["cancelled"]);
 		expect(scheduler.isWorktreeInUse("root")).toBe(false);
+	});
+
+	it("keeps every unread entry when the inbox grows past its trim size", async () => {
+		const { scheduler } = await setup();
+		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		await finished(scheduler, task.id);
+		for (let index = 0; index < 101; index++)
+			await scheduler.post(task.id, `note ${index}`, { messageId: `note-${index}` });
+		const inbox = scheduler.inspect(task.id).inbox ?? [];
+		expect(inbox).toHaveLength(101);
+		expect(inbox[0]?.messageId).toBe("note-0");
+		expect(scheduler.unreadMessages([task.id])).toHaveLength(101);
+	});
+
+	it("delivers a child's finished background job through its inbox and never wakes a settled assignment", async () => {
+		const { scheduler, children } = await setup();
+		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		const done = await finished(scheduler, task.id);
+		const callsBefore = children[0]!.faux.state.callCount;
+		// The job outlived the turn that started it; it finishes after the assignment completed.
+		const job = startJob({
+			command: "npm test",
+			cwd: children[0]!.sessionManager.getCwd(),
+			sessionId: done.agentId!,
+			kill: () => {},
+			background: true,
+		});
+		job.update("12 passing");
+		job.finish("exited", 0);
+		await vi.waitFor(() =>
+			expect(scheduler.inspect(task.id).inbox).toEqual([
+				expect.objectContaining({ kind: "job", mode: "steer", messageId: `job:${job.id}` }),
+			]),
+		);
+		await setImmediate();
+		expect(scheduler.inspect(task.id)).toMatchObject({ status: "completed", attempt: 1 });
+		expect(children[0]!.faux.state.callCount).toBe(callsBefore);
+
+		// The result waits for whatever the scheduler runs next.
+		children[0]!.appendResponses([fauxAssistantMessage("saw the tests")]);
+		await scheduler.continue(task.id, "carry on");
+		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
+		expect(scheduler.inspect(task.id).inbox?.[0]?.readAt).toBeDefined();
+		expect(children[0]!.session.messages.map(getMessageText).join("\n")).toContain("12 passing");
 	});
 
 	it("redelivers an unread message after a restore, flagged possibly stale once a turn passed it by", async () => {
