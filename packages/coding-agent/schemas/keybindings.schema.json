@@ -323,6 +323,14 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Leave the read-only agent transcript"
     },
+    "app.orchestrator.pending.prevTask": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Select the previous task in the pending-decision view"
+    },
+    "app.orchestrator.pending.nextTask": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Select the next task in the pending-decision view"
+    },
     "app.tree.foldOrUp": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Fold tree branch or move up"

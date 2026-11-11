@@ -8,9 +8,10 @@
  * The view is a scroll document of its own, built the same way as the chat and the read-only
  * transcript: a stack of themed rows the transcript host scrolls, so switching tasks never resizes
  * the pane. The conversation pane is the answer surface, ask-style: the cursor moves over the option
- * rows and enter submits the picked option on the spot. The answer window is a component of its own
- * that the host installs in the editor slot, like the main input pane; it is the path for answers
- * that deviate from the offered options, not the routine way to answer.
+ * rows and enter submits the picked option on the spot, the arrows switch the selected task. Tab
+ * toggles only between the pane and the answer window, a component of its own that the host installs
+ * in the editor slot, like the main input pane; it is the path for answers that deviate from the
+ * offered options, not the routine way to answer.
  */
 
 import {
@@ -27,7 +28,7 @@ import {
 import { t } from "../../../core/i18n/index.ts";
 import { CONFIRM_ANSWERS } from "../../../core/task-tree.ts";
 import type { Theme } from "../theme/theme.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { keyHint, keyHints } from "./keybinding-hints.ts";
 import { ThemedText } from "./themed-text.ts";
 
 type Blocking = "global" | "task" | "none";
@@ -71,8 +72,8 @@ export interface PendingWindowTask {
  */
 export interface PendingWindowState {
 	selectedKey?: string;
-	focus: "tasks" | "conversation" | "input";
-	/** Option row under the cursor in the task list focus, or -1. */
+	focus: "conversation" | "input";
+	/** Option row under the cursor in the conversation pane, or -1 when the task has no open question. */
 	optionIndex: number;
 	/** Typed but unsent answer per task key. */
 	drafts: Map<string, string>;
@@ -81,7 +82,7 @@ export interface PendingWindowState {
 }
 
 export function createPendingWindowState(): PendingWindowState {
-	return { focus: "tasks", optionIndex: -1, drafts: new Map(), previousAnswers: new Map() };
+	return { focus: "conversation", optionIndex: 0, drafts: new Map(), previousAnswers: new Map() };
 }
 
 /** "Same as previous" only reuses an answer to the same kind of question. */
@@ -286,8 +287,8 @@ export class PendingWindowView extends VirtualStack {
 
 /**
  * The answer field as an independent window: a single-line input the host puts in the editor slot,
- * where the main input pane lives. Tab hands the keyboard back to the view; every other key goes to
- * the input, whose value is synced into the host-owned draft of the selected task.
+ * where the main input pane lives. Tab hands the keyboard back to the conversation pane; every
+ * other key goes to the input, whose value is synced into the host-owned draft of the selected task.
  */
 export class PendingAnswerWindow implements Component, Focusable {
 	private readonly input: Input;
@@ -346,12 +347,14 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		return tasks.find((task) => task.key === state.selectedKey);
 	}
 
-	/** Keep the selection on a listed task and the answer field on that task's draft. */
+	/** Keep the selection on a listed task, the cursor on its first row, and the draft in the field. */
 	function reconcile(): void {
 		if (!selectedTask()) {
 			state.selectedKey = tasks[0]?.key;
 			state.optionIndex = -1;
 		}
+		// The cursor belongs on the first row of an open question, so enter answers at once.
+		if (selectedTask()?.open && state.optionIndex < 0) state.optionIndex = 0;
 		loadDraft();
 	}
 
@@ -445,7 +448,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		if (tasks.length === 0) return [theme.fg("muted", t("orchestrator.pending.none"))];
 		return tasks.map((task) => {
 			const selected = task.key === state.selectedKey;
-			const marker = selected && state.focus === "tasks" ? "▌" : " ";
+			const marker = selected ? "▌" : " ";
 			const blocking = task.blocking === "global" ? " ●" : task.blocking === "task" ? " ◐" : "";
 			const queued = task.queued > 0 ? ` +${task.queued}` : "";
 			// Truncate by display width: code-unit slicing lets wide characters overflow the column.
@@ -538,15 +541,19 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 
 	function hintLine(): string {
 		const parts: string[] = [
-			state.focus === "tasks"
-				? t("orchestrator.pending.focusTasks")
-				: state.focus === "conversation"
-					? t("orchestrator.pending.focusConversation")
-					: t("orchestrator.pending.focusInput"),
+			state.focus === "input" ? t("orchestrator.pending.focusInput") : t("orchestrator.pending.focusConversation"),
 		];
-		// Enter on an option row answers on the spot, so the hint covers it; only the task list stop
-		// needs its own confirm hint.
-		if (state.focus === "tasks") parts.push(keyHint("tui.select.confirm", t("orchestrator.pending.toConversation")));
+		if (state.focus === "input") {
+			parts.push(keyHint("tui.input.tab", t("orchestrator.pending.close")));
+		} else {
+			parts.push(
+				keyHints(
+					["app.orchestrator.pending.prevTask", "app.orchestrator.pending.nextTask"],
+					t("orchestrator.pending.switchTask"),
+				),
+				keyHint("tui.input.tab", t("orchestrator.pending.toAnswer")),
+			);
+		}
 		parts.push(
 			t("orchestrator.pending.hint"),
 			keyHint("app.orchestrator.agentView.back", t("orchestrator.pending.close")),
@@ -561,57 +568,45 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 			return;
 		}
 		if (kb.matches(data, "tui.input.tab")) {
-			// Three stops: the task list, the conversation it belongs to, then the answer window.
-			state.focus = state.focus === "tasks" ? "conversation" : "input";
-			// Entering the conversation puts the cursor on the first row, so enter answers at once.
-			if (state.focus === "conversation" && state.optionIndex < 0 && selectedTask()?.open) {
-				state.optionIndex = 0;
-			}
-			if (state.focus === "input") options.onFocusAnswer?.();
+			// Tab toggles only the pane and the answer window; the task list is reached with the
+			// arrows, so the cursor in the conversation is never disturbed.
+			state.focus = "input";
+			options.onFocusAnswer?.();
 			update();
 			return;
 		}
-		if (state.focus === "conversation") {
-			const question = selectedTask()?.open;
-			// The cursor spans the option rows, the "same as previous" row and the supplement row;
-			// enter answers the picked row on the spot, the supplement row hands over to the window.
-			if (kb.matches(data, "tui.select.up")) {
-				moveOption(-1);
-				return;
-			}
-			if (kb.matches(data, "tui.select.down")) {
-				moveOption(1);
-				return;
-			}
-			if (kb.matches(data, "tui.select.confirm")) {
-				if (question && state.optionIndex >= 0 && state.optionIndex < optionCount(question)) {
-					submit(`${state.optionIndex + 1}`);
-					return;
-				}
-				state.focus = "input";
-				options.onFocusAnswer?.();
-				update();
-				return;
-			}
-			if (data.length === 1 && data >= "1" && data <= "9") {
-				const index = Number(data) - 1;
-				if (question && index < optionCount(question)) state.optionIndex = index;
-				update();
-			}
-			return;
-		}
-		if (kb.matches(data, "tui.select.up")) {
+		if (kb.matches(data, "app.orchestrator.pending.prevTask")) {
 			moveTask(-1);
 			return;
 		}
-		if (kb.matches(data, "tui.select.down")) {
+		if (kb.matches(data, "app.orchestrator.pending.nextTask")) {
 			moveTask(1);
 			return;
 		}
-		// Enter leaves the task list for the conversation, where the options are answered.
+		const question = selectedTask()?.open;
+		// The cursor spans the option rows, the "same as previous" row and the supplement row;
+		// enter answers the picked row on the spot, the supplement row hands over to the window.
+		if (kb.matches(data, "tui.select.up")) {
+			moveOption(-1);
+			return;
+		}
+		if (kb.matches(data, "tui.select.down")) {
+			moveOption(1);
+			return;
+		}
 		if (kb.matches(data, "tui.select.confirm")) {
-			state.focus = "conversation";
-			if (state.optionIndex < 0 && selectedTask()?.open) state.optionIndex = 0;
+			if (question && state.optionIndex >= 0 && state.optionIndex < optionCount(question)) {
+				submit(`${state.optionIndex + 1}`);
+				return;
+			}
+			state.focus = "input";
+			options.onFocusAnswer?.();
+			update();
+			return;
+		}
+		if (data.length === 1 && data >= "1" && data <= "9") {
+			const index = Number(data) - 1;
+			if (question && index < optionCount(question)) state.optionIndex = index;
 			update();
 		}
 	}
@@ -641,7 +636,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	const answer = new PendingAnswerWindow(
 		input,
 		() => {
-			state.focus = "tasks";
+			state.focus = "conversation";
 			options.onFocusView?.();
 			update();
 		},

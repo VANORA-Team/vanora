@@ -1264,8 +1264,11 @@ export class InteractiveMode {
 			},
 			onSearchClose: () => this.closeTranscriptSearch(),
 			requestRender: () => this.ui.requestRender(),
-			onFocusEditor: () => this.ui.setFocus(this.editor),
-			canFocusEditor: () => this.extensionDialogs.length === 0 && !this.activeSelectorToken,
+			// While the pending view is open its answer window sits in the editor slot, so a click
+			// inside the input frame focuses that window, never the editor parked off-screen.
+			onFocusEditor: () =>
+				this.ui.setFocus(this.pendingView ? (this.pendingAnswer ?? this.pendingView) : this.editor),
+			canFocusEditor: () => this.extensionDialogs.length === 0 && !this.activeSelectorToken && !this.agentView,
 			onEditorInput: (data) => this.editor.handleInput(data),
 			onEditorFocusChange: (focused) => {
 				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;
@@ -4082,6 +4085,7 @@ export class InteractiveMode {
 		if (!view) return;
 		view.focused = false;
 		this.pendingView = undefined;
+		this.pendingAnswer = undefined;
 		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(this.chatContainer);
 		this.restoreEditorSlot();

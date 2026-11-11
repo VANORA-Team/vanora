@@ -16,6 +16,8 @@ import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 const tab = "\t";
 const enter = "\r";
 const esc = "\x1b";
+const left = "\x1b[D";
+const right = "\x1b[C";
 const down = "\x1b[B";
 
 interface Item {
@@ -156,7 +158,7 @@ describe("pending window", () => {
 				options: [{ label: "CSV" }, { label: "JSON" }],
 			}),
 		]);
-		await p.input(tab, tab, "n", "o", "w", enter);
+		await p.input(tab, "n", "o", "w", enter);
 		expect(p.answer).toHaveBeenCalledTimes(1);
 		expect(p.answer.mock.calls[0]?.[0].id).toBe("p-1");
 		expect(p.answer.mock.calls[0]?.[1]).toBe("now");
@@ -173,7 +175,7 @@ describe("pending window", () => {
 			item({ id: "p-1", taskId: "t-1", createdAt: 1 }),
 			item({ id: "p-2", taskId: "t-2", question: "CSV or JSON?", createdAt: 2 }),
 		]);
-		await p.input(down, tab, tab, "h", "a", "l", "f");
+		await p.input(right, tab, "h", "a", "l", "f");
 		// Escape in the answer window hands the keyboard back to the pane; escape again closes.
 		await p.input(esc, esc);
 		expect(p.close).toHaveBeenCalledOnce();
@@ -189,7 +191,7 @@ describe("pending window", () => {
 
 	test("escape in the answer window hands the keyboard back to the pane instead of closing", async () => {
 		const p = harness([item({ id: "p-1", question: "Which endpoint?" })]);
-		await p.input(tab, tab);
+		await p.input(tab);
 		expect(p.state.focus).toBe("input");
 		await p.input(esc);
 		expect(p.state.focus).toBe("conversation");
@@ -211,11 +213,11 @@ describe("pending window", () => {
 			item({ id: "p-3", taskId: undefined, kind: "landing_request", createdAt: 3 }),
 		]);
 		// The cross-task landing question is pinned first; answer the two task questions after it.
-		await p.input(down, tab, tab, "y", "e", "s", enter);
+		await p.input(right, tab, "y", "e", "s", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("yes");
 		expect(p.text()).toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
 		// Back into the conversation: key 3 is the row past the two options, and Enter repeats "yes".
-		await p.input(tab, tab, "3", enter);
+		await p.input(tab, "3", enter);
 		expect(p.answer.mock.calls[1]?.[0].id).toBe("p-2");
 		expect(p.answer.mock.calls[1]?.[1]).toBe("yes");
 
@@ -235,7 +237,7 @@ describe("pending window", () => {
 				options: [{ label: `批准：${candidate}` }, { label: "修改" }],
 			});
 		const p = harness([delivery("p-1", "t-1", 1, "方案X"), delivery("p-2", "t-2", 2, "方案Y")]);
-		await p.input(tab, tab, "1", enter);
+		await p.input(tab, "1", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("批准：方案X");
 		// Another task's candidate would read as a rejection here, so it is not offered.
 		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "批准：方案X" }));
@@ -247,21 +249,28 @@ describe("pending window", () => {
 
 	test("keeps the answered task's conversation readable", async () => {
 		const p = harness([item({ id: "p-1", question: "Which endpoint?" })]);
-		await p.input(tab, tab, "n", "o", "w", enter);
+		await p.input(tab, "n", "o", "w", enter);
 		const text = p.text();
 		expect(text).toContain("Q: Which endpoint?");
 		expect(text).toContain("A: now");
 		expect(text).toContain(t("orchestrator.pending.noneForTask"));
 	});
 
-	test("cycles the task list, the conversation and the answer field", async () => {
-		const p = harness([item({ id: "p-1" })]);
+	test("Tab toggles the pane and the answer window; the arrows switch tasks", async () => {
+		const p = harness([
+			item({ id: "p-1" }),
+			item({ id: "p-2", taskId: "t-2", question: "CSV or JSON?", createdAt: 2 }),
+		]);
 		await p.input(tab);
-		expect(p.text()).toContain("Conversation");
+		expect(p.state.focus).toBe("input");
+		expect(p.text()).toContain(t("orchestrator.pending.focusInput"));
 		await p.input(tab);
-		expect(p.text()).toContain("Answer");
-		await p.input(tab);
-		expect(p.text()).toContain("Task list");
+		expect(p.state.focus).toBe("conversation");
+		expect(p.text()).toContain(t("orchestrator.pending.focusConversation"));
+		await p.input(right);
+		expect(p.state.selectedKey).toBe("t-2");
+		await p.input(left);
+		expect(p.state.selectedKey).toBe("t-1");
 	});
 
 	test("answers from the conversation pane: the cursor moves over the rows and enter submits the picked option", async () => {
@@ -272,8 +281,7 @@ describe("pending window", () => {
 				options: [{ label: "CSV" }, { label: "JSON" }],
 			}),
 		]);
-		// Entering the conversation puts the cursor on the first option; the supplement row trails.
-		await p.input(tab);
+		// The conversation owns the keyboard from the start, with the cursor on the first option.
 		expect(p.text()).toContain("› 1) CSV");
 		expect(p.text()).toContain(t("orchestrator.pending.supplement"));
 		await p.input(down);
@@ -287,21 +295,22 @@ describe("pending window", () => {
 
 	test("enter on the supplement row hands over to the input field for a deviating answer", async () => {
 		const p = harness([item({ id: "p-1", question: "CSV or JSON?" })]);
-		// No options: the only row is the supplement one, so enter moves to the input field.
-		await p.input(tab, enter);
+		// No options: the only row is the supplement one, and the cursor starts on it.
+		await p.input(enter);
 		expect(p.state.focus).toBe("input");
 		expect(p.answer).not.toHaveBeenCalled();
 		await p.input("改成 XML", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("改成 XML");
 	});
 
-	test("enter in the task list moves to the conversation instead of answering", async () => {
+	test("digits jump the cursor onto an option row and enter answers it", async () => {
 		const p = harness([
 			item({ id: "p-1", question: "Which endpoint?", options: [{ label: "/save" }, { label: "/load" }] }),
 		]);
+		await p.input("2");
+		expect(p.text()).toContain("› 2) /load");
 		await p.input(enter);
-		expect(p.state.focus).toBe("conversation");
-		expect(p.answer).not.toHaveBeenCalled();
+		expect(p.answer.mock.calls[0]?.[1]).toBe("/load");
 	});
 
 	test("marks blocking levels in the task list", () => {

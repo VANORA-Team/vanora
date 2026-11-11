@@ -118,6 +118,7 @@
 ### Changed
 
 - The pending-decision view answers from the conversation pane, ask-style: the cursor moves over the option rows and enter submits the picked option on the spot, with the "same as previous" row as one more option. The view is a scroll document like the chat, with the task list beside the conversation instead of a per-question block, and the answer field is again an independent window in the input frame (typed answers and digit options unchanged); enter in the task list jumps to the conversation instead of answering.
+- In the pending-decision view, tab toggles between the conversation pane and the answer window (the task-list stop is gone) and the arrows switch tasks; a click inside the input frame focuses the pending answer window instead of the hidden chat editor.
 - The thing that lands is a branch, not a pull request: `PullRequest` became `Landing`, `prId` became `landingId`.
 - The `subagent` tool is now `subagents`, and the orchestration prompt and activity views use that name.
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.

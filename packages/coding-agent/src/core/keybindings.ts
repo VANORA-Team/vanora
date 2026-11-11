@@ -124,6 +124,14 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "escape",
 		description: "Leave the read-only agent transcript",
 	},
+	"app.orchestrator.pending.prevTask": {
+		defaultKeys: "left",
+		description: "Select the previous task in the pending-decision view",
+	},
+	"app.orchestrator.pending.nextTask": {
+		defaultKeys: "right",
+		description: "Select the next task in the pending-decision view",
+	},
 	"app.tree.foldOrUp": {
 		defaultKeys: process.platform === "darwin" ? ["alt+left", "ctrl+left"] : ["ctrl+left", "alt+left"],
 		description: "Fold tree branch or move up",
