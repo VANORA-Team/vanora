@@ -29,7 +29,6 @@ import {
 	rowIndexAt,
 	statusColor,
 	statusMarker,
-	taskWorktreeKey,
 	wrapRowText,
 } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
@@ -2026,7 +2025,6 @@ describe("read-only agent transcript", () => {
 				selectedIndex: 0,
 				pendingCount: 2,
 				expandedTaskIds: ["t-1"],
-				expandedWorktreeIds: [taskWorktreeKey("t-1", "root")],
 				tasks: [
 					{
 						taskId: "t-1",
@@ -2037,21 +2035,14 @@ describe("read-only agent transcript", () => {
 			},
 			undefined,
 		);
-		expect(rows.map((row) => row.kind)).toEqual([
-			"main",
-			"pending",
-			"worktreeGroup",
-			"task",
-			"worktreeGroup",
-			"taskDetail",
-		]);
+		// An expanded task shows its agents directly; the root worktree stays a standalone group.
+		expect(rows.map((row) => row.kind)).toEqual(["main", "pending", "worktreeGroup", "task", "taskDetail"]);
 		const texts = rows.map((row) => row.text);
 		expect(texts[1]).toContain(t("orchestrator.panel.pending", { count: 2 }));
 		expect(rows[2]).toMatchObject({ worktreeId: "root" });
 		expect(rows[2]?.taskId).toBeUndefined();
 		expect(texts[3]).toContain("保存按钮");
-		expect(texts[4]).toContain(t("orchestrator.worktree.root"));
-		expect(texts[5]).toContain("scout succeeded");
+		expect(texts[4]).toContain("scout succeeded");
 	});
 
 	test("keeps the root worktree with its unassigned agents visible next to the tasks", () => {
@@ -2155,7 +2146,7 @@ describe("read-only agent transcript", () => {
 		expect(texts).toContain(t("orchestrator.worktree.root"));
 	});
 
-	test("names a task's worktree row and never shows its id", () => {
+	test("shows a task's worktree as an attribute of its row and never shows the id", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [],
@@ -2174,11 +2165,12 @@ describe("read-only agent transcript", () => {
 			},
 			undefined,
 		);
-		const worktreeRows = rows.filter((row) => row.kind === "worktreeGroup" && row.taskId === "t-1");
-		expect(worktreeRows.map((row) => row.text.trim())).toEqual([
-			`${GROUP_GLYPH_COLLAPSED} save-button`,
-			`${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.unnamed")}`,
-		]);
+		// The worktree is an attribute of the task row, not a row of its own.
+		expect(rows.some((row) => row.kind === "worktreeGroup" && row.taskId === "t-1")).toBe(false);
+		const task = rows.find((row) => row.kind === "task");
+		expect(task?.text).toContain("保存按钮 · save-button");
+		// An unnamed worktree contributes no attribute, and no id ever leaks.
+		expect(task?.text).not.toContain(t("orchestrator.worktree.unnamed"));
 		expect(rows.map((row) => row.text).join("\n")).not.toMatch(/wt-[\da-f]{8}/);
 	});
 
@@ -2213,9 +2205,10 @@ describe("read-only agent transcript", () => {
 		);
 	});
 
-	test("expands a task and then its worktree with the keyboard and still opens the lead", () => {
+	test("confirms a task row to expand its agents and opens the lead from the lead row", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([
+			agent({ taskId: "lead-1", role: "lead", task: "lead work" }),
 			agent({ taskId: "worker-1", task: "worker work", todos: [{ content: "edit the form", status: "pending" }] }),
 		]);
 		panel.setTaskProvider(() => [
@@ -2241,29 +2234,32 @@ describe("read-only agent transcript", () => {
 
 		// main → pending → root worktree → task.
 		for (let step = 0; step < 3; step += 1) panel.handleInput("\x1b[B");
-		expect(text()).not.toContain("save-button");
-		panel.handleInput(right);
+		// The worktree is an attribute of the collapsed task row already.
 		expect(text()).toContain("save-button");
 		expect(text()).not.toContain("worker work");
 
-		panel.handleInput("\x1b[B");
-		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+		// Right confirms the task row and expands its agents; the lead row hangs off the task.
 		panel.handleInput(right);
+		expect(text()).toContain("lead work");
 		expect(text()).toContain("worker work");
 		expect(text()).toContain("edit the form");
 
-		// Left collapses the worktree, then moves to its task; Enter opens the lead from there.
-		panel.handleInput(left);
-		expect(text()).not.toContain("worker work");
-		panel.handleInput(left);
-		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		// Enter on the lead row opens the lead transcript, not the task's expansion.
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedTaskId()).toBe("lead-1");
 		panel.handleInput("\r");
 		expect(open).toHaveBeenCalledWith("lead-1");
+
+		// Left from the lead row returns to its task, and a second left collapses the task.
+		panel.handleInput(left);
+		panel.handleInput(left);
+		expect(panel.getSelectedTaskId()).toBeUndefined();
+		expect(text()).not.toContain("worker work");
 	});
 
-	test("a click on the task glyph toggles it and a click on its title opens the lead", () => {
+	test("a click on the task row expands it and a click on the lead row opens the lead", () => {
 		const panel = new OrchestratorPanelComponent();
-		panel.setAgents([]);
+		panel.setAgents([agent({ taskId: "lead-1", role: "lead", task: "lead work" })]);
 		panel.setTaskProvider(() => [
 			{
 				taskId: "t-1",
@@ -2275,16 +2271,16 @@ describe("read-only agent transcript", () => {
 		const open = vi.fn();
 		panel.onOpenAgent = open;
 		panel.refresh();
-		const text = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
-		const taskLine = text().findIndex((line) => line.includes("保存按钮"));
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
 
-		panel.handleMouse(mouseEvent(taskLine));
+		// A click on the task row selects and expands it; the lead view stays closed.
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
 		expect(open).not.toHaveBeenCalled();
-		expect(text().join("\n")).toContain(t("orchestrator.worktree.root"));
+		expect(lines().join("\n")).toContain("scout succeeded");
 
-		const result = panel.handleMouse({ ...mouseEvent(taskLine), x: 8 });
+		// A click on the lead row opens the lead transcript and hands the keyboard over.
+		const result = panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("lead work"))));
 		expect(open).toHaveBeenCalledWith("lead-1");
-		// Opening the lead hands the keyboard to its view.
 		expect(result?.focus).toBeUndefined();
 	});
 
@@ -2310,18 +2306,18 @@ describe("read-only agent transcript", () => {
 		for (let step = 0; step < 3; step += 1) panel.handleInput("\x1b[B");
 		panel.handleInput("\x1b[C");
 		panel.handleInput("\x1b[B");
-		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+		expect(panel.getSelectedTaskId()).toBe("worker-1");
 
 		// Agent and metric refreshes keep the cursor where it is.
 		agents = [agent({ taskId: "worker-1", status: "completed", todos: [{ content: "done", status: "completed" }] })];
 		panel.refresh();
 		panel.setMetrics({ ttftMs: 10 });
-		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+		expect(panel.getSelectedTaskId()).toBe("worker-1");
 
-		// The worktree row goes away: the cursor falls back to its task.
-		tasks = [{ taskId: "t-1", title: "保存按钮", worktrees: [] }];
+		// The agent goes away: the cursor falls back to the task row that owns it.
+		agents = [];
 		panel.refresh();
-		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(panel.getSelectedTaskId()).toBeUndefined();
 		expect(panel.getHint()).toContain(t("orchestrator.panel.hint.delete"));
 
 		// The task goes away too: the cursor returns to the orchestrator row.
@@ -2416,12 +2412,6 @@ describe("read-only agent transcript", () => {
 		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
 		panel.handleInput(deleteKey);
 		expect(deleted).toHaveBeenLastCalledWith({ taskId: "t-1" });
-
-		// The task's worktree row sits below the task row.
-		const taskLine = lines().findIndex((line) => line.includes("保存按钮"));
-		panel.handleMouse(mouseEvent(taskLine + 1));
-		panel.handleInput(deleteKey);
-		expect(deleted).toHaveBeenLastCalledWith({ worktreeId: "root" });
 
 		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("worker work"))));
 		panel.handleInput(deleteKey);
