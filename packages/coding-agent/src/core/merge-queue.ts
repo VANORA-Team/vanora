@@ -70,7 +70,12 @@ export interface MergeWorktrees {
 	integrate(
 		sourceId: string,
 		targetId: string,
-	): Promise<{ state: "rebased" | "already_integrated" | "conflict"; message: string }>;
+	): Promise<{
+		state: "rebased" | "already_integrated" | "conflict";
+		/** The source commit the target now contains. */
+		sourceSha: string;
+		message: string;
+	}>;
 	headCommit(id: string): Promise<string>;
 	/** Ends a half-done rebase in the worktree; optional so test queues need not fake it. */
 	abortRebase?(worktreeId: string): Promise<void>;
@@ -101,10 +106,12 @@ export function createMergeQueue(options: {
 			// slow review never blocks it.
 			const integrated = await worktrees.integrate(mainlineId, landing.worktreeId);
 			if (integrated.state === "conflict") throw new Error(integrated.message);
-			// The tree moved, so the previous review no longer describes it.
+			// The tree moved, so the previous review no longer describes it; the branch now sits on
+			// the mainline commit it was rebased onto.
 			store.updateLanding(landingId, {
 				state: "rebased",
 				checkedAt: 0,
+				baseSha: integrated.sourceSha,
 			});
 			return { state: integrated.state, message: integrated.message };
 		},

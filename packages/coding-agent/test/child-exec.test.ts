@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -26,8 +26,14 @@ describe("deniedReason", () => {
 });
 
 describe("parseStatusFiles", () => {
-	it("reads paths out of porcelain output", () => {
-		expect(parseStatusFiles(" M src/a.ts\0?? src/b.ts\0")).toEqual(["src/a.ts", "src/b.ts"]);
+	it("reads paths out of porcelain output, both sides of a rename", () => {
+		expect(parseStatusFiles(" M src/a.ts\0?? src/b.ts\0R  src/new.ts\0src/old.ts\0 D gone.ts\0")).toEqual([
+			"src/a.ts",
+			"src/b.ts",
+			"src/new.ts",
+			"src/old.ts",
+			"gone.ts",
+		]);
 	});
 });
 
@@ -73,6 +79,56 @@ describe("runChildExec", () => {
 			const result = await runChildExec({ argv: ["git", "push"], cwd: dir });
 			expect(result.refused).toContain("git push");
 			expect(result.exitCode).toBeNull();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("deletes files the command created and records the violation", async () => {
+		const dir = repo();
+		const violations: { command: string; files: string[] }[] = [];
+		try {
+			const result = await runChildExec({
+				argv: ["sh", "-c", "mkdir -p out/deep && echo x > out/deep/new.txt && echo y > top.txt"],
+				cwd: dir,
+				onViolation: (violation) => violations.push(violation),
+			});
+			expect(result.changed).toEqual(["out/deep/new.txt", "top.txt"]);
+			expect(existsSync(join(dir, "top.txt"))).toBe(false);
+			expect(existsSync(join(dir, "out"))).toBe(false);
+			expect(violations).toEqual([
+				expect.objectContaining({
+					command: expect.stringContaining("sh -c"),
+					files: ["out/deep/new.txt", "top.txt"],
+				}),
+			]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("puts back an already-modified file the command wrote again, found by content hash", async () => {
+		const dir = repo();
+		try {
+			writeFileSync(join(dir, "tracked.txt"), "worker edit\n");
+			const result = await runChildExec({ argv: ["sh", "-c", "echo scout edit > tracked.txt"], cwd: dir });
+			expect(result.changed).toEqual(["tracked.txt"]);
+			expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe("worker edit\n");
+			const untouched = await runChildExec({ argv: ["cat", "tracked.txt"], cwd: dir });
+			expect(untouched.changed).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("undoes a staged rename on both sides", async () => {
+		const dir = repo();
+		try {
+			const result = await runChildExec({ argv: ["git", "mv", "tracked.txt", "moved.txt"], cwd: dir });
+			expect(result.changed).toEqual(["moved.txt", "tracked.txt"]);
+			expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe("before\n");
+			expect(existsSync(join(dir, "moved.txt"))).toBe(false);
+			expect(execFileSync("git", ["status", "--porcelain"], { cwd: dir, encoding: "utf8" })).toBe("");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

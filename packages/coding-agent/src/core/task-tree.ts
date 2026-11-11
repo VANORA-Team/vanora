@@ -36,9 +36,50 @@ export interface Visual {
 	claim: string;
 	form: "ascii" | "wireframe" | "reference" | "text" | "sequence";
 	sourceQuote: string;
-	/** How the UI change is captured for confirmation; `none` requires a project-appropriate `captureSuggestion`. */
+	/**
+	 * How the UI change is captured for confirmation; defaults to the project's confirmed declaration.
+	 * `none` means the delivery carries a structured `VisualVerification` instead of a render.
+	 */
 	capture?: "tui" | "webui" | "screenshot" | "text" | "none";
-	captureSuggestion?: string;
+	/** The draft the user confirms: ASCII, text or an HTML wireframe. */
+	draft?: string;
+	/** Where the harness wrote `draft`, relative to the repository: `.vanora/scratch/<session>/<task>/`. */
+	draftPath?: string;
+}
+
+/** What a delivery says about a `capture: none` visual, since nothing can be rendered. */
+export interface VisualVerification {
+	/** What the code shows, each with the file and line it was read from. */
+	facts: { text: string; file: string; line: number }[];
+	/** What could not be checked; never empty. */
+	unverified: string[];
+	suggestion: "achieved" | "doubtful" | "not_achieved";
+	rationale: string;
+}
+
+/** A prohibition from the user's own words: `quote` is verbatim from the request, `paths` what it forbids touching. */
+export interface Prohibition {
+	quote: string;
+	/** Files, directories (`dir/`) or globs. */
+	paths: string[];
+}
+
+/** A change a worker subtask made outside its bounds: another task's lease, or the user's explicit prohibition. */
+export interface BoundViolation {
+	at: number;
+	criterion: "lease" | "prohibition";
+	files: string[];
+	/** The unfinished task whose lease holds the files (`lease`). */
+	taskId?: string;
+	/** The user's words the change violates (`prohibition`). */
+	quote?: string;
+}
+
+/** A read-only subtask's command that wrote to the worktree; the harness reverted it. */
+export interface ReadOnlyViolation {
+	at: number;
+	command: string;
+	files: string[];
 }
 
 export interface Expectation {
@@ -82,6 +123,10 @@ export interface Task {
 	parentTaskId?: string;
 	/** The task that replaced this abandoned one when its expectation changed after work started. */
 	supersededBy?: string;
+	/** The commit this task's worktree branches from; an amendment's successor starts at its predecessor's HEAD. */
+	baseSha?: string;
+	/** Explicit prohibitions from the user's request; a change touching their paths is out of bounds. */
+	prohibitions?: Prohibition[];
 	createdAt: number;
 }
 
@@ -98,6 +143,8 @@ export interface Landing {
 	checkedAt: number;
 	/** When the user admitted it to the merge flow; a re-checked branch lands instead. */
 	requestedAt?: number;
+	/** The mainline commit the branch sits on: its fork point, then the mainline it was rebased onto. */
+	baseSha?: string;
 }
 
 /** One execution of a task's work by a single agent session. */
@@ -113,6 +160,12 @@ export interface Subtask {
 	worktreeId?: string;
 	state: SubtaskState;
 	attempt: number;
+	/** Commands of a read-only role that changed the worktree; each was reverted. */
+	violations?: ReadOnlyViolation[];
+	/** Changes of a worker outside its bounds, found when it succeeded. */
+	boundViolations?: BoundViolation[];
+	/** The harness commit after the worker succeeded: its SHA, or why it failed. */
+	commit?: { attempt: number; at: number; sha?: string; error?: string };
 }
 
 const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
@@ -182,11 +235,6 @@ export function expectationProblems(expectation: Expectation): string[] {
 		if (!CHECK_KINDS.has(item.check)) problems.push(`done[${index}] has an unknown check: ${String(item.check)}`);
 	});
 	if (expectation.assumptions.length === 0) problems.push("assumptions is empty; write the premises you filled in");
-	expectation.visuals?.forEach((visual, index) => {
-		if (visual.capture === "none" && !visual.captureSuggestion?.trim()) {
-			problems.push(`visuals[${index}] has capture "none" without a captureSuggestion for user confirmation`);
-		}
-	});
 	return problems;
 }
 

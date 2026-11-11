@@ -20,26 +20,28 @@ Root (`ask` plus): `orchestrator_read`, `orchestrator_task_create`, `orchestrato
 
 Lead (scoped to its own task; `taskId` may be omitted): `orchestrator_read`, `orchestrator_subtask_create`, `orchestrator_subtask_stop`, `orchestrator_subtask_resume`, `orchestrator_deliver`, `orchestrator_propose`, `orchestrator_expectation`, `orchestrator_note`, `findings`, `planner_plan`, `todo`. A lead never creates, cancels, amends, deletes or approves tasks.
 
-Child roles report with `orchestrator_report`.
+Child roles (lead included) report with `orchestrator_report` and message peers with `agent_message`.
+
+`subagents` is the execution tool itself, not an orchestration tool: it creates, messages, lists, waits for, stops, closes and deletes plain child agents. Interactive and print sessions without orchestration register it too (still subject to `--tools`/`--exclude-tools`), and so does RPC mode. `create` and `send` return at once and the child's completion arrives later as a new message that starts a turn when the parent is idle; pass `background: false` or use `wait` only when the result is needed before continuing. `delete` closes a child and its own children, removes them from the listing, and records the deletion so a restore never reopens them; the session files stay on disk. Plain children get `agent_message` addressed by session name or id, limited to sessions under the same root.
 
 `orchestrator_read` resources: `tasks`, `subtasks`, `pending`, `merges` (unlanded branches in landing order with their state and next gate), `health` (supervisor facts, root only), and `task/<id>`.
 
 ## Root
 
-The root never implements. It uses `ask` to clarify a request and split it into tasks, starts standalone scouts with `orchestrator_scout`, and creates each task with `orchestrator_task_create` (title, the user's words, confirmed context, scout findings, optional priority and `parentTaskId` for a related new request). Creating a task creates its worktree and starts its lead. The root arbitrates across tasks (lease conflicts arrive as global pending items), routes every expectation change through `orchestrator_task_amend`, and asks the user to approve merge gates with `orchestrator_approve`.
+The root never implements. It uses `ask` to clarify a request and split it into tasks, starts standalone scouts with `orchestrator_scout`, and creates each task with `orchestrator_task_create` (title, the user's words, confirmed context, scout findings, optional priority, `parentTaskId` for a related new request, and `prohibitions` the user stated explicitly). Each prohibition is `{quote, paths[]}`: the quote must be copied verbatim from the request text or creation is refused, and `paths` are files, directories (`dir/`) or globs. Creating a task creates its worktree and starts its lead. The root arbitrates across tasks (lease conflicts arrive as global pending items), routes every expectation change through `orchestrator_task_amend`, and asks the user to approve merge gates with `orchestrator_approve`.
 
 ## Expectation
 
 A lead drafts the expectation in two rounds with `orchestrator_expectation`: first from the user's words, then with code evidence from a scout. It holds `outcome`, `done[]` (each with `test`, `check`, `diff` or `manual` and an optional target), required `assumptions[]`, optional `visuals[]`, and the `lease` of files the task will write.
 
 - With `question`, the draft is stored and only the question goes to the pending window; one question at a time, each with context saying what it resolves.
-- Without `question`, the draft goes to the user as the confirmation decision; `capture: none` visuals and their suggested capture are shown inside it.
+- Without `question`, the draft goes to the user as the confirmation decision; visuals, their drafts and their capture are shown inside it (see [UI expectation](#ui-expectation)).
 - Only the user's confirmation freezes the expectation. A frozen expectation is final: `orchestrator_expectation` and `TaskStore.setExpectation` refuse it and point at the root's `orchestrator_task_amend`. Workers cannot start before the freeze.
 
 `orchestrator_task_amend` routes the user's addition or correction:
 
 - No worker was ever dispatched: the task returns to `drafting` (frees its slot if it held one), the stale confirmation is superseded, answered questions are kept, and the lead is told the user's words, the questions already answered, and to ask only new or conflicting items.
-- A worker already ran (or the task is `active`/`integrating`): a new task carries the amendment with `parentTaskId` set; its worktree branches from the old branch's HEAD commit. The old task's live subtasks and lead stop and it becomes `abandoned` with `supersededBy`.
+- A worker already ran (or the task is `active`/`integrating`): a new task carries the amendment with `parentTaskId` set and the predecessor's prohibitions. The predecessor branch's HEAD commit is resolved when the amendment is made and persisted as the successor's `baseSha`; its worktree branches from that SHA. The old task's live subtasks and lead stop and it becomes `abandoned` with `supersededBy`.
 
 ## Pending decisions
 
@@ -53,11 +55,35 @@ A pending item has `id`, `taskId`, `category`, `kind`, `question`, `options[]` (
 
 The supervisor reruns a subtask whose session died while marked running: the old assignment is cancelled, a new one with the same request binds to the same `subtaskId` (new agent, attempt + 1), and the code in the worktree stays. Other anomalies become facts for the root (`orchestrator_read health`); one left unhandled twice is a notice for the user.
 
+When a worker subtask succeeds, the harness settles it in the task worktree:
+
+1. It lists every changed path (`git status`, untracked files included, both sides of a rename) and records out-of-bounds changes on the subtask. Only two criteria count: a changed file is in **another unfinished task's lease**, or it matches the paths of one of the task's **prohibitions** quoted from the user. A file the expectation never mentioned is not out of bounds; it is only disclosed at delivery. The lead is told about every violation; nothing is blocked.
+2. It commits everything (`git add -A`, `git commit`) on the task branch with the message `feat(task): <task title> — <subtask objective>` (`docs(task): …` when only Markdown or `docs/` files changed) and the body `subtask s-N attempt k`. Nothing changed means no commit. The commit SHA, or the failure, is recorded on the subtask as `commit`; a failed commit is unstaged again, the changes stay in the worktree, and the lead is told.
+
+Workers never commit themselves: see [Security boundary](#security-boundary).
+
 ## Delivery and landing
 
-`orchestrator_deliver` carries the summary and a conclusion for every done item: automatic items cite a passing validation (exited, exit code 0, stable snapshot) from this task's subtasks; manual items are confirmed by the user. Up to 3 `candidates` describe variants the lead built for an ambiguity; each is graded on every done item the same way. The user sees three parts: the checks, the candidate choice (summary, files, branch, checks), and changes outside the lease. Options are one `批准：<label>` per candidate (or `批准`) plus `修改`.
+`orchestrator_deliver` carries the summary and a conclusion for every done item: automatic items cite a passing validation (exited, exit code 0, stable snapshot) from this task's subtasks; manual items are confirmed by the user. Up to 3 `candidates` describe variants the lead built for an ambiguity; each is graded on every done item the same way. `visuals` addresses the expectation's visuals by index with an actual `render` and, for `capture: none`, the required `verification` (see [UI expectation](#ui-expectation)). The user sees three parts: the checks, the candidate choice (summary, files, branch, checks, render beside the confirmed draft), and unexpected changes — files changed outside the lease, allowed and only disclosed. Recorded out-of-bounds changes are listed in their own `out of bounds:` section with the subtask, the files and either the other task's id or the user's quote. Options are one `批准：<label>` per candidate (or `批准`) plus `修改`.
+
+Changed files come from commit SHAs, never branch names: the diff runs from the mainline commit the branch sits on (the landing's recorded `baseSha` after a rebase, otherwise the merge base of the mainline and branch HEADs) to the branch HEAD. Worktree records store the `baseSha` they were created from; a landing records its `baseSha` when it is registered and again when the rebase puts the branch on a new mainline commit; integration resolves the source branch to its HEAD SHA once and rebases onto that SHA.
 
 Approval records every done item, registers the task's branch as a `checked` landing, and starts the two user gates: `landing_request` → rebase the mainline into the branch → reviewer re-check of the changed part → `landing_land` → fast-forward the mainline. A task is done when every done item passed and every branch landed.
+
+## UI expectation
+
+Before work starts, the lead shows the user the interface it understood: each visual in `orchestrator_expectation` may carry a `draft` (ASCII, text or an HTML wireframe). The harness writes drafts to `.vanora/scratch/<sessionId>/<taskId>/visual-N.(txt|html)` in the repository; `.vanora/scratch/` carries its own `.gitignore` (`*`) so drafts never show up in Git. A task's drafts are removed when the task completes, and the session's scratch directory when the orchestrator is disposed at session end. A draft that does not match the result never blocks anything.
+
+How visuals are captured is declared once per project, bound to the repository root, in project settings as `orchestration.capture` (`mode`: `tui`, `webui`, `screenshot`, `text` or `none`; `source`: `agents-md`, `inferred` or `user`; `confirmedAt`). Resolution:
+
+1. An explicit line in the repository's `AGENTS.md` such as `capture: tui` (also `UI capture:` or `界面采集：`) is the suggestion.
+2. Otherwise the project type is inferred from `package.json` and its `dir/*` workspaces: a terminal UI library (`ink`, `blessed`, a package named like `@scope/tui`) suggests `tui`, a web framework (`react`, `vue`, `svelte`, `vite`, `next`, …) `webui`, anything else `text`.
+3. The first time a draft with visuals is submitted for confirmation and no declaration is confirmed, the user gets a pending question (`acceptance`, `question`, `blocksWhat: ["界面确认"]`) with the suggestion first; the lead's draft is stored and waits.
+4. The answer (`确认`, a mode name, or a sentence naming one) is written to project settings and the lead resubmits; visuals without their own `capture` take the declared mode. If project settings cannot be written (an untrusted project), the declaration holds for this session only.
+
+`capture: none` means nothing can be rendered, so `orchestrator_deliver` requires a `verification` for every such visual: `facts[]` (each `{text, file, line}`), `unverified[]` (at least one item), `suggestion` (`achieved`, `doubtful` or `not_achieved`) and the `rationale`. Expectation drafts do not need it.
+
+A confirmed draft and an actual render are shown side by side in two text columns, nothing more: no diff verdict and no blocking. Renders are normalized like goldens first (`normalizeGolden`: ANSI stripped, trailing whitespace trimmed per line, runs of spaces collapsed).
 
 ## Deletion
 
@@ -69,7 +95,7 @@ Planner writes create a Markdown snapshot at `.vanora/plans/<goal-slug>.md` unde
 
 Scout findings are stored as Markdown files under `.vanora/findings/`, so they remain available across session branches and new sessions in the same project. Each file keeps its finding and source task, agent, attempt, and status. List and search return concise paths and titles; inspect reads one full finding. Same-title findings get numeric filename suffixes, and repeated automatic archives with the same archive key reuse the existing file.
 
-The root chooses whether worktree isolation is useful and assigns each agent to a task and registered worktree. Worktree creation is optional: agents can work in the root worktree (often on `main`), and no integration step is needed for that work. `worktree.create` starts a new branch at the selected base ref; multiple tasks may work in the same worktree, and each task's worktree scope is that one assignment. Since rebasing requires commits, include a scoped commit in implementation packets or assign a bounded commit task in that worktree. To integrate an isolated source directly into the root, call `worktree.integrate` with the source worktree as `sourceId` and `root` as `targetId`; this rebases the root branch onto the source branch without a merge commit. For several isolated sources, the root may integrate each source into itself or create a separate integration worktree when that makes coordination easier, then rebase the root onto the integration branch. Integration refuses active or dirty worktrees. Resolve conflicts in the target worktree and continue its rebase there. Worktree removal keeps the branch and refuses uncommitted or ignored files.
+The root chooses whether worktree isolation is useful and assigns each agent to a task and registered worktree. Worktree creation is optional: agents can work in the root worktree (often on `main`), and no integration step is needed for that work. `worktree.create` starts a new branch at the selected base ref; multiple tasks may work in the same worktree, and each task's worktree scope is that one assignment. Rebasing needs commits, and subagents cannot commit: the harness commits each succeeded worker's changes in a task worktree (see [Subtasks and leases](#subtasks-and-leases)); assignments outside a task are not committed by the harness. To integrate an isolated source directly into the root, call `worktree.integrate` with the source worktree as `sourceId` and `root` as `targetId`; this rebases the root branch onto the source branch without a merge commit. For several isolated sources, the root may integrate each source into itself or create a separate integration worktree when that makes coordination easier, then rebase the root onto the integration branch. Integration refuses active or dirty worktrees. Resolve conflicts in the target worktree and continue its rebase there. Worktree removal keeps the branch and refuses uncommitted or ignored files.
 
 ## Review gate
 
@@ -86,7 +112,7 @@ Previously persisted completed worker or planner assignments are gated retroacti
 
 `/tasks` displays task IDs, roles, statuses, and errors. `/tasks stop` cancels running and queued work. Interrupting the orchestrator's turn (Escape) leaves leads and subtasks running; cancel one sub agent with `app.orchestrator.cancelAgent` or everything with `/tasks stop`.
 
-Completion reports wake the orchestrator automatically. The model should finish its turn after dispatch rather than poll. Results include the task ID and agent ID. A large report is capped in the model-facing notification; the original result and child transcript remain available.
+Completion reports wake their recipient automatically: a subtask's report goes to its lead as a steered `report` message (between two tool calls of a running turn, or starting a turn when the lead is idle), a lead's or standalone scout's report goes to the root. The model should finish its turn after dispatch rather than poll. Results include the task ID and agent ID. A large report is capped in the model-facing notification; the original result and child transcript remain available.
 
 ## Panel and transcript
 
@@ -118,11 +144,23 @@ A resumed subtask keeps its `subtaskId`, agent and session history; a harness re
 
 Children receive only the explicit task packet, dependency reports, applicable project resources, and their own history. They do not inherit the full user conversation. Extensions and model runtimes are recreated independently for each child.
 
-Agents can list peers and send direct messages with `agent_message`. The runtime binds the sender identity and restricts recipients to the same root conversation's visible tasks. Messages are persisted and enter the recipient's context without starting a model run. A running agent reads them at its next turn; an idle agent reads them when the orchestrator continues its task. Messages cannot create agents or grant permissions. This avoids an automatic message/reply wake-up loop.
+## Messages
+
+Every message delivered into a task's agent is recorded in that assignment's persisted inbox: `{messageId, seq, mode, kind, from?, text, deliveredAt, deliveredTurn, readAt?, possiblyStale?}`. *Delivered* means queued into the recipient's session; *read* means it entered the model's context (the moment the injected message starts in the agent loop). They are separate facts.
+
+One table decides how a message is injected, by kind: the user's answers (`answer`), feedback from above such as `orchestrator_note`, amendments and slot notices (`feedback`), child completion reports (`report`) and questions, and integration rulings (`ruling`) **steer**: a running turn takes them between two tool calls, never in the middle of one. Peer messages between children (`peer`) **queue**: the recipient reads them at the start of its next turn and is never woken by them. A message to an assignment that is not running waits in its inbox for whatever runs it next; it starts a new attempt only when the sender explicitly continues the work (user answers and rulings to a lead, `orchestrator_task_resume`, `orchestrator_subtask_resume`). A note to an idle lead continues it, because the lead must act; a note to an idle subtask agent waits.
+
+Messages are ordered and idempotent: each has a `messageId` (caller-supplied or generated) and a per-assignment `seq`; a repeated `(assignment, messageId)` is ignored and answers with the original record. The inbox keeps every unread entry and trims the oldest read ones past 100.
+
+`agent_message {to, text, messageId?}` sends a peer message. Inside orchestration `to` is a `subtaskId`, resolved to its current agent; a non-lead may only reach subtasks of its own task, a lead any subtask under the same root. The runtime binds the sender identity, only the sender's active attempt may send, and messages are task data that cannot create agents or grant permissions. Peer messages count toward a limit of 256 per root conversation.
+
+Session queues live in memory. After a restart every unread inbox entry is queued again into its reopened recipient and reaches it with its next turn. An entry left unread across more than one of the recipient's finished turns (for example a steer cleared by a stop) is marked `possiblyStale`; the redelivered text says so. `orchestrator_deliver` lists, for the task's lead and subtask agents, every message delivered but not read, with the possibly-stale mark. Jobs and cost are not part of the delivery summary.
+
+Stopping is asynchronous: cancelling a subtask returns once its state is `cancelled`, without waiting for the run; the run's settled state arrives later as a scheduler `settled` event. A background command that outlives 5 seconds becomes a job; its result arrives in the session that started it as a `vanora.job.result` message that is steered into a running turn or starts a turn in an idle session. `job_output`, `job_kill` and `job_list` only see the calling session's jobs.
 
 ## Persistence and stopping
 
-Task requests, assignment snapshots, and child references are stored in session entries. Resuming restores agent identities and histories, but never automatically repeats queued or interrupted work. Send a new message explicitly to resume an assignment. The task list follows the root's active branch. A fork does not adopt the original root's tasks or agents.
+Task requests, assignment snapshots, and child references are stored in session entries. Resuming restores agent identities and histories, but never automatically repeats queued or interrupted work; continue an assignment explicitly to resume it. The task list follows the root's active branch. A fork does not adopt the original root's tasks or agents.
 
 If both an assignment's starting-state write and its failure-state write fail, the current scheduler closes dispatch. Further subtask creation and resumes reject with `Scheduler storage failure; restore storage and recreate the runtime before dispatching work`. Restoring storage or cancelling tasks does not reopen dispatch. After storage is writable, dispose the old runtime and recreate it with the saved root session; restored work never runs automatically and requires an explicit resume. If cancellation or disposal cannot persist state, their promises reject; await or catch them before recreating the runtime.
 
@@ -194,5 +232,9 @@ Sessions written before the removal may still contain legacy task-group records.
 ## Security boundary
 
 Tool selection and authenticated message routing prevent ordinary model calls from changing roles or creating recursive agents. The reviewer's fixed command profiles are an argument allowlist, **not an operating-system sandbox**. The check profile avoids Biome's auto-write mode, but approved test files and project scripts execute repository code with this process's permissions; they may have side effects. Other trusted extensions and host-owned tool implementations also execute in-process, and workers with shell access have the environment's normal permissions. No filesystem/network isolation or general read-only guarantee is provided by this scheduler.
+
+Irreversible git is refused for every child role. The guard refuses `push`, `reset`, `clean`, `apply`, `commit`, `checkout`, `switch`, `merge`, `rebase`, `stash`, and the equivalents `pull`, `am`, `cherry-pick` and `revert`; `git fetch`, `status`, `diff`, `log` and `show` stay available, because baselines are commit SHAs. It finds the subcommand past git's global options (`-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`, `--namespace`, …), refuses aliases defined with `-c alias.*`, and looks through wrappers that would hide git: `env` (including `-S`), `sh`/`bash` `-c`, `eval`, `xargs`, `nice`, `nohup`, `timeout`, `command`, `exec`, `sudo`, `find -exec` and similar. `child_exec` (argv, `shell: false`) checks its argv; every child session additionally carries a tool-call guard that tokenizes a `bash` command (separators `;` `&&` `||` `|` `&` and newlines, `$( )`, backticks, subshell parentheses, heredoc bodies skipped) and refuses the call with the reason. Variable expansion is not evaluated, so the guard is a strong default, not a sandbox; plain subagents a worker opens with `subagents` are not configured by the orchestrator and do not carry it.
+
+Read-only roles (scout, reviewer) run commands through `child_exec`. Before each command the harness snapshots the worktree's dirty files with a content hash; afterwards a newly modified tracked file is restored from HEAD, a newly created file (untracked, added, or a rename's new side) is deleted with the directories it leaves empty, a rename's old side is restored, and an already-dirty file whose content hash changed — or that the command cleaned — gets its earlier content back. The command, the files and the time are persisted on the subtask as a violation, and the run continues.
 
 See [SDK](sdk.md), [Extensions](extensions.md), and [Session Format](session-format.md) for the underlying lifecycle and persistence APIs.

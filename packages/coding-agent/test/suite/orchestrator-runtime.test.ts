@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCurrentTools } from "@vanora/ai/utils/transcript";
@@ -480,9 +480,7 @@ describe("interactive orchestration bindings", () => {
 		// A non-answer goes back to the lead as an amendment request, not a freeze.
 		await orchestrator.answerPending!(pending!.id, "改成支持 TSV");
 		const amending = () => orchestrator.scheduler.inspect(leadAssignment.id);
-		await vi.waitFor(() =>
-			expect(amending().delivered?.some((item) => item.message.includes("改成支持 TSV"))).toBe(true),
-		);
+		await vi.waitFor(() => expect(amending().inbox?.some((item) => item.text.includes("改成支持 TSV"))).toBe(true));
 		// The lead is still running its first attempt, so the answer arrives as a steer.
 		expect(amending().attempt).toBe(1);
 		expect(tree()?.phase).toBe("awaiting_user");
@@ -510,7 +508,7 @@ describe("interactive orchestration bindings", () => {
 			expect(
 				orchestrator.scheduler
 					.inspect(leadAssignment.id)
-					.delivered?.some((item) => item.message.includes("确认了预期并已冻结")),
+					.inbox?.some((item) => item.text.includes("确认了预期并已冻结")),
 			).toBe(true),
 		);
 	});
@@ -586,7 +584,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => {
 			const record = amending();
 			expect(
-				record.delivered?.some((item) => item.message.includes("用户没有批准交付")) ||
+				record.inbox?.some((item) => item.text.includes("用户没有批准交付")) ||
 					record.message?.includes("用户没有批准交付"),
 			).toBe(true);
 		});
@@ -764,7 +762,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => {
 			const record = leadSteered();
 			expect(
-				record.delivered?.some((item) => item.message.includes("用户没有批准合并")) ||
+				record.inbox?.some((item) => item.text.includes("用户没有批准合并")) ||
 					record.message?.includes("用户没有批准合并"),
 			).toBe(true);
 		});
@@ -794,6 +792,135 @@ describe("interactive orchestration bindings", () => {
 		// The merged branch left the landing queue; the list only shows what still waits.
 		await vi.waitFor(async () => expect(await listLandingState()).toBeUndefined());
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("cancelled"));
+	});
+
+	it("commits a succeeded worker on the task branch and starts an amendment's successor at that commit", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-harness-commit-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				child.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("done")));
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "write notes",
+			request: "write notes",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = (id: string) => orchestrator.taskTrees?.().find((item) => item.taskId === id);
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler.list().find((item) => item.request.role === "lead");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		await runTool(lead, "orchestrator_expectation", {
+			taskId,
+			outcome: "notes 存在",
+			done: [{ claim: "notes.txt 存在", check: "manual" }],
+			assumptions: ["纯文本"],
+			lease: ["notes.txt"],
+		});
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("ready"));
+
+		const worktreeId = tree(taskId)!.worktrees[0]!.worktreeId;
+		const worktree = await orchestrator.worktrees!.inspect(worktreeId);
+		// What the worker wrote; the faux worker only reports, the harness commits on success.
+		writeFileSync(join(worktree.path, "notes.txt"), "notes\n");
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "worker",
+			objective: "写 notes",
+			instructions: "write notes.txt",
+			scope: ["notes.txt"],
+			acceptance: ["notes.txt exists"],
+			verification: [{ command: "cat notes.txt", expected: "notes" }],
+		});
+		await vi.waitFor(() =>
+			expect(runGit(worktree.path, ["log", "-1", "--format=%s"])).toBe("feat(task): write notes — 写 notes"),
+		);
+		expect(runGit(worktree.path, ["status", "--porcelain"])).toBe("");
+		const amendedHead = runGit(worktree.path, ["rev-parse", "HEAD"]);
+
+		const amended = await runTool<{ supersededBy: string }>(root.session, "orchestrator_task_amend", {
+			taskId,
+			text: "notes 改成两行",
+		});
+		const successorId = amended.supersededBy;
+		const page = await runTool<{ task: { baseSha?: string } }>(root.session, "orchestrator_read", {
+			resource: `task/${successorId}`,
+		});
+		expect(page.task.baseSha).toBe(amendedHead);
+		await vi.waitFor(() => expect(tree(successorId)?.worktrees[0]?.worktreeId).not.toBe("root"));
+		const successorWorktree = await orchestrator.worktrees!.inspect(tree(successorId)!.worktrees[0]!.worktreeId);
+		expect(successorWorktree.head).toBe(amendedHead);
+	});
+
+	it("asks for the project's capture before the first visual draft and writes the answer to project settings", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-capture-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "AGENTS.md"), "capture: tui\n");
+		runGit(repo, ["add", "AGENTS.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root, "drafted");
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "save button",
+			request: "save button",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const leadAssignment = orchestrator.scheduler.list().find((item) => item.request.role === "lead");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const draftExpectation = () =>
+			runTool<{ asked: string }>(lead, "orchestrator_expectation", {
+				taskId,
+				outcome: "按钮叫 Save",
+				done: [{ claim: "按钮文案", check: "manual" }],
+				assumptions: ["只改文案"],
+				visuals: [{ claim: "保存按钮", form: "ascii", sourceQuote: "save button", draft: "[ Save ]" }],
+			});
+		expect((await draftExpectation()).asked).toBe("capture");
+		const question = orchestrator.pendingItems!().find((entry) => entry.item.blocksWhat?.includes("界面确认"))?.item;
+		expect(question?.options[0]).toMatchObject({ id: "agents-md", label: "tui" });
+		await orchestrator.answerPending!(question!.id, "确认");
+		expect(root.settingsManager.getOrchestrationCapture()).toMatchObject({ mode: "tui", source: "agents-md" });
+		await vi.waitFor(() => {
+			const record = orchestrator.scheduler.inspect(leadAssignment.id);
+			expect(
+				record.inbox?.some((item) => item.text.includes("界面采集方式：tui")) ||
+					record.message?.includes("界面采集方式：tui"),
+			).toBe(true);
+		});
+		expect((await draftExpectation()).asked).toBe("confirmation");
+		const confirmation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		expect(confirmation?.question).toContain("采集：tui");
+		expect(confirmation?.question).toContain(".vanora/scratch/");
+		await orchestrator.dispose();
+		orchestrators.splice(orchestrators.indexOf(orchestrator), 1);
+		expect(existsSync(join(repo, ".vanora", "scratch", root.session.sessionId))).toBe(false);
 	});
 
 	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {

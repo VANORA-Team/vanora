@@ -254,6 +254,25 @@ describe("subtask and task control", () => {
 		expect(created[0]).toMatchObject({ title: "导出 CSV", request: "顺便做个导出", parentTaskId: task.id });
 	});
 
+	it("takes prohibitions only when the quote is verbatim in the user's request", async () => {
+		const { host, created } = setup();
+		const tool = createOrchestratorTaskCreateTool(host);
+		await expect(
+			run(tool, {
+				title: "导出 CSV",
+				request: "做个导出，别碰 vendor 目录",
+				prohibitions: [{ quote: "不要修改 vendor", paths: ["vendor/"] }],
+			}),
+		).rejects.toThrow(/not verbatim in the request/);
+		expect(created).toEqual([]);
+		await run(tool, {
+			title: "导出 CSV",
+			request: "做个导出，别碰 vendor 目录",
+			prohibitions: [{ quote: "别碰 vendor 目录", paths: ["vendor/"] }],
+		});
+		expect(created[0]).toMatchObject({ prohibitions: [{ quote: "别碰 vendor 目录", paths: ["vendor/"] }] });
+	});
+
 	it("starts a standalone root scout", async () => {
 		const { host, scouts, store, task } = setup();
 		const details = await run(createOrchestratorScoutTool(host), { question: "查 footer 引用点" });
@@ -309,6 +328,23 @@ describe("orchestrator_task_amend", () => {
 		expect(store.requireTask(details.supersededBy).parentTaskId).toBe(task.id);
 		expect(closed).toEqual([task.id]);
 	});
+
+	it("carries the predecessor's prohibitions to the successor", async () => {
+		const { host, store, created } = setup();
+		const guarded = store.addTask({
+			requestId: store.addRequest("改按钮，别碰 vendor").id,
+			title: "按钮",
+			prohibitions: [{ quote: "别碰 vendor", paths: ["vendor/"] }],
+		});
+		store.setExpectation(guarded.id, draft, []);
+		store.freezeExpectation(guarded.id);
+		store.moveTask(guarded.id, "active");
+		await run(createOrchestratorTaskAmendTool(host), { taskId: guarded.id, text: "按钮改蓝色" });
+		expect(created[0]).toMatchObject({
+			baseTaskId: guarded.id,
+			prohibitions: [{ quote: "别碰 vendor", paths: ["vendor/"] }],
+		});
+	});
 });
 
 describe("orchestrator_expectation", () => {
@@ -335,24 +371,57 @@ describe("orchestrator_expectation", () => {
 		expect(details.phase).toBe("awaiting_user");
 	});
 
-	it("shows a capture:none visual inside the confirmation", async () => {
+	it("shows a capture:none visual and its draft inside the confirmation", async () => {
 		const { store, task, host } = setup();
-		await run(createOrchestratorExpectationTool(host), {
-			...draft,
-			taskId: task.id,
-			visuals: [
-				{
-					claim: "保存按钮",
-					form: "ascii",
-					sourceQuote: "按钮叫 Save",
-					capture: "none",
-					captureSuggestion: "手动截图",
+		const written: string[] = [];
+		await run(
+			createOrchestratorExpectationTool({
+				...host,
+				captureDeclaration: () => ({ mode: "tui" }),
+				writeVisualDraft: async (taskId, index) => {
+					written.push(`${taskId}:${index}`);
+					return `.vanora/scratch/s/${taskId}/visual-${index + 1}.txt`;
 				},
-			],
-		});
+			}),
+			{
+				...draft,
+				taskId: task.id,
+				visuals: [
+					{ claim: "保存按钮", form: "ascii", sourceQuote: "按钮叫 Save", capture: "none", draft: "[ Save ]" },
+					{ claim: "页脚", form: "text", sourceQuote: "页脚不变" },
+				],
+			},
+		);
 		const open = store.openPending();
 		expect(open).toHaveLength(1);
-		expect(open[0]?.question).toContain("采集：none — 建议：手动截图");
+		expect(open[0]?.kind).toBe("expectation");
+		expect(open[0]?.question).toContain("采集：none");
+		expect(open[0]?.question).toContain("无法采集：交付时给出带文件行号的事实");
+		expect(open[0]?.question).toContain("[ Save ]");
+		expect(written).toEqual([`${task.id}:0`]);
+		// A visual without its own capture takes the project's declaration.
+		expect(store.requireTask(task.id).expectation?.visuals?.map((visual) => visual.capture)).toEqual(["none", "tui"]);
+		expect(store.requireTask(task.id).expectation?.visuals?.[0]?.draftPath).toBe(
+			`.vanora/scratch/s/${task.id}/visual-1.txt`,
+		);
+	});
+
+	it("asks the user to confirm the project's capture before the first draft with visuals", async () => {
+		const { store, task, host } = setup();
+		const details = (await run(
+			createOrchestratorExpectationTool({
+				...host,
+				captureDeclaration: () => undefined,
+				suggestCapture: async () => ({ mode: "webui", source: "inferred", reason: "依赖 vite 是网页前端框架" }),
+			}),
+			{ ...draft, taskId: task.id, visuals: [{ claim: "保存按钮", form: "ascii", sourceQuote: "按钮叫 Save" }] },
+		)) as { asked: string };
+		expect(details.asked).toBe("capture");
+		const open = store.openPending();
+		expect(open).toHaveLength(1);
+		expect(open[0]).toMatchObject({ kind: "question", category: "acceptance", blocksWhat: ["界面确认"] });
+		expect(open[0]?.options[0]).toMatchObject({ id: "inferred", label: "webui" });
+		expect(store.requireTask(task.id).expectation?.visuals).toHaveLength(1);
 	});
 
 	it("supersedes the older confirmation when a newer round is drafted", async () => {
@@ -463,6 +532,55 @@ describe("orchestrator_deliver", () => {
 		expect(decision.options.every((option) => option.effect)).toBe(true);
 		expect(decision.question).toContain("branch: vanora/a");
 		expect(decision.question).toMatch(/b: b 做法[\s\S]*pass 命令可跑 — validation v-pass/);
+	});
+
+	it("requires the structured verification for a capture:none visual and lists out-of-bounds changes", async () => {
+		const store = new TaskStore();
+		const task = store.addTask({ requestId: store.addRequest("导出功能").id, title: "导出" });
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "导出可用",
+				done: [{ claim: "界面显示导出", check: "manual" }],
+				assumptions: ["契约用例"],
+				visuals: [
+					{ claim: "导出按钮", form: "ascii", sourceQuote: "加个导出按钮", capture: "none" },
+					{ claim: "导出对话框", form: "ascii", sourceQuote: "弹窗", capture: "tui", draft: "[ 导出 ]" },
+				],
+			},
+			[],
+		);
+		store.freezeExpectation(task.id);
+		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
+		store.recordBoundViolations(worker.id, [{ at: 1, criterion: "lease", files: ["src/shared.ts"], taskId: "t-9" }]);
+		const tool = createOrchestratorDeliverTool({ store });
+		await expect(run(tool, { taskId: task.id, summary: "交付", done: [{ index: 0 }] })).rejects.toThrow(
+			/Visual 0（导出按钮）has capture none; deliver needs visuals\[\]\.verification/,
+		);
+		await run(tool, {
+			taskId: task.id,
+			summary: "交付",
+			done: [{ index: 0 }],
+			visuals: [
+				{
+					index: 0,
+					verification: {
+						facts: [{ text: "按钮渲染导出文案", file: "src/export.ts", line: 12 }],
+						unverified: ["真实终端里的颜色"],
+						suggestion: "doubtful",
+						rationale: "只读了代码",
+					},
+				},
+				{ index: 1, render: "\u001b[1m[ 导出 ]\u001b[0m" },
+			],
+		});
+		const question = store.openPending()[0]!.question;
+		expect(question).toContain("out of bounds:");
+		expect(question).toContain(`${worker.id} 改动 src/shared.ts — 在任务 t-9 的租约内`);
+		expect(question).toContain("建议：存疑 — 只读了代码");
+		expect(question).toContain("按钮渲染导出文案（src/export.ts:12）");
+		expect(question).toContain("真实终端里的颜色");
+		expect(question).toMatch(/确认稿\s+│ 实际渲染\n\s*[─┼]+\n\s*\[ 导出 \] │ \[ 导出 \]/);
 	});
 });
 

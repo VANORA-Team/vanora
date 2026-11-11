@@ -6,6 +6,8 @@ import type { AgentSession } from "./agent-session.ts";
 import { runChildExec } from "./child-exec.ts";
 import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
+import { shellToolGuard } from "./git-guard.ts";
+import { settleWorkerSubtask } from "./harness-commit.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { createMergeQueue, type MergeQueue } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
@@ -27,6 +29,7 @@ import {
 import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
 import { inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
+import { createAgentMessageTool } from "./tools/agent-message.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
 	type ChildObserveCapabilityProvider,
@@ -47,6 +50,15 @@ import { createSubagentTool } from "./tools/subagent.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { createValidationTool } from "./tools/validation.ts";
 import { createWorktreeControlSurface, createWorktreeTool, type WorktreeControlSurface } from "./tools/worktree.ts";
+import {
+	CAPTURE_BLOCKS,
+	type CaptureMode,
+	captureFromAnswer,
+	findRepoRoot,
+	removeScratch,
+	suggestCapture,
+	writeVisualDraft,
+} from "./ui-capture.ts";
 import { WorktreeManager } from "./worktree-manager.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
@@ -89,6 +101,8 @@ function childHostTools(role: AgentRole): string[] {
 		"orchestrator_report",
 		"findings",
 		"planner_plan",
+		// Peer messaging between the agents under this root; installed by configureAgent for every role.
+		"agent_message",
 		...(role === "reviewer" ? ["validation"] : []),
 		// Host-owned, installed by configureAgent for scout/reviewer; must be forced active here or
 		// the activation union below never contains them (registration alone does not activate a tool).
@@ -227,6 +241,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		if (!(error instanceof Error) || !error.message.startsWith("Not a Git worktree:")) throw error;
 	}
 	const managedWorktrees = worktreeManager;
+	/** The repository root: AGENTS.md and manifests are read here, and drafts live under its `.vanora/scratch/`. */
+	const projectRoot = await findRepoRoot(root.sessionManager.getCwd());
+	/** A capture the user confirmed this session when project settings could not be written (untrusted project). */
+	let sessionCapture: { mode: CaptureMode } | undefined;
 	const resolveWorktree =
 		options.resolveWorktree ?? (managedWorktrees ? (id: string) => managedWorktrees.resolveWorktree(id) : undefined);
 	const savedTools = root.sessionManager
@@ -368,8 +386,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	};
 	/** Bound inside the scheduler try block below once deleteHost exists; empty until then. */
 	let releaseTaskSlot: ((taskId: string) => Promise<void>) | undefined;
+	/**
+	 * Upper feedback steers a running agent. A lead that is not running is continued, because it is
+	 * the one that must act; any other agent keeps the note in its inbox for its next turn.
+	 */
 	const steerAssignment = async (assignmentId: string, text: string) => {
-		await getScheduler().sendAssignment(assignmentId, text, undefined, "steer");
+		const lead = getScheduler().inspect(assignmentId).request.role === "lead";
+		await getScheduler().sendAssignment(assignmentId, text, { kind: "feedback", continueIdle: lead });
 	};
 	const assignmentValidations = (assignmentId: string) => {
 		try {
@@ -391,31 +414,55 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}
 			const task = taskStore.requireTask(input.taskId ?? "");
 			if (!task.leadAssignmentId) throw new Error(`Task ${task.id} has no lead assignment to resume`);
-			await getScheduler().sendAssignment(task.leadAssignmentId, input.message);
+			await getScheduler().sendAssignment(task.leadAssignmentId, input.message, { continueIdle: true });
 			return { phase: taskStore.requireTask(task.id).phase };
 		},
 		steer: steerAssignment,
 		assignmentValidations,
+		// Delivery discloses what the task's agents were told but never read.
+		unreadMessages: (taskId) => {
+			const task = taskStore.requireTask(taskId);
+			const recipients = new Map<string, string>();
+			if (task.leadAssignmentId) recipients.set(task.leadAssignmentId, "lead");
+			for (const subtask of taskStore.subtasksOf(taskId))
+				if (subtask.assignmentId) recipients.set(subtask.assignmentId, subtask.id);
+			return getScheduler()
+				.unreadMessages([...recipients.keys()])
+				.map(({ assignmentId, entry }) => ({
+					recipient: recipients.get(assignmentId) ?? assignmentId,
+					kind: entry.kind,
+					text: entry.text,
+					deliveredAt: entry.deliveredAt,
+					possiblyStale: entry.possiblyStale === true,
+				}));
+		},
 		onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 		onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
-		// The delivery summary diffs the task's branch against the mainline's branch.
+		// The delivery summary diffs the task branch's HEAD commit against the mainline commit it sits
+		// on: the base its landing recorded at the last rebase, else where it forked from the mainline.
 		deliverChangedFiles: worktreeManager
-			? async (worktreeId) => {
-					if (worktreeId === "root") return [];
-					const mainline = await worktreeManager.inspect("root");
-					const branch = (await worktreeManager.inspect(worktreeId)).branch;
-					if (!mainline.branch || !branch) return [];
-					const diff = await runChildExec({
-						argv: ["git", "diff", "--name-only", "-z", `${mainline.branch}...${branch}`],
-						cwd: mainline.path,
-					});
-					if (diff.refused) return [];
-					return diff.output
-						.split("\0")
-						.map((file) => file.trim())
-						.filter(Boolean);
+			? async (taskId) => {
+					const task = taskStore.requireTask(taskId);
+					const worktreeId = task.worktreeId;
+					if (!worktreeId || worktreeId === "root") return [];
+					const landed = taskStore
+						.listLandings()
+						.findLast((landing) => landing.taskId === taskId && landing.baseSha);
+					const base = landed?.baseSha ?? (await worktreeManager.mergeBase("root", worktreeId));
+					return worktreeManager.diffFiles(worktreeId, base);
 				}
 			: undefined,
+		captureDeclaration: () => root.settingsManager.getOrchestrationCapture() ?? sessionCapture,
+		suggestCapture: () => suggestCapture(projectRoot),
+		writeVisualDraft: (taskId, index, visual) =>
+			writeVisualDraft({
+				repoRoot: projectRoot,
+				sessionId: root.sessionId,
+				taskId,
+				index,
+				form: visual.form,
+				draft: visual.draft,
+			}),
 	};
 	/** The tools a lead drives its own task with; installed once its assignment is bound to that task. */
 	const installLeadTools = (agent: AgentSession, leadTaskId: string) => {
@@ -579,12 +626,20 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 				if (task.request.role === "scout" || task.request.role === "reviewer") {
 					const workspace = agent.sessionManager.getCwd();
-					ensureTool("child_exec", () => createChildExecTool(workspace));
+					// A command that wrote anyway is reverted by child_exec and persisted on the subtask.
+					ensureTool("child_exec", () =>
+						createChildExecTool(workspace, {
+							onViolation: (violation) => {
+								const subtask = taskStore.subtaskByAgent(agent.sessionId);
+								if (subtask) taskStore.recordReadOnlyViolation(subtask.id, violation);
+							},
+						}),
+					);
 					// Scouts and reviewers dispatch commands through child_exec, which runs slow commands
 					// as background jobs; these let them read, list and stop those jobs.
-					ensureTool("job_output", () => createToolDefinitionFromAgentTool(createJobOutputTool()));
-					ensureTool("job_kill", () => createToolDefinitionFromAgentTool(createJobKillTool()));
-					ensureTool("job_list", () => createToolDefinitionFromAgentTool(createJobListTool()));
+					ensureTool("job_output", () => createToolDefinitionFromAgentTool(createJobOutputTool(agent.sessionId)));
+					ensureTool("job_kill", () => createToolDefinitionFromAgentTool(createJobKillTool(agent.sessionId)));
+					ensureTool("job_list", () => createToolDefinitionFromAgentTool(createJobListTool(agent.sessionId)));
 				}
 				if (task.request.role === "lead") {
 					// The lead's task already lives in the global store, bound through leadAssignmentId.
@@ -594,6 +649,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					if (leadTask) installLeadTools(agent, leadTask.id);
 				}
 				ensureTool("validation", () => childValidationTool(agent.sessionId));
+				// `to` is a subtaskId; a lead may reach any subtask under this root, others stay in their task.
+				ensureTool("agent_message", () =>
+					createAgentMessageTool(async ({ to, text, messageId }) => {
+						const recipient = taskStore.requireSubtask(to);
+						if (
+							task.request.role !== "lead" &&
+							recipient.taskId !== taskStore.subtaskByAgent(agent.sessionId)?.taskId
+						)
+							throw new Error(`Subtask ${to} belongs to another task; peer messages stay inside one task`);
+						if (!recipient.agentId) throw new Error(`Subtask ${to} has no agent yet`);
+						const sent = await getScheduler().message(agent.sessionId, recipient.agentId, text, {
+							...(messageId ? { messageId } : {}),
+						});
+						return {
+							to,
+							messageId: sent.id,
+							...(sent.seq ? { seq: sent.seq } : {}),
+							...(sent.duplicate ? { duplicate: true as const } : {}),
+						};
+					}),
+				);
 				const policy = getChildRolePolicy(task.request.role, getWorkerTools);
 				// Only roles whose tool policy includes the plain subagent tool (workers today) get one:
 				// its children are hosted under this session, never the root, so task worktree isolation
@@ -611,6 +687,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						return `Host-owned tool ${name} no longer matches its trusted implementation.`;
 					return !tools.has(name) ? `Tool ${name} is not available to ${task.request.role} tasks.` : undefined;
 				});
+				// Every child with a shell (workers keep bash) runs under the same irreversible-git guard
+				// as child_exec; the harness commits a succeeded worker's changes itself.
+				agent.addToolCallGuard(shellToolGuard);
 				agent.setActiveToolsByName(
 					[...new Set([...agent.getActiveToolNames(), ...requiredTools])].filter(
 						(name) => tools.has(name) && agent.getAllTools().some((tool) => tool.name === name),
@@ -636,6 +715,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 								.sendAssignment(
 									task.leadAssignmentId,
 									`复查未能完成（${event.task.status}）。请重新安排审查，或重新请求交付。`,
+									{ kind: "feedback", continueIdle: true },
 								)
 								.catch(() => undefined);
 					} catch {
@@ -713,7 +793,29 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		scheduler.subscribe((event) => {
 			// Scheduler statuses end in the store: every finished or interrupted assignment updates
 			// the subtask that assignment runs, whatever the role.
-			if (event.type === "task") dispatcher.finish(event.task);
+			if (event.type === "task") {
+				const before = taskStore.subtaskByAssignment(event.task.id)?.state;
+				const settled = dispatcher.finish(event.task);
+				// A worker that just succeeded is committed by the harness on the task branch.
+				if (
+					worktreeManager &&
+					settled?.role === "worker" &&
+					settled.state === "succeeded" &&
+					before !== "succeeded"
+				)
+					void settleWorkerSubtask({
+						store: taskStore,
+						worktrees: worktreeManager,
+						subtaskId: settled.id,
+						objective: event.task.request.task,
+					})
+						.then(async (notes) => {
+							const lead = taskStore.requireTask(settled.taskId).leadAssignmentId;
+							if (notes.length && lead) await steerAssignment(lead, notes.join("\n"));
+						})
+						// The facts are on the subtask already; a lead that is gone or stopping just misses the note.
+						.catch(() => undefined);
+			}
 			applyPendingVerdict(event);
 		});
 		/** Tier-3 watchdog notices: the human hears these; the UI subscribes. */
@@ -741,8 +843,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		});
 		/** Set once the worktree branch runs; landing needs a worktree manager. */
 		let mergeQueue: MergeQueue | undefined;
-		/** Amended tasks whose worktree branches from their predecessor's branch HEAD. */
-		const baseTaskOf = new Map<string, string>();
 		/**
 		 * Start a task: give it its worktree (once; a restarted task keeps it) and lead, dispatch the
 		 * lead, and move it to drafting. A failure leaves the worktree for the user to delete.
@@ -752,14 +852,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			let worktreeId = task.worktreeId;
 			if (!worktreeId) {
 				if (worktreeManager) {
-					const baseTask = baseTaskOf.get(task.id);
-					const baseWorktree = baseTask ? taskStore.requireTask(baseTask).worktreeId : undefined;
-					const baseRef = baseWorktree ? await worktreeManager.headCommit(baseWorktree) : undefined;
-					worktreeId = (await worktreeManager.create({ name: task.title, ...(baseRef ? { baseRef } : {}) })).id;
+					// An amendment's successor starts at the commit its predecessor's branch held when amended.
+					worktreeId = (
+						await worktreeManager.create({ name: task.title, ...(task.baseSha ? { baseRef: task.baseSha } : {}) })
+					).id;
 					await worktreeManager.refreshNames();
 				} else worktreeId = "root";
 				taskStore.setTaskWorktree(task.id, worktreeId);
-				baseTaskOf.delete(task.id);
 			}
 			const assignment = await getScheduler().createAssignment({
 				role: "lead",
@@ -795,6 +894,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					await getScheduler().sendAssignment(
 						head.leadAssignmentId,
 						"并发槽位已释放，任务进入 ready。用 orchestrator_subtask_create 派 planner 或 worker 开始执行。",
+						{ kind: "feedback", continueIdle: true },
 					);
 					return {
 						taskId: head.id,
@@ -855,6 +955,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
 						`用户批准纳入合并，但 rebase 冲突：landing 已回退。请自行安排 worker 解决冲突（${message}），解决后重新请求交付。`,
+						{ kind: "ruling", continueIdle: true },
 					);
 				return;
 			}
@@ -877,6 +978,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						await getScheduler().sendAssignment(
 							task.leadAssignmentId,
 							`用户批准合并，但落地失败：${error instanceof Error ? error.message : String(error)}。landing 已回退，请在修复后重新请求交付走完两道闸门。`,
+							{ kind: "ruling", continueIdle: true },
 						);
 					if (taskStore.requireTask(task.id).phase === "integrating") taskStore.moveTask(task.id, "active");
 					return;
@@ -890,9 +992,13 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				`用户批准合并：landing ${landingId} 已落主线（${landed.commit}）。${
 					entry ? "任务完成，请收尾。" : "任务还有未完成项或未落地的分支，请继续。"
 				}`,
+				{ kind: "ruling", continueIdle: true },
 			);
-			// Task done: stop the lead and let the next queued task in; the worktree stays.
-			if (entry) await deleteHost.onTaskClosed?.(task.id);
+			// Task done: its drafts go, the lead stops and the next queued task gets in; the worktree stays.
+			if (entry) {
+				await deleteHost.onTaskClosed?.(task.id);
+				await removeScratch(projectRoot, root.sessionId, task.id).catch(() => undefined);
+			}
 		};
 
 		const deleteHost: DeleteNodeHost & {
@@ -940,6 +1046,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			healthFacts: () => supervisor?.facts() ?? [],
 			// A task owns one worktree and one lead; the lead then dispatches everything inside it.
 			createTask: async (input) => {
+				// The successor's base is resolved now, while the predecessor's branch still holds the amended work.
+				const baseWorktree = input.baseTaskId ? taskStore.requireTask(input.baseTaskId).worktreeId : undefined;
+				const baseSha =
+					worktreeManager && baseWorktree ? await worktreeManager.headCommit(baseWorktree) : undefined;
 				const request = taskStore.requestByText(input.request);
 				const task = taskStore.addTask({
 					requestId: request.id,
@@ -948,8 +1058,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					...(input.context?.length ? { context: input.context } : {}),
 					...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 					...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
+					...(baseSha ? { baseSha } : {}),
+					...(input.prohibitions?.length ? { prohibitions: input.prohibitions } : {}),
 				});
-				if (input.baseTaskId) baseTaskOf.set(task.id, input.baseTaskId);
 				// Over the in-flight limit the task keeps its queue place; it starts when a slot frees.
 				if (task.phase === "queued") return { taskId: task.id };
 				return startTask(task.id);
@@ -1079,12 +1190,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							frozen.phase === "queued"
 								? "用户确认了预期并已冻结；当前 5 个并发执行槽位已满，任务已进入队列，槽位释放后会自动通知你开始执行。"
 								: "用户确认了预期并已冻结，预期从此不可改。用 orchestrator_subtask_create 派 planner 或 worker 开始执行。",
+							{ kind: "answer", continueIdle: true },
 						);
 						return;
 					}
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
 						`用户没有确认预期，回答是：「${answer}」。请据此修改预期并再次提交。`,
+						{ kind: "answer", continueIdle: true },
 					);
 					return;
 				}
@@ -1121,18 +1234,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						const existing = taskStore
 							.listLandings()
 							.find((landing) => landing.taskId === item.taskId && landing.state !== "merged");
+						// The landing records the mainline commit the branch sits on, as a SHA.
+						const worktreeId = task.worktreeId ?? "root";
+						const baseSha =
+							existing || !worktreeManager || worktreeId === "root"
+								? undefined
+								: await worktreeManager.mergeBase("root", worktreeId).catch(() => undefined);
 						const landing =
-							existing ?? taskStore.addLanding({ taskId: item.taskId, worktreeId: task.worktreeId ?? "root" });
+							existing ??
+							taskStore.addLanding({ taskId: item.taskId, worktreeId, ...(baseSha ? { baseSha } : {}) });
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
 						await getScheduler().sendAssignment(
 							task.leadAssignmentId,
 							`用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,
+							{ kind: "answer", continueIdle: true },
 						);
 						return;
 					}
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
 						`用户没有批准交付，回答是：「${answer}」。请修改工作后再次请求交付。`,
+						{ kind: "answer", continueIdle: true },
 					);
 					return;
 				}
@@ -1146,11 +1268,48 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							await getScheduler().sendAssignment(
 								task.leadAssignmentId,
 								`用户没有批准合并，回答是：「${answer}」。请修改后重新请求。`,
+								{ kind: "ruling", continueIdle: true },
 							);
 						return;
 					}
 					if (item.kind === "landing_land") await landLanding(item.landingId);
 					else await admitLanding(item.landingId);
+					return;
+				}
+				// The project's capture declaration: the answer is written to project settings and the
+				// lead resubmits its draft, whose visuals then take the confirmed mode.
+				if (item.kind === "question" && item.blocksWhat?.includes(CAPTURE_BLOCKS) && item.taskId) {
+					const confirmed = captureFromAnswer(answer, item.options, CONFIRM_ANSWERS);
+					if (!confirmed) {
+						taskStore.addPending({
+							taskId: item.taskId,
+							category: item.category,
+							kind: "question",
+							question: `没能从回答「${answer}」认出采集方式，请选一个选项。\n${item.question}`,
+							options: item.options,
+							blocking: item.blocking,
+							blocksWhat: [CAPTURE_BLOCKS],
+						});
+						return;
+					}
+					let stored = "已写入项目配置";
+					try {
+						root.settingsManager.setProjectOrchestrationCapture({
+							mode: confirmed.mode,
+							source: confirmed.source,
+							confirmedAt: new Date().toISOString(),
+						});
+					} catch (error) {
+						sessionCapture = { mode: confirmed.mode };
+						stored = `项目配置写不进去（${error instanceof Error ? error.message : String(error)}），本会话内有效`;
+					}
+					const lead = taskStore.requireTask(item.taskId).leadAssignmentId;
+					if (lead)
+						await getScheduler().sendAssignment(
+							lead,
+							`用户确认了本项目的界面采集方式：${confirmed.mode}（${stored}）。请用 orchestrator_expectation 重新提交预期草稿；没写 capture 的界面按 ${confirmed.mode} 采集${confirmed.mode === "none" ? "，交付时每个界面都要给出带文件行号的事实、未核实清单、建议与依据" : ""}。`,
+							{ kind: "answer", continueIdle: true },
+						);
 					return;
 				}
 				// No task scopes it: the arbitration happens in the root conversation itself.
@@ -1161,13 +1320,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							content: `用户裁决「${item.question}」：${answer}`,
 							display: false,
 						},
-						{ triggerTurn: true, deliverAs: "followUp" },
+						{ triggerTurn: true, deliverAs: "steer" },
 					);
 					return;
 				}
 				const task = taskStore.requireTask(item.taskId);
 				if (!task.leadAssignmentId) return;
-				await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`);
+				await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`, {
+					kind: "answer",
+					continueIdle: true,
+				});
 			},
 			taskTrees: () => {
 				return taskStore.allTasks().map((task) => {
@@ -1215,6 +1377,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				removeRootToolGuard();
 				supervisor?.dispose();
 				await getScheduler().dispose();
+				// The session ends: its drafts go with it.
+				await removeScratch(projectRoot, root.sessionId).catch(() => undefined);
 			},
 		};
 	} catch (error) {

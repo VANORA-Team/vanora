@@ -449,7 +449,7 @@ describe("orchestrator e2e", () => {
 			await vi.waitFor(
 				() => {
 					const steered = orchestrator.scheduler.inspect(leadAssignmentId);
-					const steerNote = (steered.delivered ?? []).some((note) => note.message.includes("用户没有批准合并"));
+					const steerNote = (steered.inbox ?? []).some((note) => note.text.includes("用户没有批准合并"));
 					expect(steerNote || steered.attempt > attemptBefore).toBe(true);
 				},
 				{ timeout: 20_000 },
@@ -590,7 +590,7 @@ describe("orchestrator e2e", () => {
 					customType: "vanora.orchestrator.pending-decision",
 					content: `用户裁决「${arbitration.question}」：src/shared.ts 归任务乙`,
 				}),
-				expect.objectContaining({ triggerTurn: true, deliverAs: "followUp" }),
+				expect.objectContaining({ triggerTurn: true, deliverAs: "steer" }),
 			);
 
 			// Two worker assignments cannot claim the same file while the first stays live.
@@ -751,7 +751,14 @@ describe("orchestrator e2e", () => {
 							const child = orchestrator.scheduler.host.list(workerAgentId)[0];
 							if (!child) throw new Error("Subagent was not created");
 							return fauxAssistantMessage(
-								[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "打磨保存按钮" })],
+								[
+									fauxToolCall("subagents", {
+										action: "send",
+										sessionId: child.id,
+										message: "打磨保存按钮",
+										background: false,
+									}),
+								],
 								{ stopReason: "toolUse" },
 							);
 						},

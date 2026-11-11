@@ -271,6 +271,35 @@ export const SettingsSchema = Type.Object(
 								"Token spend above which the sidebar renders a task's cost label in red; defaults to 1000000.",
 						}),
 					),
+					capture: Type.Optional(
+						Type.Object(
+							{
+								mode: Type.Union(
+									[
+										Type.Literal("tui"),
+										Type.Literal("webui"),
+										Type.Literal("screenshot"),
+										Type.Literal("text"),
+										Type.Literal("none"),
+									],
+									{ description: "How UI expectations of this project are captured for confirmation." },
+								),
+								source: Type.Union(
+									[Type.Literal("agents-md"), Type.Literal("inferred"), Type.Literal("user")],
+									{
+										description:
+											"Where the declaration came from: the repository's AGENTS.md, the inferred project type, or the user's own choice.",
+									},
+								),
+								confirmedAt: Type.String({ description: "When the user confirmed it, as an ISO timestamp." }),
+							},
+							{
+								additionalProperties: false,
+								description:
+									"Project-level UI capture declaration, written to project settings when the user answers the orchestrator's capture question.",
+							},
+						),
+					),
 				},
 				{ additionalProperties: false },
 			),
@@ -545,6 +574,7 @@ export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutp
 export type TuiMode = NonNullable<SettingsInput["tuiMode"]>;
 export type CacheWarmingMode = NonNullable<SettingsInput["cacheWarming"]>;
 export type TaskCompletionNotificationMode = NonNullable<NotificationSettings["taskCompletion"]>;
+export type OrchestrationCapture = NonNullable<NonNullable<SettingsInput["orchestration"]>["capture"]>;
 export interface Settings extends Omit<SettingsInput, "queueMode" | "retry" | "skills" | "websockets"> {
 	retry?: RetrySettings;
 	skills?: string[];

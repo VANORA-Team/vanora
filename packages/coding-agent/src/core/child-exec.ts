@@ -1,38 +1,25 @@
-/** Commands a read-only subtask may run: no shell, an allowlist of irreversible refusals, and a worktree guard. */
+/** Commands a read-only subtask may run: no shell, irreversible git refused, and a worktree guard. */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
+import { deniedGitReason } from "./git-guard.ts";
 import { FOREGROUND_LIMIT_MS, markJobDelivered, startJob } from "./jobs.ts";
+import { parseStatusEntries, type StatusEntry, statusPaths } from "./worktree-manager.ts";
 
 const MAX_OUTPUT_CHARS = 1024 * 1024;
-
-/** Subcommands refused even for a read-only role; `fetch` stays allowed because the worktree cannot change. */
-const DENIED: readonly (readonly string[])[] = [
-	["git", "push"],
-	["git", "reset"],
-	["git", "clean"],
-	["git", "apply"],
-	["git", "commit"],
-	["git", "checkout"],
-	["git", "switch"],
-	["git", "merge"],
-	["git", "rebase"],
-	["git", "stash"],
-];
+/** Dirty-file contents kept before a command so a re-modified file can be put back; beyond this only hashes. */
+const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 
 /** Why this argv is refused, or undefined when it may run. */
 export function deniedReason(argv: readonly string[]): string | undefined {
-	const [executable, subcommand] = argv;
-	if (!executable) return "An empty command cannot run";
-	if (executable !== "git") return undefined;
-	const denied = DENIED.find(([tool, verb]) => tool === executable && verb === subcommand);
-	return denied ? `git ${subcommand} changes the repository and is refused for a read-only subtask` : undefined;
+	if (!argv[0]) return "An empty command cannot run";
+	return deniedGitReason(argv);
 }
 
-/** Files reported by `git status --porcelain -z`. */
+/** Paths reported by `git status --porcelain=v1 -z`, both sides of a rename. */
 export function parseStatusFiles(output: string): string[] {
-	return output
-		.split("\0")
-		.map((entry) => entry.slice(3).trim())
-		.filter(Boolean);
+	return statusPaths(parseStatusEntries(output));
 }
 
 export interface ChildExecResult {
@@ -93,25 +80,127 @@ function spawnCollect(
 	});
 }
 
-/** The worktree's dirty files, used to detect a command that wrote outside its lease. */
-async function dirtyFiles(cwd: string): Promise<string[]> {
-	const status = await spawnCollect(["git", "status", "--porcelain", "-z"], cwd, new AbortController(), 30_000);
-	if (status.exitCode !== 0) return [];
-	return parseStatusFiles(status.output);
+/** One dirty path before a command: its content hash, and its content while the snapshot budget lasts. */
+interface DirtyFile {
+	/** `null` when the path did not exist. */
+	hash: string | null;
+	content?: Buffer | null;
 }
 
-/** Restore the given files, leaving everything else in the worktree untouched. */
-async function revertFiles(cwd: string, files: readonly string[]): Promise<void> {
-	if (files.length === 0) return;
-	await spawnCollect(["git", "checkout", "--", ...files], cwd, new AbortController(), 30_000);
+interface WorktreeState {
+	entries: StatusEntry[];
+	files: Map<string, DirtyFile>;
 }
 
-/** The files a command newly wrote compared with `before`, reverted in place. */
-async function auditAndRevert(cwd: string, before: readonly string[]): Promise<string[]> {
-	const after = await dirtyFiles(cwd);
-	const changed = after.filter((file) => !before.includes(file));
-	if (changed.length > 0) await revertFiles(cwd, changed);
-	return changed;
+async function readDirty(cwd: string, path: string): Promise<Buffer | null> {
+	try {
+		return await readFile(join(cwd, path));
+	} catch {
+		return null;
+	}
+}
+
+const hashOf = (content: Buffer | null): string | null =>
+	content === null ? null : createHash("sha256").update(content).digest("hex");
+
+/** The worktree's dirty paths with their content, so a later write to an already-dirty file shows. */
+async function worktreeState(cwd: string): Promise<WorktreeState | undefined> {
+	const status = await spawnCollect(
+		["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+		cwd,
+		new AbortController(),
+		30_000,
+	);
+	if (status.exitCode !== 0) return undefined;
+	const entries = parseStatusEntries(status.output);
+	const files = new Map<string, DirtyFile>();
+	let budget = MAX_SNAPSHOT_BYTES;
+	for (const path of statusPaths(entries)) {
+		const content = await readDirty(cwd, path);
+		const keep = content === null || content.length <= budget;
+		if (content && keep) budget -= content.length;
+		files.set(path, keep ? { hash: hashOf(content), content } : { hash: hashOf(content) });
+	}
+	return { entries, files };
+}
+
+/** Remove a file the command created, and the directories it leaves empty, up to the worktree. */
+async function removeCreated(cwd: string, path: string): Promise<void> {
+	const root = resolve(cwd);
+	const target = resolve(root, path);
+	if (!target.startsWith(`${root}${sep}`)) return;
+	await rm(target, { force: true });
+	for (let dir = dirname(target); dir !== root && dir.startsWith(`${root}${sep}`); dir = dirname(dir)) {
+		try {
+			await rmdir(dir);
+		} catch {
+			break;
+		}
+	}
+}
+
+/**
+ * Undo what a command changed since `before`: a newly modified tracked file is restored from HEAD,
+ * a newly created file (untracked, added, or a rename's new side) is deleted, and an already-dirty
+ * file whose content hash changed, or that the command cleaned, gets its earlier content back.
+ * Returns every path that was touched.
+ */
+async function auditAndRevert(cwd: string, before: WorktreeState | undefined): Promise<string[]> {
+	if (!before) return [];
+	const after = await worktreeState(cwd);
+	if (!after) return [];
+	const changed = new Set<string>();
+	const restoreFromHead: string[] = [];
+	const created: string[] = [];
+	const unstage: string[] = [];
+	const putBack: string[] = [];
+	for (const entry of after.entries) {
+		for (const path of entry.origPath ? [entry.path, entry.origPath] : [entry.path]) {
+			const earlier = before.files.get(path);
+			if (earlier) {
+				if (earlier.hash !== after.files.get(path)?.hash) {
+					changed.add(path);
+					putBack.push(path);
+				}
+				continue;
+			}
+			changed.add(path);
+			if (path === entry.origPath) restoreFromHead.push(path);
+			else if (entry.code === "??") created.push(path);
+			else if ("ARC".includes(entry.code[0]!)) {
+				unstage.push(path);
+				created.push(path);
+			} else restoreFromHead.push(path);
+		}
+	}
+	// A dirty file the command cleaned (for example with `git checkout`) is lost work too.
+	for (const path of before.files.keys()) {
+		if (after.files.has(path)) continue;
+		changed.add(path);
+		putBack.push(path);
+	}
+	if (unstage.length)
+		await spawnCollect(["git", "rm", "-q", "-f", "--cached", "--", ...unstage], cwd, new AbortController(), 30_000);
+	if (restoreFromHead.length)
+		await spawnCollect(["git", "checkout", "HEAD", "--", ...restoreFromHead], cwd, new AbortController(), 30_000);
+	for (const path of created) await removeCreated(cwd, path);
+	for (const path of putBack) {
+		const earlier = before.files.get(path)!;
+		if (earlier.content === undefined) continue;
+		if (earlier.content === null) await removeCreated(cwd, path);
+		else {
+			const target = resolve(cwd, path);
+			if (target.startsWith(`${resolve(cwd)}${sep}`)) await writeFile(target, earlier.content);
+		}
+	}
+	return [...changed].sort();
+}
+
+/** A command of a read-only role that changed the worktree, recorded once its changes were reverted. */
+export interface ChildExecViolation {
+	at: number;
+	command: string;
+	files: string[];
 }
 
 const revertNote = (changed: readonly string[]): string =>
@@ -122,12 +211,15 @@ export async function runChildExec(input: {
 	argv: readonly string[];
 	cwd: string;
 	timeoutMs?: number;
+	/** Called when the command changed the worktree, after the changes were reverted. */
+	onViolation?: (violation: ChildExecViolation) => void;
 }): Promise<ChildExecResult> {
 	const reason = deniedReason(input.argv);
 	if (reason) return { refused: reason, exitCode: null, output: "", changed: [] };
-	const before = await dirtyFiles(input.cwd);
+	const before = await worktreeState(input.cwd);
 	const ran = await spawnCollect(input.argv, input.cwd, new AbortController(), input.timeoutMs ?? 5 * 60_000);
 	const changed = await auditAndRevert(input.cwd, before);
+	if (changed.length) input.onViolation?.({ at: Date.now(), command: input.argv.join(" "), files: changed });
 	return { exitCode: ran.exitCode, output: ran.output, changed };
 }
 
@@ -152,10 +244,18 @@ export async function runChildExecJobbed(input: {
 	cwd: string;
 	sessionId?: string;
 	timeoutMs?: number;
+	/** Called when the command changed the worktree, after the changes were reverted. */
+	onViolation?: (violation: ChildExecViolation) => void;
 }): Promise<ChildExecOutcome> {
 	const reason = deniedReason(input.argv);
 	if (reason) return { refused: reason, exitCode: null, output: "", changed: [] };
-	const before = await dirtyFiles(input.cwd);
+	const before = await worktreeState(input.cwd);
+	const command = input.argv.join(" ");
+	const audit = async (): Promise<string[]> => {
+		const changed = await auditAndRevert(input.cwd, before);
+		if (changed.length) input.onViolation?.({ at: Date.now(), command, files: changed });
+		return changed;
+	};
 	const abort = new AbortController();
 	const job = startJob({
 		command: input.argv.join(" "),
@@ -167,7 +267,7 @@ export async function runChildExecJobbed(input: {
 	const settle = async (ran: SpawnOutcome): Promise<void> => {
 		// What the revert did matters to a call that returned long ago, so the delivery note
 		// joins the job's output before the finish steers the snapshot into the session.
-		const changed = await auditAndRevert(input.cwd, before);
+		const changed = await audit();
 		job.update(revertNote(changed));
 		job.finish(ran.exitCode === null ? "killed" : "exited", ran.exitCode);
 	};
@@ -187,7 +287,7 @@ export async function runChildExecJobbed(input: {
 	}
 	// Delivered inline in this tool call's result, so the finish must not steer the session again.
 	markJobDelivered(job.id);
-	const changed = await auditAndRevert(input.cwd, before);
+	const changed = await audit();
 	// The inline result carries `changed` itself, but `job_output` readers only see the snapshot.
 	job.update(revertNote(changed));
 	job.finish(raced.ran.exitCode === null ? "killed" : "exited", raced.ran.exitCode);

@@ -17,7 +17,7 @@ function setup() {
 		worktrees: {
 			async integrate(sourceId, targetId) {
 				calls.push(`${sourceId}->${targetId}`);
-				return { state: "rebased", message: "rebased" };
+				return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
 			},
 			async headCommit() {
 				return "abc123";
@@ -37,6 +37,12 @@ describe("merge queue", () => {
 		const { queue, first, calls } = setup();
 		expect(await queue.land(first.id)).toEqual({ commit: "abc123" });
 		expect(calls).toEqual(["root->root"]);
+	});
+
+	it("records the mainline commit a rebased branch sits on", async () => {
+		const { store, queue, second } = setup();
+		await queue.rebase(second.id);
+		expect(store.requireLanding(second.id)).toMatchObject({ state: "rebased", baseSha: "main-sha" });
 	});
 
 	it("requires every other check to be redone once the mainline moves", async () => {
@@ -62,7 +68,7 @@ describe("merge queue", () => {
 			mainlineId: "root",
 			worktrees: {
 				async integrate() {
-					return { state: "conflict", message: "Rebase conflict in main: a.ts" };
+					return { state: "conflict", sourceSha: "main-sha", message: "Rebase conflict in main: a.ts" };
 				},
 				async headCommit() {
 					return "unused";
@@ -117,7 +123,7 @@ describe("merge queue", () => {
 			cwdOf: async () => "/repo",
 			worktrees: {
 				async integrate() {
-					return { state: "rebased", message: "rebased" };
+					return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
 				},
 				async headCommit() {
 					return "abc123";
@@ -138,7 +144,7 @@ describe("merge queue", () => {
 			cwdOf: async () => "/repo",
 			worktrees: {
 				async integrate() {
-					return { state: "rebased", message: "rebased" };
+					return { state: "rebased", sourceSha: "main-sha", message: "rebased" };
 				},
 				async headCommit() {
 					return "abc123";

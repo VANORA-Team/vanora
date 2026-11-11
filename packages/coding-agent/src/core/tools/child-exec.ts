@@ -1,14 +1,17 @@
 /** The model-facing read-only command tool: argv only, no shell, worktree changes reverted. */
 import { Type } from "typebox";
-import { isChildExecJob, runChildExecJobbed } from "../child-exec.ts";
+import { type ChildExecViolation, isChildExecJob, runChildExecJobbed } from "../child-exec.ts";
 import { defineTool } from "../extensions/types.ts";
 
-export function createChildExecTool(cwd: string) {
+export function createChildExecTool(
+	cwd: string,
+	options: { onViolation?: (violation: ChildExecViolation) => void } = {},
+) {
 	return defineTool({
 		name: "child_exec",
 		label: "Child exec",
 		description:
-			"Run one command for a read-only subtask. Commands are passed as an argv array and run without a shell, so pipes and redirection do not work. Anything the command writes to the worktree is reverted and reported. Repository-changing git subcommands are refused; `git log`, `git show`, `git diff` and `git fetch` are allowed. A command still running after five seconds keeps running as a background job and reports its job id; read its result later with `job_output`.",
+			"Run one command for a read-only subtask. Commands are passed as an argv array and run without a shell, so pipes and redirection do not work. Anything the command writes to the worktree is reverted (changed tracked files restored, new files deleted, already-modified files put back) and recorded as a violation on the subtask. Irreversible git subcommands (push, reset, clean, apply, commit, checkout, switch, merge, rebase, stash, pull, am, cherry-pick, revert) are refused, also behind wrappers such as `env` or `sh -c`; `git log`, `git show`, `git diff`, `git status` and `git fetch` are allowed. A command still running after five seconds keeps running as a background job and reports its job id; read its result later with `job_output`.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -23,6 +26,7 @@ export function createChildExecTool(cwd: string) {
 				cwd,
 				...(ctx?.sessionManager ? { sessionId: ctx.sessionManager.getSessionId() } : {}),
 				...(params.timeoutMs ? { timeoutMs: params.timeoutMs } : {}),
+				...(options.onViolation ? { onViolation: options.onViolation } : {}),
 			});
 			if (isChildExecJob(outcome)) {
 				return {

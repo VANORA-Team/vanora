@@ -40,6 +40,8 @@ interface StoredWorktree {
 	/** Owning session id. Legacy records written before session scoping have no owner until claimed. */
 	sessionId?: string;
 	baseRef?: string;
+	/** The commit `baseRef` resolved to when the worktree was created. */
+	baseSha?: string;
 	/**
 	 * The branch the manager created with `git worktree add -b`, remembered so removal deletes
 	 * that branch even after the worktree's checked-out branch was switched by hand.
@@ -155,15 +157,35 @@ function isWithin(parent: string, child: string): boolean {
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function countStatusEntries(status: string): number {
-	const entries = status.split("\0").filter(Boolean);
-	let count = 0;
-	for (let index = 0; index < entries.length; index++) {
-		count++;
-		const code = entries[index].slice(0, 2);
-		if (code.includes("R") || code.includes("C")) index++;
+/** One entry of `git status --porcelain=v1 -z`: its two-letter code, path and, for a rename or copy, the source path. */
+export interface StatusEntry {
+	code: string;
+	path: string;
+	origPath?: string;
+}
+
+/** Parse `git status --porcelain=v1 -z`; a rename or copy entry is followed by its source path. */
+export function parseStatusEntries(status: string): StatusEntry[] {
+	const fields = status.split("\0");
+	const entries: StatusEntry[] = [];
+	for (let index = 0; index < fields.length; index++) {
+		const field = fields[index]!;
+		if (field.length < 4) continue;
+		const code = field.slice(0, 2);
+		const entry: StatusEntry = { code, path: field.slice(3) };
+		if (code.includes("R") || code.includes("C")) {
+			index += 1;
+			const origPath = fields[index];
+			if (origPath) entry.origPath = origPath;
+		}
+		entries.push(entry);
 	}
-	return count;
+	return entries;
+}
+
+/** Every path a status names: changed files plus the source side of renames. */
+export function statusPaths(entries: readonly StatusEntry[]): string[] {
+	return [...new Set(entries.flatMap((entry) => (entry.origPath ? [entry.path, entry.origPath] : [entry.path])))];
 }
 
 async function canonicalPath(path: string): Promise<string> {
@@ -346,6 +368,7 @@ export class WorktreeManager {
 				createdAt: new Date().toISOString(),
 				sessionId: this.sessionId,
 				baseRef,
+				baseSha: base.stdout.trim(),
 				branch,
 			});
 			await this.writeRegistry(records);
@@ -382,6 +405,8 @@ export class WorktreeManager {
 		state: "rebased" | "already_integrated" | "conflict";
 		sourceId: string;
 		targetId: string;
+		/** The source commit the target now contains; integration works on this SHA, not the branch name. */
+		sourceSha: string;
 		message: string;
 	}> {
 		return this.withLock(async () => {
@@ -402,23 +427,21 @@ export class WorktreeManager {
 				if (status.stdout)
 					throw new Error(`Integration requires clean worktrees; ${worktree.path} has uncommitted changes`);
 			}
-			const alreadyIntegrated = await this.git(target.path, [
-				"merge-base",
-				"--is-ancestor",
-				source.branch,
-				target.branch,
-			]);
+			// Resolve the source once: a branch that moves while this runs does not change what lands.
+			const sourceSha = source.head;
+			const alreadyIntegrated = await this.git(target.path, ["merge-base", "--is-ancestor", sourceSha, "HEAD"]);
 			if (alreadyIntegrated.code === 0) {
 				return {
 					state: "already_integrated",
 					sourceId,
 					targetId,
+					sourceSha,
 					message: "Source branch is already in the target history",
 				};
 			}
 			if (alreadyIntegrated.code !== 1)
 				throw new Error(`Could not compare branches: ${alreadyIntegrated.stderr.trim()}`);
-			const advanceTarget = await this.git(target.path, ["rebase", source.branch]);
+			const advanceTarget = await this.git(target.path, ["rebase", sourceSha]);
 			if (advanceTarget.code !== 0) {
 				const conflictPaths = await this.git(target.path, ["diff", "--name-only", "--diff-filter=U", "-z"]);
 				const conflicts = conflictPaths.stdout.split("\0").filter(Boolean);
@@ -427,6 +450,7 @@ export class WorktreeManager {
 						state: "conflict",
 						sourceId,
 						targetId,
+						sourceSha,
 						message: `Rebase conflict in target worktree ${target.path}: ${conflicts.join(", ")}. Resolve the conflicts and run git rebase --continue there.`,
 					};
 				}
@@ -438,12 +462,12 @@ export class WorktreeManager {
 				state: "rebased",
 				sourceId,
 				targetId,
-				message: `Rebased target branch ${target.branch} onto source ${source.branch} without a merge commit`,
+				sourceSha,
+				message: `Rebased target branch ${target.branch} onto source ${source.branch} (${sourceSha.slice(0, 12)}) without a merge commit`,
 			};
 		});
 	}
 
-	/** The commit a worktree's branch currently points at. */
 	/** Refresh the display names from the registry. */
 	async refreshNames(): Promise<void> {
 		const records = await this.refreshRegistry();
@@ -451,6 +475,7 @@ export class WorktreeManager {
 		for (const record of records) this.nameCache.set(record.id, record.name);
 	}
 
+	/** The commit a worktree's branch currently points at. */
 	async headCommit(id: string): Promise<string> {
 		await this.ensureReady();
 		const records = await this.refreshRegistry();
@@ -459,6 +484,59 @@ export class WorktreeManager {
 		const head = await this.git(record.path, ["rev-parse", "HEAD"]);
 		if (head.code !== 0) throw new Error(`Could not read HEAD of ${record.path}: ${head.stderr.trim()}`);
 		return head.stdout.trim();
+	}
+
+	/** The commit where two worktrees' HEAD commits diverged, resolved as SHAs. */
+	async mergeBase(firstId: string, secondId: string): Promise<string> {
+		const [first, second] = await Promise.all([this.headCommit(firstId), this.headCommit(secondId)]);
+		const base = await this.git(this.repoRoot, ["merge-base", first, second]);
+		if (base.code !== 0 || !base.stdout.trim())
+			throw new Error(`Worktrees ${firstId} and ${secondId} share no history: ${base.stderr.trim()}`);
+		return base.stdout.trim();
+	}
+
+	/** Every path the worktree's status names, untracked files included, both sides of a rename. */
+	async changedFiles(id: string): Promise<string[]> {
+		const record = await this.resolveRecord(id);
+		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+		const status = await this.git(record.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+		if (status.code !== 0) throw new Error(`Could not inspect worktree ${id}: ${status.stderr.trim()}`);
+		return statusPaths(parseStatusEntries(status.stdout));
+	}
+
+	/** Files that differ between `fromSha` and the worktree's HEAD commit. */
+	async diffFiles(id: string, fromSha: string): Promise<string[]> {
+		const record = await this.resolveRecord(id);
+		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+		const diff = await this.git(record.path, ["diff", "--name-only", "-z", "--end-of-options", fromSha, "HEAD"]);
+		if (diff.code !== 0) throw new Error(`Could not diff worktree ${id} against ${fromSha}: ${diff.stderr.trim()}`);
+		return diff.stdout.split("\0").filter(Boolean);
+	}
+
+	/**
+	 * Commit every change in the worktree (`git add -A`) on its branch. Returns the new commit, or
+	 * undefined when nothing changed. A failed commit unstages again and throws with git's reason.
+	 */
+	async commitAll(id: string, message: string): Promise<string | undefined> {
+		return this.withLock(async () => {
+			await this.ensureReady();
+			if (id === "root") throw new Error("The harness never commits in the primary worktree");
+			const records = await this.refreshRegistry();
+			const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
+			if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+			const added = await this.git(record.path, ["add", "-A"]);
+			if (added.code !== 0) throw new Error(`git add failed: ${added.stderr.trim() || added.stdout.trim()}`);
+			const staged = await this.git(record.path, ["diff", "--cached", "--quiet"]);
+			if (staged.code === 0) return undefined;
+			const committed = await this.git(record.path, ["commit", "-q", "-m", message]);
+			if (committed.code !== 0) {
+				await this.git(record.path, ["reset", "-q"]);
+				throw new Error(`git commit failed: ${committed.stderr.trim() || committed.stdout.trim()}`);
+			}
+			const head = await this.git(record.path, ["rev-parse", "HEAD"]);
+			if (head.code !== 0) throw new Error(`Could not read HEAD of ${record.path}: ${head.stderr.trim()}`);
+			return head.stdout.trim();
+		});
 	}
 
 	async remove(id: string): Promise<void> {
@@ -583,7 +661,7 @@ export class WorktreeManager {
 	private async readWorktreeStatus(cwd: string, label: string): Promise<{ dirty: boolean; changedFiles: number }> {
 		const status = await this.git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 		if (status.code !== 0) throw new Error(`Could not inspect worktree ${label}: ${status.stderr.trim()}`);
-		return { dirty: status.stdout.length > 0, changedFiles: countStatusEntries(status.stdout) };
+		return { dirty: status.stdout.length > 0, changedFiles: parseStatusEntries(status.stdout).length };
 	}
 
 	private async refreshRegistry(): Promise<StoredWorktree[]> {
@@ -654,6 +732,7 @@ export class WorktreeManager {
 					typeof record.path !== "string" ||
 					typeof record.createdAt !== "string" ||
 					(record.baseRef !== undefined && typeof record.baseRef !== "string") ||
+					(record.baseSha !== undefined && typeof record.baseSha !== "string") ||
 					(record.sessionId !== undefined && typeof record.sessionId !== "string")
 				) {
 					throw new Error("invalid worktree record");

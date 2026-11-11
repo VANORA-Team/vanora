@@ -18,6 +18,7 @@ import type {
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
+	OrchestrationCapture,
 	PackageSource,
 	QuietStartup,
 	RoleConfig,
@@ -1197,6 +1198,21 @@ export class SettingsManager {
 		this.updateProjectSettings("packages", (settings) => {
 			settings.packages = packages;
 		});
+	}
+
+	/** The project's confirmed UI capture declaration, if any. */
+	getOrchestrationCapture(): OrchestrationCapture | undefined {
+		const capture = this.settings.orchestration?.capture;
+		return capture ? { ...capture } : undefined;
+	}
+
+	/** Record the UI capture declaration the user confirmed for this project. */
+	setProjectOrchestrationCapture(capture: OrchestrationCapture): void {
+		this.assertProjectTrustedForWrite();
+		const projectSettings = structuredClone(this.projectSettings);
+		projectSettings.orchestration = { ...projectSettings.orchestration, capture: { ...capture } };
+		this.markProjectModified("orchestration", "capture");
+		this.saveProjectSettings(projectSettings);
 	}
 
 	getExtensionPaths(): string[] {

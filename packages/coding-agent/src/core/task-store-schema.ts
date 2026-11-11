@@ -37,7 +37,9 @@ const VisualSchema = Type.Object({
 			Type.Literal("none"),
 		]),
 	),
-	captureSuggestion: Type.Optional(Type.String()),
+	// Sessions written before drafts were stored may still carry `captureSuggestion`; extra keys restore unchanged.
+	draft: Type.Optional(Type.String()),
+	draftPath: Type.Optional(Type.String()),
 });
 
 const ExpectationSchema = Type.Object({
@@ -89,6 +91,10 @@ export const TaskSchema = Type.Object({
 	parentTaskId: Type.Optional(Type.String()),
 	/** The task that replaced this abandoned one. */
 	supersededBy: Type.Optional(Type.String()),
+	/** The commit the task's worktree branches from. */
+	baseSha: Type.Optional(Type.String()),
+	/** Explicit prohibitions quoted from the user's request. */
+	prohibitions: Type.Optional(Type.Array(Type.Object({ quote: Type.String(), paths: Type.Array(Type.String()) }))),
 	createdAt: Type.Integer(),
 });
 
@@ -110,6 +116,31 @@ export const SubtaskSchema = Type.Object({
 		Type.Literal("interrupted"),
 	]),
 	attempt: Type.Integer(),
+	/** Commands of a read-only role that changed the worktree, reverted by the harness. */
+	violations: Type.Optional(
+		Type.Array(Type.Object({ at: Type.Integer(), command: Type.String(), files: Type.Array(Type.String()) })),
+	),
+	/** A worker's changes outside its bounds: another task's lease or the user's prohibition. */
+	boundViolations: Type.Optional(
+		Type.Array(
+			Type.Object({
+				at: Type.Integer(),
+				criterion: Type.Union([Type.Literal("lease"), Type.Literal("prohibition")]),
+				files: Type.Array(Type.String()),
+				taskId: Type.Optional(Type.String()),
+				quote: Type.Optional(Type.String()),
+			}),
+		),
+	),
+	/** The harness commit after a worker succeeded. */
+	commit: Type.Optional(
+		Type.Object({
+			attempt: Type.Integer(),
+			at: Type.Integer(),
+			sha: Type.Optional(Type.String()),
+			error: Type.Optional(Type.String()),
+		}),
+	),
 });
 
 export const LandingSchema = Type.Object({
@@ -125,6 +156,8 @@ export const LandingSchema = Type.Object({
 	]),
 	checkedAt: Type.Integer(),
 	requestedAt: Type.Optional(Type.Integer()),
+	/** The mainline commit the branch sits on. */
+	baseSha: Type.Optional(Type.String()),
 });
 
 export const PendingItemSchema = Type.Object({

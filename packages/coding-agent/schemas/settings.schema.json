@@ -135,6 +135,64 @@
           "type": "integer",
           "minimum": 1,
           "description": "Token spend above which the sidebar renders a task's cost label in red; defaults to 1000000."
+        },
+        "capture": {
+          "type": "object",
+          "required": [
+            "mode",
+            "source",
+            "confirmedAt"
+          ],
+          "properties": {
+            "mode": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "tui"
+                },
+                {
+                  "type": "string",
+                  "const": "webui"
+                },
+                {
+                  "type": "string",
+                  "const": "screenshot"
+                },
+                {
+                  "type": "string",
+                  "const": "text"
+                },
+                {
+                  "type": "string",
+                  "const": "none"
+                }
+              ],
+              "description": "How UI expectations of this project are captured for confirmation."
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "agents-md"
+                },
+                {
+                  "type": "string",
+                  "const": "inferred"
+                },
+                {
+                  "type": "string",
+                  "const": "user"
+                }
+              ],
+              "description": "Where the declaration came from: the repository's AGENTS.md, the inferred project type, or the user's own choice."
+            },
+            "confirmedAt": {
+              "type": "string",
+              "description": "When the user confirmed it, as an ISO timestamp."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Project-level UI capture declaration, written to project settings when the user answers the orchestrator's capture question."
         }
       },
       "additionalProperties": false

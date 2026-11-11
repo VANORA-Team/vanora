@@ -1,17 +1,21 @@
 /** One persistent store of requests, tasks, subtasks, branches and pending items, with the rules applied. */
 
+import { minimatch } from "minimatch";
 import { Value } from "typebox/value";
 import { RECORD_SCHEMAS, STORE_ENTRY, StoreBatchSchema } from "./task-store-schema.ts";
 import {
 	admitsTask,
+	type BoundViolation,
 	type Expectation,
 	expectationProblems,
 	type Landing,
 	moveSubtask,
 	moveTask,
 	type PendingItem,
+	type Prohibition,
 	pendingOrder,
 	queueOrder,
+	type ReadOnlyViolation,
 	type Request,
 	type Subtask,
 	type SubtaskState,
@@ -37,6 +41,14 @@ export type StoreOp =
 /** Whether two write leases claim the same file; one writer per file at a time. */
 export function leasesConflict(a: readonly string[], b: readonly string[]): boolean {
 	return a.some((file) => b.includes(file));
+}
+
+/** Whether a prohibition path names `file`: the file itself, a directory (`dir` or `dir/`) above it, or a glob. */
+export function pathMatches(path: string, file: string): boolean {
+	const trimmed = path.replace(/^\.\//, "");
+	if (/[*?[{]/.test(trimmed)) return minimatch(file, trimmed, { dot: true });
+	const dir = trimmed.replace(/\/+$/, "");
+	return file === dir || file.startsWith(`${dir}/`);
 }
 
 interface Snapshot {
@@ -240,6 +252,9 @@ export class TaskStore {
 			context?: string[];
 			scoutFindings?: string[];
 			parentTaskId?: string;
+			/** The commit the task's worktree will branch from; resolved when the task is created. */
+			baseSha?: string;
+			prohibitions?: Prohibition[];
 		},
 		now = Date.now(),
 	): Task {
@@ -256,6 +271,8 @@ export class TaskStore {
 			...(input.context?.length ? { context: input.context } : {}),
 			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 			...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
+			...(input.baseSha ? { baseSha: input.baseSha } : {}),
+			...(input.prohibitions?.length ? { prohibitions: input.prohibitions } : {}),
 			createdAt: now,
 		};
 		this.apply([{ op: "put", kind: "task", record: task }]);
@@ -394,7 +411,7 @@ export class TaskStore {
 		this.apply([{ op: "del", kind: "subtask", id: subtaskId }]);
 	}
 
-	addLanding(input: { taskId: string; worktreeId: string }): Landing {
+	addLanding(input: { taskId: string; worktreeId: string; baseSha?: string }): Landing {
 		const task = this.requireTask(input.taskId);
 		const landing: Landing = {
 			id: this.nextId("pr"),
@@ -402,6 +419,7 @@ export class TaskStore {
 			worktreeId: input.worktreeId,
 			state: "checked",
 			checkedAt: 0,
+			...(input.baseSha ? { baseSha: input.baseSha } : {}),
 		};
 		// Registering a landing is what starts integration; the branch is the task's exit work.
 		const registered: Task = { ...task, landings: [...task.landings, landing.id] };
@@ -475,6 +493,45 @@ export class TaskStore {
 			if (file) return { task: other, file };
 		}
 		return undefined;
+	}
+
+	/**
+	 * Which of `files` a task's work may not touch: files in another unfinished task's lease, and
+	 * files an explicit prohibition from the user's words names. Nothing else is out of bounds.
+	 */
+	outOfBounds(taskId: string, files: readonly string[], now = Date.now()): BoundViolation[] {
+		const task = this.requireTask(taskId);
+		const violations: BoundViolation[] = [];
+		for (const other of this.tasks.values()) {
+			if (other.id === taskId || other.phase === "done" || other.phase === "abandoned") continue;
+			const held = files.filter((file) => other.lease.includes(file));
+			if (held.length) violations.push({ at: now, criterion: "lease", files: held, taskId: other.id });
+		}
+		for (const prohibition of task.prohibitions ?? []) {
+			const hit = files.filter((file) => prohibition.paths.some((path) => pathMatches(path, file)));
+			if (hit.length) violations.push({ at: now, criterion: "prohibition", files: hit, quote: prohibition.quote });
+		}
+		return violations;
+	}
+
+	recordBoundViolations(subtaskId: string, violations: readonly BoundViolation[]): Subtask {
+		const current = this.requireSubtask(subtaskId);
+		const updated: Subtask = { ...current, boundViolations: [...(current.boundViolations ?? []), ...violations] };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
+		return updated;
+	}
+
+	recordReadOnlyViolation(subtaskId: string, violation: ReadOnlyViolation): Subtask {
+		const current = this.requireSubtask(subtaskId);
+		const updated: Subtask = { ...current, violations: [...(current.violations ?? []), violation] };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
+		return updated;
+	}
+
+	recordSubtaskCommit(subtaskId: string, commit: NonNullable<Subtask["commit"]>): Subtask {
+		const updated: Subtask = { ...this.requireSubtask(subtaskId), commit };
+		this.apply([{ op: "put", kind: "subtask", record: updated }]);
+		return updated;
 	}
 
 	/**

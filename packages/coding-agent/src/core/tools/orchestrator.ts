@@ -4,13 +4,30 @@
  */
 import { Type } from "typebox";
 import { type DeleteNodeHost, type DeleteTarget, deleteNode } from "../delete-node.ts";
-import { type CandidateChoice, type CheckedItem, formatDelivery, uncoveredChanges } from "../delivery.ts";
+import {
+	type CandidateChoice,
+	type CheckedItem,
+	type DeliveryVisual,
+	formatDelivery,
+	type OutOfBoundsItem,
+	type UnreadMessage,
+	uncoveredChanges,
+} from "../delivery.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
 import { landingCandidate, raiseLandingApproval } from "../merge-queue.ts";
 import { type MergeState, mergeOrder } from "../merges.ts";
 import type { TaskStore } from "../task-store.ts";
-import type { Expectation, PendingOption, Subtask, Task } from "../task-tree.ts";
+import type {
+	Expectation,
+	PendingOption,
+	Prohibition,
+	Subtask,
+	Task,
+	Visual,
+	VisualVerification,
+} from "../task-tree.ts";
+import { CAPTURE_BLOCKS, type CaptureMode, type CaptureSuggestion, captureQuestion } from "../ui-capture.ts";
 
 type SubtaskRole = Subtask["role"];
 
@@ -57,7 +74,7 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	onSlotReleased?: () => Promise<void>;
 	/**
 	 * Create a task: its worktree and the lead that runs it. `baseTaskId` names the task whose
-	 * branch HEAD the new worktree starts from.
+	 * branch HEAD the new worktree starts from; the host resolves it to a commit SHA right away.
 	 */
 	createTask?: (input: {
 		title: string;
@@ -67,6 +84,7 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		priority?: number;
 		parentTaskId?: string;
 		baseTaskId?: string;
+		prohibitions?: Prohibition[];
 	}) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
 	recordVerdict?: (input: {
@@ -78,8 +96,16 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	}) => void;
 	/** Validation facts recorded on one assignment. */
 	assignmentValidations?: (assignmentId: string) => readonly ValidationFact[] | undefined;
-	/** Files the task's branch changed against the mainline; delivery only touches this when called. */
-	deliverChangedFiles?: (worktreeId: string) => Promise<string[]>;
+	/** Files the task's branch changed since its base commit; delivery only touches this when called. */
+	deliverChangedFiles?: (taskId: string) => Promise<string[]>;
+	/** The project's confirmed UI capture declaration; visuals without `capture` take its mode. */
+	captureDeclaration?: () => { mode: CaptureMode } | undefined;
+	/** What the harness proposes when no declaration is confirmed yet (AGENTS.md, else the project type). */
+	suggestCapture?: () => Promise<CaptureSuggestion>;
+	/** Write a visual's draft into the task's scratch directory; returns its repository-relative path. */
+	writeVisualDraft?: (taskId: string, index: number, visual: Visual & { draft: string }) => Promise<string>;
+	/** Messages delivered to the task's lead and subtask agents that never entered their model context. */
+	unreadMessages?: (taskId: string) => UnreadMessage[];
 	/** Supervisor facts: what is stuck and where. */
 	healthFacts?: () => readonly unknown[];
 }
@@ -143,6 +169,23 @@ const DONE_CONCLUSIONS = Type.Array(
 
 type DoneConclusion = { index: number; validationCallId?: string; detail?: string };
 
+/** What a delivery says about a `capture: none` visual; `unverified` is never empty. */
+const VISUAL_VERIFICATION = Type.Object(
+	{
+		facts: Type.Array(
+			Type.Object(
+				{ text: text(2000), file: text(1000), line: Type.Integer({ minimum: 1 }) },
+				{ additionalProperties: false },
+			),
+			{ maxItems: 50 },
+		),
+		unverified: Type.Array(text(2000), { minItems: 1, maxItems: 50 }),
+		suggestion: Type.Union([Type.Literal("achieved"), Type.Literal("doubtful"), Type.Literal("not_achieved")]),
+		rationale: text(4000),
+	},
+	{ additionalProperties: false },
+);
+
 /** The human-readable draft the user sees in the pending window; answering 确认 freezes it. */
 function renderExpectation(expectation: Expectation, lease: readonly string[]): string {
 	const lines = [
@@ -154,17 +197,17 @@ function renderExpectation(expectation: Expectation, lease: readonly string[]): 
 		...expectation.assumptions.map((item) => `- ${item}`),
 	];
 	if (expectation.visuals?.length) {
-		lines.push("界面草稿（非阻塞确认）：");
-		lines.push(
-			...expectation.visuals.map((item) => {
-				const capture = item.capture
-					? item.capture === "none" && item.captureSuggestion
-						? `，采集：none — 建议：${item.captureSuggestion}`
-						: `，采集：${item.capture}`
-					: "";
-				return `- ${item.claim}（${item.form}${capture}）：${item.sourceQuote}`;
-			}),
-		);
+		lines.push("界面草稿（不符合也不阻塞，只供确认）：");
+		for (const item of expectation.visuals) {
+			lines.push(
+				`- ${item.claim}（${item.form}${item.capture ? `，采集：${item.capture}` : ""}）：${item.sourceQuote}`,
+			);
+			if (item.capture === "none")
+				lines.push("  无法采集：交付时给出带文件行号的事实、未核实清单、建议（达成/存疑/未达成）与依据");
+			if (item.draftPath) lines.push(`  草稿文件：${item.draftPath}`);
+			if (item.draft && !item.draftPath?.endsWith(".html"))
+				lines.push(...item.draft.split("\n").map((line) => `    ${line}`));
+		}
 	}
 	if (lease.length) lines.push(`拟写入：${lease.join(", ")}`);
 	return lines.join("\n");
@@ -452,7 +495,7 @@ export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 		name: "orchestrator_task_create",
 		label: "Create task",
 		description:
-			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. The lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
+			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. `prohibitions` carries only what the user explicitly forbade: each `quote` must be copied verbatim from `request`, and `paths` lists the files, directories (`dir/`) or globs it forbids touching; never add what you merely infer should stay untouched. The lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -462,19 +505,37 @@ export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 				scoutFindings: Type.Optional(list(16000)),
 				priority: Type.Optional(Type.Integer({ minimum: 0, maximum: 100 })),
 				parentTaskId: Type.Optional(Type.String({ minLength: 1 })),
+				prohibitions: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{ quote: text(2000), paths: Type.Array(text(1000), { minItems: 1, maxItems: 100 }) },
+							{ additionalProperties: false },
+						),
+						{ maxItems: 20 },
+					),
+				),
 			},
 			{ additionalProperties: false },
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			if (!host.createTask) throw new Error("This session cannot create tasks");
 			if (params.parentTaskId) host.store.requireTask(params.parentTaskId);
+			const request = params.request.trim();
+			// Only the user's own words can forbid something; a quote not in them is the model's inference.
+			for (const prohibition of params.prohibitions ?? []) {
+				if (!request.includes(prohibition.quote))
+					throw new Error(
+						`Prohibition quote 「${prohibition.quote}」 is not verbatim in the request; quote the user's exact words or drop it`,
+					);
+			}
 			const created = await host.createTask({
 				title: params.title.trim(),
-				request: params.request.trim(),
+				request,
 				...(params.context?.length ? { context: params.context } : {}),
 				...(params.scoutFindings?.length ? { scoutFindings: params.scoutFindings } : {}),
 				...(params.priority !== undefined ? { priority: params.priority } : {}),
 				...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
+				...(params.prohibitions?.length ? { prohibitions: params.prohibitions } : {}),
 			});
 			return result(created);
 		},
@@ -538,6 +599,8 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 				priority: task.priority,
 				parentTaskId: task.id,
 				baseTaskId: task.id,
+				// The predecessor's prohibitions were verified against the user's words; they still hold.
+				...(task.prohibitions?.length ? { prohibitions: task.prohibitions } : {}),
 			});
 			const stopped = await stopLiveSubtasks(host, task.id);
 			for (const open of store.openPending()) {
@@ -752,7 +815,7 @@ export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
 		name: "orchestrator_deliver",
 		label: "Deliver",
 		description:
-			"Ask the user to accept this task's work. `done` gives a conclusion for every done item: automatic items cite a passing validationCallId from this task's subtasks, manual items need none. `candidates` (at most 3) lists the variants you built for an ambiguity, each graded on every done item the same way; the user picks one. The summary the user sees has three parts: the checks, the candidate choice, and changes outside the expectation.",
+			"Ask the user to accept this task's work. `done` gives a conclusion for every done item: automatic items cite a passing validationCallId from this task's subtasks, manual items need none. `candidates` (at most 3) lists the variants you built for an ambiguity, each graded on every done item the same way; the user picks one, and a candidate's `render` is shown beside the confirmed draft of visual `visualIndex` (default 0). `visuals` speaks to the expectation's visuals by index: `render` is the actual render shown beside the confirmed draft (no verdict), and every `capture: none` visual requires `verification` — facts with file and line, a non-empty unverified list, a suggestion (achieved/doubtful/not_achieved) and the rationale. The summary the user sees has three parts: the checks, the candidate choice, and changes outside the expectation; out-of-bounds changes the harness recorded are listed separately.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -767,11 +830,26 @@ export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
 								summary: text(2000),
 								files: list(1000, 200),
 								branch: Type.Optional(text(400)),
+								render: Type.Optional(text(20000)),
+								visualIndex: Type.Optional(Type.Integer({ minimum: 0 })),
 								done: DONE_CONCLUSIONS,
 							},
 							{ additionalProperties: false },
 						),
 						{ maxItems: 3 },
+					),
+				),
+				visuals: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								index: Type.Integer({ minimum: 0 }),
+								render: Type.Optional(text(20000)),
+								verification: Type.Optional(VISUAL_VERIFICATION),
+							},
+							{ additionalProperties: false },
+						),
+						{ maxItems: 20 },
 					),
 				),
 			},
@@ -782,19 +860,55 @@ export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
 			const task = requireTaskInScope(host, params.taskId);
 			if (task.frozenAt === 0) throw new Error("deliver needs an expectation frozen by the user");
 			const checks = gradeDone(host, task, params.done, "deliver");
-			const candidates: CandidateChoice[] = (params.candidates ?? []).map((candidate) => ({
-				label: candidate.label,
-				summary: candidate.summary,
-				files: candidate.files,
-				...(candidate.branch ? { branch: candidate.branch } : {}),
-				checked: gradeDone(host, task, candidate.done, `candidate「${candidate.label}」`),
-			}));
+			const visuals = task.expectation?.visuals ?? [];
+			const declared = host.captureDeclaration?.()?.mode;
+			const given = new Map<number, { render?: string; verification?: VisualVerification }>();
+			for (const entry of params.visuals ?? []) {
+				if (entry.index >= visuals.length) throw new Error(`Visual ${entry.index} is outside the expectation`);
+				given.set(entry.index, entry);
+			}
+			const deliveredVisuals: DeliveryVisual[] = visuals.map((visual, index) => {
+				const capture = visual.capture ?? declared;
+				const entry = given.get(index);
+				// Nothing can be rendered, so the delivery has to say what the code shows and what it could not check.
+				if (capture === "none" && !entry?.verification)
+					throw new Error(
+						`Visual ${index}（${visual.claim}）has capture none; deliver needs visuals[].verification for it: facts with file and line, unverified items, a suggestion and the rationale`,
+					);
+				return {
+					claim: visual.claim,
+					...(capture ? { capture } : {}),
+					...(visual.draft ? { draft: visual.draft } : {}),
+					...(visual.draftPath ? { draftPath: visual.draftPath } : {}),
+					...(entry?.render ? { render: entry.render } : {}),
+					...(entry?.verification ? { verification: entry.verification } : {}),
+				};
+			});
+			const candidates: CandidateChoice[] = (params.candidates ?? []).map((candidate) => {
+				const draft = visuals[candidate.visualIndex ?? 0]?.draft;
+				return {
+					label: candidate.label,
+					summary: candidate.summary,
+					files: candidate.files,
+					...(candidate.branch ? { branch: candidate.branch } : {}),
+					checked: gradeDone(host, task, candidate.done, `candidate「${candidate.label}」`),
+					...(candidate.render ? { render: candidate.render } : {}),
+					...(candidate.render && draft ? { draft } : {}),
+				};
+			});
 			// Uncovered files come from the branch itself, not from the lead's words.
-			const changed = host.deliverChangedFiles ? await host.deliverChangedFiles(task.worktreeId ?? "root") : [];
+			const changed = host.deliverChangedFiles ? await host.deliverChangedFiles(task.id) : [];
+			const outOfBounds: OutOfBoundsItem[] = store
+				.subtasksOf(task.id)
+				.flatMap((subtask) => (subtask.boundViolations ?? []).map((item) => ({ ...item, subtaskId: subtask.id })));
+			const unreadMessages = host.unreadMessages?.(task.id) ?? [];
 			const rendered = formatDelivery({
 				checks,
 				uncoveredFiles: uncoveredChanges(task.lease, changed),
+				...(outOfBounds.length ? { outOfBounds } : {}),
 				...(candidates.length ? { candidates } : {}),
+				...(deliveredVisuals.length ? { visuals: deliveredVisuals } : {}),
+				...(unreadMessages.length ? { unreadMessages } : {}),
 			});
 			const options: PendingOption[] = candidates.length
 				? [
@@ -860,7 +974,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Draft one round of the task's expectation; the user freezes it by confirming, never you. Draft first from the user's words, then again with what a scout found. With `question`, the draft is stored and only the question goes to the user — one question at a time, with `questionContext` saying what it resolves; without `question`, the draft goes to the user for confirmation. A frozen expectation is final: changes go through the root's orchestrator_task_amend.",
+			"Draft one round of the task's expectation; the user freezes it by confirming, never you. Draft first from the user's words, then again with what a scout found. With `question`, the draft is stored and only the question goes to the user — one question at a time, with `questionContext` saying what it resolves; without `question`, the draft goes to the user for confirmation. `visuals[].draft` is the interface you understood (ASCII, text or an HTML wireframe); the harness keeps it in the repository's scratch directory and shows it for confirmation, and a mismatch never blocks. A visual without `capture` takes the project's confirmed capture declaration; while the project has none, submitting visuals for confirmation first asks the user to confirm one, and you resubmit after the answer. A frozen expectation is final: changes go through the root's orchestrator_task_amend.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -905,7 +1019,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 										Type.Literal("none"),
 									]),
 								),
-								captureSuggestion: Type.Optional(text(2000)),
+								draft: Type.Optional(text(20000)),
 							},
 							{ additionalProperties: false },
 						),
@@ -936,6 +1050,17 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				throw new Error(
 					`Wait for the user to answer the current ${open.kind ?? "decision"} (${open.id}) before drafting again`,
 				);
+			const declaration = host.captureDeclaration?.();
+			// A visual without its own capture takes the project's declaration; its draft goes to scratch.
+			const visuals: Visual[] = [];
+			for (const [index, visual] of (params.visuals ?? []).entries()) {
+				const capture = visual.capture ?? declaration?.mode;
+				const draftPath =
+					visual.draft && host.writeVisualDraft
+						? await host.writeVisualDraft(task.id, index, { ...visual, draft: visual.draft })
+						: undefined;
+				visuals.push({ ...visual, ...(capture ? { capture } : {}), ...(draftPath ? { draftPath } : {}) });
+			}
 			try {
 				store.setExpectation(
 					task.id,
@@ -943,7 +1068,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 						outcome: params.outcome,
 						done: params.done,
 						assumptions: params.assumptions,
-						...(params.visuals?.length ? { visuals: params.visuals } : {}),
+						...(visuals.length ? { visuals } : {}),
 					},
 					params.lease ?? [],
 				);
@@ -963,6 +1088,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 			}
 			if (open) store.answerPending(open.id, "superseded");
 			const drafted = store.requireTask(task.id);
+			const asksCapture = !params.question?.trim() && visuals.length > 0 && !declaration && !!host.suggestCapture;
 			let pendingId: string;
 			if (params.question?.trim()) {
 				const relatedDone =
@@ -980,6 +1106,18 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
 					blocking: "task",
 					blocksWhat: ["预期确认"],
+				}).id;
+			} else if (asksCapture && host.suggestCapture) {
+				// The project has no confirmed capture yet: that is settled before the draft is confirmed.
+				const asked = captureQuestion(await host.suggestCapture());
+				pendingId = store.addPending({
+					taskId: task.id,
+					category: "acceptance",
+					kind: "question",
+					question: asked.question,
+					options: asked.options,
+					blocking: "task",
+					blocksWhat: [CAPTURE_BLOCKS],
 				}).id;
 			} else {
 				pendingId = store.addPending({
@@ -1001,7 +1139,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				phase: store.requireTask(task.id).phase,
 				frozenAt: drafted.frozenAt,
 				pendingId,
-				asked: params.question?.trim() ? "question" : "confirmation",
+				asked: params.question?.trim() ? "question" : asksCapture ? "capture" : "confirmation",
 			});
 		},
 	});
