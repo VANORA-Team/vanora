@@ -1727,6 +1727,134 @@ describe("interactive orchestration bindings", () => {
 		expect(attempts.map((item) => item.finding).sort()).toEqual(["continued scout report", "first scout report"]);
 	});
 
+	it("continues a settled lead when a subtask report arrives after its attempt ended", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-wake-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		let releaseLead!: () => void;
+		const leadGate = new Promise<void>((resolve) => {
+			releaseLead = resolve;
+		});
+		// The scout's answer holds until the lead has settled, so the report lands on a settled
+		// recipient instead of steering a still-streaming attempt.
+		let releaseScout!: () => void;
+		const scoutGate = new Promise<void>((resolve) => {
+			releaseScout = resolve;
+		});
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager, role }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				// The lead's first turn holds until the scout runs under its live attempt.
+				child.setResponses(
+					role === "lead"
+						? [
+								async () => {
+									await leadGate;
+									return fauxAssistantMessage("frozen");
+								},
+							]
+						: [
+								async () => {
+									await scoutGate;
+									return fauxAssistantMessage("evidence ready");
+								},
+							],
+				);
+				return child.session;
+			},
+		});
+		withTestPackets(orchestrator);
+		orchestrators.push(orchestrator);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wake the settled lead",
+			request: "wake the settled lead",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wake the settled lead");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+
+		// The lead freezes its expectation on the live attempt, then dispatches a scout.
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "the parser wires CSV input",
+				done: [{ claim: "the parser accepts CSV", check: "manual" }],
+				assumptions: ["CSV arrives through the parser's input module"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!pending) throw new Error("No expectation decision was raised");
+		leadHarness.appendResponses([fauxAssistantMessage("starting work")]);
+		await orchestrator.answerPending!(pending.id, "确认");
+		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "scout", objective: "inspect the parser" });
+		const scoutAssignment = () =>
+			orchestrator.scheduler.list().find((item) => item.request.task === "inspect the parser");
+		await vi.waitFor(() => expect(scoutAssignment()?.status).toBe("running"));
+
+		// The lead's attempt ends while the scout still runs; the scout's report then lands on
+		// a settled recipient.
+		releaseLead();
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("completed"));
+		// The report continues the lifecycle instead of raw-waking: a new attempt carries it,
+		// so child tools answer instead of the attempt guard rejecting every call. A gate holds
+		// the new attempt open so the read runs inside a live attempt; the replace drops any
+		// response left over from the settled attempt.
+		let releaseContinuation!: () => void;
+		let signalContinuationStarted!: () => void;
+		const continuationGate = new Promise<void>((resolve) => {
+			releaseContinuation = resolve;
+		});
+		const continuationStarted = new Promise<void>((resolve) => {
+			signalContinuationStarted = resolve;
+		});
+		leadHarness.setResponses([
+			async () => {
+				signalContinuationStarted();
+				await continuationGate;
+				return fauxAssistantMessage("reviewed the scout report");
+			},
+		]);
+		releaseScout();
+		await vi.waitFor(() => expect(scoutAssignment()?.status).toBe("completed"));
+		await continuationStarted;
+		const continued = orchestrator.scheduler.inspect(leadAssignment.id);
+		expect(continued.attempt).toBeGreaterThan(1);
+		expect(continued.status).toBe("running");
+		expect(continued.message).toContain("Task assignment state: completed");
+		expect(continued.message).toContain("evidence ready");
+		const read = await runTool<{ task?: { id: string } }>(lead, "orchestrator_read", { resource: `task/${taskId}` });
+		expect(read.task?.id).toBe(taskId);
+		// The inbox entry is read once the attempt carries its content.
+		expect(continued.inbox?.some((entry) => entry.kind === "report" && entry.readAt)).toBe(true);
+		releaseContinuation();
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("completed"));
+	});
+
 	it("keeps the orchestrator loadout after newly registered tools activate", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });

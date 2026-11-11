@@ -700,7 +700,9 @@ describe("orchestrator_report", () => {
 
 	it("refuses a child report it cannot attribute", async () => {
 		const tool = createOrchestratorReportTool({ store: new TaskStore() });
-		await expect(run(tool, { state: "progress", summary: "still working" })).rejects.toThrow(/subtaskId/);
+		await expect(run(tool, { state: "progress", summary: "still working" })).rejects.toThrow(
+			/No subtask is bound to this session/,
+		);
 	});
 });
 

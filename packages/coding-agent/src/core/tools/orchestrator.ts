@@ -1247,7 +1247,10 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const subtaskId = params.subtaskId ?? host.resolveSubtaskId?.();
-			if (!subtaskId) throw new Error("report needs subtaskId");
+			if (!subtaskId)
+				throw new Error(
+					"No subtask is bound to this session, so there is nothing to report on. A standalone scout has no subtask: persist your conclusions with the findings tool and finish your run — its outcome is delivered to the root automatically.",
+				);
 			const store = host.store;
 			let current = requireSubtaskInScope(host, subtaskId);
 			if (params.state === "blocked" && (!params.missing || !params.question?.trim()))

@@ -1169,7 +1169,8 @@ export class TaskScheduler {
 	/**
 	 * Queue one inbox entry into its recipient's session. A streaming session takes a steer between
 	 * its next two tool calls and a queued message with its next turn; an idle one holds either for
-	 * its next turn, unless `wake` starts that turn now.
+	 * its next turn, unless `wake` starts that turn now. A settled recipient is continued instead —
+	 * the message becomes the next attempt's instruction; a cancelled one waits for an explicit resume.
 	 */
 	private async inject(
 		task: Assignment,
@@ -1210,10 +1211,23 @@ export class TaskScheduler {
 		if (session.isStreaming) {
 			await session.sendCustomMessage(message, { deliverAs: entry.mode === "steer" ? "steer" : "nextTurn" });
 		} else if (options.wake) {
-			// Waking runs a whole turn; the caller never waits for it.
-			void session
-				.sendCustomMessage(message, { triggerTurn: true })
-				.catch((error: unknown) => this.reportError(error));
+			const status = this.inspect(task.id).status;
+			if (["running", "queued", "created"].includes(status)) {
+				// An active assignment takes the message on its own turn; waking starts that turn now.
+				void session
+					.sendCustomMessage(message, { triggerTurn: true })
+					.catch((error: unknown) => this.reportError(error));
+			} else if (status !== "cancelled") {
+				// A settled recipient cannot act on a raw wake: its attempt is over, so every child
+				// tool rejects the turn before it does anything. Continue the lifecycle instead —
+				// the message becomes the next attempt's instruction, and that attempt's settle
+				// notifies onward. The entry is then read: the attempt carries its content.
+				void this.continue(task.id, content)
+					.then(() => this.markRead(task.id, entry.messageId))
+					.catch((error: unknown) => this.reportError(error));
+			}
+			// A cancelled assignment runs nothing by itself; the message waits in its inbox for an
+			// explicit resume.
 		} else {
 			await session.sendCustomMessage(message, { deliverAs: "nextTurn" });
 		}

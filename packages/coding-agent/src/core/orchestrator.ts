@@ -642,9 +642,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				const identity = () => childIdentity(agent.sessionId);
 				if (task.request.role !== "lead") {
 					// A child reports about the subtask it runs; it is resolved from the session id, so the
-					// bind does not depend on creation order.
+					// bind does not depend on creation order. The assignment id is a fallback for sessions
+					// whose agent binding has not landed yet (subtasks link the assignment before dispatch).
 					const owner = () => {
-						const subtask = taskStore.subtaskByAgent(agent.sessionId);
+						const subtask = taskStore.subtaskByAgent(agent.sessionId) ?? taskStore.subtaskByAssignment(task.id);
 						return subtask ? { subtaskId: subtask.id } : undefined;
 					};
 					ensureTool("orchestrator_report", () =>
