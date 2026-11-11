@@ -125,12 +125,6 @@
     "orchestration": {
       "type": "object",
       "properties": {
-        "stallMinutes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1440,
-          "description": "Minutes a running subtask may stay silent with no observable progress before the orchestration supervisor pings the root; defaults to 10."
-        },
         "costRedMinutes": {
           "type": "integer",
           "minimum": 1,

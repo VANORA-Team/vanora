@@ -436,8 +436,10 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 				startedAt,
 				finishedAt: facts.finishedAt,
 			});
-			const failed = result.termination !== "exited" || result.exitCode !== 0 || !snapshotStable;
-			validationHealth.set(failed ? "error" : "ready");
+			// A failing check is the check's verdict; only a run the tool could not start or stop breaks validation itself.
+			validationHealth.set(
+				result.termination === "spawn_error" || result.termination === "termination_failed" ? "error" : "ready",
+			);
 			const details = { ...facts, output: result.output };
 			return {
 				content: [

@@ -1,95 +1,154 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildStatus, formatStatus, readStatusFile, writeStatusFile } from "../src/core/status.ts";
+import {
+	buildStatus,
+	evaluateStatus,
+	formatStatus,
+	readStatusFiles,
+	removeStatusFile,
+	type StatusInput,
+	statusExitCode,
+	writeStatusFile,
+} from "../src/core/status.ts";
 
-describe("buildStatus", () => {
+const ready: StatusInput = { health: { runtime: "ready", scheduler: "ready" }, awaitingSetup: false };
+
+function report(sessionId: string, input: StatusInput, at = 1_000, pid = 100) {
+	return buildStatus(input, { pid, sessionId, now: at, heartbeatMs: 1_000 });
+}
+
+function withDir(run: (dir: string) => void): void {
+	const dir = mkdtempSync(join(tmpdir(), "vanora-status-"));
+	try {
+		run(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+describe("statusExitCode", () => {
 	it("exits 0 when every part is ready or paused", () => {
-		expect(buildStatus({ health: { scheduler: "ready", jobs: "paused" } }).exitCode).toBe(0);
+		expect(statusExitCode({ health: { scheduler: "ready", jobs: "paused" }, awaitingSetup: false })).toBe(0);
 	});
 
 	it("exits 1 when the runtime itself failed", () => {
-		expect(buildStatus({ health: { runtime: "error", scheduler: "ready" } }).exitCode).toBe(1);
+		expect(statusExitCode({ health: { runtime: "error", jobs: "error" }, awaitingSetup: true })).toBe(1);
 	});
 
 	it("exits 2 when another part failed", () => {
-		expect(buildStatus({ health: { runtime: "ready", jobs: "error" } }).exitCode).toBe(2);
+		expect(statusExitCode({ health: { runtime: "ready", children: "error" }, awaitingSetup: true })).toBe(2);
 	});
 
-	it("exits 3 while every part is still starting", () => {
-		expect(buildStatus({ health: { runtime: "starting", scheduler: "starting" } }).exitCode).toBe(3);
+	it("exits 3 while waiting for a model or credentials", () => {
+		expect(statusExitCode({ ...ready, awaitingSetup: true })).toBe(3);
+	});
+});
+
+describe("evaluateStatus", () => {
+	const alive = () => true;
+
+	it("exits 1 when no session reports", () => {
+		expect(evaluateStatus([], { now: 0, isAlive: alive }).exitCode).toBe(1);
 	});
 
-	it("separates dead subtasks from long-silent ones, longest silence first", () => {
-		const report = buildStatus({
-			health: { runtime: "ready" },
-			progress: [
-				{ subtaskId: "s1", silentMs: 2_000, alive: true, attempt: 1 },
-				{ subtaskId: "s2", silentMs: 9_000, alive: true, attempt: 2 },
-				{ subtaskId: "s3", silentMs: 5_000, alive: false, attempt: 1 },
-			],
+	it("exits 1 when the writer process is gone", () => {
+		const status = evaluateStatus([{ path: "s1.json", report: report("s1", ready, 1_000, 4242) }], {
+			now: 1_500,
+			isAlive: (pid) => pid !== 4242,
 		});
-		expect(report.dead).toEqual([{ subtaskId: "s3", silentMs: 5_000 }]);
-		expect(report.silent).toEqual([
-			{ subtaskId: "s2", silentMs: 9_000, attempt: 2 },
-			{ subtaskId: "s1", silentMs: 2_000, attempt: 1 },
-		]);
+		expect(status.exitCode).toBe(1);
+		expect(status.sessions[0]?.problem).toBe("process 4242 is not running");
+	});
+
+	it("exits 1 when the heartbeat went stale", () => {
+		const status = evaluateStatus([{ path: "s1.json", report: report("s1", ready, 1_000) }], {
+			now: 10_000,
+			isAlive: alive,
+		});
+		expect(status.exitCode).toBe(1);
+		expect(status.sessions[0]?.problem).toContain("heartbeat stale");
+	});
+
+	it("takes the worst code across sessions: a broken part outranks waiting for setup", () => {
+		const status = evaluateStatus(
+			[
+				{ path: "a.json", report: report("a", { ...ready, awaitingSetup: true }) },
+				{ path: "b.json", report: report("b", { ...ready, health: { runtime: "ready", jobs: "error" } }) },
+				{ path: "c.json", report: report("c", ready) },
+			],
+			{ now: 1_500, isAlive: alive },
+		);
+		expect(status.sessions.map((session) => session.exitCode)).toEqual([3, 2, 0]);
+		expect(status.exitCode).toBe(2);
+	});
+
+	it("exits 1 for an unreadable report", () => {
+		expect(evaluateStatus([{ path: "broken.json" }], { now: 0, isAlive: alive }).exitCode).toBe(1);
 	});
 });
 
 describe("formatStatus", () => {
-	const report = buildStatus({
-		health: { scheduler: "ready", jobs: "error" },
-		progress: [
-			{ subtaskId: "s1", silentMs: 2_000, alive: true, attempt: 1 },
-			{ subtaskId: "s2", silentMs: 0, alive: false, attempt: 3 },
-		],
-	});
-
-	it("renders the exit code, health, dead and silent subtasks", () => {
-		expect(formatStatus(report)).toBe(
-			"exit 2\nhealth: jobs=error scheduler=ready\ndead: s2 (silent 0s)\nsilent: s1 2s (attempt 1)\n",
+	it("renders where things are stuck", () => {
+		const status = evaluateStatus(
+			[
+				{
+					path: "s1.json",
+					report: report("s1", {
+						...ready,
+						facts: [
+							{
+								kind: "silent",
+								subject: "st-1",
+								taskId: "t-1",
+								detail: "last action: tool started (bash) 5m ago",
+								since: 0,
+								collectedAt: 1_000,
+								source: "progress",
+							},
+						],
+					}),
+				},
+			],
+			{ now: 1_000, isAlive: () => true },
+		);
+		expect(formatStatus(status, "text", 300_000)).toBe(
+			[
+				"exit 0",
+				"session s1 (pid 100): exit 0",
+				"  health: runtime=ready scheduler=ready",
+				"  stuck? silent st-1 (task t-1): last action: tool started (bash) 5m ago — since 5m ago, progress",
+				"",
+			].join("\n"),
 		);
 	});
 
 	it("renders JSON for scripts", () => {
-		expect(JSON.parse(formatStatus(report, "json"))).toMatchObject({ exitCode: 2 });
+		const status = evaluateStatus([], { now: 0, isAlive: () => true });
+		expect(JSON.parse(formatStatus(status, "json"))).toMatchObject({ exitCode: 1, sessions: [] });
 	});
 });
 
-describe("status file", () => {
-	it("writes and reads a report under the given directory", () => {
-		const dir = mkdtempSync(join(tmpdir(), "vanora-status-"));
-		try {
-			const report = buildStatus({ health: { scheduler: "ready" } });
-			const path = writeStatusFile(dir, report);
-			expect(path.endsWith("status.json")).toBe(true);
-			expect(readStatusFile(dir)).toMatchObject({ exitCode: 0, health: { scheduler: "ready" } });
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
+describe("status files", () => {
+	it("keeps one file per session so concurrent sessions do not clobber each other", () => {
+		withDir((dir) => {
+			writeStatusFile(dir, report("s1", ready));
+			writeStatusFile(dir, report("s2", { ...ready, awaitingSetup: true }));
+			const files = readStatusFiles(dir);
+			expect(files.map((file) => file.report?.sessionId)).toEqual(["s1", "s2"]);
+			removeStatusFile(dir, "s1");
+			expect(readStatusFiles(dir).map((file) => file.report?.sessionId)).toEqual(["s2"]);
+		});
 	});
 
-	it("creates the directory and never throws when the path is unusable", () => {
-		const dir = mkdtempSync(join(tmpdir(), "vanora-status-new-"));
-		try {
-			const nested = join(dir, "missing", "agent");
-			expect(writeStatusFile(nested, buildStatus({ health: { scheduler: "ready" } }))).toContain("status.json");
-			expect(readStatusFile(nested)).toMatchObject({ exitCode: 0 });
-			// A path that cannot be created is ignored instead of breaking scheduling.
-			expect(() => writeStatusFile("/dev/null/agent", buildStatus({ health: {} }))).not.toThrow();
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	it("returns undefined when no report exists", () => {
-		const dir = mkdtempSync(join(tmpdir(), "vanora-status-empty-"));
-		try {
-			expect(readStatusFile(dir)).toBeUndefined();
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
+	it("reports an unreadable file and never throws on an unusable directory", () => {
+		withDir((dir) => {
+			writeStatusFile(dir, report("s1", ready));
+			writeFileSync(join(dir, "status", "s1.json"), "{", "utf8");
+			expect(readStatusFiles(dir)).toEqual([{ path: join(dir, "status", "s1.json") }]);
+			expect(() => writeStatusFile("/dev/null/agent", report("s1", ready))).not.toThrow();
+			expect(readStatusFiles(join(dir, "missing"))).toEqual([]);
+		});
 	});
 });

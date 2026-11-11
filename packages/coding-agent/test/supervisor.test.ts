@@ -1,8 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSessionEvent } from "../src/core/agent-session.ts";
 import { ProgressTracker } from "../src/core/progress.ts";
-import { createSupervisor, type SupervisorScheduler } from "../src/core/supervisor.ts";
-import type { Assignment, TaskSchedulerEvent } from "../src/core/task-scheduler.ts";
+import type { HostedSessionInfo } from "../src/core/session-host.ts";
+import { createSupervisor, type SupervisorOptions, type SupervisorScheduler } from "../src/core/supervisor.ts";
+import type { Assignment } from "../src/core/task-scheduler.ts";
 import { TaskStore } from "../src/core/task-store.ts";
+
+const SCAN_MS = 1_000;
 
 function assignment(partial: Partial<Assignment> & { id: string }): Assignment {
 	return {
@@ -15,288 +19,276 @@ function assignment(partial: Partial<Assignment> & { id: string }): Assignment {
 	};
 }
 
-interface Harness {
-	/** Delivers a scheduler event the way the real scheduler does, including its progress bookkeeping. */
-	dispatch: (event: TaskSchedulerEvent) => void;
-	/** Runs one scan tick under fake timers. */
-	scan: () => void;
-	/** Moves the injectable clock forward. */
-	advance: (ms: number) => void;
-	list: (assignments: Assignment[]) => void;
-	seed: (input: { taskId: string; leadAssignmentId: string; agentId: string; assignmentId: string }) => {
-		taskId: string;
-		subtaskId: string;
-	};
-	sent: Array<{ assignmentId: string; message?: string; mode: "steer" | "queue" }>;
-	rootSteered: string[];
-	globalPendings: () => string[];
-	dispose: () => void;
-}
+const toolEnd = {
+	type: "tool_execution_end",
+	toolCallId: "c",
+	toolName: "bash",
+	result: {},
+	isError: false,
+} as AgentSessionEvent;
 
-function harness(seedStallMs?: number): Harness {
+function harness(listWorktrees?: SupervisorOptions["listWorktrees"]) {
+	vi.useFakeTimers();
 	const store = new TaskStore();
 	const progress = new ProgressTracker();
-	const listeners = new Set<(event: TaskSchedulerEvent) => void>();
+	const sessions = new Map<string, Pick<HostedSessionInfo, "closed" | "execution">>();
 	let assignments: Assignment[] = [];
-	const stall: number = seedStallMs ?? 600_000;
 	const clock = { now: 0 };
-	const sent: Harness["sent"] = [];
-	const rootSteered: string[] = [];
+	const root: string[] = [];
+	const human: { taskId?: string; text: string }[] = [];
+	const reruns: { subtaskId: string; reason: string }[] = [];
 	const scheduler: SupervisorScheduler = {
-		subscribe(listener) {
-			listeners.add(listener);
-			return () => {
-				listeners.delete(listener);
-			};
-		},
 		list: () => assignments,
 		progress,
-		sendAssignment: async (id, message, _signal, mode = "steer") => {
-			sent.push({ assignmentId: id, ...(message ? { message } : {}), mode });
-			return assignment({ id });
+		host: {
+			inspect: (id) => {
+				const session = sessions.get(id);
+				if (!session) throw new Error(`Unknown child session: ${id}`);
+				return { id, cwd: "/", stage: "working", ...session };
+			},
 		},
 	};
 	const supervisor = createSupervisor({
 		store,
 		scheduler: () => scheduler,
-		steerRoot: async (text) => {
-			rootSteered.push(text);
+		notifyRoot: async (text) => {
+			root.push(text);
 		},
-		stallMs: () => stall,
+		notifyHuman: (notice) => human.push(notice),
+		rerunSubtask: async (subtaskId, reason) => {
+			reruns.push({ subtaskId, reason });
+		},
+		...(listWorktrees ? { listWorktrees } : {}),
 		now: () => clock.now,
+		scanIntervalMs: SCAN_MS,
 	});
+	const request = store.addRequest("seeds a supervisor test");
+	const task = store.addTask({ requestId: request.id, title: "parser" });
 	return {
-		dispatch: (event) => {
-			// Mirror the scheduler's save(): every persisted state also records progress facts.
-			if (event.type === "task") {
-				progress.setAttempt(event.task.id, event.task.attempt);
-				progress.setAlive(event.task.id, !["cancelled", "interrupted"].includes(event.task.status));
-				progress.record(event.task.id, clock.now);
-			}
-			for (const listener of listeners) listener(event);
+		store,
+		progress,
+		sessions,
+		root,
+		human,
+		reruns,
+		supervisor,
+		task,
+		clock,
+		/** Advance the clock to the next scan and let it run. */
+		tick: async () => {
+			clock.now += SCAN_MS;
+			await vi.advanceTimersByTimeAsync(SCAN_MS);
 		},
-		scan: () => vi.advanceTimersByTime(60_000),
-		advance: (ms) => {
-			clock.now += ms;
+		/** The scheduler saved this assignment as running and its host session is executing. */
+		run: (next: Assignment, execution: HostedSessionInfo["execution"] = "running") => {
+			if (next.agentId) sessions.set(next.agentId, { closed: false, execution });
+			progress.start(next.id, next.attempt, clock.now);
+			assignments = [...assignments.filter((item) => item.id !== next.id), next];
 		},
-		list: (next) => {
-			assignments = next;
+		remove: (id: string) => {
+			assignments = assignments.filter((item) => item.id !== id);
+			progress.drop(id);
 		},
-		seed: ({ taskId, leadAssignmentId, agentId, assignmentId }) => {
-			const request = store.addRequest("seeds a supervisor test");
-			const task = store.addTask({ requestId: request.id, title: `task ${taskId}` });
-			store.setTaskLeadAssignment(task.id, leadAssignmentId);
+		worker: (assignmentId: string) => {
 			const subtask = store.addSubtask({ taskId: task.id, role: "worker" });
 			store.setSubtaskAssignment(subtask.id, assignmentId);
-			store.setSubtaskAgent(subtask.id, agentId);
-			return { taskId: task.id, subtaskId: subtask.id };
+			return store.moveSubtask(subtask.id, "running");
 		},
-		sent,
-		rootSteered,
-		globalPendings: () =>
-			store
-				.openPending()
-				.filter((item) => item.kind === "blocked" && item.blocking === "global")
-				.map((item) => item.question),
-		dispose: () => supervisor.dispose(),
+		globalPendings: () => store.openPending().filter((item) => item.kind === "blocked" && item.blocking === "global"),
 	};
 }
 
-describe("tier 1: a failed assignment reports its task's lead", () => {
-	it("steers the lead once per (subtask, attempt)", async () => {
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+describe("tier 1: a dead child session with a running assignment", () => {
+	it("reruns the subtask once per attempt and leaves a session still starting alone", async () => {
 		const h = harness();
-		h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-		h.list([assignment({ id: "lead-1", agentId: "child-lead" })]);
-		const child = assignment({ id: "a1", agentId: "child-a", status: "failed", attempt: 1 });
-		h.dispatch({ type: "task", task: child });
-		await Promise.resolve();
-		expect(h.sent).toHaveLength(1);
-		expect(h.sent[0]).toMatchObject({ assignmentId: "lead-1", mode: "steer" });
-		expect(h.sent[0]?.message).toContain("attempt 1");
+		const subtask = h.worker("a1");
+		// No agent yet: the attempt is still creating its session.
+		h.run(assignment({ id: "a1" }));
+		await h.tick();
+		expect(h.reruns).toEqual([]);
 
-		// A second save of the same attempt stays silent.
-		h.dispatch({ type: "task", task: { ...child } });
-		expect(h.sent).toHaveLength(1);
+		h.run(assignment({ id: "a1", agentId: "agent-1" }), "idle");
+		await h.tick();
+		expect(h.reruns).toEqual([
+			{ subtaskId: subtask.id, reason: expect.stringContaining("idle while the assignment is running") },
+		]);
 
-		// A retry re-arms the notice.
-		h.dispatch({ type: "task", task: { ...child, attempt: 2 } });
-		await Promise.resolve();
-		expect(h.sent).toHaveLength(2);
-		h.dispose();
+		// The rerun lands: a fresh agent runs the same subtask and makes progress.
+		h.remove("a1");
+		h.store.rebindSubtask(subtask.id, "a2", "agent-2");
+		h.run(assignment({ id: "a2", agentId: "agent-2" }));
+		h.clock.now += 100;
+		h.progress.observe("a2", toolEnd, h.clock.now);
+		await h.tick();
+		expect(h.reruns).toHaveLength(1);
+
+		// A later death after progress reruns again.
+		h.sessions.delete("agent-2");
+		await h.tick();
+		expect(h.reruns).toHaveLength(2);
+		expect(h.reruns[1]?.reason).toContain("gone");
+		expect(h.human).toEqual([]);
+		h.supervisor.dispose();
 	});
 
-	it("never fires for resumable statuses, lead roles, or assignments without a lead", () => {
+	it("goes to the human instead of rerunning when the rerun died before making progress", async () => {
 		const h = harness();
-		h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-		h.list([assignment({ id: "lead-1", agentId: "child-lead" })]);
-		// interrupted and stalled are resumable by design; a lead failure ends at the root.
-		h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a", status: "interrupted" }) });
-		h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a", status: "stalled" }) });
-		h.dispatch({
-			type: "task",
-			task: assignment({
-				id: "lead-1",
-				request: { role: "lead", task: "run the task" },
-				agentId: "child-lead",
-				status: "failed",
+		const subtask = h.worker("a1");
+		h.run(assignment({ id: "a1", agentId: "agent-1" }), "failed");
+		await h.tick();
+		expect(h.reruns).toHaveLength(1);
+
+		h.remove("a1");
+		h.store.rebindSubtask(subtask.id, "a2", "agent-2");
+		h.run(assignment({ id: "a2", agentId: "agent-2" }), "cancelled");
+		await h.tick();
+		expect(h.reruns).toHaveLength(1);
+		expect(h.human).toHaveLength(1);
+		expect(h.human[0]).toMatchObject({ taskId: h.task.id });
+		expect(h.globalPendings()).toHaveLength(1);
+		expect(h.globalPendings()[0]?.blocksWhat).toEqual(["任务「parser」的进展"]);
+		h.supervisor.dispose();
+	});
+
+	it("reports a dead lead to the root without rerunning it, then the human if nothing changes", async () => {
+		const h = harness();
+		h.store.setTaskLeadAssignment(h.task.id, "lead-1");
+		h.run(assignment({ id: "lead-1", agentId: "lead-agent", request: { role: "lead", task: "run it" } }), "idle");
+		await h.tick();
+		expect(h.reruns).toEqual([]);
+		expect(h.root).toHaveLength(1);
+		expect(h.root[0]).toContain("lead assignment lead-1");
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.human).toHaveLength(1);
+		h.supervisor.dispose();
+	});
+
+	it("ignores assignments that are not running", async () => {
+		const h = harness();
+		h.worker("a1");
+		h.run(assignment({ id: "a1", agentId: "agent-1", status: "interrupted" }), "interrupted");
+		await h.tick();
+		await h.tick();
+		expect([h.reruns, h.root, h.human]).toEqual([[], [], []]);
+		h.supervisor.dispose();
+	});
+});
+
+describe("tier 2 and 3: a live attempt without progress", () => {
+	it("gives the root one fact per episode and the human the second unhandled sighting", async () => {
+		const h = harness();
+		const subtask = h.worker("a1");
+		h.clock.now = 500;
+		h.run(assignment({ id: "a1", agentId: "agent-1" }));
+		await h.tick();
+		expect(h.root).toEqual([]);
+
+		// No progress across a whole scan: one fact to the root.
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.root[0]).toContain(`subtask ${subtask.id}`);
+		expect(h.root[0]).toContain("last action: attempt started");
+		expect(h.root[0]).toContain("not retrying the model");
+
+		// Seen again with nothing handled: the human hears it once.
+		await h.tick();
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.human).toHaveLength(1);
+		expect(h.globalPendings()).toHaveLength(1);
+
+		// Progress ends the episode; a new silence is a new episode.
+		h.progress.observe("a1", toolEnd, h.clock.now + 100);
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		await h.tick();
+		expect(h.root).toHaveLength(2);
+		expect(h.human).toHaveLength(1);
+		h.supervisor.dispose();
+	});
+
+	it("treats a note from above as handling", async () => {
+		const h = harness();
+		h.worker("a1");
+		h.clock.now = 500;
+		h.run(assignment({ id: "a1", agentId: "agent-1" }));
+		await h.tick();
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		h.run(
+			assignment({
+				id: "a1",
+				agentId: "agent-1",
+				delivered: [{ message: "check the test", mode: "steer", at: "now" }],
 			}),
-		});
-		// A standalone scout has no subtask to report through.
-		h.dispatch({ type: "task", task: assignment({ id: "scout-1", agentId: "child-a", status: "failed" }) });
-		expect(h.sent).toEqual([]);
-		h.dispose();
+		);
+		await h.tick();
+		expect(h.human).toEqual([]);
+		expect(h.root).toHaveLength(2);
+		h.supervisor.dispose();
 	});
 
-	it("skips a lead that is gone or already dead", async () => {
+	it("reports a model retry run with its attempt and error", async () => {
 		const h = harness();
-		h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-		h.list([assignment({ id: "lead-1", agentId: "child-lead", status: "completed" })]);
-		h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a", status: "failed" }) });
-		await Promise.resolve();
-		expect(h.sent).toEqual([]);
-
-		h.list([]);
-		h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a", status: "failed", attempt: 2 }) });
-		await Promise.resolve();
-		expect(h.sent).toEqual([]);
-		h.dispose();
+		h.worker("a1");
+		h.clock.now = 500;
+		h.run(assignment({ id: "a1", agentId: "agent-1" }));
+		h.progress.observe(
+			"a1",
+			{ type: "auto_retry_start", attempt: 2, maxAttempts: 5, delayMs: 10, errorMessage: "overloaded" },
+			600,
+		);
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.root[0]).toContain("stuck in model retries");
+		expect(h.root[0]).toContain("attempt 2: overloaded");
+		h.supervisor.dispose();
 	});
 });
 
-describe("tier 2: a running subtask silent past the threshold pings the root", () => {
-	it("steers the root once per silence episode and resets on new activity", () => {
-		vi.useFakeTimers();
-		try {
-			const h = harness();
-			h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-			const silent = assignment({ id: "a1", agentId: "child-a" });
-			h.list([silent]);
-			h.dispatch({ type: "task", task: silent });
-			h.scan();
-			expect(h.rootSteered).toEqual([]);
+describe("facts", () => {
+	it("covers dead and retrying attempts, waiting landings, pending backlog and leaked worktrees", async () => {
+		const h = harness(async () => [
+			{ id: "root", name: "main", path: "/repo" },
+			{ id: "wt-owned", name: "parser", path: "/wt/owned" },
+			{ id: "wt-leak", name: "old-feature", path: "/wt/leak" },
+		]);
+		h.store.setTaskWorktree(h.task.id, "wt-owned");
+		const dead = h.worker("a1");
+		h.run(assignment({ id: "a1", agentId: "agent-1" }), "idle");
+		const retrying = h.worker("a2");
+		h.run(assignment({ id: "a2", agentId: "agent-2" }));
+		h.progress.observe(
+			"a2",
+			{ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 10, errorMessage: "rate limited" },
+			0,
+		);
+		const landing = h.store.addLanding({ taskId: h.task.id, worktreeId: "wt-owned" });
+		h.store.updateLanding(landing.id, { state: "requested", requestedAt: 0 });
+		h.store.addPending(
+			{ category: "plan", kind: "question", question: "which parser?", options: [], blocking: "none" },
+			0,
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		h.clock.now = 120_000;
 
-			h.advance(11 * 60_000);
-			h.scan();
-			expect(h.rootSteered).toHaveLength(1);
-			expect(h.rootSteered[0]).toContain("11 minutes");
-
-			// The same episode does not re-ping.
-			h.advance(60_000);
-			h.scan();
-			expect(h.rootSteered).toHaveLength(1);
-
-			// A new save re-arms the episode.
-			h.dispatch({ type: "task", task: silent });
-			h.scan();
-			expect(h.rootSteered).toHaveLength(1);
-			h.advance(12 * 60_000);
-			h.scan();
-			expect(h.rootSteered).toHaveLength(2);
-			h.dispose();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("leaves short silences and non-running assignments alone", () => {
-		vi.useFakeTimers();
-		try {
-			const h = harness();
-			h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-			h.list([assignment({ id: "a1", agentId: "child-a" })]);
-			h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a" }) });
-			h.advance(9 * 60_000);
-			h.scan();
-			expect(h.rootSteered).toEqual([]);
-
-			// Only running non-lead assignments count.
-			h.dispatch({ type: "task", task: { ...assignment({ id: "a1" }), status: "queued" } });
-			h.advance(10 * 60_000);
-			h.scan();
-			expect(h.rootSteered).toEqual([]);
-			h.dispose();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-});
-
-describe("tier 3: two unanswered reports raise a deduplicated global pending", () => {
-	it("pends on the second unanswered report and stays deduplicated", () => {
-		const h = harness();
-		const { subtaskId } = h.seed({
-			taskId: "t1",
-			leadAssignmentId: "lead-1",
-			agentId: "child-a",
-			assignmentId: "a1",
-		});
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m1" });
-		expect(h.globalPendings()).toEqual([]);
-
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m2" });
-		expect(h.globalPendings()).toHaveLength(1);
-		expect(h.globalPendings()[0]).toContain(`子任务 ${subtaskId}`);
-
-		// Further unanswered reports after the reset do not duplicate the pending.
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m3" });
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m4" });
-		expect(h.globalPendings()).toHaveLength(1);
-		h.dispose();
-	});
-
-	it("resets when the lead replies or the assignment shows handling", () => {
-		const h = harness();
-		const { subtaskId } = h.seed({
-			taskId: "t1",
-			leadAssignmentId: "lead-1",
-			agentId: "child-a",
-			assignmentId: "a1",
-		});
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m1" });
-		// A reply straight to the child answers the report.
-		h.dispatch({ type: "message", from: "child-lead", to: "child-a", id: "m2" });
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m3" });
-		expect(h.globalPendings()).toEqual([]);
-
-		// So does any scheduler save for the child's assignment: the save answers the
-		// report carried since m3, and the next report alone never pends.
-		h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a" }) });
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m4" });
-		expect(h.globalPendings().filter((question) => question.includes(subtaskId))).toEqual([]);
-		h.dispose();
-	});
-
-	it("keeps sibling subtasks apart", () => {
-		const h = harness();
-		const { subtaskId: first } = h.seed({
-			taskId: "t1",
-			leadAssignmentId: "lead-1",
-			agentId: "child-a",
-			assignmentId: "a1",
-		});
-		h.seed({ taskId: "t2", leadAssignmentId: "lead-2", agentId: "child-b", assignmentId: "a2" });
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m1" });
-		h.dispatch({ type: "message", from: "child-a", to: "child-lead", id: "m2" });
-		expect(h.globalPendings()).toHaveLength(1);
-		expect(h.globalPendings()[0]).toContain(first);
-		h.dispose();
-	});
-});
-
-describe("tier 2 ping cadence", () => {
-	it("does not fire before the interval advances", () => {
-		vi.useFakeTimers();
-		try {
-			const h = harness();
-			h.seed({ taskId: "t1", leadAssignmentId: "lead-1", agentId: "child-a", assignmentId: "a1" });
-			h.list([assignment({ id: "a1", agentId: "child-a" })]);
-			h.dispatch({ type: "task", task: assignment({ id: "a1", agentId: "child-a" }) });
-			h.advance(30 * 60_000);
-			expect(h.rootSteered).toEqual([]);
-			h.scan();
-			expect(h.rootSteered).toHaveLength(1);
-		} finally {
-			vi.useRealTimers();
-		}
+		const facts = h.supervisor.facts();
+		expect(facts.map((fact) => [fact.kind, fact.subject, fact.source])).toEqual([
+			["dead", dead.id, "host"],
+			["retry", retrying.id, "progress"],
+			["integration", landing.id, "merge-queue"],
+			["pending", "pending", "task-store"],
+			["leak", "old-feature", "worktree-manager"],
+		]);
+		expect(facts.every((fact) => fact.collectedAt === 120_000)).toBe(true);
+		expect(facts.find((fact) => fact.kind === "pending")?.detail).toBe(
+			"1 decision waiting on the user, oldest for 2m",
+		);
+		h.supervisor.dispose();
 	});
 });

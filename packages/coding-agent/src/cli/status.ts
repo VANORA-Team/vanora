@@ -1,13 +1,10 @@
-/** `vanora status`: read the report a running process persisted and mirror its exit code. */
+/** `vanora status`: aggregate the reports running sessions persist, check their writers are alive, and exit with the worst code. */
 import { getAgentDir } from "../config.ts";
-import { formatStatus, readStatusFile } from "../core/status.ts";
+import { evaluateStatus, formatStatus, isProcessAlive, readStatusFiles } from "../core/status.ts";
 
 export function runStatusCommand(args: readonly string[]): never {
-	const report = readStatusFile(getAgentDir());
-	if (!report) {
-		process.stderr.write("No status report; the agent is not running or has not written one yet.\n");
-		process.exit(3);
-	}
-	process.stdout.write(formatStatus(report, args.includes("--json") ? "json" : "text"));
-	process.exit(report.exitCode);
+	const now = Date.now();
+	const status = evaluateStatus(readStatusFiles(getAgentDir()), { now, isAlive: isProcessAlive });
+	process.stdout.write(formatStatus(status, args.includes("--json") ? "json" : "text", now));
+	process.exit(status.exitCode);
 }

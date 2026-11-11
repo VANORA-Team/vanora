@@ -1,14 +1,15 @@
 #!/bin/sh
-# Run from cron every 30 minutes:
+# External patrol for a long-running vanora. Run it from cron every 30 minutes:
 #   */30 * * * * /path/to/scripts/vanora-watchdog.sh
-# Prints and forwards the status report only when the agent is not healthy.
-# VANORA_WATCHDOG_NOTIFY is an optional command that receives the report on stdin.
+# It only reports: it never restarts or stops anything. `vanora status` reads the per-session
+# reports under $VANORA_AGENT_DIR/status (default ~/.vanora/agent/status) and exits
+#   0 healthy, 1 no live process / stale heartbeat / runtime error, 2 a part failed, 3 waiting for setup.
+# On any non-zero code the report is printed (cron mails stdout) and, when VANORA_WATCHDOG_NOTIFY
+# is set, piped on stdin to that command.
 set -u
-report=$(vanora status --json 2>&1)
+report=$(vanora status 2>&1)
 code=$?
 [ "$code" -eq 0 ] && exit 0
-agent_dir=${VANORA_AGENT_DIR:-$HOME/.pi/agent}
-[ -f "$agent_dir/stopped" ] && exit 0
 printf '%s\n' "$report"
 if [ -n "${VANORA_WATCHDOG_NOTIFY:-}" ]; then
 	printf '%s\n' "$report" | sh -c "$VANORA_WATCHDOG_NOTIFY"

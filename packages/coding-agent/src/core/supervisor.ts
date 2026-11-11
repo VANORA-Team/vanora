@@ -1,157 +1,387 @@
-/** Watches live assignments: a lost thread steers its lead, a silent one pings the root, unhandled reports climb to the user. */
-import type { ProgressTracker } from "./progress.ts";
-import type { Assignment, TaskSchedulerEvent } from "./task-scheduler.ts";
-import type { TaskStore } from "./task-store.ts";
-
 /**
- * The scheduler surface the supervisor consumes; the real `TaskScheduler` satisfies it
- * structurally, and tests supply a narrow stand-in with the same shape.
+ * Watches running assignments and the orchestration around them. It reports facts and never judges
+ * a silence by a threshold: a dead child session is rerun (tier 1), a running one that made no
+ * progress across a whole scan, or is stuck in model retries, is one fact to the root (tier 2), and
+ * the same anomaly seen again with nothing handled in between goes to the human (tier 3).
  */
+import type { ProgressActionKind, ProgressFacts, ProgressTracker } from "./progress.ts";
+import type { SessionHost } from "./session-host.ts";
+import { formatDuration } from "./status.ts";
+import type { Assignment } from "./task-scheduler.ts";
+import type { TaskStore } from "./task-store.ts";
+import type { Subtask } from "./task-tree.ts";
+
+export interface HealthFact {
+	kind: "silent" | "retry" | "dead" | "integration" | "pending" | "leak";
+	/** subtaskId, landingId, worktree name (never its id), or "pending". */
+	subject: string;
+	taskId?: string;
+	/** Last action, elapsed time, retry attempt and error, and the like; human-readable. */
+	detail: string;
+	/** Epoch ms the condition started. */
+	since: number;
+	/** Epoch ms the fact was sampled. */
+	collectedAt: number;
+	/** Where the fact comes from, e.g. "progress", "host", "merge-queue", "task-store", "worktree-manager". */
+	source: string;
+}
+
+/** The scheduler surface the supervisor reads; the real `TaskScheduler` satisfies it structurally. */
 export interface SupervisorScheduler {
-	subscribe(listener: (event: TaskSchedulerEvent) => void): () => void;
 	list(): Assignment[];
 	progress: ProgressTracker;
-	sendAssignment(
-		id: string,
-		message: string | undefined,
-		signal: AbortSignal | undefined,
-		mode: "steer" | "queue",
-	): Promise<Assignment>;
+	host: Pick<SessionHost, "inspect">;
 }
 
 export interface SupervisorOptions {
 	store: TaskStore;
 	/** Reached lazily; the orchestrator wires the same `getScheduler` accessor it uses elsewhere. */
 	scheduler: () => SupervisorScheduler;
-	/** Steers the root user's session; the wiring binds this to `AgentSession.steer`. */
-	steerRoot: (text: string) => Promise<unknown>;
-	/** How many milliseconds a running subtask may stay silent before the root is pinged. */
-	stallMs: () => number;
-	/** Injectable clock and cadence for tests. */
+	/** Tier 2: one fact to the root; starts a hidden root turn. */
+	notifyRoot: (text: string) => Promise<unknown>;
+	/** Tier 3: the human is told once per unhandled anomaly. */
+	notifyHuman: (notice: { taskId?: string; text: string }) => void;
+	/** Tier 1: run the same subtask again with a new agent, keeping the worktree's code. */
+	rerunSubtask: (subtaskId: string, reason: string) => Promise<unknown>;
+	/** Registered worktrees, for the leak scan. */
+	listWorktrees?: () => Promise<{ id: string; name?: string; path: string }[]>;
 	now?: () => number;
 	scanIntervalMs?: number;
 }
 
 export interface Supervisor {
+	facts(): HealthFact[];
 	dispose(): void;
 }
 
-const DEFAULT_SCAN_INTERVAL_MS = 60_000;
+const DEFAULT_SCAN_INTERVAL_MS = 5 * 60_000;
 
-/** Upstream statuses a report can aim at: a dead lead leaves nothing left to steer. */
-const UNSTEERABLE_UPSTREAM: readonly Assignment["status"][] = [
-	"completed",
-	"failed",
-	"cancelled",
-	"interrupted",
-	"stalled",
-];
+/** Landing states where a branch is inside the merge flow and waits on the harness or the user. */
+const WAITING_LANDING_STATES: readonly string[] = ["requested", "rebased", "merging"];
+
+/** Assignment statuses that still own a worktree. */
+const LIVE_ASSIGNMENT_STATUSES: readonly Assignment["status"][] = ["created", "queued", "running"];
+
+type AnomalyKind = "silent" | "retry" | "dead";
+
+/** One episode of an anomaly on a running assignment; it ends when the condition goes or is handled. */
+interface Anomaly {
+	kind: AnomalyKind;
+	subject: string;
+	taskId?: string;
+	detail: string;
+	since: number;
+	/** What would change if anyone handled it: the attempt, its state, a note sent, progress made. */
+	signature: string;
+	escalated: boolean;
+}
+
+const ACTION_LABELS: Record<ProgressActionKind, string> = {
+	start: "attempt started",
+	message: "model reply finished",
+	tool_start: "tool started",
+	tool_end: "tool finished",
+	retry_start: "model retry started",
+	retry_end: "model retry ended",
+};
+
+function describeProgress(progress: ProgressFacts, at: number): string {
+	const action = progress.lastAction;
+	const label = `${ACTION_LABELS[action.kind]}${action.toolName ? ` (${action.toolName})` : ""}`;
+	const retry = progress.retry.inRetry
+		? `; stuck in model retry (attempt ${progress.retry.attempt}${progress.retry.lastError ? `: ${progress.retry.lastError}` : ""})`
+		: "; not retrying the model";
+	return `last action: ${label} ${formatDuration(at - action.at)} ago; no progress for ${formatDuration(at - progress.lastProgressAt)}${retry}`;
+}
 
 export function createSupervisor(options: SupervisorOptions): Supervisor {
-	const { store, scheduler, steerRoot, stallMs } = options;
+	const { store, scheduler, notifyRoot, notifyHuman, rerunSubtask, listWorktrees } = options;
 	const now = options.now ?? (() => Date.now());
 	const scanIntervalMs = options.scanIntervalMs ?? DEFAULT_SCAN_INTERVAL_MS;
-	/** Tier 1: a session death steers the lead once per (subtask, attempt); a retry re-arms it. */
-	const deadSteered = new Set<string>();
-	/** Tier 2: silence episodes already steered at the root, cleared by the next save. */
-	const silentPinged = new Set<string>();
-	/** Tier 3: consecutive unanswered count per subtask, reset by anything handled for it. */
-	const unanswered = new Map<string, number>();
+	/** Open episodes by `kind:subject`. */
+	const anomalies = new Map<string, Anomaly>();
+	/** Tier 1 reruns already requested, by `subtaskId:attempt`. */
+	const reran = new Set<string>();
+	/** Subtasks whose last rerun has not made progress yet; a second death goes to the human instead. */
+	const rerunPending = new Set<string>();
+	/** Registered worktrees as of the last scan, and when each was first seen without an owner. */
+	let worktrees: { id: string; name?: string; path: string }[] = [];
+	const unownedSince = new Map<string, number>();
+	let lastScanAt = now();
+	let disposed = false;
 
-	/** A failed non-lead assignment means its thread is gone; the lead reviews and re-runs or re-dispatches. `interrupted` and `stalled` statuses are resumable by design, so only `failed` counts as death. */
-	const reportDead = (assignment: Assignment): void => {
-		if (assignment.request.role === "lead") return;
+	const ownerOf = (assignment: Assignment): { subtask?: Subtask; taskId?: string; subject: string } => {
 		const subtask = store.subtaskByAssignment(assignment.id);
-		if (!subtask) return;
-		const task = store.requireTask(subtask.taskId);
-		if (!task.leadAssignmentId || task.leadAssignmentId === assignment.id) return;
-		const key = `${subtask.id}:${assignment.attempt}`;
-		if (deadSteered.has(key)) return;
-		const upstream = scheduler()
-			.list()
-			.find((candidate) => candidate.id === task.leadAssignmentId);
-		if (!upstream || UNSTEERABLE_UPSTREAM.includes(upstream.status)) return;
-		deadSteered.add(key);
-		const reason = assignment.error ?? "no error recorded";
-		void scheduler()
-			.sendAssignment(
-				task.leadAssignmentId,
-				`Assignment ${assignment.id} running subtask ${subtask.id} (task "${task.title}") lost its session on attempt ${assignment.attempt}: ${reason}. Review the subtask's state, then resume it or re-dispatch.`,
-				undefined,
-				"steer",
-			)
-			.catch(() => undefined);
+		if (subtask) return { subtask, taskId: subtask.taskId, subject: subtask.id };
+		const lead = assignment.request.role === "lead" ? store.taskByLeadAssignment(assignment.id) : undefined;
+		return { ...(lead ? { taskId: lead.id } : {}), subject: assignment.id };
 	};
 
-	const scan = (): void => {
+	/** Why a running assignment's child session can no longer be executing it, or undefined while it can. */
+	const deathOf = (assignment: Assignment, progress: ProgressFacts | undefined): string | undefined => {
+		// Without an agent the attempt is still creating its session; that is startup, not death.
+		if (!assignment.agentId) return undefined;
+		let execution: string;
 		try {
-			const limit = stallMs();
-			for (const assignment of scheduler().list()) {
-				if (assignment.status !== "running" || assignment.request.role === "lead") continue;
-				const facts = scheduler().progress.facts(assignment.id, now());
-				if (!facts || !facts.alive || facts.silentMs <= limit) continue;
-				if (silentPinged.has(assignment.id)) continue;
-				silentPinged.add(assignment.id);
-				const subtaskId = store.subtaskByAssignment(assignment.id)?.id ?? assignment.id;
-				void steerRoot(
-					`Running subtask ${subtaskId} (assignment ${assignment.id}) has made no observable progress for ${Math.round(facts.silentMs / 60_000)} minutes. You can steer it with a note or check what it is doing.`,
-				).catch(() => undefined);
-			}
+			const info = scheduler().host.inspect(assignment.agentId);
+			if (info.closed) return "its child session was closed";
+			execution = info.execution;
+		} catch (error) {
+			return `its child session is gone (${error instanceof Error ? error.message : String(error)})`;
+		}
+		if (progress && !progress.alive) return "its child session was closed";
+		// The scheduler records the outcome in the same microtask chain that settles the host, so a
+		// scan never sees a finished run whose assignment still says running unless that record was lost.
+		return execution === "running" ? undefined : `its child session is ${execution} while the assignment is running`;
+	};
+
+	const escalate = (anomaly: Anomaly): void => {
+		anomaly.escalated = true;
+		const task = anomaly.taskId ? store.allTasks().find((candidate) => candidate.id === anomaly.taskId) : undefined;
+		const where = task ? `任务「${task.title}」的` : "";
+		const kindLabel = anomaly.kind === "dead" ? "会话已死" : anomaly.kind === "retry" ? "卡在模型重试" : "无进展";
+		const question = `${where}子任务 ${anomaly.subject}（${kindLabel}）连续两次未处置：${anomaly.detail}。需要你决定如何处理。`;
+		notifyHuman({ ...(anomaly.taskId ? { taskId: anomaly.taskId } : {}), text: question });
+		if (store.openPending().some((item) => item.kind === "blocked" && item.question === question)) return;
+		const item = {
+			category: "acceptance" as const,
+			kind: "blocked" as const,
+			question,
+			options: [],
+			blocking: "global" as const,
+			blocksWhat: [task ? `任务「${task.title}」的进展` : `子任务 ${anomaly.subject} 的进展`],
+		};
+		try {
+			store.addPending({ ...(anomaly.taskId ? { taskId: anomaly.taskId } : {}), ...item });
 		} catch {
-			// A scan over a disposed scheduler races disposal; it only skips this tick.
+			// The task already waits on a different question; the decision still reaches the window, unscoped.
+			store.addPending(item);
 		}
 	};
 
-	const onMessage = (from: string, to: string): void => {
-		// A note back to the child shows the report was read; anything else leaves silence intact.
-		const target = store.subtaskByAgent(to);
-		if (target) {
-			unanswered.delete(target.id);
+	/** Tier 1 for a dead attempt: rerun a subtask once per attempt, report a lead or a plain assignment to the root. */
+	const handleDeath = (anomaly: Anomaly, assignment: Assignment, subtask: Subtask | undefined): void => {
+		if (!subtask) {
+			void notifyRoot(
+				`Fact (supervisor): ${assignment.request.role} assignment ${assignment.id}${anomaly.taskId ? ` of task ${anomaly.taskId}` : ""} is running but ${anomaly.detail}. It was not rerun; decide whether to resume it.`,
+			).catch(() => undefined);
 			return;
 		}
-		const subtask = store.subtaskByAgent(from);
-		if (!subtask) return;
-		const count = (unanswered.get(subtask.id) ?? 0) + 1;
-		unanswered.set(subtask.id, count);
-		if (count < 2) return;
-		const question = `子任务 ${subtask.id} 连续两次报告未获处理；需要用户决定如何跟进。`;
-		const open = store
-			.openPending()
-			.some((item) => item.kind === "blocked" && item.blocking === "global" && item.question === question);
-		if (!open) {
-			store.addPending({
-				...(subtask.taskId ? { taskId: subtask.taskId } : {}),
-				category: "acceptance",
-				kind: "blocked",
-				question,
-				options: [],
-				blocking: "global",
+		const key = `${subtask.id}:${subtask.attempt}`;
+		if (reran.has(key)) return;
+		if (rerunPending.has(subtask.id)) {
+			// The previous rerun died before making any progress: rerunning again would loop.
+			escalate(anomaly);
+			return;
+		}
+		reran.add(key);
+		rerunPending.add(subtask.id);
+		void rerunSubtask(subtask.id, `The previous attempt's session died: ${anomaly.detail}.`).catch(() => undefined);
+	};
+
+	const scan = async (): Promise<void> => {
+		const at = now();
+		const previousScanAt = lastScanAt;
+		lastScanAt = at;
+		let assignments: Assignment[];
+		let progressOf: (id: string) => ProgressFacts | undefined;
+		try {
+			assignments = scheduler().list();
+			const tracker = scheduler().progress;
+			progressOf = (id) => tracker.facts(id, at);
+		} catch {
+			// A scan over a disposed scheduler races disposal; it only skips this tick.
+			return;
+		}
+		const seen = new Set<string>();
+		for (const assignment of assignments) {
+			if (assignment.status !== "running") continue;
+			const { subtask, taskId, subject } = ownerOf(assignment);
+			const progress = progressOf(assignment.id);
+			if (subtask && progress && progress.lastProgressAt > progress.startedAt) rerunPending.delete(subtask.id);
+			const death = deathOf(assignment, progress);
+			const notes = assignment.delivered?.length ?? 0;
+			const candidate: Omit<Anomaly, "escalated"> | undefined = death
+				? {
+						kind: "dead",
+						subject,
+						...(taskId ? { taskId } : {}),
+						detail: death,
+						since: progress?.lastProgressAt ?? at,
+						signature: `${assignment.id}:${assignment.attempt}`,
+					}
+				: progress?.retry.inRetry
+					? {
+							kind: "retry",
+							subject,
+							...(taskId ? { taskId } : {}),
+							detail: describeProgress(progress, at),
+							since: progress.retry.since ?? progress.lastAction.at,
+							signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.retry.since}`,
+						}
+					: progress && progress.lastProgressAt <= previousScanAt
+						? {
+								kind: "silent",
+								subject,
+								...(taskId ? { taskId } : {}),
+								detail: describeProgress(progress, at),
+								since: progress.lastProgressAt,
+								signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.lastProgressAt}`,
+							}
+						: undefined;
+			if (!candidate) continue;
+			const key = `${candidate.kind}:${candidate.subject}`;
+			seen.add(key);
+			const existing = anomalies.get(key);
+			if (existing && existing.signature === candidate.signature) {
+				// Seen again with nothing handled in between: the second unhandled occurrence reaches the human.
+				existing.detail = candidate.detail;
+				if (!existing.escalated) escalate(existing);
+				continue;
+			}
+			const anomaly: Anomaly = { ...candidate, escalated: false };
+			anomalies.set(key, anomaly);
+			if (anomaly.kind === "dead") handleDeath(anomaly, assignment, subtask);
+			else
+				void notifyRoot(
+					`Fact (supervisor): ${assignment.request.role} ${subtask ? "subtask" : "assignment"} ${subject}${taskId ? ` of task ${taskId}` : ""} is alive but ${anomaly.kind === "retry" ? "stuck in model retries" : "made no progress since the previous scan"} — ${anomaly.detail}. You decide whether to act.`,
+				).catch(() => undefined);
+		}
+		// An episode ends when its condition is gone: progress resumed, or the attempt stopped or changed.
+		for (const key of anomalies.keys()) if (!seen.has(key)) anomalies.delete(key);
+		if (listWorktrees) {
+			try {
+				worktrees = await listWorktrees();
+			} catch {
+				// A failed listing keeps the previous one; the leak facts stay as last sampled.
+			}
+		}
+	};
+
+	const worktreeFacts = (at: number): HealthFact[] => {
+		const owned = new Set<string>();
+		for (const task of store.unfinishedTasks()) {
+			if (task.worktreeId) owned.add(task.worktreeId);
+			for (const subtask of store.subtasksOf(task.id)) if (subtask.worktreeId) owned.add(subtask.worktreeId);
+		}
+		try {
+			for (const assignment of scheduler().list())
+				if (assignment.worktreeId && LIVE_ASSIGNMENT_STATUSES.includes(assignment.status))
+					owned.add(assignment.worktreeId);
+		} catch {
+			// A disposed scheduler owns nothing.
+		}
+		const facts: HealthFact[] = [];
+		const current = new Set<string>();
+		for (const worktree of worktrees) {
+			if (worktree.id === "root" || owned.has(worktree.id)) continue;
+			current.add(worktree.id);
+			const since = unownedSince.get(worktree.id) ?? at;
+			unownedSince.set(worktree.id, since);
+			const name = worktree.name ?? worktree.path;
+			facts.push({
+				kind: "leak",
+				subject: name,
+				detail: `worktree "${name}" at ${worktree.path} is not owned by any unfinished task`,
+				since,
+				collectedAt: at,
+				source: "worktree-manager",
 			});
 		}
-		unanswered.set(subtask.id, 0);
+		for (const id of unownedSince.keys()) if (!current.has(id)) unownedSince.delete(id);
+		return facts;
 	};
 
-	const onTask = (assignment: Assignment): void => {
-		// Any save ends a silence episode and counts an open exchange answered.
-		silentPinged.delete(assignment.id);
-		const subtask = store.subtaskByAssignment(assignment.id);
-		if (subtask) unanswered.delete(subtask.id);
-		if (assignment.status === "failed") reportDead(assignment);
+	const facts = (): HealthFact[] => {
+		const at = now();
+		const result: HealthFact[] = [];
+		try {
+			const tracker = scheduler().progress;
+			for (const assignment of scheduler().list()) {
+				if (assignment.status !== "running") continue;
+				const { taskId, subject } = ownerOf(assignment);
+				const progress = tracker.facts(assignment.id, at);
+				const death = deathOf(assignment, progress);
+				const base = { subject, ...(taskId ? { taskId } : {}), collectedAt: at };
+				if (death) {
+					result.push({
+						...base,
+						kind: "dead",
+						detail: death,
+						since: progress?.lastProgressAt ?? at,
+						source: "host",
+					});
+				} else if (progress?.retry.inRetry) {
+					result.push({
+						...base,
+						kind: "retry",
+						detail: describeProgress(progress, at),
+						since: progress.retry.since ?? progress.lastAction.at,
+						source: "progress",
+					});
+				} else if (progress && anomalies.has(`silent:${subject}`)) {
+					result.push({
+						...base,
+						kind: "silent",
+						detail: describeProgress(progress, at),
+						since: progress.lastProgressAt,
+						source: "progress",
+					});
+				}
+			}
+		} catch {
+			// A disposed scheduler has no running assignments to report.
+		}
+		for (const landing of store.listLandings()) {
+			if (!WAITING_LANDING_STATES.includes(landing.state)) continue;
+			const since = landing.requestedAt ?? landing.checkedAt;
+			const task = store.allTasks().find((candidate) => candidate.id === landing.taskId);
+			result.push({
+				kind: "integration",
+				subject: landing.id,
+				taskId: landing.taskId,
+				detail: `landing of task "${task?.title ?? landing.taskId}" is ${landing.state} for ${formatDuration(at - since)}`,
+				since,
+				collectedAt: at,
+				source: "merge-queue",
+			});
+		}
+		const open = store.openPending();
+		if (open.length > 0) {
+			const oldest = Math.min(...open.map((item) => item.createdAt));
+			result.push({
+				kind: "pending",
+				subject: "pending",
+				detail: `${open.length} decision${open.length === 1 ? "" : "s"} waiting on the user, oldest for ${formatDuration(at - oldest)}`,
+				since: oldest,
+				collectedAt: at,
+				source: "task-store",
+			});
+		}
+		result.push(...worktreeFacts(at));
+		return result;
 	};
 
-	const unsubscribe = scheduler().subscribe((event) => {
-		if (event.type === "task") onTask(event.task);
-		else if (event.type === "message") onMessage(event.from, event.to);
-	});
-	const timer = setInterval(scan, scanIntervalMs);
+	const timer = setInterval(() => {
+		if (!disposed) void scan();
+	}, scanIntervalMs);
 	timer.unref?.();
+	// The first leak sample need not wait a whole interval.
+	if (listWorktrees)
+		void listWorktrees()
+			.then((listed) => {
+				if (!disposed) worktrees = listed;
+			})
+			.catch(() => undefined);
 	return {
+		facts,
 		dispose: () => {
+			disposed = true;
 			clearInterval(timer);
-			unsubscribe();
-			deadSteered.clear();
-			silentPinged.clear();
-			unanswered.clear();
+			anomalies.clear();
+			reran.clear();
+			rerunPending.clear();
+			unownedSince.clear();
 		},
 	};
 }
