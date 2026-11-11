@@ -117,6 +117,7 @@
 
 ### Changed
 
+- The pending-decision view answers from the conversation pane, ask-style: the cursor moves over the option rows and enter submits the picked option on the spot, with the "same as previous" row as one more option. The answer field across the bottom is now the supplement path for answers that severely deviate from the expectation, not the routine way to answer; enter in the task list jumps to the conversation instead of answering.
 - The thing that lands is a branch, not a pull request: `PullRequest` became `Landing`, `prId` became `landingId`.
 - The `subagent` tool is now `subagents`, and the orchestration prompt and activity views use that name.
 - Findings now group all writes and archived report chunks from one scout assignment in a single Markdown artifact.

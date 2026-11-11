@@ -4,6 +4,10 @@
  * blocks the orchestrator, every answer goes straight to the orchestrator item it answers, and its
  * draft, selection and "same as previous" memory live in a host-owned state object, so closing the
  * view or switching to another view loses nothing.
+ *
+ * The conversation pane is the answer surface, ask-style: the cursor moves over the option rows and
+ * enter submits the picked option on the spot. The input field across the bottom is the supplement
+ * path for answers that severely deviate from the expectation, not the routine way to answer.
  */
 
 import { type Component, type Focusable, getKeybindings, Input, visibleWidth, wrapTextWithAnsi } from "@vanora/tui";
@@ -299,6 +303,16 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		update();
 	}
 
+	/** Move the option cursor over the options, the "same as previous" row and the supplement row. */
+	function moveOption(delta: number): void {
+		const task = selectedTask();
+		if (!task?.open) return;
+		const count = optionCount(task.open) + 1;
+		state.optionIndex =
+			state.optionIndex < 0 ? (delta > 0 ? 0 : count - 1) : (state.optionIndex + delta + count) % count;
+		update();
+	}
+
 	function leftWidth(width: number): number {
 		return Math.max(LEFT_MIN_WIDTH, Math.min(LEFT_MAX_WIDTH, Math.floor(width / 3)));
 	}
@@ -334,7 +348,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		if (question.blocksWhat.length > 0) {
 			lines.push(theme.fg("warning", t("orchestrator.pending.blocks", { what: question.blocksWhat.join(" · ") })));
 		}
-		const cursorOn = (index: number): boolean => state.focus === "tasks" && state.optionIndex === index;
+		const cursorOn = (index: number): boolean => state.focus === "conversation" && state.optionIndex === index;
 		for (const [index, option] of question.options.entries()) {
 			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${option.label}${option.effect ? ` — ${option.effect}` : ""}`;
 			for (const line of wrapTextWithAnsi(label, lineWidth)) {
@@ -349,6 +363,9 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${t("orchestrator.pending.sameAsPrevious", { answer: previous })}`;
 			lines.push(cursorOn(index) ? theme.fg("accent", label) : theme.fg("muted", label));
 		}
+		const supplementIndex = optionCount(question);
+		const supplementLabel = `${cursorOn(supplementIndex) ? "›" : " "} ${supplementIndex + 1}) ${t("orchestrator.pending.supplement")}`;
+		lines.push(cursorOn(supplementIndex) ? theme.fg("accent", supplementLabel) : theme.fg("muted", supplementLabel));
 		return lines;
 	}
 
@@ -367,9 +384,9 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		lines.push(theme.fg("border", "─".repeat(Math.max(1, width))));
 		const focusLabel =
 			state.focus === "tasks"
-				? `${t("orchestrator.pending.focusTasks")} · ${keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))}`
+				? `${t("orchestrator.pending.focusTasks")} · ${keyHint("tui.select.confirm", t("orchestrator.pending.toConversation"))}`
 				: state.focus === "conversation"
-					? t("orchestrator.pending.focusConversation")
+					? `${t("orchestrator.pending.focusConversation")} · ${keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))}`
 					: t("orchestrator.pending.focusInput");
 		const close = keyHint("app.orchestrator.agentView.back", t("orchestrator.pending.close"));
 		for (const line of wrapTextWithAnsi(`${focusLabel} · ${t("orchestrator.pending.hint")} · ${close}`, width)) {
@@ -410,6 +427,10 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 			if (kb.matches(data, "tui.input.tab")) {
 				// Three stops: the task list, the conversation it belongs to, then the answer field.
 				state.focus = state.focus === "tasks" ? "conversation" : state.focus === "conversation" ? "input" : "tasks";
+				// Entering the conversation puts the cursor on the first row, so enter answers at once.
+				if (state.focus === "conversation" && state.optionIndex < 0 && selectedTask()?.open) {
+					state.optionIndex = 0;
+				}
 				update();
 				return;
 			}
@@ -423,6 +444,34 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 				update();
 				return;
 			}
+			if (state.focus === "conversation") {
+				const question = selectedTask()?.open;
+				// The cursor spans the option rows, the "same as previous" row and the supplement row;
+				// enter answers the picked row on the spot, the supplement row hands over to the input.
+				if (kb.matches(data, "tui.select.up")) {
+					moveOption(-1);
+					return;
+				}
+				if (kb.matches(data, "tui.select.down")) {
+					moveOption(1);
+					return;
+				}
+				if (kb.matches(data, "tui.select.confirm")) {
+					if (question && state.optionIndex >= 0 && state.optionIndex < optionCount(question)) {
+						submit(`${state.optionIndex + 1}`);
+						return;
+					}
+					state.focus = "input";
+					update();
+					return;
+				}
+				if (data.length === 1 && data >= "1" && data <= "9") {
+					const index = Number(data) - 1;
+					if (index < optionCount(question)) state.optionIndex = index;
+					update();
+				}
+				return;
+			}
 			if (kb.matches(data, "tui.select.up")) {
 				moveTask(-1);
 				return;
@@ -431,21 +480,9 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 				moveTask(1);
 				return;
 			}
-			// The conversation pane only reads; up and down still switch tasks.
-			if (state.focus === "conversation") return;
-			const question = selectedTask()?.open;
+			// Enter leaves the task list for the conversation, where the options are answered.
 			if (kb.matches(data, "tui.select.confirm")) {
-				if (question && state.optionIndex >= 0 && state.optionIndex < optionCount(question)) {
-					submit(`${state.optionIndex + 1}`);
-					return;
-				}
-				state.focus = "input";
-				update();
-				return;
-			}
-			if (data.length === 1 && data >= "1" && data <= "9") {
-				const index = Number(data) - 1;
-				if (index < optionCount(question)) state.optionIndex = index;
+				state.focus = "conversation";
 				update();
 			}
 		},

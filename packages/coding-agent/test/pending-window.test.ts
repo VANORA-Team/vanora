@@ -195,8 +195,8 @@ describe("pending window", () => {
 		await p.input(down, tab, tab, "y", "e", "s", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("yes");
 		expect(p.text()).toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
-		// Back to the task list: key 3 is the row past the two options, and Enter repeats "yes".
-		await p.input(tab, "3", enter);
+		// Back into the conversation: key 3 is the row past the two options, and Enter repeats "yes".
+		await p.input(tab, tab, "3", enter);
 		expect(p.answer.mock.calls[1]?.[0].id).toBe("p-2");
 		expect(p.answer.mock.calls[1]?.[1]).toBe("yes");
 
@@ -243,6 +243,46 @@ describe("pending window", () => {
 		expect(p.text()).toContain("Answer");
 		await p.input(tab);
 		expect(p.text()).toContain("Task list");
+	});
+
+	test("answers from the conversation pane: the cursor moves over the rows and enter submits the picked option", async () => {
+		const p = harness([
+			item({
+				id: "p-1",
+				question: "CSV or JSON?",
+				options: [{ label: "CSV" }, { label: "JSON" }],
+			}),
+		]);
+		// Entering the conversation puts the cursor on the first option; the supplement row trails.
+		await p.input(tab);
+		expect(p.text()).toContain("› 1) CSV");
+		expect(p.text()).toContain(t("orchestrator.pending.supplement"));
+		await p.input(down);
+		expect(p.text()).toContain("› 2) JSON");
+		await p.input(enter);
+		expect(p.answer).toHaveBeenCalledTimes(1);
+		expect(p.answer.mock.calls[0]?.[0].id).toBe("p-1");
+		expect(p.answer.mock.calls[0]?.[1]).toBe("JSON");
+		expect(p.state.focus).toBe("conversation");
+	});
+
+	test("enter on the supplement row hands over to the input field for a deviating answer", async () => {
+		const p = harness([item({ id: "p-1", question: "CSV or JSON?" })]);
+		// No options: the only row is the supplement one, so enter moves to the input field.
+		await p.input(tab, enter);
+		expect(p.state.focus).toBe("input");
+		expect(p.answer).not.toHaveBeenCalled();
+		await p.input("改成 XML", enter);
+		expect(p.answer.mock.calls[0]?.[1]).toBe("改成 XML");
+	});
+
+	test("enter in the task list moves to the conversation instead of answering", async () => {
+		const p = harness([
+			item({ id: "p-1", question: "Which endpoint?", options: [{ label: "/save" }, { label: "/load" }] }),
+		]);
+		await p.input(enter);
+		expect(p.state.focus).toBe("conversation");
+		expect(p.answer).not.toHaveBeenCalled();
 	});
 
 	test("marks blocking levels in the task list", () => {
