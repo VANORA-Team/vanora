@@ -69,24 +69,30 @@ function harness(items: Item[], state: PendingWindowState = createPendingWindowS
 			onAnswer: answer,
 			onClose: close,
 		});
-	let component = make();
-	component.focused = true;
+	let pair = make();
+	pair.view.focused = true;
+	pair.answer.focused = true;
 	return {
 		state,
 		answer,
 		close,
 		answered,
-		text: (width = 90) => stripTerminalSequences(component.render(width).join("\n")),
+		text: (width = 90) => stripTerminalSequences(pair.view.render(width).join("\n")),
 		input: async (...keys: string[]) => {
-			for (const key of keys) component.handleInput?.(key);
+			for (const key of keys) {
+				// The keyboard follows the focus stop: typing lands in the answer window.
+				if (state.focus === "input") pair.answer.handleInput?.(key);
+				else pair.view.handleInput?.(key);
+			}
 			// Let a submitted answer settle before the next key.
 			await Promise.resolve();
 			await Promise.resolve();
 		},
 		/** Close and reopen the window over the same host state. */
 		reopen: () => {
-			component = make();
-			component.focused = true;
+			pair = make();
+			pair.view.focused = true;
+			pair.answer.focused = true;
 		},
 	};
 }
@@ -168,15 +174,28 @@ describe("pending window", () => {
 			item({ id: "p-2", taskId: "t-2", question: "CSV or JSON?", createdAt: 2 }),
 		]);
 		await p.input(down, tab, tab, "h", "a", "l", "f");
-		await p.input(esc);
+		// Escape in the answer window hands the keyboard back to the pane; escape again closes.
+		await p.input(esc, esc);
 		expect(p.close).toHaveBeenCalledOnce();
 		expect(p.answer).not.toHaveBeenCalled();
 
 		p.reopen();
 		expect(p.state.selectedKey).toBe("t-2");
-		expect(p.state.focus).toBe("input");
+		expect(p.state.focus).toBe("conversation");
+		await p.input(tab);
 		await p.input(" ", "d", "o", "n", "e", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("half done");
+	});
+
+	test("escape in the answer window hands the keyboard back to the pane instead of closing", async () => {
+		const p = harness([item({ id: "p-1", question: "Which endpoint?" })]);
+		await p.input(tab, tab);
+		expect(p.state.focus).toBe("input");
+		await p.input(esc);
+		expect(p.state.focus).toBe("conversation");
+		expect(p.close).not.toHaveBeenCalled();
+		await p.input(esc);
+		expect(p.close).toHaveBeenCalledOnce();
 	});
 
 	test("repeats the previous answer only for a question of the same kind", async () => {

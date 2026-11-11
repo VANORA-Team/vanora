@@ -197,7 +197,9 @@ import {
 	createPendingWindow,
 	createPendingWindowState,
 	groupPendingDecisions,
+	type PendingAnswerComponent,
 	type PendingWindowComponent,
+	type PendingWindowPair,
 	type PendingWindowQuestion,
 	type PendingWindowTask,
 } from "./components/pending-window.ts";
@@ -745,6 +747,10 @@ export class InteractiveMode {
 	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView } | undefined;
 	/** The pending-decision view while it is shown in the conversation pane. */
 	private pendingView: PendingWindowComponent | undefined;
+	/** The pending view's answer window while it lives in the editor slot. */
+	private pendingAnswer: PendingAnswerComponent | undefined;
+	/** The pending view and its answer window, created once and reused for every open. */
+	private pendingWindows: PendingWindowPair | undefined;
 	/** Pending view state (selection, drafts, previous answers) that outlives every open of the view. */
 	private readonly pendingWindowState = createPendingWindowState();
 	/** Which task notices already reached the user, so each fires once per appearance. */
@@ -3530,14 +3536,14 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The read-only child transcript and the pending-decision view replace the input frame instead of
-	 * sitting above it: the whole frame (border, title, editor slot, status line, footer) is not
-	 * rendered while one of them owns the pane, so it takes those rows. The pending view brings its
-	 * own answer field. Dialogs and selectors borrow the editor slot, so the frame comes back whenever
-	 * one of them is open.
+	 * The read-only child transcript replaces the input frame instead of sitting above it: the whole
+	 * frame (border, title, editor slot, status line, footer) is not rendered while it owns the pane,
+	 * so it takes those rows. The pending-decision view keeps the frame — its answer window lives in
+	 * the editor slot like the main input pane. Dialogs and selectors borrow the editor slot, so the
+	 * frame comes back whenever one of them is open.
 	 */
 	private isInputFrameVisible(): boolean {
-		if (!this.agentView && !this.pendingView) return true;
+		if (!this.agentView) return true;
 		return this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
 	}
 
@@ -4033,7 +4039,8 @@ export class InteractiveMode {
 	/**
 	 * Show the pending-decision view in the conversation pane. It is a view of its own, like the
 	 * read-only transcript: the root keeps running, answers never pass through the root chat, and the
-	 * view's state lives in {@link pendingWindowState}, so leaving and coming back loses nothing.
+	 * view's state lives in {@link pendingWindowState}, so leaving and coming back loses nothing. Its
+	 * answer window takes the editor slot, so the input frame keeps its place below the pane.
 	 */
 	private openPendingView(): void {
 		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
@@ -4042,17 +4049,26 @@ export class InteractiveMode {
 			return;
 		}
 		this.closeAgentView();
-		const view =
-			this.pendingView ??
-			createPendingWindow({
+		if (!this.pendingWindows) {
+			this.pendingWindows = createPendingWindow({
 				tui: this.ui,
 				theme,
 				state: this.pendingWindowState,
 				load: () => this.pendingWindowTasks(),
 				onAnswer: (question, answer) => this.answerPendingFromView(question, answer),
+				onFocusAnswer: () => {
+					if (this.pendingAnswer) this.ui.setFocus(this.pendingAnswer);
+				},
+				onFocusView: () => {
+					const target = this.conversationFocusTarget() ?? this.pendingView;
+					if (target) this.ui.setFocus(target);
+				},
 				onClose: () => this.closePendingView(),
 			});
+		}
+		const view = this.pendingWindows.view;
 		this.pendingView = view;
+		this.pendingAnswer = this.pendingWindows.answer;
 		view.focused = true;
 		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(view);
@@ -4168,11 +4184,22 @@ export class InteractiveMode {
 			this.setEditorSlot(this.editor as Component);
 			return;
 		}
-		// The view hides the whole input frame, so the slot stays empty: no submittable editor can sit
-		// behind the view while it owns the keyboard.
-		this.editorContainer.clear();
-		this.ui.setFocus(this.conversationFocusTarget() ?? active);
-		this.ui.requestRender();
+		if (this.agentView) {
+			// The read-only view hides the whole input frame, so the slot stays empty: no submittable
+			// editor can sit behind the view while it owns the keyboard.
+			this.editorContainer.clear();
+			this.ui.setFocus(this.conversationFocusTarget() ?? active);
+			this.ui.requestRender();
+			return;
+		}
+		// The pending view keeps the frame: its answer window takes the editor slot, and the keyboard
+		// follows the view's own focus stop between the pane and the answer window.
+		const answer = this.pendingAnswer;
+		if (!answer) return;
+		this.setEditorSlot(
+			answer,
+			this.pendingWindowState.focus === "input" ? answer : (this.conversationFocusTarget() ?? active),
+		);
 	}
 
 	/** Open a child session as a read-only transcript; the live chat stays intact off-screen. */
