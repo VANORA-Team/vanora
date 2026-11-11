@@ -299,6 +299,14 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Delete the selected task, worktree or sub agent"
     },
+    "app.orchestrator.expand": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Expand the selected task or worktree in the orchestration panel"
+    },
+    "app.orchestrator.collapse": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Collapse the selected task or worktree, or move to its parent row"
+    },
     "app.orchestrator.worktree.create": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Create a worktree from the orchestration panel"

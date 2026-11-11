@@ -85,18 +85,26 @@ function createWorktreeLifecycle(
 		async integrate(sourceId, targetId) {
 			for (const id of [sourceId, targetId]) {
 				if (await isWorktreeInUse?.(id)) {
-					throw new Error(`Cannot integrate worktree ${id} while it is used by an active agent`);
+					throw new Error(
+						`Cannot integrate worktree "${worktreeLabel(manager, id)}" while it is used by an active agent`,
+					);
 				}
 			}
 			return manager.integrate(sourceId, targetId);
 		},
 		async remove(id) {
 			if (await isWorktreeInUse?.(id)) {
-				throw new Error(`Worktree ${id} is used by a running agent`);
+				throw new Error(`Worktree "${worktreeLabel(manager, id)}" is used by a running agent`);
 			}
 			await manager.remove(id);
 		},
 	};
+}
+
+/** Human label for errors: the cached name, never the internal id. */
+function worktreeLabel(manager: WorktreeManager, id: string): string {
+	if (id === "root") return "root";
+	return manager.cachedName(id) ?? "unnamed worktree";
 }
 
 /** Share lifecycle operations and active-use guards between the tool and the interactive UI. */
@@ -221,12 +229,18 @@ function defineWorktreeTool(controls: WorktreeLifecycle) {
 				case "remove": {
 					rejectUnexpectedFields(params.action, params, ["id"]);
 					if (!params.id) throw new Error("remove requires id");
-					await controls.remove(params.id);
+					const id = params.id;
+					// The removed worktree is gone from every list afterwards, so its name is read first.
+					const name = (await controls.listCached()).find((worktree) => worktree.id === id)?.name;
+					await controls.remove(id);
 					return {
 						content: [
-							{ type: "text", text: `Removed worktree ${params.id} and the branch it was created with.` },
+							{
+								type: "text",
+								text: `Removed worktree ${name ? `"${name}"` : id} and the branch it was created with.`,
+							},
 						],
-						details: { id: params.id, removed: true },
+						details: { id, ...(name ? { name } : {}), removed: true },
 					};
 				}
 			}

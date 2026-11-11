@@ -1,199 +1,279 @@
 /**
- * Pending-decision window: tasks on the left, the open question on the right, one answer field under
- * both. Decisions wait for the user instead of blocking the agents that asked them.
+ * Pending-decision view: tasks on the left, the selected task's conversation on the right, one
+ * answer field across both columns. It is a view of its own, not a dialog inside the chat: it never
+ * blocks the orchestrator, every answer goes straight to the orchestrator item it answers, and its
+ * draft, selection and "same as previous" memory live in a host-owned state object, so closing the
+ * view or switching to another view loses nothing.
  */
 
-import {
-	type Component,
-	type Focusable,
-	Input,
-	matchesKey,
-	type TUI,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@vanora/tui";
+import { type Component, type Focusable, getKeybindings, Input, visibleWidth, wrapTextWithAnsi } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
 import type { Theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
-export interface PendingWindowDecision {
+type Blocking = "global" | "task" | "none";
+
+export interface PendingWindowOption {
+	label: string;
+	/** What choosing this option does, in the asker's words. */
+	effect?: string;
+	/** A branch where this option is already implemented and checked. */
+	branch?: string;
+}
+
+/** The one open question of a task. */
+export interface PendingWindowQuestion {
 	id: string;
 	question: string;
-	options: string[];
+	kind?: string;
+	category: string;
+	options: PendingWindowOption[];
+	blocking: Blocking;
+	/** What the answer gates, e.g. "start work" or "land on mainline". */
+	blocksWhat: string[];
 }
 
+/** One entry of the left column: a task, or the pinned cross-task entry. */
 export interface PendingWindowTask {
-	/** Stable identity of the task; two leads can own tasks with the same local id. */
+	/** The task id, or {@link CROSS_TASK_KEY} for decisions that belong to no task. */
 	key: string;
 	title: string;
-	/** Highest blocking level among this task's decisions. */
-	blocking?: "global" | "task" | "none";
-	decisions: PendingWindowDecision[];
+	blocking: Blocking;
+	/** Answered exchanges, oldest first. */
+	history: { question: string; answer: string }[];
+	open?: PendingWindowQuestion;
+	/** Open cross-task decisions waiting behind the shown one. */
+	queued: number;
 }
 
-export interface PendingWindowAnswer {
-	id: string;
-	answer: string;
+/**
+ * View state the host keeps for the whole session. The window reads and writes it, but never owns
+ * it, so a closed or hidden window resumes exactly where the user left it.
+ */
+export interface PendingWindowState {
+	selectedKey?: string;
+	focus: "tasks" | "conversation" | "input";
+	/** Option row under the cursor in the task list focus, or -1. */
+	optionIndex: number;
+	/** Typed but unsent answer per task key. */
+	drafts: Map<string, string>;
+	/** Last answer per question kind (category when there is no kind), for "same as previous". */
+	previousAnswers: Map<string, string>;
 }
 
-export type PendingWindowResult = PendingWindowAnswer[] | undefined;
+export function createPendingWindowState(): PendingWindowState {
+	return { focus: "tasks", optionIndex: -1, drafts: new Map(), previousAnswers: new Map() };
+}
+
+/** "Same as previous" only reuses an answer to the same kind of question. */
+export function previousAnswerKey(question: Pick<PendingWindowQuestion, "kind" | "category">): string {
+	return question.kind ?? question.category;
+}
+
+export const CROSS_TASK_KEY = "__cross__";
 
 const LEFT_MIN_WIDTH = 16;
 const LEFT_MAX_WIDTH = 28;
 const GUTTER = " │ ";
-const SAME_AS_PREVIOUS = t("orchestrator.pending.sameAsPrevious");
+const RANK: Readonly<Record<Blocking, number>> = { global: 0, task: 1, none: 2 };
 
-/** Build the window's data from the decisions the orchestrator reports. */
-export function groupPendingDecisions(
-	items: readonly {
-		ownerId: string;
-		item: {
-			id: string;
-			taskId?: string;
-			question: string;
-			blocking?: "global" | "task" | "none";
-			createdAt?: number;
-			options: { label: string }[];
-		};
-	}[],
-	titles: ReadonlyMap<string, string>,
-): PendingWindowTask[] {
-	const rank = { global: 0, task: 1, none: 2 } as const;
-	const tasks = new Map<string, PendingWindowTask>();
-	const oldest = new Map<string, number>();
-	for (const { ownerId, item } of items) {
-		// Decisions that belong to no single task wait at the top, outside every task group.
-		const key = item.taskId === undefined ? "__cross__" : `${ownerId}/${item.taskId}`;
-		const task = tasks.get(key) ?? {
-			key,
-			title:
-				item.taskId === undefined
-					? t("orchestrator.pending.crossTask")
-					: (titles.get(item.taskId) ?? t("orchestrator.pending.untitled")),
-			blocking: "none" as const,
-			decisions: [],
-		};
-		const blocking = item.blocking ?? "task";
-		if (rank[blocking] < rank[task.blocking ?? "none"]) task.blocking = blocking;
-		task.decisions.push({
-			id: item.id,
-			question: item.question,
-			options: item.options.map((option) => option.label),
-		});
-		tasks.set(key, task);
-		oldest.set(key, Math.min(oldest.get(key) ?? Number.POSITIVE_INFINITY, item.createdAt ?? 0));
-	}
-	return [...tasks.values()].sort((left, right) => {
-		if (left.key === "__cross__" || right.key === "__cross__") return left.key === "__cross__" ? -1 : 1;
-		const byRank = rank[left.blocking ?? "none"] - rank[right.blocking ?? "none"];
-		if (byRank !== 0) return byRank;
-		return (oldest.get(left.key) ?? 0) - (oldest.get(right.key) ?? 0);
-	});
+interface PendingSourceItem {
+	id: string;
+	taskId?: string;
+	category: string;
+	kind?: string;
+	question: string;
+	blocking: Blocking;
+	blocksWhat?: readonly string[];
+	createdAt: number;
+	answer?: string;
+	options: readonly { label: string; effect?: string; branch?: string }[];
 }
 
 /**
- * Renders the window in the editor slot and resolves with one answer per decision, or `undefined`
- * when the user closes it before answering everything.
+ * Build the left column from the orchestrator's open and answered items. Only tasks with an open
+ * question are listed (the cross-task entry pinned first), ordered by blocking level, then by how
+ * long they have waited. The selected task stays listed after its question is answered, so its
+ * conversation remains readable.
  */
-export function createPendingWindow(
-	tui: TUI,
-	theme: Theme,
-	tasks: PendingWindowTask[],
-	done: (answers: PendingWindowResult) => void,
-): Component & Focusable & { dispose(): void } {
-	const answers: PendingWindowAnswer[] = [];
-	const remaining = tasks.map((task) => task.decisions.length);
-	let taskIndex = firstTaskWithDecisions(0);
-	let focus: "tasks" | "conversation" | "input" = "tasks";
-	/** Question and answer pairs already settled in this window, per task. */
-	const history = new Map<string, { question: string; answer: string }[]>();
-	let optionIndex = -1;
+export function groupPendingDecisions(
+	open: readonly PendingSourceItem[],
+	answered: readonly PendingSourceItem[],
+	titles: ReadonlyMap<string, string>,
+	selectedKey?: string,
+): PendingWindowTask[] {
+	const keyOf = (item: PendingSourceItem): string => item.taskId ?? CROSS_TASK_KEY;
+	const titleOf = (key: string): string =>
+		key === CROSS_TASK_KEY
+			? t("orchestrator.pending.crossTask")
+			: (titles.get(key) ?? t("orchestrator.pending.untitled"));
+	const historyOf = (key: string): PendingWindowTask["history"] =>
+		answered
+			.filter((item) => keyOf(item) === key && item.answer !== undefined)
+			.map((item) => ({ question: item.question, answer: item.answer ?? "" }));
+	const byKey = new Map<string, PendingSourceItem[]>();
+	for (const item of open) {
+		if (item.answer !== undefined) continue;
+		byKey.set(keyOf(item), [...(byKey.get(keyOf(item)) ?? []), item]);
+	}
+	const entries = [...byKey].map(([key, items]) => {
+		const ordered = [...items].sort((a, b) => RANK[a.blocking] - RANK[b.blocking] || a.createdAt - b.createdAt);
+		const first = ordered[0]!;
+		return {
+			oldest: Math.min(...items.map((item) => item.createdAt)),
+			task: {
+				key,
+				title: titleOf(key),
+				blocking: first.blocking,
+				history: historyOf(key),
+				open: {
+					id: first.id,
+					question: first.question,
+					...(first.kind === undefined ? {} : { kind: first.kind }),
+					category: first.category,
+					options: first.options.map((option) => ({
+						label: option.label,
+						...(option.effect ? { effect: option.effect } : {}),
+						...(option.branch ? { branch: option.branch } : {}),
+					})),
+					blocking: first.blocking,
+					blocksWhat: [...(first.blocksWhat ?? [])],
+				},
+				queued: items.length - 1,
+			} satisfies PendingWindowTask,
+		};
+	});
+	entries.sort((left, right) => {
+		if (left.task.key === CROSS_TASK_KEY || right.task.key === CROSS_TASK_KEY) {
+			return left.task.key === CROSS_TASK_KEY ? -1 : 1;
+		}
+		return RANK[left.task.blocking] - RANK[right.task.blocking] || left.oldest - right.oldest;
+	});
+	const tasks: PendingWindowTask[] = entries.map((entry) => entry.task);
+	if (selectedKey !== undefined && !byKey.has(selectedKey)) {
+		const history = historyOf(selectedKey);
+		if (history.length > 0) {
+			tasks.push({ key: selectedKey, title: titleOf(selectedKey), blocking: "none", history, queued: 0 });
+		}
+	}
+	return tasks;
+}
+
+export interface PendingWindowOptions {
+	tui: { requestRender(): void };
+	theme: Theme;
+	/** Host-owned view state; see {@link PendingWindowState}. */
+	state: PendingWindowState;
+	/** Current window data, re-read on every refresh. */
+	load: () => PendingWindowTask[];
+	/** Deliver one answer right away; resolves true once the orchestrator accepted it. */
+	onAnswer: (question: PendingWindowQuestion, answer: string) => Promise<boolean>;
+	/** Leave the view; nothing is discarded. */
+	onClose: () => void;
+}
+
+export type PendingWindowComponent = Component & Focusable & { refresh(): void };
+
+export function createPendingWindow(options: PendingWindowOptions): PendingWindowComponent {
+	const { tui, theme, state } = options;
+	let tasks = options.load();
 	let focused = false;
-	let finished = false;
+	let submitting = false;
 	let cachedLines: string[] | undefined;
 	let cachedWidth: number | undefined;
 	const input = new Input({ placeholder: t("orchestrator.pending.placeholder") });
 
-	function firstTaskWithDecisions(from: number): number {
-		for (let index = from; index < tasks.length; index += 1) {
-			if ((remaining[index] ?? 0) > 0) return index;
+	function selectedTask(): PendingWindowTask | undefined {
+		return tasks.find((task) => task.key === state.selectedKey);
+	}
+
+	/** Keep the selection on a listed task and the answer field on that task's draft. */
+	function reconcile(): void {
+		if (!selectedTask()) {
+			state.selectedKey = tasks[0]?.key;
+			state.optionIndex = -1;
 		}
-		return -1;
+		const draft = state.selectedKey === undefined ? "" : (state.drafts.get(state.selectedKey) ?? "");
+		if (input.getValue() === draft) return;
+		// A restored draft goes in as a paste, which leaves the cursor at its end for typing on.
+		input.setValue("");
+		if (draft) input.handleInput(`\x1b[200~${draft}\x1b[201~`);
 	}
 
-	function currentDecision(): PendingWindowDecision | undefined {
-		const task = tasks[taskIndex];
-		if (!task) return undefined;
-		const answered = task.decisions.length - (remaining[taskIndex] ?? 0);
-		return task.decisions[answered];
-	}
-
-	function previousAnswer(): string | undefined {
-		return answers.at(-1)?.answer;
-	}
-
-	function finish(result: PendingWindowResult): void {
-		if (finished) return;
-		finished = true;
-		done(result);
-	}
-
-	function refresh(): void {
-		input.focused = focused && focus === "input";
+	function update(): void {
+		input.focused = focused && state.focus === "input";
 		cachedLines = undefined;
 		tui.requestRender();
 	}
 
-	function advance(): void {
-		optionIndex = -1;
-		input.setValue("");
-		// The next question takes the answer field straight away; the list stays one Tab behind.
-		focus = "input";
-		const next = firstTaskWithDecisions(taskIndex);
-		if (next !== -1) {
-			taskIndex = next;
-			refresh();
-			return;
+	function previousAnswer(question: PendingWindowQuestion | undefined): string | undefined {
+		return question ? state.previousAnswers.get(previousAnswerKey(question)) : undefined;
+	}
+
+	/** Option rows past the real options: the "same as previous" row exists only with a match. */
+	function optionCount(question: PendingWindowQuestion | undefined): number {
+		if (!question) return 0;
+		return question.options.length + (previousAnswer(question) === undefined ? 0 : 1);
+	}
+
+	function resolveAnswer(question: PendingWindowQuestion, value: string): string | undefined {
+		const text = value.trim();
+		if (!text) return undefined;
+		const numeric = Number(text);
+		if (Number.isInteger(numeric) && numeric >= 1) {
+			if (numeric <= question.options.length) return question.options[numeric - 1]!.label;
+			const previous = previousAnswer(question);
+			if (numeric === question.options.length + 1 && previous !== undefined) return previous;
 		}
-		const earlier = firstTaskWithDecisions(0);
-		if (earlier !== -1) {
-			taskIndex = earlier;
-			refresh();
-			return;
-		}
-		finish([...answers]);
+		return text;
 	}
 
 	function submit(value: string): void {
-		const decision = currentDecision();
-		if (!decision) return;
-		const text = value.trim();
-		if (!text) return;
-		const numeric = Number(text);
-		const picked =
-			Number.isInteger(numeric) && numeric >= 1 && numeric <= decision.options.length
-				? (decision.options[numeric - 1] ?? text)
-				: text === SAME_AS_PREVIOUS && previousAnswer()
-					? previousAnswer()!
-					: text;
-		answers.push({ id: decision.id, answer: picked });
-		const task = tasks[taskIndex];
-		if (task) {
-			history.set(task.key, [...(history.get(task.key) ?? []), { question: decision.question, answer: picked }]);
-		}
-		remaining[taskIndex] = (remaining[taskIndex] ?? 1) - 1;
-		advance();
+		const task = selectedTask();
+		const question = task?.open;
+		if (!task || !question || submitting) return;
+		const answer = resolveAnswer(question, value);
+		if (answer === undefined) return;
+		submitting = true;
+		void options
+			.onAnswer(question, answer)
+			.then((accepted) => {
+				if (!accepted) return;
+				state.previousAnswers.set(previousAnswerKey(question), answer);
+				state.drafts.delete(task.key);
+				state.optionIndex = -1;
+				const order = tasks.map((candidate) => candidate.key);
+				const from = order.indexOf(task.key);
+				tasks = options.load();
+				// The next open question below the answered one takes the answer field, wrapping around;
+				// the answered task stays listed so its conversation remains readable.
+				if (!selectedTask()?.open) {
+					const after = [...order.slice(from + 1), ...order.slice(0, from)];
+					const next =
+						after.find((key) => tasks.some((candidate) => candidate.key === key && candidate.open)) ??
+						tasks.find((candidate) => candidate.open)?.key;
+					if (next !== undefined) state.selectedKey = next;
+				}
+				reconcile();
+			})
+			.finally(() => {
+				submitting = false;
+				update();
+			});
 	}
 
 	input.onSubmit = (value) => submit(value);
-	input.onEscape = () => finish(undefined);
 
 	function moveTask(delta: number): void {
 		if (tasks.length === 0) return;
-		// Every task is reachable, including answered ones: their conversation stays readable.
-		taskIndex = (taskIndex + delta + tasks.length) % tasks.length;
-		optionIndex = -1;
-		refresh();
+		const index = Math.max(
+			0,
+			tasks.findIndex((task) => task.key === state.selectedKey),
+		);
+		state.selectedKey = tasks[(index + delta + tasks.length) % tasks.length]!.key;
+		state.optionIndex = -1;
+		reconcile();
+		update();
 	}
 
 	function leftWidth(width: number): number {
@@ -201,41 +281,50 @@ export function createPendingWindow(
 	}
 
 	function renderLeft(width: number): string[] {
-		return tasks.map((task, index) => {
-			const marker = index === taskIndex && focus === "tasks" ? "▌" : " ";
-			const count = remaining[index] ?? 0;
-			const blocked = count > 0 ? ` (${count})` : "";
+		if (tasks.length === 0) return [theme.fg("muted", t("orchestrator.pending.none"))];
+		return tasks.map((task) => {
+			const selected = task.key === state.selectedKey;
+			const marker = selected && state.focus === "tasks" ? "▌" : " ";
 			const blocking = task.blocking === "global" ? " ●" : task.blocking === "task" ? " ◐" : "";
-			const label = `${marker} ${task.title}${blocked}${blocking}`;
+			const queued = task.queued > 0 ? ` +${task.queued}` : "";
+			const label = `${marker} ${task.title}${queued}${blocking}`;
 			const clipped = visibleWidth(label) > width ? label.slice(0, Math.max(0, width - 1)) : label;
-			if (index === taskIndex) return theme.fg("accent", clipped);
-			return count > 0 ? clipped : theme.fg("muted", clipped);
+			if (selected) return theme.fg("accent", clipped);
+			return task.open ? clipped : theme.fg("muted", clipped);
 		});
 	}
 
 	function renderRight(width: number): string[] {
-		const task = tasks[taskIndex];
+		const task = selectedTask();
+		const lineWidth = Math.max(1, width);
 		const lines: string[] = [];
-		for (const entry of task ? (history.get(task.key) ?? []) : []) {
-			lines.push(theme.fg("muted", `Q: ${entry.question}`));
-			lines.push(theme.fg("accent", `A: ${entry.answer}`));
+		for (const entry of task?.history ?? []) {
+			lines.push(...wrapTextWithAnsi(theme.fg("muted", `Q: ${entry.question}`), lineWidth));
+			lines.push(...wrapTextWithAnsi(theme.fg("accent", `A: ${entry.answer}`), lineWidth));
 		}
-		const decision = currentDecision();
-		if (!decision) {
-			if (lines.length === 0) lines.push(theme.fg("muted", t("orchestrator.pending.noneForTask")));
+		const question = task?.open;
+		if (!question) {
+			lines.push(theme.fg("muted", t(task ? "orchestrator.pending.noneForTask" : "orchestrator.pending.none")));
 			return lines;
 		}
-		lines.push(...wrapTextWithAnsi(decision.question, Math.max(1, width)));
-		for (const [index, option] of decision.options.entries()) {
-			const selected = focus === "tasks" && optionIndex === index;
-			const label = `${selected ? "›" : " "} ${index + 1}) ${option}`;
-			lines.push(selected ? theme.fg("accent", label) : label);
+		lines.push(...wrapTextWithAnsi(question.question, lineWidth));
+		if (question.blocksWhat.length > 0) {
+			lines.push(theme.fg("warning", t("orchestrator.pending.blocks", { what: question.blocksWhat.join(" · ") })));
 		}
-		if (answers.length > 0) {
-			const index = decision.options.length;
-			const selected = focus === "tasks" && optionIndex === index;
-			const label = `${selected ? "›" : " "} ${SAME_AS_PREVIOUS}`;
-			lines.push(selected ? theme.fg("accent", label) : theme.fg("muted", label));
+		const cursorOn = (index: number): boolean => state.focus === "tasks" && state.optionIndex === index;
+		for (const [index, option] of question.options.entries()) {
+			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${option.label}${option.effect ? ` — ${option.effect}` : ""}`;
+			for (const line of wrapTextWithAnsi(label, lineWidth)) {
+				lines.push(cursorOn(index) ? theme.fg("accent", line) : line);
+			}
+			if (option.branch)
+				lines.push(theme.fg("dim", `     ${t("orchestrator.pending.branch", { branch: option.branch })}`));
+		}
+		const previous = previousAnswer(question);
+		if (previous !== undefined) {
+			const index = question.options.length;
+			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${t("orchestrator.pending.sameAsPrevious", { answer: previous })}`;
+			lines.push(cursorOn(index) ? theme.fg("accent", label) : theme.fg("muted", label));
 		}
 		return lines;
 	}
@@ -245,7 +334,7 @@ export function createPendingWindow(
 		const right = Math.max(1, width - left - visibleWidth(GUTTER));
 		const leftRows = renderLeft(left);
 		const rightRows = renderRight(right);
-		const lines: string[] = [];
+		const lines = [theme.bold(theme.fg("accent", t("orchestrator.pending.title")))];
 		const rows = Math.max(leftRows.length, rightRows.length);
 		for (let index = 0; index < rows; index += 1) {
 			const leftText = leftRows[index] ?? "";
@@ -253,15 +342,20 @@ export function createPendingWindow(
 			lines.push(`${leftText}${pad}${theme.fg("border", GUTTER)}${rightRows[index] ?? ""}`);
 		}
 		lines.push(theme.fg("border", "─".repeat(Math.max(1, width))));
-		const hint =
-			focus === "tasks"
+		const focusLabel =
+			state.focus === "tasks"
 				? `${t("orchestrator.pending.focusTasks")} · ${keyHint("tui.select.confirm", t("orchestrator.pending.toInput"))}`
-				: focus === "conversation"
+				: state.focus === "conversation"
 					? t("orchestrator.pending.focusConversation")
 					: t("orchestrator.pending.focusInput");
-		lines.push(theme.fg("muted", `${hint} · ${t("orchestrator.pending.hint")}`));
+		const close = keyHint("app.orchestrator.agentView.back", t("orchestrator.pending.close"));
+		for (const line of wrapTextWithAnsi(`${focusLabel} · ${t("orchestrator.pending.hint")} · ${close}`, width)) {
+			lines.push(theme.fg("muted", line));
+		}
 		return lines;
 	}
+
+	reconcile();
 
 	return {
 		get focused(): boolean {
@@ -269,7 +363,12 @@ export function createPendingWindow(
 		},
 		set focused(value: boolean) {
 			focused = value;
-			refresh();
+			update();
+		},
+		refresh(): void {
+			tasks = options.load();
+			reconcile();
+			update();
 		},
 		render(width: number): string[] {
 			if (cachedLines && cachedWidth === width) return cachedLines;
@@ -280,56 +379,56 @@ export function createPendingWindow(
 			return lines;
 		},
 		handleInput(data: string): void {
-			if (finished) return;
-			if (matchesKey(data, "escape")) {
-				finish(undefined);
+			const kb = getKeybindings();
+			if (kb.matches(data, "app.orchestrator.agentView.back") || kb.matches(data, "tui.select.cancel")) {
+				options.onClose();
 				return;
 			}
-			if (matchesKey(data, "tab")) {
-				// Three states: the task list, the conversation it belongs to, then the answer field.
-				focus = focus === "tasks" ? "conversation" : focus === "conversation" ? "input" : "tasks";
-				refresh();
+			if (kb.matches(data, "tui.input.tab")) {
+				// Three stops: the task list, the conversation it belongs to, then the answer field.
+				state.focus = state.focus === "tasks" ? "conversation" : state.focus === "conversation" ? "input" : "tasks";
+				update();
 				return;
 			}
-			if (focus === "input") {
+			if (state.focus === "input") {
 				input.handleInput(data);
+				if (state.selectedKey !== undefined) {
+					const value = input.getValue();
+					if (value) state.drafts.set(state.selectedKey, value);
+					else state.drafts.delete(state.selectedKey);
+				}
+				update();
 				return;
 			}
-			if (focus === "conversation" && !matchesKey(data, "up") && !matchesKey(data, "down")) {
-				// The conversation pane reads; up and down still switch tasks.
-				return;
-			}
-			if (matchesKey(data, "up")) {
+			if (kb.matches(data, "tui.select.up")) {
 				moveTask(-1);
 				return;
 			}
-			if (matchesKey(data, "down")) {
+			if (kb.matches(data, "tui.select.down")) {
 				moveTask(1);
 				return;
 			}
-			const decision = currentDecision();
-			const optionCount = (decision?.options.length ?? 0) + (answers.length > 0 ? 1 : 0);
-			if (optionCount > 0 && (matchesKey(data, "return") || matchesKey(data, "enter"))) {
-				if (optionIndex >= 0) {
-					// The pseudo row past the options repeats the previous answer; the digit-guard in
-					// submit only accepts rows 1..options.length, so it cannot be reached by number.
-					if (decision && optionIndex === decision.options.length) submit(SAME_AS_PREVIOUS);
-					else submit(`${optionIndex + 1}`);
+			// The conversation pane only reads; up and down still switch tasks.
+			if (state.focus === "conversation") return;
+			const question = selectedTask()?.open;
+			if (kb.matches(data, "tui.select.confirm")) {
+				if (question && state.optionIndex >= 0 && state.optionIndex < optionCount(question)) {
+					submit(`${state.optionIndex + 1}`);
+					return;
 				}
+				state.focus = "input";
+				update();
 				return;
 			}
 			if (data.length === 1 && data >= "1" && data <= "9") {
 				const index = Number(data) - 1;
-				if (index < optionCount) optionIndex = index;
-				refresh();
+				if (index < optionCount(question)) state.optionIndex = index;
+				update();
 			}
 		},
 		invalidate(): void {
 			cachedLines = undefined;
 			input.invalidate();
-		},
-		dispose(): void {
-			finished = true;
 		},
 	};
 }

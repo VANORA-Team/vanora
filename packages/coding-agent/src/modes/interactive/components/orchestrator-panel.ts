@@ -60,6 +60,24 @@ export interface OrchestratorPanelWorktreeControls {
 	remove(id: string): Promise<void>;
 }
 
+/** One "where is it stuck" fact the sidebar shows; the host maps facts to human words. */
+export interface OrchestratorPanelHealth {
+	kind: "dead" | "retry" | "silent" | "integration";
+	/** Task title, worktree name or similar; never an internal id. */
+	where: string;
+	/** How long the condition has held. */
+	elapsedMs: number;
+}
+
+/** Session-level state the sidebar pulls on every refresh. */
+export interface OrchestratorPanelStatus {
+	/** The root (orchestrator) session is running a turn. */
+	rootRunning: boolean;
+	/** Tasks with a notice that needs the user right now. */
+	attention: number;
+	health: readonly OrchestratorPanelHealth[];
+}
+
 export interface OrchestratorPanelInput {
 	agents: readonly OrchestratorPanelAgent[];
 	selectedIndex: number;
@@ -67,18 +85,29 @@ export interface OrchestratorPanelInput {
 	mainSelected?: boolean;
 	/** Whether the pending-decisions row owns the cursor. */
 	pendingSelected?: boolean;
+	/** The root session's own state; the orchestrator row reads it, not the agents'. */
+	rootRunning?: boolean;
+	/** Tasks whose decision needs the user now, shown on the pending row. */
+	attentionCount?: number;
+	/** Stuck facts, shown as one compact line below the pending row. */
+	health?: readonly OrchestratorPanelHealth[];
 	maxTodosPerAgent?: number;
 	/** Single-view grouping switch; enabled by the host when a worktree provider exists. */
 	worktreeGrouping?: boolean;
 	/** Cached worktree snapshot list, used for group labels and empty groups. */
 	worktrees?: readonly { readonly id: string; readonly name: string }[];
-	/** Selected worktree group header, if any. */
+	/** Selected worktree row, if any. */
 	selectedWorktreeId?: string;
-	/** Worktree groups whose agents are expanded; absent collapses every group. */
+	/** Task that owns the selected worktree row; undefined for a worktree no task claims. */
+	selectedWorktreeTaskId?: string;
+	/**
+	 * Expanded worktree rows: a worktree id for rows no task claims, {@link taskWorktreeKey} for a
+	 * task's worktree row. Absent collapses every row.
+	 */
 	expandedWorktreeIds?: readonly string[];
 	/** Three-layer task trees; absent when the host has no task store to read. */
 	tasks?: readonly OrchestratorPanelTask[];
-	/** Decisions waiting on the user, shown above the task tree. */
+	/** Decisions waiting on the user; the row is always shown, also at zero. */
 	pendingCount?: number;
 	/** Task tree nodes whose worktree list is expanded. */
 	expandedTaskIds?: readonly string[];
@@ -86,17 +115,17 @@ export interface OrchestratorPanelInput {
 	selectedTaskTreeId?: string;
 }
 
-/** A task as the sidebar shows it: its todo progress and its per-worktree subtasks. */
+/** A task as the sidebar shows it: its per-worktree subtasks, its lead and its cost. */
 export interface OrchestratorPanelTask {
 	taskId: string;
 	/** The lead assignment that owns this task; opening it shows the lead's session. */
 	leadAssignmentId?: string;
 	title: string;
-	done: number;
-	total: number;
+	/** The lead or a subtask is running or queued. */
+	working?: boolean;
 	/**
-	 * Cost of the task as its row shows: token spend, elapsed duration, and attempt count. `over`
-	 * marks cost above the configured thresholds, which renders the whole suffix in red.
+	 * Cost of the task as its row shows: token spend (lead included), elapsed duration, and attempt
+	 * count. `over` marks cost above the configured thresholds, which renders the suffix in red.
 	 */
 	cost?: { tokens: number; attempts: number; durationMs?: number; over?: boolean };
 	worktrees: readonly {
@@ -115,7 +144,7 @@ export interface OrchestratorPanelTask {
 }
 
 export interface OrchestratorPanelRow {
-	kind: "title" | "main" | "agent" | "worktreeGroup" | "todo" | "empty" | "pending" | "task" | "taskDetail";
+	kind: "title" | "main" | "agent" | "worktreeGroup" | "todo" | "empty" | "pending" | "health" | "task" | "taskDetail";
 	text: string;
 	/**
 	 * Leading tree columns of `text`. Wrapped continuation lines repeat it, so the connectors stay
@@ -128,11 +157,16 @@ export interface OrchestratorPanelRow {
 	selected?: boolean;
 	leadAssignmentId?: string;
 	status?: Assignment["status"];
-	/** Trailing phase badge on a worktree group header, styled apart from the label. */
+	/** Trailing badge (worktree phase, pending attention), styled apart from the label. */
 	badge?: string;
 	/** Trailing cost suffix on a task row, styled apart from the label when over the thresholds. */
 	costSuffix?: string;
 	costOver?: boolean;
+}
+
+/** Expansion key of a task's worktree row, kept apart from rows of worktrees no task claims. */
+export function taskWorktreeKey(taskId: string, worktreeId: string): string {
+	return `${taskId}/${worktreeId}`;
 }
 
 /**
@@ -233,6 +267,8 @@ export const MAX_GROUP_LABEL_LENGTH = 36;
 const GROUP_HEADER_WIDTH = 38;
 /** Cells before the label: two prefix cells, the glyph, and its separating space. */
 const GROUP_HEADER_LEAD = 4;
+/** Last column of a task row's `▸`/`▾` hit area (cursor, space, glyph, space); clicks there toggle. */
+const TASK_GLYPH_LAST_COLUMN = 3;
 
 function cleanText(value: string): string {
 	return value
@@ -340,21 +376,35 @@ export function orderAgentsByStatus(agents: readonly OrchestratorPanelAgent[]): 
 	return [...agents].sort((a, b) => agentStatusTier(a.status) - agentStatusTier(b.status));
 }
 
-/** Panel footer hints. Key names come from the keybinding table, never from literals. */
-function panelHint(selectedWorktreeId?: string): string {
+/** Which kind of row owns the cursor, for the contextual key hint. */
+export type OrchestratorPanelSelection = "main" | "pending" | "task" | "worktree" | "agent" | "none";
+
+/**
+ * Contextual key hint for the selected row. The sidebar body has no hint row, so the host shows
+ * this when the panel takes focus. Key names come from the keybinding table, never from literals.
+ */
+export function panelHint(selection: OrchestratorPanelSelection, selectedWorktreeId?: string): string {
 	const separator = theme.fg("dim", " · ");
 	const hints = [
 		keyHints(["tui.select.up", "tui.select.down"], t("orchestrator.panel.hint.select")),
-		// On a group header the confirm key toggles expansion instead of opening an agent.
+		// On a worktree row the confirm key toggles expansion; every other row opens.
 		keyHint(
 			"tui.select.confirm",
-			t(selectedWorktreeId !== undefined ? "orchestrator.panel.hint.toggle" : "orchestrator.panel.hint.open"),
+			t(selection === "worktree" ? "orchestrator.panel.hint.toggle" : "orchestrator.panel.hint.open"),
 		),
-		keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")),
-		keyHint("app.interrupt", t("orchestrator.panel.hint.cancelTurn")),
 	];
-	// Worktree actions are contextual: they only exist while a group header owns the cursor.
-	if (selectedWorktreeId !== undefined) {
+	if (selection === "task" || selection === "worktree") {
+		hints.push(
+			keyHints(["app.orchestrator.collapse", "app.orchestrator.expand"], t("orchestrator.panel.hint.toggle")),
+		);
+	}
+	if (selection === "agent") hints.push(keyHint("app.orchestrator.cancelAgent", t("orchestrator.panel.hint.cancel")));
+	if (selection === "task" || selection === "worktree" || selection === "agent") {
+		hints.push(keyHint("app.orchestrator.delete", t("orchestrator.panel.hint.delete")));
+	}
+	hints.push(keyHint("app.interrupt", t("orchestrator.panel.hint.cancelTurn")));
+	// Worktree actions are contextual: they only exist while a worktree row owns the cursor.
+	if (selection === "worktree") {
 		hints.push(keyHint("app.orchestrator.worktree.create", t("orchestrator.worktree.hint.create")));
 		if (selectedWorktreeId !== "root") {
 			hints.push(keyHint("app.orchestrator.worktree.integrate", t("orchestrator.worktree.hint.integrate")));
@@ -365,15 +415,19 @@ function panelHint(selectedWorktreeId?: string): string {
 }
 
 /**
- * Single-view group header label. It matches the Worktrees view display name, truncates to the
- * sidebar width, and falls back to the raw id when the worktree list has not loaded the entry yet.
+ * Human label of a worktree row: the root label, the snapshot name, or the unnamed placeholder.
+ * The internal `wt-` id is never shown, even before the worktree list has loaded.
  */
 export function worktreeGroupLabel(
 	worktreeId: string,
 	worktrees: readonly { readonly id: string; readonly name: string }[],
+	knownName?: string,
 ): string {
 	if (worktreeId === "root") return truncateText(t("orchestrator.worktree.root"), MAX_GROUP_LABEL_LENGTH);
-	const label = worktrees.find((worktree) => worktree.id === worktreeId)?.name ?? worktreeId;
+	const label =
+		knownName?.trim() ||
+		worktrees.find((worktree) => worktree.id === worktreeId)?.name.trim() ||
+		t("orchestrator.worktree.unnamed");
 	return truncateText(cleanText(label), MAX_GROUP_LABEL_LENGTH);
 }
 
@@ -436,110 +490,73 @@ export function groupAgentsByWorktree(
 	}));
 }
 
-/** Build the panel tree without touching session state, so rendering and tests share one path. */
+/** Stuck facts shown on the health line before the rest collapse into a count. */
+const MAX_HEALTH_FACTS = 3;
+
+/**
+ * Build the panel tree without touching session state, so rendering and tests share one path.
+ * Order: orchestrator row, pending row, health line, then the tree (root worktree, tasks, other
+ * worktrees). The metrics footer follows directly; no hint row sits between them.
+ */
 export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: string): OrchestratorPanelRow[] {
+	const tasks = input.tasks ?? [];
+	const mainSelected = input.mainSelected === true;
+	const pendingSelected = input.pendingSelected === true;
 	// The first row always returns to the main conversation, so the panel is never a dead end while
-	// a child transcript is open.
-	const running = input.agents.some((agent) => agent.status === "running" || agent.status === "queued");
+	// a child transcript is open. It reads the root session's own state, not its children's.
+	const working = tasks.filter((task) => task.working === true).length;
 	const rows: OrchestratorPanelRow[] = [
 		{
 			kind: "main",
-			selected: input.mainSelected === true,
+			selected: mainSelected,
 			prefix: "  ",
-			text: `${input.mainSelected === true ? "›" : " "} ${t(running ? "orchestrator.panel.orchestratorRunning" : "orchestrator.panel.orchestratorIdle")}`,
+			text: `${mainSelected ? "›" : " "} ${t(input.rootRunning === true ? "orchestrator.panel.orchestratorRunning" : "orchestrator.panel.orchestratorIdle")}${tasks.length > 0 ? ` · ${t("orchestrator.panel.tasksWorking", { working, total: tasks.length })}` : ""}`,
 		},
 	];
-	const pending = input.pendingCount ?? 0;
-	if (pending > 0) {
+	// The pending row is always there, so the window is reachable even before a question exists.
+	const attention = input.attentionCount ?? 0;
+	const attentionBadge = attention > 0 ? t("orchestrator.panel.attention", { count: attention }) : undefined;
+	rows.push({
+		kind: "pending",
+		selected: pendingSelected,
+		prefix: "  ",
+		...(attentionBadge === undefined ? {} : { badge: attentionBadge }),
+		text: `${pendingSelected ? "›" : " "} ${t("orchestrator.panel.pending", { count: input.pendingCount ?? 0 })}${attentionBadge === undefined ? "" : ` · ${attentionBadge}`}`,
+	});
+	const health = input.health ?? [];
+	if (health.length > 0) {
+		const facts = health
+			.slice(0, MAX_HEALTH_FACTS)
+			.map(
+				(fact) =>
+					`${truncateText(cleanText(fact.where), 24)} ${t(`orchestrator.panel.health.${fact.kind}`)} ${formatTaskDuration(fact.elapsedMs)}`,
+			);
+		const more = health.length > MAX_HEALTH_FACTS ? ` +${health.length - MAX_HEALTH_FACTS}` : "";
 		rows.push({
-			kind: "pending",
-			selected: input.pendingSelected === true,
-			prefix: "  ",
-			text: `${input.pendingSelected === true ? "›" : " "} ${t("orchestrator.panel.pending", { count: pending })}`,
+			kind: "health",
+			prefix: "    ",
+			text: `  ! ${t("orchestrator.panel.stuck")}: ${facts.join(" · ")}${more}`,
 		});
 	}
-	if (input.agents.length === 0 && (input.tasks?.length ?? 0) === 0) {
+
+	const grouped = input.worktreeGrouping === true || tasks.length > 0;
+	if (!grouped && input.agents.length === 0) {
 		rows.push({ kind: "empty", prefix: "  ", text: ` ${LAST_BRANCH} ${t("orchestrator.panel.empty")}` });
-		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
 		return rows;
 	}
 
 	const maxTodos = input.maxTodosPerAgent ?? DEFAULT_MAX_TODOS;
 	const selectedIndex = Math.max(0, Math.min(input.agents.length - 1, input.selectedIndex));
-	// The selection names an input agent, while the rows are emitted in status-tier order. A selected
-	// group header owns the cursor, so no agent row is marked in that case.
+	// The selection names an input agent, while the rows are emitted in status-tier order. Any other
+	// selected row owns the cursor, so no agent row is marked in that case.
 	const selectedAgent =
-		input.mainSelected === true ||
-		input.pendingSelected === true ||
+		mainSelected ||
+		pendingSelected ||
 		input.selectedWorktreeId !== undefined ||
 		input.selectedTaskTreeId !== undefined
 			? undefined
 			: input.agents[selectedIndex];
-	const ordered = orderAgentsByStatus(input.agents);
 
-	const expandedTasks = new Set(input.expandedTaskIds ?? []);
-	const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
-	// The live snapshot is the truth about which worktrees exist; store records only remember ownership.
-	const knownWorktrees = input.worktrees ?? [];
-	const agentIndexById = new Map(input.agents.map((agent, index) => [agent.taskId, index]));
-	for (const task of input.tasks ?? []) {
-		const expanded = expandedTasks.has(task.taskId);
-		const selected =
-			input.mainSelected !== true && input.pendingSelected !== true && input.selectedTaskTreeId === task.taskId;
-		// The row counts the agents' todos, which is what the user checks against the task.
-		const taskAgents = task.worktrees
-			.flatMap((worktree) => worktree.subtasks.map((subtask) => subtask.assignmentId))
-			.map((id) => (id === undefined ? undefined : agentIndexById.get(id)))
-			.filter((index): index is number => index !== undefined)
-			.map((index) => input.agents[index]!);
-		const todos = taskAgents.flatMap((agent) => agent.todos);
-		const done = todos.length ? todos.filter((todo) => todo.status === "completed").length : task.done;
-		const total = todos.length ? todos.length : task.total;
-		const cost = taskRowCost(task.cost);
-		rows.push({
-			kind: "task",
-			taskId: task.taskId,
-			...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
-			selected,
-			prefix: "  ",
-			...(cost.suffix ? { costSuffix: cost.suffix, costOver: cost.over } : {}),
-			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(task.title, MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done, total })}${cost.suffix}`,
-		});
-		if (!expanded) continue;
-		for (const worktree of task.worktrees) {
-			// A deleted worktree must stop rendering: the task store keeps `worktreeId` behind, so the
-			// membership check against the snapshot is what drops the row once removal lands.
-			if (
-				worktree.worktreeId !== "root" &&
-				knownWorktrees.length > 0 &&
-				!knownWorktrees.some((known) => known.id === worktree.worktreeId)
-			)
-				continue;
-			// The worktree row is selectable so the delete action and the worktree keys reach it.
-			rows.push({
-				kind: "worktreeGroup",
-				taskId: task.taskId,
-				worktreeId: worktree.worktreeId,
-				selected: input.selectedWorktreeId === worktree.worktreeId,
-				prefix: "    ",
-				text: `${input.selectedWorktreeId === worktree.worktreeId ? "›" : " "}   ${LAST_BRANCH} ${worktree.worktreeName ?? worktree.worktreeId}`,
-			});
-			for (const subtask of worktree.subtasks) {
-				const agentIndex = subtask.assignmentId ? agentIndexById.get(subtask.assignmentId) : undefined;
-				if (agentIndex === undefined) {
-					rows.push({
-						kind: "taskDetail",
-						taskId: task.taskId,
-						worktreeId: worktree.worktreeId,
-						prefix: "      ",
-						text: `      ${subtask.role} ${subtask.state}`,
-					});
-					continue;
-				}
-				emitAgent(input.agents[agentIndex]!, agentIndex, subtask === worktree.subtasks.at(-1), "      ");
-			}
-		}
-	}
 	function emitAgent(agent: OrchestratorPanelAgent, index: number, last: boolean, indent = ""): void {
 		// Only one row carries the cursor, so a selected main row leaves the agents unmarked.
 		const selected = selectedAgent !== undefined && agent === selectedAgent;
@@ -581,13 +598,38 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			});
 		}
 	}
+
+	if (!grouped) {
+		const ordered = orderAgentsByStatus(input.agents);
+		for (const [index, agent] of ordered.entries()) emitAgent(agent, index, index === ordered.length - 1);
+		return rows;
+	}
+
+	const knownWorktrees = input.worktrees ?? [];
+	const expandedTasks = new Set(input.expandedTaskIds ?? []);
+	const expandedWorktreeIds = new Set(input.expandedWorktreeIds ?? []);
+	const agentById = new Map(input.agents.map((agent) => [agent.taskId, agent]));
+	// Agents a task owns (its lead and its subtasks) render under the task; the rest stay under their
+	// worktree row, so root scouts and other unassigned agents remain visible next to the tasks.
+	const claimedAgents = new Set<string>();
+	for (const task of tasks) {
+		if (task.leadAssignmentId) claimedAgents.add(task.leadAssignmentId);
+		for (const worktree of task.worktrees) {
+			for (const subtask of worktree.subtasks) if (subtask.assignmentId) claimedAgents.add(subtask.assignmentId);
+		}
+	}
+	const freeAgents = input.agents.filter((agent) => !claimedAgents.has(agent.taskId));
+	const taskWorktrees = new Set(
+		tasks.flatMap((task) => task.worktrees.map((worktree) => worktree.worktreeId)).filter((id) => id !== "root"),
+	);
+
 	const emitWorktreeGroup = (group: WorktreeAgentGroup): void => {
-		const selected = input.selectedWorktreeId === group.worktreeId;
+		const selected = input.selectedWorktreeId === group.worktreeId && input.selectedWorktreeTaskId === undefined;
 		const expanded = expandedWorktreeIds.has(group.worktreeId);
 		const prefix = selected ? "› " : GROUP_INDENT;
 		// A group can be collapsed while its agents keep working, so the header names the phase
 		// itself instead of only counting running agents.
-		const badge = groupPhaseBadge(group.agentIndices.map((index) => input.agents[index]!));
+		const badge = groupPhaseBadge(group.agentIndices.map((index) => freeAgents[index]!));
 		// The badge is budgeted into the label so the header stays on one line at the sidebar width.
 		// Reserving the widest phase keeps the label budget stable as the phase changes.
 		const labelBudget =
@@ -604,34 +646,95 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 			text: `${prefix}${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${label}${badge === undefined ? "" : ` ${badge}`}`,
 		});
 		if (!expanded) return;
-		const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => input.agents[index]!));
+		const groupAgents = orderAgentsByStatus(group.agentIndices.map((index) => freeAgents[index]!));
 		for (const [index, agent] of groupAgents.entries()) {
 			emitAgent(agent, index, index === groupAgents.length - 1, GROUP_INDENT);
 		}
 	};
-	if ((input.tasks?.length ?? 0) > 0) {
-		// The task tree renders each task's worktree row; worktrees no task claims (standalone
-		// creations) would otherwise be invisible, so they get their own group rows here.
-		const claimed = new Set(
-			(input.tasks ?? []).flatMap((task) => task.worktrees.map((worktree) => worktree.worktreeId)),
-		);
-		for (const group of groupAgentsByWorktree(input.agents, knownWorktrees, true)) {
-			if (group.worktreeId === "root" || claimed.has(group.worktreeId)) continue;
-			emitWorktreeGroup(group);
-		}
-		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
-		return rows;
-	}
-	if (input.worktreeGrouping === true) {
-		for (const group of groupAgentsByWorktree(input.agents, knownWorktrees, true)) {
-			emitWorktreeGroup(group);
-		}
-		rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint(input.selectedWorktreeId)}` });
-		return rows;
-	}
 
-	for (const [index, agent] of ordered.entries()) emitAgent(agent, index, index === ordered.length - 1);
-	rows.push({ kind: "empty", prefix: "  ", text: `  ${panelHint()}` });
+	const emitTask = (task: OrchestratorPanelTask): void => {
+		const expanded = expandedTasks.has(task.taskId);
+		const selected = !mainSelected && !pendingSelected && input.selectedTaskTreeId === task.taskId;
+		// Progress counts the todos of the agents that work the task, lead included; nothing else.
+		const taskAgentIds = new Set(
+			[
+				task.leadAssignmentId,
+				...task.worktrees.flatMap((worktree) => worktree.subtasks.map((subtask) => subtask.assignmentId)),
+			].filter((id): id is string => id !== undefined),
+		);
+		const todos = [...taskAgentIds].flatMap((id) => agentById.get(id)?.todos ?? []);
+		const done = todos.filter((todo) => todo.status === "completed").length;
+		const cost = taskRowCost(task.cost);
+		rows.push({
+			kind: "task",
+			taskId: task.taskId,
+			...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
+			selected,
+			prefix: "  ",
+			...(cost.suffix ? { costSuffix: cost.suffix, costOver: cost.over } : {}),
+			text: `${selected ? "›" : " "} ${expanded ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${truncateText(cleanText(task.title), MAX_TASK_LENGTH)} ${t("orchestrator.panel.taskProgress", { done, total: todos.length })}${cost.suffix}`,
+		});
+		if (!expanded) return;
+		for (const worktree of task.worktrees) {
+			// A deleted worktree must stop rendering: the task store keeps `worktreeId` behind, so the
+			// membership check against the snapshot is what drops the row once removal lands.
+			if (
+				worktree.worktreeId !== "root" &&
+				knownWorktrees.length > 0 &&
+				!knownWorktrees.some((known) => known.id === worktree.worktreeId)
+			)
+				continue;
+			// The worktree row shows only its name; expanding it shows the agents and their todos.
+			const rowSelected =
+				!mainSelected &&
+				!pendingSelected &&
+				input.selectedWorktreeId === worktree.worktreeId &&
+				input.selectedWorktreeTaskId === task.taskId;
+			const open = expandedWorktreeIds.has(taskWorktreeKey(task.taskId, worktree.worktreeId));
+			rows.push({
+				kind: "worktreeGroup",
+				taskId: task.taskId,
+				worktreeId: worktree.worktreeId,
+				selected: rowSelected,
+				prefix: "    ",
+				text: `${rowSelected ? "›" : " "}   ${open ? GROUP_GLYPH_EXPANDED : GROUP_GLYPH_COLLAPSED} ${worktreeGroupLabel(worktree.worktreeId, knownWorktrees, worktree.worktreeName)}`,
+			});
+			if (!open) continue;
+			// Agents no task claims that still run in this task's worktree hang off the same row.
+			const strays =
+				worktree.worktreeId === "root"
+					? []
+					: freeAgents.filter((agent) => agent.worktreeId === worktree.worktreeId);
+			const childCount = worktree.subtasks.length + strays.length;
+			for (const [index, subtask] of worktree.subtasks.entries()) {
+				const agent = subtask.assignmentId ? agentById.get(subtask.assignmentId) : undefined;
+				if (!agent) {
+					rows.push({
+						kind: "taskDetail",
+						taskId: task.taskId,
+						worktreeId: worktree.worktreeId,
+						prefix: "      ",
+						text: `      ${subtask.role} ${subtask.state}`,
+					});
+					continue;
+				}
+				emitAgent(agent, index, index === childCount - 1, "      ");
+			}
+			for (const [index, agent] of strays.entries()) {
+				const position = worktree.subtasks.length + index;
+				emitAgent(agent, position, position === childCount - 1, "      ");
+			}
+		}
+	};
+
+	const groups = groupAgentsByWorktree(freeAgents, knownWorktrees, true);
+	// The root worktree always comes first and stays visible, with its unassigned agents.
+	for (const group of groups) if (group.worktreeId === "root") emitWorktreeGroup(group);
+	for (const task of tasks) emitTask(task);
+	// Worktrees no task claims (standalone creations) would otherwise be invisible.
+	for (const group of groups) {
+		if (group.worktreeId !== "root" && !taskWorktrees.has(group.worktreeId)) emitWorktreeGroup(group);
+	}
 	return rows;
 }
 
@@ -743,20 +846,19 @@ export function buildMetricsCells(metrics: OrchestratorPanelMetrics | undefined)
 }
 
 /**
- * The sidebar is 40 columns wide, so the footer drops the context cell before it cuts a value in
- * half: a truncated reading such as `TTFT 150…` is worse than a missing one.
+ * The footer always shows all four cells. When the labelled line does not fit the sidebar, the
+ * labels go first and the four readings stay, in the same order, separated by a dot.
  */
 function renderMetricsLine(metrics: OrchestratorPanelMetrics | undefined, width: number): string {
 	const lineWidth = Math.max(1, Math.floor(width));
-	const cells = buildMetricsCells(metrics);
-	const full = cells.join(" ");
+	const full = buildMetricsCells(metrics).join(" ");
 	if (visibleWidth(full) <= lineWidth) return full;
-	// The cache cell is the newest reading, so it goes before the established cells are cut.
-	const withoutCache = `${cells[0]} ${cells[1]} ${cells[2]}`;
-	if (visibleWidth(withoutCache) <= lineWidth) return withoutCache;
-	const timings = `${cells[0]} ${cells[2]}`;
-	if (visibleWidth(timings) <= lineWidth) return timings;
-	const values = `${formatTtft(metrics?.ttftMs)} ${formatContextPercent(metrics?.contextPercent)} ${formatTokensPerSecond(metrics?.tokensPerSecond)}`;
+	const values = [
+		formatTtft(metrics?.ttftMs),
+		formatContextPercent(metrics?.contextPercent),
+		formatTokensPerSecond(metrics?.tokensPerSecond),
+		formatCacheHitRate(metrics?.cacheHitRate),
+	].join("·");
 	return visibleWidth(values) <= lineWidth ? values : truncateToWidth(values, lineWidth, "…");
 }
 
@@ -803,9 +905,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private agents: OrchestratorPanelAgent[] = [];
 	/** In-memory only: the task id that owns the cursor and the one expanded description. */
 	private selectedTaskId: string | undefined;
-	/** In-memory only: the worktree group header that owns the cursor. */
+	/** In-memory only: the worktree row that owns the cursor. */
 	private selectedWorktreeId: string | undefined;
-	/** In-memory only: worktree groups whose agents are expanded, independent of the cursor. */
+	/** In-memory only: the task owning the selected worktree row; undefined for unclaimed worktrees. */
+	private selectedWorktreeTaskId: string | undefined;
+	/**
+	 * In-memory only: expanded worktree rows (worktree ids, or {@link taskWorktreeKey} keys for a
+	 * task's worktree rows), independent of the cursor.
+	 */
 	private readonly expandedWorktreeIds = new Set<string>();
 	private worktrees: WorktreeSnapshot[] = [];
 	/** True while the main session row, not an agent row, is the highlighted entry. */
@@ -817,6 +924,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	private readonly expandedTaskIds = new Set<string>();
 	private selectedTaskTreeId: string | undefined;
 	private pendingCount = 0;
+	private status: OrchestratorPanelStatus | undefined;
+	private statusProvider?: () => OrchestratorPanelStatus | undefined;
 	private dataProvider?: () => OrchestratorPanelAgent[];
 	private worktreeProvider?: () => Promise<WorktreeSnapshot[]>;
 	private worktreeInUseProvider?: (id: string) => boolean;
@@ -845,8 +954,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	/** Delete the selected task node, worktree or sub agent. */
 	onDeleteSelection?: (target: { taskId?: string; worktreeId?: string; assignmentId?: string }) => void;
 	onClose?: () => void;
-	/** Cancel the running turn, if there is one, without leaving the panel. */
+	/** Interrupt the orchestrator's current turn without leaving the panel. */
 	onCancelTurn?: () => void;
+	/** The panel took focus; the host shows the contextual key hint, which has no row of its own. */
+	onFocusHint?: (hint: string) => void;
 	onCopy?: () => void;
 	onWorktreeError?: (message: string) => void;
 	onWorktreeBlocked?: (message: string) => void;
@@ -935,7 +1046,23 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	set focused(value: boolean) {
+		const gained = value && !this._focused;
 		this._focused = value;
+		if (gained) this.onFocusHint?.(this.getHint());
+	}
+
+	/** Contextual key hint for the row under the cursor. */
+	getHint(): string {
+		return panelHint(this.selectionKind(), this.selectedWorktreeId);
+	}
+
+	private selectionKind(): OrchestratorPanelSelection {
+		if (this.mainSelected) return "main";
+		if (this.pendingSelected) return "pending";
+		if (this.selectedTaskTreeId !== undefined) return "task";
+		if (this.selectedWorktreeId !== undefined) return "worktree";
+		if (this.selectedTaskId !== undefined) return "agent";
+		return "none";
 	}
 
 	setDataProvider(provider: (() => OrchestratorPanelAgent[]) | undefined): void {
@@ -946,6 +1073,11 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	setTaskProvider(provider: (() => OrchestratorPanelTask[]) | undefined, pending?: () => number): void {
 		this.taskProvider = provider;
 		this.pendingProvider = pending;
+	}
+
+	/** Root state, attention count and stuck facts, pulled on every refresh. */
+	setStatusProvider(provider: (() => OrchestratorPanelStatus | undefined) | undefined): void {
+		this.statusProvider = provider;
 	}
 
 	/** Worktree snapshots and usage checks are owned by the orchestrator, not the renderer. */
@@ -964,6 +1096,7 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 			this.expandedWorktreeIds.clear();
 			if (this.selectedWorktreeId !== undefined) {
 				this.selectedWorktreeId = undefined;
+				this.selectedWorktreeTaskId = undefined;
 				if (this.selectedTaskId === undefined) this.mainSelected = true;
 			}
 			this.worktrees = [];
@@ -997,13 +1130,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.tasks = this.taskProvider?.() ?? [];
 		const taskIds = new Set(this.tasks.map((task) => task.taskId));
 		for (const id of [...this.expandedTaskIds]) if (!taskIds.has(id)) this.expandedTaskIds.delete(id);
-		if (this.selectedTaskTreeId && !taskIds.has(this.selectedTaskTreeId)) this.selectedTaskTreeId = undefined;
 		this.pendingCount = this.pendingProvider?.() ?? 0;
-		if (this.pendingCount <= 0 && this.pendingSelected) {
-			this.pendingSelected = false;
-			this.mainSelected = true;
-		}
+		this.status = this.statusProvider?.();
 		if (this.dataProvider) this.applyAgents(this.dataProvider());
+		else this.reconcileSelection();
 		if (this.metricsProvider) {
 			const metrics = this.metricsProvider();
 			if (JSON.stringify(this.metrics) !== JSON.stringify(metrics)) this.textSelection.clear();
@@ -1023,81 +1153,88 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 
 	private applyAgents(agents: readonly OrchestratorPanelAgent[]): void {
 		if (JSON.stringify(this.agents) !== JSON.stringify(agents)) this.textSelection.clear();
-		// A task row vanishes with its task; a selection left on it would render no cursor anywhere.
-		const taskIds = new Set(this.tasks.map((task) => task.taskId));
-		if (this.selectedTaskTreeId !== undefined && !taskIds.has(this.selectedTaskTreeId))
-			this.selectedTaskTreeId = undefined;
-		const previousTaskId = this.selectedTaskId;
-		const previousWorktreeId = this.selectedWorktreeId;
-		const previousMainSelected = this.mainSelected;
-		const previousAgent = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
-		const previousAgentGroup = previousAgent ? (previousAgent.worktreeId ?? "root") : undefined;
+		const previousAgent = this.selectedTaskId
+			? this.agents.find((agent) => agent.taskId === this.selectedTaskId)
+			: undefined;
 		this.agents = agents.map((agent) => ({ ...agent, todos: [...agent.todos] }));
-		if (this.pendingSelected || this.selectedTaskTreeId !== undefined) return;
-		const groupingEnabled = this.worktreeProvider !== undefined;
-		if (!groupingEnabled) {
-			this.expandedWorktreeIds.clear();
-			this.selectedWorktreeId = undefined;
-			const preserved = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
-			if (preserved) {
-				this.selectedTaskId = preserved.taskId;
-				this.mainSelected = false;
-				return;
-			}
-			// A vanished group or agent selection, or a selected main row, falls back to main. With
-			// no previous selection the first agent keeps the cursor, matching the flat list.
-			if (previousMainSelected || previousTaskId !== undefined || previousWorktreeId !== undefined) {
-				this.selectedTaskId = undefined;
-				this.mainSelected = true;
-				return;
-			}
-			this.selectedTaskId = this.agents[0]?.taskId;
-			this.mainSelected = this.agents.length === 0;
+		this.reconcileSelection(previousAgent);
+	}
+
+	/**
+	 * Data refreshes never move the cursor while its node is still shown. Only a vanished node moves
+	 * it: a task's worktree row falls back to its task, an agent to the row it hung off, anything
+	 * else to the main row. Expansion is independent of selection and only forgets vanished rows.
+	 */
+	private reconcileSelection(previousAgent?: OrchestratorPanelAgent): void {
+		const grouped = this.worktreeProvider !== undefined || this.tasks.length > 0;
+		const expandable = new Set([
+			...groupAgentsByWorktree(this.agents, this.worktrees, grouped).map((group) => group.worktreeId),
+			...this.tasks.flatMap((task) =>
+				task.worktrees.map((worktree) => taskWorktreeKey(task.taskId, worktree.worktreeId)),
+			),
+		]);
+		for (const key of [...this.expandedWorktreeIds]) if (!expandable.has(key)) this.expandedWorktreeIds.delete(key);
+		const nothingSelected =
+			!this.mainSelected &&
+			!this.pendingSelected &&
+			this.selectedTaskId === undefined &&
+			this.selectedWorktreeId === undefined &&
+			this.selectedTaskTreeId === undefined;
+		if (nothingSelected) {
+			// Groups start collapsed, so the main row owns the first cursor; a flat list starts on its
+			// first agent.
+			const first = grouped ? undefined : this.agents[0];
+			if (first) this.selectedTaskId = first.taskId;
+			else this.mainSelected = true;
 			return;
 		}
-		// Expansion is independent of selection: only groups that disappeared are dropped.
-		const groups = groupAgentsByWorktree(this.agents, this.worktrees, true);
-		const existingGroups = new Set(groups.map((group) => group.worktreeId));
-		for (const worktreeId of [...this.expandedWorktreeIds]) {
-			if (!existingGroups.has(worktreeId)) this.expandedWorktreeIds.delete(worktreeId);
+		const rows = this.selectionRows();
+		if (this.selectedRowIndex(rows) >= 0) return;
+		const worktreeTask = this.selectedWorktreeTaskId;
+		this.clearSelection();
+		const fallback =
+			(worktreeTask === undefined
+				? undefined
+				: rows.find((row) => row.kind === "task" && row.taskId === worktreeTask)) ??
+			(previousAgent ? this.agentParentRow(rows, previousAgent) : undefined);
+		if (fallback) this.selectRow(fallback);
+		else this.mainSelected = true;
+	}
+
+	/** The worktree row (or, while collapsed, the task row) an agent hangs off. */
+	private agentParentRow(
+		rows: readonly OrchestratorPanelRow[],
+		agent: OrchestratorPanelAgent,
+	): OrchestratorPanelRow | undefined {
+		for (const task of this.tasks) {
+			const worktree = task.worktrees.find((candidate) =>
+				candidate.subtasks.some((subtask) => subtask.assignmentId === agent.taskId),
+			);
+			if (!worktree && task.leadAssignmentId !== agent.taskId) continue;
+			return (
+				(worktree
+					? rows.find(
+							(row) =>
+								row.kind === "worktreeGroup" &&
+								row.taskId === task.taskId &&
+								row.worktreeId === worktree.worktreeId,
+						)
+					: undefined) ?? rows.find((row) => row.kind === "task" && row.taskId === task.taskId)
+			);
 		}
-		// With no agents the main row is the only entry, so it carries the cursor.
-		if (this.agents.length === 0) {
-			this.selectedTaskId = undefined;
-			this.selectedWorktreeId = undefined;
-			this.mainSelected = true;
-			return;
-		}
-		// Groups start collapsed: with no previous selection the main row owns the cursor.
-		if (previousTaskId === undefined && previousWorktreeId === undefined) {
-			this.selectedTaskId = undefined;
-			this.selectedWorktreeId = undefined;
-			this.mainSelected = true;
-			return;
-		}
-		const preservedAgent = previousTaskId ? this.agents.find((agent) => agent.taskId === previousTaskId) : undefined;
-		if (preservedAgent) {
-			this.selectedTaskId = preservedAgent.taskId;
-			this.selectedWorktreeId = undefined;
-			this.mainSelected = false;
-			return;
-		}
-		const groupExists = (worktreeId: string): boolean => groups.some((group) => group.worktreeId === worktreeId);
-		const fallbackGroup =
-			previousWorktreeId !== undefined && groupExists(previousWorktreeId)
-				? previousWorktreeId
-				: previousAgentGroup !== undefined && groupExists(previousAgentGroup)
-					? previousAgentGroup
-					: undefined;
-		if (fallbackGroup !== undefined) {
-			this.selectedWorktreeId = fallbackGroup;
-			this.selectedTaskId = undefined;
-			this.mainSelected = false;
-			return;
-		}
-		this.selectedWorktreeId = undefined;
+		const worktreeId = agent.worktreeId ?? "root";
+		return rows.find(
+			(row) => row.kind === "worktreeGroup" && row.taskId === undefined && row.worktreeId === worktreeId,
+		);
+	}
+
+	private clearSelection(): void {
+		this.mainSelected = false;
+		this.pendingSelected = false;
 		this.selectedTaskId = undefined;
-		this.mainSelected = true;
+		this.selectedWorktreeId = undefined;
+		this.selectedWorktreeTaskId = undefined;
+		this.selectedTaskTreeId = undefined;
 	}
 
 	/** Index of the selected agent in the current list, or -1 when it is gone. */
@@ -1110,7 +1247,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return [...this.expandedWorktreeIds];
 	}
 
-	/** Toggle one group's expansion without touching the cursor. */
 	/** Task tree nodes start collapsed and toggle independently of the cursor. */
 	private toggleTaskExpansion(taskId: string): void {
 		if (this.expandedTaskIds.has(taskId)) this.expandedTaskIds.delete(taskId);
@@ -1118,9 +1254,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.selectionChanged();
 	}
 
-	private toggleWorktreeExpansion(worktreeId: string): void {
-		if (this.expandedWorktreeIds.has(worktreeId)) this.expandedWorktreeIds.delete(worktreeId);
-		else this.expandedWorktreeIds.add(worktreeId);
+	/** Toggle one worktree row's expansion without touching the cursor. */
+	private toggleWorktreeExpansion(key: string): void {
+		if (this.expandedWorktreeIds.has(key)) this.expandedWorktreeIds.delete(key);
+		else this.expandedWorktreeIds.add(key);
 		this.selectionChanged();
 	}
 
@@ -1136,7 +1273,10 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		if (this.selectedWorktreeId !== undefined) {
 			const groupIndex = rows.findIndex(
-				(row) => row.kind === "worktreeGroup" && row.worktreeId === this.selectedWorktreeId,
+				(row) =>
+					row.kind === "worktreeGroup" &&
+					row.worktreeId === this.selectedWorktreeId &&
+					row.taskId === this.selectedWorktreeTaskId,
 			);
 			if (groupIndex >= 0) return groupIndex;
 		}
@@ -1156,10 +1296,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				selectedIndex: Math.max(0, this.selectedAgentIndex()),
 				mainSelected: this.mainSelected,
 				pendingSelected: this.pendingSelected,
+				rootRunning: this.status?.rootRunning ?? false,
+				attentionCount: this.status?.attention ?? 0,
+				health: this.status?.health ?? [],
 				// Grouping is enabled by the host wiring a provider, not by how many worktrees exist yet.
 				worktreeGrouping: this.worktreeProvider !== undefined,
 				worktrees: this.worktrees.map((worktree) => ({ id: worktree.id, name: worktree.name })),
 				selectedWorktreeId: this.selectedWorktreeId,
+				selectedWorktreeTaskId: this.selectedWorktreeTaskId,
 				expandedWorktreeIds: [...this.expandedWorktreeIds],
 				tasks: this.tasks,
 				expandedTaskIds: [...this.expandedTaskIds],
@@ -1215,18 +1359,6 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		return this.selectedTaskId;
 	}
 
-	/**
-	 * Task id of the selected agent row, or undefined when the cursor sits on the main row, a
-	 * worktree group header, a todo row, or nothing. ESC uses this to cancel only that agent.
-	 */
-	getSelectedAgentId(): string | undefined {
-		const rows = this.selectionRows();
-		const index = this.selectedRowIndex(rows);
-		if (index < 0) return undefined;
-		const row = rows[index];
-		return row?.kind === "agent" ? row.taskId : undefined;
-	}
-
 	getSelectedWorktreeId(): string | undefined {
 		return this.selectedWorktreeId;
 	}
@@ -1254,6 +1386,36 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		if (action === "integrate") this.onIntegrateWorktree?.(worktreeId);
 		else this.onRemoveWorktree?.(worktreeId);
+	}
+
+	/** Expansion key of the selected worktree row, or undefined when no worktree row is selected. */
+	private selectedWorktreeKey(): string | undefined {
+		if (this.selectedWorktreeId === undefined) return undefined;
+		return this.selectedWorktreeTaskId === undefined
+			? this.selectedWorktreeId
+			: taskWorktreeKey(this.selectedWorktreeTaskId, this.selectedWorktreeId);
+	}
+
+	/** Collapse the selected task or worktree row; a collapsed or leaf row moves to its parent. */
+	private collapseOrSelectParent(): void {
+		if (this.selectedTaskTreeId !== undefined) {
+			if (this.expandedTaskIds.has(this.selectedTaskTreeId)) this.toggleTaskExpansion(this.selectedTaskTreeId);
+			return;
+		}
+		const rows = this.selectionRows();
+		const worktreeKey = this.selectedWorktreeKey();
+		if (worktreeKey !== undefined) {
+			if (this.expandedWorktreeIds.has(worktreeKey)) {
+				this.toggleWorktreeExpansion(worktreeKey);
+				return;
+			}
+			const task = rows.find((row) => row.kind === "task" && row.taskId === this.selectedWorktreeTaskId);
+			if (this.selectedWorktreeTaskId !== undefined && task) this.selectRow(task);
+			return;
+		}
+		const agent = this.agents.find((candidate) => candidate.taskId === this.selectedTaskId);
+		const parent = agent ? this.agentParentRow(rows, agent) : undefined;
+		if (parent) this.selectRow(parent);
 	}
 
 	handleInput(data: string): void {
@@ -1287,13 +1449,25 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				else this.toggleTaskExpansion(this.selectedTaskTreeId);
 				return;
 			}
-			// A selected group header toggles its expansion; an agent row opens its transcript.
-			if (this.selectedWorktreeId !== undefined) {
-				this.toggleWorktreeExpansion(this.selectedWorktreeId);
+			// A selected worktree row toggles its expansion; an agent row opens its transcript.
+			const worktreeKey = this.selectedWorktreeKey();
+			if (worktreeKey !== undefined) {
+				this.toggleWorktreeExpansion(worktreeKey);
 				return;
 			}
 			const taskId = this.getSelectedTaskId();
 			if (taskId) this.onOpenAgent?.(taskId);
+		} else if (kb.matches(data, "app.orchestrator.expand")) {
+			if (this.selectedTaskTreeId !== undefined && !this.expandedTaskIds.has(this.selectedTaskTreeId)) {
+				this.toggleTaskExpansion(this.selectedTaskTreeId);
+				return;
+			}
+			const worktreeKey = this.selectedWorktreeKey();
+			if (worktreeKey !== undefined && !this.expandedWorktreeIds.has(worktreeKey)) {
+				this.toggleWorktreeExpansion(worktreeKey);
+			}
+		} else if (kb.matches(data, "app.orchestrator.collapse")) {
+			this.collapseOrSelectParent();
 		} else if (kb.matches(data, "app.orchestrator.delete")) {
 			if (this.selectedTaskTreeId !== undefined) {
 				this.onDeleteSelection?.({ taskId: this.selectedTaskTreeId });
@@ -1365,25 +1539,35 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		this.pressedRow = undefined;
 		const row = pressed ?? this.rowAt(event.y);
 		const changed = row ? this.selectRow(row) : false;
-		// Clicking a group header selects it and toggles its expansion; the keyboard only selects.
+		// Clicking a worktree row selects it and toggles its expansion, like the confirm key.
 		if (row?.kind === "worktreeGroup" && row.worktreeId !== undefined) {
-			this.toggleWorktreeExpansion(row.worktreeId);
+			this.toggleWorktreeExpansion(
+				row.taskId === undefined ? row.worktreeId : taskWorktreeKey(row.taskId, row.worktreeId),
+			);
 		}
-		// A task node selects and expands; its lead session opens from the keyboard, so a click on a
-		// collapsed tree never navigates away from the panel.
+		// A task row matches the keyboard: its ▸/▾ glyph toggles like the expand and collapse keys, and
+		// the rest of the row opens the lead like the confirm key. A task without a lead toggles.
+		let opensLead = false;
 		if (row?.kind === "task" && row.taskId !== undefined) {
-			const wasSelected = this.selectedTaskTreeId === row.taskId;
-			if (wasSelected) this.toggleTaskExpansion(row.taskId);
-			else this.expandedTaskIds.add(row.taskId);
+			opensLead = row.leadAssignmentId !== undefined && event.x > TASK_GLYPH_LAST_COLUMN;
+			if (!opensLead) this.toggleTaskExpansion(row.taskId);
 		}
 		// A row that opens another view hands the keyboard to that view, so the panel must not take
 		// focus back after the click dispatched the action.
 		const navigates =
-			row?.kind === "main" || row?.kind === "pending" || (row?.kind === "agent" && row.taskId !== undefined);
+			opensLead ||
+			row?.kind === "main" ||
+			row?.kind === "pending" ||
+			(row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "main") this.onOpenMain?.();
 		if (row?.kind === "pending") this.onOpenPending?.();
+		if (opensLead && row?.leadAssignmentId) this.onOpenAgent?.(row.leadAssignmentId);
 		if (row?.kind === "agent" && row.taskId) this.onOpenAgent?.(row.taskId);
-		return { handled: true, ...(navigates ? {} : { focus: true }), render: changed || row?.kind === "worktreeGroup" };
+		return {
+			handled: true,
+			...(navigates ? {} : { focus: true }),
+			render: changed || row?.kind === "worktreeGroup" || row?.kind === "task",
+		};
 	}
 
 	private currentMetrics(): OrchestratorPanelMetrics | undefined {
@@ -1391,11 +1575,8 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	private setMainSelected(): void {
+		this.clearSelection();
 		this.mainSelected = true;
-		this.pendingSelected = false;
-		this.selectedTaskId = undefined;
-		this.selectedWorktreeId = undefined;
-		this.selectedTaskTreeId = undefined;
 		this.selectionChanged();
 	}
 
@@ -1421,59 +1602,34 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		if (row.kind === "pending") {
 			if (this.pendingSelected) return false;
+			this.clearSelection();
 			this.pendingSelected = true;
-			this.mainSelected = false;
-			this.selectedTaskId = undefined;
-			this.selectedWorktreeId = undefined;
-			this.selectedTaskTreeId = undefined;
 			this.selectionChanged();
 			return true;
 		}
 		if (row.kind === "task") {
 			if (row.taskId === undefined) return false;
-			if (this.selectedTaskTreeId === row.taskId && !this.mainSelected && !this.pendingSelected) return false;
+			if (this.selectedTaskTreeId === row.taskId) return false;
+			this.clearSelection();
 			this.selectedTaskTreeId = row.taskId;
-			this.selectedTaskId = undefined;
-			this.selectedWorktreeId = undefined;
-			this.mainSelected = false;
-			this.pendingSelected = false;
 			this.selectionChanged();
 			return true;
 		}
 		if (row.kind === "worktreeGroup") {
 			if (row.worktreeId === undefined) return false;
 			// Selection never changes expansion; the click handler toggles it separately.
-			if (
-				this.selectedWorktreeId === row.worktreeId &&
-				!this.mainSelected &&
-				!this.pendingSelected &&
-				this.selectedTaskId === undefined
-			) {
-				return false;
-			}
+			if (this.selectedWorktreeId === row.worktreeId && this.selectedWorktreeTaskId === row.taskId) return false;
+			this.clearSelection();
 			this.selectedWorktreeId = row.worktreeId;
-			this.selectedTaskId = undefined;
-			this.selectedTaskTreeId = undefined;
-			this.mainSelected = false;
-			this.pendingSelected = false;
+			this.selectedWorktreeTaskId = row.taskId;
 			this.selectionChanged();
 			return true;
 		}
 		// Todo rows carry their parent taskId, so clicking one selects the agent without opening it.
 		if (row.agentIndex === undefined || row.taskId === undefined) return false;
-		if (
-			row.taskId === this.selectedTaskId &&
-			!this.mainSelected &&
-			!this.pendingSelected &&
-			this.selectedWorktreeId === undefined
-		) {
-			return false;
-		}
+		if (row.taskId === this.selectedTaskId && this.selectedWorktreeId === undefined) return false;
+		this.clearSelection();
 		this.selectedTaskId = row.taskId;
-		this.selectedWorktreeId = undefined;
-		this.selectedTaskTreeId = undefined;
-		this.mainSelected = false;
-		this.pendingSelected = false;
 		this.selectionChanged();
 		return true;
 	}
@@ -1537,7 +1693,15 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				}
 				continue;
 			}
-			const color: ThemeColor = row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : "text";
+			if (row.kind === "task") {
+				for (const line of wrapRowText(row, lineWidth)) {
+					const styled = theme.fg("text", line);
+					lines.push(row.selected && this._focused ? theme.bg("selectedBg", styled) : styled);
+				}
+				continue;
+			}
+			const color: ThemeColor =
+				row.kind === "empty" ? "muted" : row.kind === "todo" ? "dim" : row.kind === "health" ? "warning" : "text";
 			for (const line of wrapRowText(row, lineWidth)) lines.push(theme.fg(color, line));
 		}
 		this.sourceRows = lines;
@@ -1545,8 +1709,14 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 	}
 
 	private renderMainRow(row: OrchestratorPanelRow, width: number): string[] {
+		const color: ThemeColor = row.selected ? "accent" : "text";
 		return wrapRowText(row, width).map((line) => {
-			const text = theme.fg(row.selected ? "accent" : "text", line);
+			// The pending row's attention count stands out from the count of decisions itself.
+			const badge = row.badge;
+			const text =
+				badge !== undefined && line.endsWith(badge)
+					? `${theme.fg(color, line.slice(0, line.length - badge.length))}${theme.fg("warning", badge)}`
+					: theme.fg(color, line);
 			return row.selected && this._focused ? theme.bg("selectedBg", text) : text;
 		});
 	}

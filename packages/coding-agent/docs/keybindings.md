@@ -152,22 +152,27 @@ In fullscreen mode, the focus shortcuts cycle through the input, the orchestrati
 
 ### Orchestration sidebar
 
-Used while the orchestration sidebar has focus.
+Used while the orchestration sidebar has focus. `tui.select.confirm` (`enter`) opens the selected row: the orchestrator row returns to the main conversation, the pending row opens the pending-decision view, a task row opens its lead's read-only session, a worktree row expands or collapses, and an agent row opens its read-only transcript. `app.interrupt` (`escape`) always interrupts the orchestrator's current turn, from the sidebar, the input, and the conversation pane alike; it never cancels a sub agent.
 
 | Keybinding id | Default | Description |
 |---|---|---|
-| `app.orchestrator.cancelAgent` | `x` | Cancel the selected task and keep its conversation for continuation |
-| `app.orchestrator.worktree.create` | `c` | Create a worktree from the selected worktree group header |
-| `app.orchestrator.worktree.integrate` | `i` | Rebase another worktree onto the selected worktree group header (unavailable for the root worktree) |
-| `app.orchestrator.worktree.remove` | `d` | Remove the selected worktree group header (unavailable for the root worktree) |
+| `app.orchestrator.expand` | `right` | Expand the selected task (shows its worktree rows) or worktree row (shows its sub agents and their todos) |
+| `app.orchestrator.collapse` | `left` | Collapse the selected task or worktree row; on a collapsed or child row, move to its parent row |
+| `app.orchestrator.cancelAgent` | `x` | Cancel the selected sub agent and keep its conversation for continuation |
+| `app.orchestrator.delete` | `shift+d` | Delete the selected task, worktree or sub agent; deleting a parent deletes its children |
+| `app.orchestrator.worktree.create` | `c` | Create a worktree from the selected worktree row |
+| `app.orchestrator.worktree.integrate` | `i` | Rebase another worktree onto the selected worktree row (unavailable for the root worktree) |
+| `app.orchestrator.worktree.remove` | `d` | Remove the selected worktree row (unavailable for the root worktree) |
 
-### Agent transcript
+A mouse click behaves like the keyboard: clicking the `▸`/`▾` glyph of a task or worktree row toggles it, clicking elsewhere on a task row opens its lead (a task without a lead toggles instead), and clicking any other row opens it.
 
-Used while the read-only agent transcript has focus.
+### Agent transcript and pending decisions
+
+Used while the read-only agent transcript or the pending-decision view has focus.
 
 | Keybinding id | Default | Description |
 |---|---|---|
-| `app.orchestrator.agentView.back` | `escape` | Leave the read-only transcript and return to the input |
+| `app.orchestrator.agentView.back` | `escape` | Leave the read-only transcript or the pending-decision view and return to the conversation; the pending view keeps its draft, selected task and answers |
 
 ### Models and Thinking
 

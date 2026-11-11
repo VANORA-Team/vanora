@@ -1,46 +1,94 @@
-import { setKeybindings, stripTerminalSequences, type TUI } from "@vanora/tui";
+import { setKeybindings, stripTerminalSequences } from "@vanora/tui";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { setLocale } from "../src/core/i18n/index.ts";
+import { setLocale, t } from "../src/core/i18n/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import {
+	CROSS_TASK_KEY,
 	createPendingWindow,
+	createPendingWindowState,
 	groupPendingDecisions,
-	type PendingWindowResult,
-	type PendingWindowTask,
+	type PendingWindowQuestion,
+	type PendingWindowState,
 } from "../src/modes/interactive/components/pending-window.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 const tab = "\t";
 const enter = "\r";
 const esc = "\x1b";
+const down = "\x1b[B";
 
-function window(tasks: PendingWindowTask[]) {
-	const done = vi.fn<(result: PendingWindowResult) => void>();
-	const tui = { requestRender: vi.fn() } as unknown as TUI;
-	const component = createPendingWindow(tui, theme, tasks, done);
-	component.focused = true;
+interface Item {
+	id: string;
+	taskId?: string;
+	category: "acceptance" | "plan";
+	kind?: string;
+	question: string;
+	blocking: "global" | "task" | "none";
+	blocksWhat?: string[];
+	createdAt: number;
+	answer?: string;
+	options: { label: string; effect?: string; branch?: string }[];
+}
+
+const titles = new Map([
+	["t-1", "保存按钮"],
+	["t-2", "导出格式"],
+]);
+
+function item(partial: Partial<Item> & { id: string }): Item {
 	return {
-		component,
-		done,
-		text: (width = 80) => stripTerminalSequences(component.render(width).join("\n")),
-		input: (...keys: string[]) => {
-			for (const key of keys) component.handleInput?.(key);
-		},
+		taskId: "t-1",
+		category: "plan",
+		kind: "question",
+		question: "?",
+		blocking: "task",
+		createdAt: 1,
+		options: [],
+		...partial,
 	};
 }
 
-const tasks: PendingWindowTask[] = [
-	{
-		key: "lead-1/t-1",
-		title: "保存按钮",
-		decisions: [{ id: "p-1", question: "用哪个接口？", options: [] }],
-	},
-	{
-		key: "lead-2/t-1",
-		title: "导出格式",
-		decisions: [{ id: "p-2", question: "CSV 还是 JSON？", options: ["CSV", "JSON"] }],
-	},
-];
+/** A tiny in-memory orchestrator: answering an item moves it from open to answered. */
+function harness(items: Item[], state: PendingWindowState = createPendingWindowState()) {
+	const answered: Item[] = [];
+	const answer = vi.fn(async (question: PendingWindowQuestion, value: string) => {
+		const index = items.findIndex((candidate) => candidate.id === question.id);
+		if (index < 0) return false;
+		answered.push({ ...items[index]!, answer: value });
+		items.splice(index, 1);
+		return true;
+	});
+	const close = vi.fn();
+	const make = () =>
+		createPendingWindow({
+			tui: { requestRender: vi.fn() },
+			theme,
+			state,
+			load: () => groupPendingDecisions(items, answered, titles, state.selectedKey),
+			onAnswer: answer,
+			onClose: close,
+		});
+	let component = make();
+	component.focused = true;
+	return {
+		state,
+		answer,
+		close,
+		answered,
+		text: (width = 90) => stripTerminalSequences(component.render(width).join("\n")),
+		input: async (...keys: string[]) => {
+			for (const key of keys) component.handleInput?.(key);
+			// Let a submitted answer settle before the next key.
+			await Promise.resolve();
+			await Promise.resolve();
+		},
+		/** Close and reopen the window over the same host state. */
+		reopen: () => {
+			component = make();
+			component.focused = true;
+		},
+	};
+}
 
 beforeAll(() => initTheme("dark"));
 beforeEach(() => {
@@ -49,87 +97,135 @@ beforeEach(() => {
 });
 
 describe("pending window", () => {
-	test("groups decisions by task and titles them", () => {
+	test("lists tasks only, pins cross-task items, then orders by blocking level and wait time", () => {
 		const grouped = groupPendingDecisions(
 			[
-				{ ownerId: "lead-1", item: { id: "p-1", taskId: "t-1", question: "用哪个接口？", options: [] } },
-				{ ownerId: "lead-2", item: { id: "p-2", taskId: "t-1", question: "CSV？", options: [] } },
+				item({ id: "p-1", taskId: "t-1", blocking: "none", createdAt: 1 }),
+				item({ id: "p-2", taskId: "t-2", blocking: "task", createdAt: 5 }),
+				item({ id: "p-3", taskId: undefined, blocking: "none", createdAt: 9 }),
+				item({ id: "p-4", taskId: undefined, blocking: "global", createdAt: 10 }),
 			],
-			new Map([["t-1", "保存按钮"]]),
+			[],
+			titles,
 		);
-		expect(grouped.map((task) => task.key)).toEqual(["lead-1/t-1", "lead-2/t-1"]);
-		expect(grouped[0]?.decisions).toHaveLength(1);
+		expect(grouped.map((task) => task.key)).toEqual([CROSS_TASK_KEY, "t-2", "t-1"]);
+		// One cross-task entry shows its most blocking item; the rest wait behind it.
+		expect(grouped[0]?.open?.id).toBe("p-4");
+		expect(grouped[0]?.queued).toBe(1);
 	});
 
-	test("shows the task list, the open question and the answer field", () => {
-		const p = window(tasks);
+	test("shows the conversation, the options with their effect and branch, and what the answer blocks", () => {
+		const p = harness(
+			[
+				item({
+					id: "p-2",
+					question: "CSV or JSON?",
+					blocksWhat: ["start work"],
+					options: [{ label: "CSV", effect: "smaller files", branch: "vanora/export-csv" }, { label: "JSON" }],
+				}),
+			],
+			undefined,
+		);
+		p.answered.push(item({ id: "p-1", question: "Which endpoint?", answer: "/save" }));
+		p.reopen();
 		const text = p.text();
 		expect(text).toContain("保存按钮");
-		expect(text).toContain("导出格式");
-		expect(text).toContain("用哪个接口？");
+		expect(text).toContain("Q: Which endpoint?");
+		expect(text).toContain("A: /save");
+		expect(text).toContain("CSV or JSON?");
+		expect(text).toContain("1) CSV — smaller files");
+		expect(text).toContain(t("orchestrator.pending.branch", { branch: "vanora/export-csv" }));
+		expect(text).toContain(t("orchestrator.pending.blocks", { what: "start work" }));
 	});
 
-	test("answers one decision, advances to the next task and finishes", () => {
-		const p = window(tasks);
-		p.input(tab, tab, "n", "o", "w", enter);
-		p.input("2", enter);
-		expect(p.done).toHaveBeenCalledWith([
-			{ id: "p-1", answer: "now" },
-			{ id: "p-2", answer: "JSON" },
+	test("delivers each answer on its own and moves to the next open question", async () => {
+		const p = harness([
+			item({ id: "p-1", taskId: "t-1", question: "Which endpoint?", createdAt: 1 }),
+			item({
+				id: "p-2",
+				taskId: "t-2",
+				question: "CSV or JSON?",
+				createdAt: 2,
+				options: [{ label: "CSV" }, { label: "JSON" }],
+			}),
 		]);
+		await p.input(tab, tab, "n", "o", "w", enter);
+		expect(p.answer).toHaveBeenCalledTimes(1);
+		expect(p.answer.mock.calls[0]?.[0].id).toBe("p-1");
+		expect(p.answer.mock.calls[0]?.[1]).toBe("now");
+		expect(p.state.selectedKey).toBe("t-2");
+
+		await p.input("2", enter);
+		expect(p.answer).toHaveBeenCalledTimes(2);
+		expect(p.answer.mock.calls[1]?.[1]).toBe("JSON");
+		expect(p.close).not.toHaveBeenCalled();
 	});
 
-	test("dismissing resolves with undefined", () => {
-		const p = window(tasks);
-		p.input(esc);
-		expect(p.done).toHaveBeenCalledWith(undefined);
+	test("keeps the draft, the selected task and the focus when the window closes and reopens", async () => {
+		const p = harness([
+			item({ id: "p-1", taskId: "t-1", createdAt: 1 }),
+			item({ id: "p-2", taskId: "t-2", question: "CSV or JSON?", createdAt: 2 }),
+		]);
+		await p.input(down, tab, tab, "h", "a", "l", "f");
+		await p.input(esc);
+		expect(p.close).toHaveBeenCalledOnce();
+		expect(p.answer).not.toHaveBeenCalled();
+
+		p.reopen();
+		expect(p.state.selectedKey).toBe("t-2");
+		expect(p.state.focus).toBe("input");
+		await p.input(" ", "d", "o", "n", "e", enter);
+		expect(p.answer.mock.calls[0]?.[1]).toBe("half done");
 	});
 
-	test("keeps the answered conversation readable above the open question", () => {
-		const p = window(tasks);
-		p.input(tab, tab, "n", "o", "w", enter);
-		// The first task is fully answered; the list still reaches it so its exchange stays visible.
-		p.input(tab, tab, "\x1b[A");
+	test("repeats the previous answer only for a question of the same kind", async () => {
+		const p = harness([
+			item({ id: "p-1", taskId: "t-1", kind: "question", createdAt: 1 }),
+			item({
+				id: "p-2",
+				taskId: "t-2",
+				kind: "question",
+				createdAt: 2,
+				options: [{ label: "CSV" }, { label: "JSON" }],
+			}),
+			item({ id: "p-3", taskId: undefined, kind: "landing_request", createdAt: 3 }),
+		]);
+		// The cross-task landing question is pinned first; answer the two task questions after it.
+		await p.input(down, tab, tab, "y", "e", "s", enter);
+		expect(p.answer.mock.calls[0]?.[1]).toBe("yes");
+		expect(p.text()).toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
+		// Back to the task list: key 3 is the row past the two options, and Enter repeats "yes".
+		await p.input(tab, "3", enter);
+		expect(p.answer.mock.calls[1]?.[0].id).toBe("p-2");
+		expect(p.answer.mock.calls[1]?.[1]).toBe("yes");
+
+		// The landing question is another kind, so no "same as previous" row is offered.
+		p.state.selectedKey = CROSS_TASK_KEY;
+		p.reopen();
+		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
+	});
+
+	test("keeps the answered task's conversation readable", async () => {
+		const p = harness([item({ id: "p-1", question: "Which endpoint?" })]);
+		await p.input(tab, tab, "n", "o", "w", enter);
 		const text = p.text();
-		expect(text).toContain("Q: 用哪个接口？");
+		expect(text).toContain("Q: Which endpoint?");
 		expect(text).toContain("A: now");
+		expect(text).toContain(t("orchestrator.pending.noneForTask"));
 	});
 
-	test("the repeat-previous row answers with the previous option", () => {
-		const p = window(tasks);
-		// Answer the first stateless question so a previous answer exists for the second one.
-		p.input(tab, tab, "y", "e", "s", enter);
-		// Back to the task list, key 3 selects the pseudo row past the two options, and Enter
-		// repeats the previous answer.
-		p.input(tab, "3", enter);
-		expect(p.done).toHaveBeenCalledWith([
-			{ id: "p-1", answer: "yes" },
-			{ id: "p-2", answer: "yes" },
-		]);
-	});
-
-	test("cycles the task list, the conversation and the answer field", () => {
-		const p = window(tasks);
-		p.input(tab);
+	test("cycles the task list, the conversation and the answer field", async () => {
+		const p = harness([item({ id: "p-1" })]);
+		await p.input(tab);
 		expect(p.text()).toContain("Conversation");
-		p.input(tab);
+		await p.input(tab);
 		expect(p.text()).toContain("Answer");
-		p.input(tab);
+		await p.input(tab);
 		expect(p.text()).toContain("Task list");
 	});
 
-	test("puts cross-task decisions first and marks blocking ones", () => {
-		const grouped = groupPendingDecisions(
-			[
-				{ ownerId: "lead-1", item: { id: "p-1", taskId: "t-1", question: "Q1", blocking: "none", options: [] } },
-				{ ownerId: "lead-2", item: { id: "p-2", question: "Q2", blocking: "global", options: [] } },
-			],
-			new Map([["t-1", "保存按钮"]]),
-		);
-		expect(grouped[0]?.key).toBe("__cross__");
-		expect(grouped[0]?.blocking).toBe("global");
-
-		const p = window(grouped);
+	test("marks blocking levels in the task list", () => {
+		const p = harness([item({ id: "p-1", taskId: undefined, blocking: "global" })]);
 		expect(p.text()).toContain("Cross-task");
 		expect(p.text()).toContain("●");
 	});

@@ -70,11 +70,32 @@ function getNotificationContent(session: NotificationSession, aborted: boolean):
 }
 
 /**
- * Notify the user after an agent run has fully settled.
- *
- * Desktop notification support varies by platform and may be unavailable in a
- * headless environment. Notification failures are deliberately ignored so
- * they cannot change the outcome of the agent run.
+ * Show one desktop notification under the user's notification mode. Desktop notification support
+ * varies by platform and may be unavailable in a headless environment, so failures are ignored.
+ */
+export function notifyDesktop(
+	notification: { title: string; message: string },
+	mode: TaskCompletionNotificationMode,
+	isBackground: boolean,
+): void {
+	if (mode === "off" || (mode === "background" && !isBackground)) return;
+	try {
+		const icon = getBundledInteractiveAssetPath("vanora-notification-icon.png");
+		const notificationOptions: { title: string; message: string; icon?: string; appID?: string } = {
+			title: notification.title,
+			message: summarize(notification.message),
+			...(existsSync(icon) ? { icon } : {}),
+		};
+		if (process.platform === "win32") notificationOptions.appID = "Vanora";
+		notifier.notify(notificationOptions, () => undefined);
+	} catch {
+		// Desktop notifications are best effort.
+	}
+}
+
+/**
+ * Notify the user after an agent run has fully settled. Notification failures are deliberately
+ * ignored so they cannot change the outcome of the agent run.
  */
 export function notifyTaskCompletion(
 	session: NotificationSession,
@@ -83,16 +104,5 @@ export function notifyTaskCompletion(
 	isBackground: boolean,
 ): void {
 	if (mode === "off" || (mode === "background" && !isBackground)) return;
-	try {
-		const notification = getNotificationContent(session, aborted);
-		const icon = getBundledInteractiveAssetPath("vanora-notification-icon.png");
-		const notificationOptions: { title: string; message: string; icon?: string; appID?: string } = {
-			...notification,
-			...(existsSync(icon) ? { icon } : {}),
-		};
-		if (process.platform === "win32") notificationOptions.appID = "Vanora";
-		notifier.notify(notificationOptions, () => undefined);
-	} catch {
-		// Desktop notifications are best effort.
-	}
+	notifyDesktop(getNotificationContent(session, aborted), mode, isBackground);
 }

@@ -23,10 +23,13 @@ import {
 	nextSelectableRowIndex,
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
+	type OrchestratorPanelTask,
 	orderAgentsByStatus,
+	panelHint,
 	rowIndexAt,
 	statusColor,
 	statusMarker,
+	taskWorktreeKey,
 	wrapRowText,
 } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
@@ -136,22 +139,30 @@ describe("orchestrator panel", () => {
 		setLocale("en");
 	});
 
-	test("shows an empty state that keeps the root entry", () => {
+	test("shows an empty state that keeps the root entry and the pending row", () => {
 		const rows = buildAgentRows({ agents: [], selectedIndex: 0, mainSelected: true }, undefined);
 		expect(rows[0]?.kind).toBe("main");
 		expect(rows[0]?.text).toContain(t("orchestrator.panel.orchestratorIdle"));
+		// The pending row is always present, also with nothing waiting.
+		expect(rows[1]).toMatchObject({ kind: "pending" });
+		expect(rows[1]?.text).toContain(t("orchestrator.panel.pending", { count: 0 }));
 		// The empty state hangs off the root row, so the panel still reads as one tree.
-		expect(rows[1]?.text.startsWith(" └ ")).toBe(true);
-		expect(rows[1]?.text).toContain(t("orchestrator.panel.empty"));
+		expect(rows[2]?.text.startsWith(" └ ")).toBe(true);
+		expect(rows[2]?.text).toContain(t("orchestrator.panel.empty"));
+		// No hint row sits between the tree and the footer.
+		expect(rows).toHaveLength(3);
 		// The root row names the orchestrator on purpose; no raw message key may leak into the rows.
 		expect(rows.map((row) => row.text).join("\n")).not.toMatch(/orchestrator\./i);
 	});
 
-	test("keeps the root row above the agents", () => {
+	test("reads the root session's own state on the root row, not its agents'", () => {
 		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
 		expect(rows[0]).toMatchObject({ kind: "main", selected: false });
-		expect(rows[0]?.text).toContain(t("orchestrator.panel.orchestratorRunning"));
-		expect(rows[1]).toMatchObject({ kind: "agent", taskId: "task-1" });
+		// A running child does not make the orchestrator itself busy.
+		expect(rows[0]?.text).toContain(t("orchestrator.panel.orchestratorIdle"));
+		expect(rows[2]).toMatchObject({ kind: "agent", taskId: "task-1" });
+		const running = buildAgentRows({ agents: [], selectedIndex: 0, rootRunning: true }, undefined);
+		expect(running[0]?.text).toContain(t("orchestrator.panel.orchestratorRunning"));
 
 		const selected = buildAgentRows(
 			{
@@ -164,8 +175,49 @@ describe("orchestrator panel", () => {
 		expect(selected[0]).toMatchObject({ kind: "main", selected: true });
 		expect(selected[0]?.text.startsWith("›")).toBe(true);
 		// Only one row carries the cursor.
-		expect(selected[1]).toMatchObject({ kind: "agent", selected: false });
-		expect(selected[1]?.text.startsWith("›")).toBe(false);
+		expect(selected[2]).toMatchObject({ kind: "agent", selected: false });
+		expect(selected[2]?.text.startsWith("›")).toBe(false);
+	});
+
+	test("shows the working task count on the root row and attention on the pending row", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				rootRunning: true,
+				pendingCount: 2,
+				attentionCount: 1,
+				tasks: [
+					{ taskId: "t-1", title: "a", working: true, worktrees: [] },
+					{ taskId: "t-2", title: "b", worktrees: [] },
+				],
+			},
+			undefined,
+		);
+		expect(rows[0]?.text).toBe(
+			`  ${t("orchestrator.panel.orchestratorRunning")} · ${t("orchestrator.panel.tasksWorking", { working: 1, total: 2 })}`,
+		);
+		expect(rows[1]).toMatchObject({ kind: "pending", badge: t("orchestrator.panel.attention", { count: 1 }) });
+		expect(rows[1]?.text).toContain(t("orchestrator.panel.pending", { count: 2 }));
+	});
+
+	test("renders the stuck facts as one compact line below the pending row", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				health: [
+					{ kind: "silent", where: "保存按钮", elapsedMs: 12 * 60_000 },
+					{ kind: "dead", where: "export", elapsedMs: 60_000 },
+				],
+			},
+			undefined,
+		);
+		expect(rows[2]?.kind).toBe("health");
+		expect(rows[2]?.text).toContain(t("orchestrator.panel.stuck"));
+		expect(rows[2]?.text).toContain(`保存按钮 ${t("orchestrator.panel.health.silent")} 12m`);
+		expect(rows[2]?.text).toContain(`export ${t("orchestrator.panel.health.dead")} 1m`);
+		expect(nextSelectableRowIndex(rows, 1, 1)).toBe(-1);
 	});
 
 	test("shows task todos and review outcome without a child self-report label", () => {
@@ -224,7 +276,7 @@ describe("orchestrator panel", () => {
 		);
 
 		// The root label sits left of the agent markers, which sit left of the todo markers.
-		expect(rows[0]?.text.indexOf(t("orchestrator.panel.orchestratorRunning"))).toBe(2);
+		expect(rows[0]?.text.indexOf(t("orchestrator.panel.orchestratorIdle"))).toBe(2);
 		const agentRows = rows.filter((row) => row.kind === "agent");
 		expect(agentRows[0]?.text.startsWith(" ├ ")).toBe(true);
 		expect(agentRows[1]?.text.startsWith("›└ ")).toBe(true);
@@ -377,7 +429,7 @@ describe("orchestrator panel", () => {
 
 	test("wraps long rows onto several lines instead of cutting them off", () => {
 		const task = "fix the parser in the tree code";
-		const row = buildAgentRows({ agents: [agent({ taskId: "task-1", task })], selectedIndex: 0 }, undefined)[1]!;
+		const row = buildAgentRows({ agents: [agent({ taskId: "task-1", task })], selectedIndex: 0 }, undefined)[2]!;
 		const wrapped = wrapRowText(row, 20);
 
 		expect(wrapped.length).toBeGreaterThan(1);
@@ -447,15 +499,21 @@ describe("orchestrator panel", () => {
 		expect(agents[1]?.text.startsWith("›")).toBe(true);
 	});
 
-	test("renders panel hints from the keybinding table", () => {
+	test("renders the contextual panel hint from the keybinding table", () => {
 		setKeybindings(new KeybindingsManager({ "app.orchestrator.cancelAgent": "k" }));
-		const hint = stripTerminalSequences(
-			buildAgentRows({ agents: [], selectedIndex: 0 }, undefined)
-				.map((row) => row.text)
-				.join("\n"),
-		);
-		expect(hint).toContain("k Cancel");
-		expect(hint).toContain("Cancel turn");
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "task-1" })]);
+		const hints: string[] = [];
+		panel.onFocusHint = (hint) => hints.push(stripTerminalSequences(hint));
+		panel.focused = true;
+		// The hint shows once when the panel takes focus, not on every focus write.
+		panel.focused = true;
+		expect(hints).toHaveLength(1);
+		expect(hints[0]).toContain("k Cancel");
+		expect(hints[0]).toContain(t("orchestrator.panel.hint.cancelTurn"));
+		// No row carries the hint: the tree ends directly above the footer.
+		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
+		expect(rows.map((row) => stripTerminalSequences(row.text)).join("\n")).not.toContain("k Cancel");
 	});
 
 	test("navigates agents and invokes the cancel and open hooks", () => {
@@ -511,8 +569,8 @@ describe("orchestrator panel", () => {
 		panel.onOpenAgent = open;
 		renderPanel(panel);
 
-		// Row 0 is the orchestrator, then the first and second agents.
-		const result = panel.handleMouse(mouseEvent(2));
+		// Row 0 is the orchestrator, row 1 the pending row, then the first and second agents.
+		const result = panel.handleMouse(mouseEvent(3));
 		expect(result?.handled).toBe(true);
 		expect(panel.getSelectedTaskId()).toBe("task-2");
 		expect(open).toHaveBeenCalledWith("task-2");
@@ -544,12 +602,15 @@ describe("orchestrator panel", () => {
 		panel.onOpenAgent = open;
 		panel.onOpenMain = openMain;
 
+		// Up passes the pending row on its way to the orchestrator row.
+		panel.handleInput("\x1b[A");
 		panel.handleInput("\x1b[A");
 		expect(panel.getSelectedTaskId()).toBeUndefined();
 		panel.handleInput("\r");
 		expect(openMain).toHaveBeenCalledOnce();
 		expect(open).not.toHaveBeenCalled();
 
+		panel.handleInput("\x1b[B");
 		panel.handleInput("\x1b[B");
 		expect(panel.getSelectedTaskId()).toBe("task-1");
 		panel.handleInput("\x1b[A");
@@ -569,6 +630,7 @@ describe("orchestrator panel", () => {
 
 		// Move the cursor onto the root row, then try the task actions.
 		panel.handleInput("\x1b[A");
+		panel.handleInput("\x1b[A");
 		panel.handleInput("x");
 		panel.handleInput("\r");
 
@@ -577,23 +639,34 @@ describe("orchestrator panel", () => {
 		expect(openMain).toHaveBeenCalledOnce();
 	});
 
-	test("reports the selected agent id and nothing for non-agent rows", () => {
+	test("cancels only the selected agent and nothing from the main row", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" }), agent({ taskId: "task-2" })]);
+		const cancel = vi.fn();
+		const cancelTurn = vi.fn();
+		panel.onCancelAgent = cancel;
+		panel.onCancelTurn = cancelTurn;
 
 		// The first agent owns the cursor after setAgents.
-		expect(panel.getSelectedAgentId()).toBe("task-1");
+		expect(panel.getSelectedTaskId()).toBe("task-1");
 		panel.handleInput("\x1b[B");
-		expect(panel.getSelectedAgentId()).toBe("task-2");
+		panel.handleInput("x");
+		expect(cancel).toHaveBeenLastCalledWith("task-2");
+		// Escape interrupts the orchestrator's turn even with an agent selected; it cancels no agent.
+		panel.handleInput("\x1b");
+		expect(cancelTurn).toHaveBeenCalledOnce();
+		expect(cancel).toHaveBeenCalledOnce();
 
-		// The main row is not a task, so ESC must not cancel anything from it.
+		// The main row is not a task, so the cancel-agent key must not cancel anything from it.
+		panel.handleInput("\x1b[A");
 		panel.handleInput("\x1b[A");
 		panel.handleInput("\x1b[A");
 		expect(panel.getSelectedTaskId()).toBeUndefined();
-		expect(panel.getSelectedAgentId()).toBeUndefined();
+		panel.handleInput("x");
+		expect(cancel).toHaveBeenCalledOnce();
 	});
 
-	test("reports no agent id while a worktree group header is selected", async () => {
+	test("selects no agent while a worktree group header is selected", async () => {
 		const panel = await groupedPanel(
 			[worktree({ id: "wt-a", name: "alpha" })],
 			[agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })],
@@ -602,7 +675,7 @@ describe("orchestrator panel", () => {
 
 		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("alpha"))));
 		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
-		expect(panel.getSelectedAgentId()).toBeUndefined();
+		expect(panel.getSelectedTaskId()).toBeUndefined();
 	});
 
 	test("selects the agent when its todo row is clicked without opening it", () => {
@@ -638,8 +711,8 @@ describe("orchestrator panel", () => {
 		renderPanel(panel, 20, 20);
 		expect(panel.getSelectedTaskId()).toBe("task-1");
 
-		// Line 0 is the orchestrator row, so line 2 wraps the first agent.
-		const result = panel.handleMouse(mouseEvent(2));
+		// Lines 0 and 1 are the orchestrator and pending rows, so line 3 wraps the first agent.
+		const result = panel.handleMouse(mouseEvent(3));
 
 		expect(result?.handled).toBe(true);
 		expect(open).toHaveBeenCalledWith("task-1");
@@ -655,8 +728,8 @@ describe("orchestrator panel", () => {
 
 		panel.handleMouse(mouseEvent(0));
 
-		// Row 0 holds the orchestrator and each agent owns one row.
-		expect(open).toHaveBeenCalledWith("task-4");
+		// Rows 0 and 1 hold the orchestrator and pending rows; each agent owns one row.
+		expect(open).toHaveBeenCalledWith("task-3");
 	});
 
 	test("keeps an unselected agent row collapsed at the task budget", () => {
@@ -713,8 +786,8 @@ describe("orchestrator panel", () => {
 			expect(rows[index]?.kind).toBe("agent");
 			expect(rows[index]?.taskId).toBeTruthy();
 		}
-		// The main row is the boundary above the first agent, so Up from A lands on it.
-		expect(rows[nextSelectableRowIndex(rows, aIndex, -1)]?.kind).toBe("main");
+		// The pending row is the boundary above the first agent, so Up from A lands on it.
+		expect(rows[nextSelectableRowIndex(rows, aIndex, -1)]?.kind).toBe("pending");
 
 		// The live panel agrees: Down lands on B and Up returns to A.
 		const panel = new OrchestratorPanelComponent();
@@ -769,8 +842,8 @@ describe("orchestrator panel", () => {
 		panel.onOpenMain = openMain;
 		renderPanel(panel);
 
-		// Row 1 is the agent and row 2 is the hint line.
-		expect(panel.handleMouse(mouseEvent(2))).toMatchObject({ handled: true, focus: true });
+		// Row 2 is the agent and nothing follows it.
+		expect(panel.handleMouse(mouseEvent(3))).toMatchObject({ handled: true, focus: true });
 		expect(panel.handleMouse(mouseEvent(11))).toMatchObject({ handled: true, focus: true });
 		expect(panel.handleMouse(mouseEvent(0, "wheel"))).toBeUndefined();
 		expect(open).not.toHaveBeenCalled();
@@ -812,23 +885,19 @@ describe("orchestrator panel", () => {
 		expect(cells[3]).toBe("CACHE —");
 	});
 
-	test("keeps a measured zero hit rate and drops the cache cell first when narrow", () => {
+	test("keeps all four footer cells, shrinking the labels before any value when narrow", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9, cacheHitRate: 0 });
 
 		const footer = stripTerminalSequences(renderPanel(panel, 38, 20).at(-1) ?? "");
-		expect(footer).toContain("CACHE 0%");
+		expect(footer).toBe("TTFT 1.5s CTX 12% TPS 186.9 CACHE 0%");
 
-		// 30 columns fit TTFT, CTX, and TPS, so the cache cell is the first one dropped.
-		const narrow = stripTerminalSequences(renderPanel(panel, 30, 20).at(-1) ?? "");
-		expect(narrow).not.toContain("CACHE");
-		expect(narrow).toContain("CTX 12%");
-		expect(narrow).not.toContain("…");
-
-		// 14 columns only fit the bare values, so the cache cell is dropped entirely.
-		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14, 20).at(-1) ?? "");
-		expect(valuesOnly).not.toContain("CACHE");
+		// Narrower than the labelled line: the labels go, all four readings stay in order.
+		for (const width of [30, 20]) {
+			const narrow = stripTerminalSequences(renderPanel(panel, width, 20).at(-1) ?? "");
+			expect(narrow).toBe("1.5s·12%·186.9·0%");
+		}
 	});
 
 	test("reports time to first token in ms and switches to seconds past one second", () => {
@@ -872,19 +941,16 @@ describe("orchestrator panel", () => {
 		expect(footer).not.toContain("…");
 	});
 
-	test("drops the context cell before it cuts a timing value", () => {
+	test("never cuts a timing value while the readings fit", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "task-1" })]);
 		panel.setMetrics({ ttftMs: 1500, contextPercent: 12, tokensPerSecond: 186.9 });
 
 		const narrow = stripTerminalSequences(renderPanel(panel, 20, 20).at(-1) ?? "");
-		expect(narrow).toContain("TTFT 1.5s");
-		expect(narrow).toContain("TPS 186.9");
+		expect(narrow).toContain("1.5s");
+		expect(narrow).toContain("12%");
+		expect(narrow).toContain("186.9");
 		expect(narrow).not.toContain("…");
-
-		const valuesOnly = stripTerminalSequences(renderPanel(panel, 14, 20).at(-1) ?? "");
-		expect(valuesOnly).toContain("1.5s");
-		expect(valuesOnly).toContain("186.9");
 	});
 
 	test("shows a placeholder instead of a zero output rate", () => {
@@ -902,7 +968,7 @@ describe("orchestrator panel", () => {
 		panel.setAgents([agent({ taskId: "task-1" }), agent({ taskId: "task-2", role: "reviewer" })]);
 		panel.setMetricsProvider(() => ({ ttftMs: 90, contextPercent: 11, tokensPerSecond: 5 }));
 		panel.refresh();
-		const footer = () => stripTerminalSequences(renderPanel(panel).at(-1) ?? "");
+		const footer = () => stripTerminalSequences(renderPanel(panel, 38).at(-1) ?? "");
 
 		expect(footer()).toContain("CTX 11%");
 		panel.handleInput("\x1b[B");
@@ -1153,11 +1219,11 @@ describe("orchestrator panel", () => {
 		}
 	});
 
-	test("falls back to the raw worktree id and localizes the root label", () => {
+	test("never shows a raw worktree id and localizes the root label", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [
-					agent({ taskId: "task-1", status: "completed", worktreeId: "wt-unknown" }),
+					agent({ taskId: "task-1", status: "completed", worktreeId: "wt-0a1b2c3d" }),
 					agent({ taskId: "task-2", status: "completed" }),
 				],
 				selectedIndex: 0,
@@ -1168,7 +1234,9 @@ describe("orchestrator panel", () => {
 		);
 		const labels = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.text);
 		const done = t("orchestrator.groupPhase.done", { count: 1 });
-		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} wt-unknown ${done}`);
+		// A worktree the list has not loaded yet reads as the neutral placeholder, never as its id.
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.unnamed")} ${done}`);
+		expect(labels.join("\n")).not.toContain("wt-0a1b2c3d");
 		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.root")} ${done}`);
 
 		setLocale("zh");
@@ -1201,9 +1269,10 @@ describe("orchestrator panel", () => {
 			undefined,
 		);
 		expect(rows[0]?.kind).toBe("main");
-		// The single hierarchy has no tab row: every row is a main, group, agent, todo, or empty row.
+		expect(rows[1]?.kind).toBe("pending");
+		// The single hierarchy has no tab row: every row is a main, pending, group, agent, or todo row.
 		const kinds = new Set(rows.map((row) => row.kind));
-		for (const kind of kinds) expect(["main", "worktreeGroup", "agent", "todo", "empty"]).toContain(kind);
+		for (const kind of kinds) expect(["main", "pending", "worktreeGroup", "agent", "todo"]).toContain(kind);
 
 		const panel = new OrchestratorPanelComponent();
 		const provider = fakeWorktreeProvider([worktree({ id: "wt-a", name: "alpha" })]);
@@ -1211,7 +1280,7 @@ describe("orchestrator panel", () => {
 		await flushWorktreeRefresh();
 		panel.setAgents([agent({ taskId: "task-1", worktreeId: "wt-a" })]);
 		const lines = renderPanel(panel, 40, 20).map(stripTerminalSequences);
-		expect(lines[0]).toContain(t("orchestrator.panel.orchestratorRunning"));
+		expect(lines[0]).toContain(t("orchestrator.panel.orchestratorIdle"));
 		expect(lines.some((line) => line.includes(t("orchestrator.panel.agentsTab")))).toBe(false);
 		expect(lines.some((line) => line.includes(t("orchestrator.panel.worktreesTab")))).toBe(false);
 	});
@@ -1269,7 +1338,8 @@ describe("orchestrator panel", () => {
 		);
 		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
 
-		// Move the cursor onto the alpha header without expanding it.
+		// Move the cursor past the pending row and the root worktree onto the alpha header.
+		panel.handleInput("\x1b[B");
 		panel.handleInput("\x1b[B");
 		panel.handleInput("\x1b[B");
 		expect(panel.getSelectedWorktreeId()).toBe("wt-a");
@@ -1372,9 +1442,13 @@ describe("orchestrator panel", () => {
 			],
 		);
 		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
-
-		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("wt-a"))));
-		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("wt-b"))));
+		// Neither worktree is in the list, so both read as the unnamed placeholder: alpha comes first.
+		const unnamed = (nth: number) =>
+			lines()
+				.map((line, index) => (line.includes(t("orchestrator.worktree.unnamed")) ? index : -1))
+				.filter((index) => index >= 0)[nth]!;
+		panel.handleMouse(mouseEvent(unnamed(0)));
+		panel.handleMouse(mouseEvent(unnamed(1)));
 		expect(panel.getExpandedWorktreeIds().sort()).toEqual(["wt-a", "wt-b"]);
 
 		// The beta group disappears with its last agent, so its expansion is dropped.
@@ -1428,7 +1502,7 @@ describe("orchestrator panel", () => {
 		) {
 			visited.push(rows[index]!.kind);
 		}
-		expect(visited).toEqual(["main", "worktreeGroup", "worktreeGroup", "agent", "agent", "worktreeGroup"]);
+		expect(visited).toEqual(["main", "pending", "worktreeGroup", "worktreeGroup", "agent", "agent", "worktreeGroup"]);
 		expect(visited).not.toContain("todo");
 		expect(visited).not.toContain("empty");
 
@@ -1437,6 +1511,7 @@ describe("orchestrator panel", () => {
 		panel.setWorktreeProvider(provider.list, provider.isInUse);
 		await flushWorktreeRefresh();
 		panel.setAgents([agent({ taskId: "a1", worktreeId: "wt-a" })]);
+		panel.handleInput("\x1b[B");
 		panel.handleInput("\x1b[B");
 		expect(panel.getSelectedWorktreeId()).toBe("root");
 		panel.handleInput("\x1b[B");
@@ -1477,7 +1552,7 @@ describe("orchestrator panel", () => {
 			agent({ taskId: "b1", worktreeId: "wt-b" }),
 		]);
 		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
-		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("wt-a"))));
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes(t("orchestrator.worktree.unnamed")))));
 		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("worker"))));
 		expect(panel.getSelectedTaskId()).toBe("a1");
 
@@ -1781,45 +1856,32 @@ describe("orchestrator panel", () => {
 		expect(remove).not.toHaveBeenCalled();
 	});
 
-	test("shows contextual worktree hints for a selected header and omits integrate and remove for root", () => {
-		const base = {
-			agents: [agent({ taskId: "a1", worktreeId: "wt-a" })],
-			selectedIndex: 0,
-			worktreeGrouping: true,
-			worktrees: [{ id: "wt-a", name: "alpha" }],
-		};
-		const footer = (selectedWorktreeId: string | undefined): string =>
-			stripTerminalSequences(
-				buildAgentRows(
-					{
-						...base,
-						selectedWorktreeId,
-						expandedWorktreeIds: selectedWorktreeId === undefined ? [] : [selectedWorktreeId],
-					},
-					undefined,
-				).at(-1)?.text ?? "",
-			);
+	test("shows contextual hints for the selected row and omits integrate and remove for root", () => {
+		const hint = (selection: Parameters<typeof panelHint>[0], worktreeId?: string): string =>
+			stripTerminalSequences(panelHint(selection, worktreeId));
 
-		const nonRoot = footer("wt-a");
+		const nonRoot = hint("worktree", "wt-a");
 		expect(nonRoot).toContain(t("orchestrator.worktree.hint.create"));
 		expect(nonRoot).toContain(t("orchestrator.worktree.hint.integrate"));
 		expect(nonRoot).toContain(t("orchestrator.worktree.hint.remove"));
 
-		const root = footer("root");
+		const root = hint("worktree", "root");
 		expect(root).toContain(t("orchestrator.worktree.hint.create"));
 		expect(root).not.toContain(t("orchestrator.worktree.hint.integrate"));
 		expect(root).not.toContain(t("orchestrator.worktree.hint.remove"));
 
-		const none = footer(undefined);
-		expect(none).not.toContain(t("orchestrator.worktree.hint.create"));
-		expect(none).not.toContain(t("orchestrator.worktree.hint.integrate"));
-		expect(none).not.toContain(t("orchestrator.worktree.hint.remove"));
+		const agentHint = hint("agent");
+		expect(agentHint).not.toContain(t("orchestrator.worktree.hint.create"));
+		expect(agentHint).toContain(t("orchestrator.panel.hint.cancel"));
 
-		// The confirm key toggles expansion on a header and opens an agent elsewhere.
+		// The confirm key toggles expansion on a worktree row and opens every other row.
 		expect(nonRoot).toContain(t("orchestrator.panel.hint.toggle"));
 		expect(nonRoot).not.toContain(t("orchestrator.panel.hint.open"));
-		expect(none).toContain(t("orchestrator.panel.hint.open"));
-		expect(none).not.toContain(t("orchestrator.panel.hint.toggle"));
+		expect(agentHint).toContain(t("orchestrator.panel.hint.open"));
+		// Escape interrupts the orchestrator's turn from every row.
+		for (const selection of ["main", "pending", "task", "worktree", "agent"] as const) {
+			expect(hint(selection)).toContain(`escape ${t("orchestrator.panel.hint.cancelTurn")}`);
+		}
 	});
 
 	test("resolves worktree action bindings from the keybinding singleton", async () => {
@@ -1957,31 +2019,109 @@ describe("read-only agent transcript", () => {
 		expect(back).toHaveBeenCalledTimes(2);
 	});
 
-	test("shows the decisions waiting and the task tree above the agents", () => {
+	test("orders the pending row, the root worktree, then the task tree", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [agent({ taskId: "task-1" })],
 				selectedIndex: 0,
 				pendingCount: 2,
 				expandedTaskIds: ["t-1"],
+				expandedWorktreeIds: [taskWorktreeKey("t-1", "root")],
 				tasks: [
 					{
 						taskId: "t-1",
 						title: "保存按钮",
-						done: 1,
-						total: 3,
 						worktrees: [{ worktreeId: "root", subtasks: [{ role: "scout", state: "succeeded" }] }],
 					},
 				],
 			},
 			undefined,
 		);
+		expect(rows.map((row) => row.kind)).toEqual([
+			"main",
+			"pending",
+			"worktreeGroup",
+			"task",
+			"worktreeGroup",
+			"taskDetail",
+		]);
 		const texts = rows.map((row) => row.text);
 		expect(texts[1]).toContain(t("orchestrator.panel.pending", { count: 2 }));
-		expect(texts[2]).toContain("保存按钮");
-		expect(texts[2]).toContain(t("orchestrator.panel.taskProgress", { done: 1, total: 3 }));
-		expect(texts[3]).toContain("root");
-		expect(texts[4]).toContain("scout succeeded");
+		expect(rows[2]).toMatchObject({ worktreeId: "root" });
+		expect(rows[2]?.taskId).toBeUndefined();
+		expect(texts[3]).toContain("保存按钮");
+		expect(texts[4]).toContain(t("orchestrator.worktree.root"));
+		expect(texts[5]).toContain("scout succeeded");
+	});
+
+	test("keeps the root worktree with its unassigned agents visible next to the tasks", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({ taskId: "root-scout", role: "scout", task: "survey the repo" }),
+					agent({ taskId: "worker-1", task: "task work" }),
+					agent({ taskId: "lead-1", role: "lead", task: "lead work" }),
+				],
+				selectedIndex: 0,
+				expandedWorktreeIds: ["root"],
+				tasks: [
+					{
+						taskId: "t-1",
+						leadAssignmentId: "lead-1",
+						title: "保存按钮",
+						worktrees: [
+							{ worktreeId: "root", subtasks: [{ role: "worker", state: "running", assignmentId: "worker-1" }] },
+						],
+					},
+				],
+			},
+			undefined,
+		);
+		const rootIndex = rows.findIndex((row) => row.kind === "worktreeGroup" && row.taskId === undefined);
+		expect(rows[rootIndex]?.worktreeId).toBe("root");
+		const rootAgents = rows
+			.filter((row, index) => row.kind === "agent" && index > rootIndex)
+			.map((row) => row.taskId);
+		// The task owns its lead and its worker; only the root scout hangs off the root worktree.
+		expect(rootAgents).toEqual(["root-scout"]);
+	});
+
+	test("counts task progress from todos only, lead included, and shows ✓0/0 without todos", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [
+					agent({
+						taskId: "lead-1",
+						role: "lead",
+						todos: [
+							{ content: "freeze", status: "completed" },
+							{ content: "deliver", status: "pending" },
+						],
+					}),
+					agent({ taskId: "worker-1", todos: [{ content: "fix", status: "completed" }] }),
+				],
+				selectedIndex: 0,
+				tasks: [
+					{
+						taskId: "t-1",
+						leadAssignmentId: "lead-1",
+						title: "with todos",
+						worktrees: [
+							{ worktreeId: "root", subtasks: [{ role: "worker", state: "running", assignmentId: "worker-1" }] },
+						],
+					},
+					{
+						taskId: "t-2",
+						title: "without todos",
+						worktrees: [{ worktreeId: "root", subtasks: [{ role: "scout", state: "succeeded" }] }],
+					},
+				],
+			},
+			undefined,
+		);
+		const tasks = rows.filter((row) => row.kind === "task").map((row) => row.text);
+		expect(tasks[0]).toContain(t("orchestrator.panel.taskProgress", { done: 2, total: 3 }));
+		expect(tasks[1]).toContain(t("orchestrator.panel.taskProgress", { done: 0, total: 0 }));
 	});
 
 	test("drops a task's worktree row once the snapshot no longer lists the worktree", () => {
@@ -1996,10 +2136,12 @@ describe("read-only agent transcript", () => {
 					{
 						taskId: "t-1",
 						title: "保存按钮",
-						done: 0,
-						total: 1,
 						worktrees: [
-							{ worktreeId: "wt-removed", subtasks: [{ role: "scout", state: "succeeded" }] },
+							{
+								worktreeId: "wt-removed",
+								worktreeName: "gone",
+								subtasks: [{ role: "scout", state: "succeeded" }],
+							},
 							{ worktreeId: "root", subtasks: [] },
 						],
 					},
@@ -2009,8 +2151,35 @@ describe("read-only agent transcript", () => {
 		);
 		const texts = rows.map((row) => row.text).join("\n");
 		// The removed worktree stops rendering even though the task store still holds its id.
-		expect(texts).not.toContain("wt-removed");
-		expect(texts).toContain("root");
+		expect(texts).not.toContain("gone");
+		expect(texts).toContain(t("orchestrator.worktree.root"));
+	});
+
+	test("names a task's worktree row and never shows its id", () => {
+		const rows = buildAgentRows(
+			{
+				agents: [],
+				selectedIndex: 0,
+				expandedTaskIds: ["t-1"],
+				tasks: [
+					{
+						taskId: "t-1",
+						title: "保存按钮",
+						worktrees: [
+							{ worktreeId: "wt-1234abcd", worktreeName: "save-button", subtasks: [] },
+							{ worktreeId: "wt-5678abcd", subtasks: [] },
+						],
+					},
+				],
+			},
+			undefined,
+		);
+		const worktreeRows = rows.filter((row) => row.kind === "worktreeGroup" && row.taskId === "t-1");
+		expect(worktreeRows.map((row) => row.text.trim())).toEqual([
+			`${GROUP_GLYPH_COLLAPSED} save-button`,
+			`${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.unnamed")}`,
+		]);
+		expect(rows.map((row) => row.text).join("\n")).not.toMatch(/wt-[\da-f]{8}/);
 	});
 
 	test("renders worktrees no task claims below the task tree", () => {
@@ -2027,11 +2196,10 @@ describe("read-only agent transcript", () => {
 					{
 						taskId: "t-1",
 						title: "保存按钮",
-						done: 0,
-						total: 1,
 						worktrees: [{ worktreeId: "wt-task", worktreeName: "分支任务", subtasks: [] }],
 					},
 				],
+				expandedTaskIds: ["t-1"],
 			},
 			undefined,
 		);
@@ -2040,14 +2208,60 @@ describe("read-only agent transcript", () => {
 		expect(texts).toContain("scratch");
 		// A claimed worktree missing from the snapshot still does not render.
 		expect(texts).not.toContain("分支任务");
+		expect(rows.findIndex((row) => row.text.includes("scratch"))).toBeGreaterThan(
+			rows.findIndex((row) => row.kind === "task"),
+		);
 	});
 
-	test("leaves the tree out when the host has no task store", () => {
-		const rows = buildAgentRows({ agents: [agent({ taskId: "task-1" })], selectedIndex: 0 }, undefined);
-		expect(rows.some((row) => row.kind === "pending" || row.kind === "task")).toBe(false);
+	test("expands a task and then its worktree with the keyboard and still opens the lead", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([
+			agent({ taskId: "worker-1", task: "worker work", todos: [{ content: "edit the form", status: "pending" }] }),
+		]);
+		panel.setTaskProvider(() => [
+			{
+				taskId: "t-1",
+				leadAssignmentId: "lead-1",
+				title: "保存按钮",
+				worktrees: [
+					{
+						worktreeId: "wt-1234abcd",
+						worktreeName: "save-button",
+						subtasks: [{ role: "worker", state: "running", assignmentId: "worker-1" }],
+					},
+				],
+			},
+		]);
+		const open = vi.fn();
+		panel.onOpenAgent = open;
+		panel.refresh();
+		const text = () => renderPanel(panel, 40, 20).map(stripTerminalSequences).join("\n");
+		const right = "\x1b[C";
+		const left = "\x1b[D";
+
+		// main → pending → root worktree → task.
+		for (let step = 0; step < 3; step += 1) panel.handleInput("\x1b[B");
+		expect(text()).not.toContain("save-button");
+		panel.handleInput(right);
+		expect(text()).toContain("save-button");
+		expect(text()).not.toContain("worker work");
+
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+		panel.handleInput(right);
+		expect(text()).toContain("worker work");
+		expect(text()).toContain("edit the form");
+
+		// Left collapses the worktree, then moves to its task; Enter opens the lead from there.
+		panel.handleInput(left);
+		expect(text()).not.toContain("worker work");
+		panel.handleInput(left);
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		panel.handleInput("\r");
+		expect(open).toHaveBeenCalledWith("lead-1");
 	});
 
-	test("selects a task node, expands its worktrees and opens its lead session", () => {
+	test("a click on the task glyph toggles it and a click on its title opens the lead", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([]);
 		panel.setTaskProvider(() => [
@@ -2055,24 +2269,65 @@ describe("read-only agent transcript", () => {
 				taskId: "t-1",
 				leadAssignmentId: "lead-1",
 				title: "保存按钮",
-				done: 1,
-				total: 3,
 				worktrees: [{ worktreeId: "root", subtasks: [{ role: "scout", state: "succeeded" }] }],
 			},
 		]);
 		const open = vi.fn();
 		panel.onOpenAgent = open;
 		panel.refresh();
-		renderPanel(panel);
+		const text = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		const taskLine = text().findIndex((line) => line.includes("保存按钮"));
 
-		// Row 0 is the orchestrator line, row 1 the task node.
-		panel.handleMouse(mouseEvent(1));
-		expect(panel.getSelectedTaskId()).toBeUndefined();
-		expect(renderPanel(panel).map(stripTerminalSequences).join("\n")).toContain("scout succeeded");
+		panel.handleMouse(mouseEvent(taskLine));
+		expect(open).not.toHaveBeenCalled();
+		expect(text().join("\n")).toContain(t("orchestrator.worktree.root"));
 
-		// Confirming a task node opens the lead that owns it.
-		panel.handleInput("\r");
+		const result = panel.handleMouse({ ...mouseEvent(taskLine), x: 8 });
 		expect(open).toHaveBeenCalledWith("lead-1");
+		// Opening the lead hands the keyboard to its view.
+		expect(result?.focus).toBeUndefined();
+	});
+
+	test("keeps the selected row across data refreshes until it disappears", () => {
+		const panel = new OrchestratorPanelComponent();
+		let tasks: OrchestratorPanelTask[] = [
+			{
+				taskId: "t-1",
+				title: "保存按钮",
+				worktrees: [
+					{
+						worktreeId: "wt-1234abcd",
+						worktreeName: "save-button",
+						subtasks: [{ role: "worker", state: "running", assignmentId: "worker-1" }],
+					},
+				],
+			},
+		];
+		let agents = [agent({ taskId: "worker-1" })];
+		panel.setDataProvider(() => agents);
+		panel.setTaskProvider(() => tasks);
+		panel.refresh();
+		for (let step = 0; step < 3; step += 1) panel.handleInput("\x1b[B");
+		panel.handleInput("\x1b[C");
+		panel.handleInput("\x1b[B");
+		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+
+		// Agent and metric refreshes keep the cursor where it is.
+		agents = [agent({ taskId: "worker-1", status: "completed", todos: [{ content: "done", status: "completed" }] })];
+		panel.refresh();
+		panel.setMetrics({ ttftMs: 10 });
+		expect(panel.getSelectedWorktreeId()).toBe("wt-1234abcd");
+
+		// The worktree row goes away: the cursor falls back to its task.
+		tasks = [{ taskId: "t-1", title: "保存按钮", worktrees: [] }];
+		panel.refresh();
+		expect(panel.getSelectedWorktreeId()).toBeUndefined();
+		expect(panel.getHint()).toContain(t("orchestrator.panel.hint.delete"));
+
+		// The task goes away too: the cursor returns to the orchestrator row.
+		tasks = [];
+		panel.refresh();
+		expect(stripTerminalSequences(renderPanel(panel, 40, 20)[0] ?? "").startsWith("›")).toBe(true);
 	});
 
 	test("shows token spend and attempts on the task row", () => {
@@ -2080,16 +2335,7 @@ describe("read-only agent transcript", () => {
 			{
 				agents: [],
 				selectedIndex: 0,
-				tasks: [
-					{
-						taskId: "t-1",
-						title: "保存按钮",
-						done: 1,
-						total: 3,
-						cost: { tokens: 1234, attempts: 3 },
-						worktrees: [],
-					},
-				],
+				tasks: [{ taskId: "t-1", title: "保存按钮", cost: { tokens: 1234, attempts: 3 }, worktrees: [] }],
 			},
 			undefined,
 		);
@@ -2107,8 +2353,6 @@ describe("read-only agent transcript", () => {
 					{
 						taskId: "t-1",
 						title: "保存按钮",
-						done: 1,
-						total: 3,
 						cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000 },
 						worktrees: [],
 					},
@@ -2135,8 +2379,6 @@ describe("read-only agent transcript", () => {
 				{
 					taskId: "t-1",
 					title: "保存按钮",
-					done: 0,
-					total: 1,
 					cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000, ...(over ? { over: true } : {}) },
 					worktrees: [],
 				},
@@ -2156,8 +2398,6 @@ describe("read-only agent transcript", () => {
 			{
 				taskId: "t-1",
 				title: "保存按钮",
-				done: 0,
-				total: 1,
 				worktrees: [
 					{
 						worktreeId: "root",
@@ -2169,20 +2409,22 @@ describe("read-only agent transcript", () => {
 		const deleted = vi.fn();
 		panel.onDeleteSelection = deleted;
 		panel.refresh();
-		renderPanel(panel);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
 		const deleteKey = "D"; // shift+d, as the terminal delivers it
 
-		// Row 0 is the orchestrator line, row 1 the task node.
-		panel.handleMouse(mouseEvent(1));
+		// A click on the glyph selects and expands the task without opening anything.
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
 		panel.handleInput(deleteKey);
 		expect(deleted).toHaveBeenLastCalledWith({ taskId: "t-1" });
 
-		// The click above already expanded the task, so the worktree row sits at row 2.
-
-		const rows = stripTerminalSequences(renderPanel(panel).join("\n"));
-		expect(rows).toContain("root");
-		panel.handleMouse(mouseEvent(2));
+		// The task's worktree row sits below the task row.
+		const taskLine = lines().findIndex((line) => line.includes("保存按钮"));
+		panel.handleMouse(mouseEvent(taskLine + 1));
 		panel.handleInput(deleteKey);
 		expect(deleted).toHaveBeenLastCalledWith({ worktreeId: "root" });
+
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("worker work"))));
+		panel.handleInput(deleteKey);
+		expect(deleted).toHaveBeenLastCalledWith({ assignmentId: "assignment-1" });
 	});
 });

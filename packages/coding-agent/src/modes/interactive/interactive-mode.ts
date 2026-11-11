@@ -73,6 +73,7 @@ import type { AgentRole } from "../../core/agent-roles.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
+import { AttentionTracker, attentionNotices } from "../../core/attention.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -84,7 +85,7 @@ import {
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
 import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
-import { notifyTaskCompletion } from "../../core/desktop-notification.ts";
+import { notifyDesktop, notifyTaskCompletion } from "../../core/desktop-notification.ts";
 import type {
 	AskQuestion,
 	AutocompleteProviderFactory,
@@ -186,11 +187,20 @@ import {
 import {
 	type OrchestratorPanelAgent,
 	OrchestratorPanelComponent,
+	type OrchestratorPanelHealth,
 	type OrchestratorPanelMetrics,
+	type OrchestratorPanelStatus,
 	type OrchestratorPanelTask,
 	type OrchestratorPanelWorktreeControls,
 } from "./components/orchestrator-panel.ts";
-import { createPendingWindow, groupPendingDecisions, type PendingWindowResult } from "./components/pending-window.ts";
+import {
+	createPendingWindow,
+	createPendingWindowState,
+	groupPendingDecisions,
+	type PendingWindowComponent,
+	type PendingWindowQuestion,
+	type PendingWindowTask,
+} from "./components/pending-window.ts";
 import { PromptInput } from "./components/prompt-input.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -226,6 +236,7 @@ import { editInExternalEditor } from "./external-editor.ts";
 import type { InputPane } from "./input-pane.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getDistinctModelName, getModelSearchText } from "./model-search.ts";
+import { setWorktreeNameResolver, worktreeDisplayName } from "./orchestration-activity.ts";
 import {
 	formatAgentMessageLine,
 	isAgentMessage,
@@ -732,6 +743,12 @@ export class InteractiveMode {
 	private welcomeScreen: WelcomeScreen | undefined;
 	private orchestratorPanel: OrchestratorPanelComponent | undefined;
 	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView } | undefined;
+	/** The pending-decision view while it is shown in the conversation pane. */
+	private pendingView: PendingWindowComponent | undefined;
+	/** Pending view state (selection, drafts, previous answers) that outlives every open of the view. */
+	private readonly pendingWindowState = createPendingWindowState();
+	/** Which task notices already reached the user, so each fires once per appearance. */
+	private readonly attentionTracker = new AttentionTracker();
 	private orchestratorPanelUnsubscribes: Array<() => void> = [];
 	/** Set once a conversation message is rendered; the landing page is shown until then. */
 	private conversationStarted = false;
@@ -1170,13 +1187,16 @@ export class InteractiveMode {
 			() => this.orchestratorTaskRows(),
 			() => this.runtimeHost.orchestrator?.pendingDecisions?.() ?? 0,
 		);
+		this.orchestratorPanel.setStatusProvider(() => this.syncOrchestrationStatus());
+		// The sidebar body has no hint row; the contextual keys show once when the panel takes focus.
+		this.orchestratorPanel.onFocusHint = (hint) => this.showStatus(hint);
 		this.orchestratorPanel.onUpdate = () => this.ui.requestRender();
 		this.orchestratorPanel.onClose = () => {
 			this.sidebarEnabled = false;
 			this.syncSidebarFocus();
 			this.ui.requestRender();
 		};
-		this.orchestratorPanel.onCancelTurn = () => this.cancelCurrentOperation();
+		this.orchestratorPanel.onCancelTurn = () => this.cancelRunningTurn();
 		// The panel's clipboard services come from the renderer, like every other pane's.
 		this.orchestratorPanel.onCopy = () =>
 			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
@@ -1191,7 +1211,7 @@ export class InteractiveMode {
 		this.orchestratorPanel.onDeleteSelection = (target) => void this.deleteOrchestrationNode(target);
 		this.orchestratorPanel.onOpenPending = () => {
 			if (this.focusOpenDialog()) return;
-			void this.openPendingDecisions();
+			this.openPendingView();
 		};
 		this.orchestratorPanel.onCancelAgent = (taskId) => this.cancelOrchestratorAgent(taskId);
 		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
@@ -1204,7 +1224,7 @@ export class InteractiveMode {
 		const viewport = createChatViewport({
 			document: this.transcriptHost,
 			emptyState: this.welcomeScreen,
-			isEmpty: () => !this.conversationStarted && !this.agentView,
+			isEmpty: () => !this.conversationStarted && !this.agentView && !this.pendingView,
 			pendingMessages: this.pendingMessagesContainer,
 			status: this.statusContainer,
 			widgetsAbove: this.widgetContainerAbove,
@@ -1248,10 +1268,11 @@ export class InteractiveMode {
 				this.ui.getFocusedComponent() === this.editor ||
 				(TuiLayouts.isFocusable(this.editor) && this.editor.focused),
 			onClearEditorSelection: () => this.editor.clearTextSelection?.(),
-			onCancelTurn: () => this.cancelCurrentOperation(),
+			onCancelTurn: () => this.cancelRunningTurn(),
 			onCopy: () => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
-			// The read-only child transcript owns the pane's keys and click focus while it is open.
-			keyboardOwner: () => this.agentView?.view,
+			// The read-only child transcript or the pending-decision view owns the pane's keys and click
+			// focus while it is open.
+			keyboardOwner: () => this.agentView?.view ?? this.pendingView,
 		});
 		this.transcriptScrollView = viewport.transcript;
 		this.inputPane = viewport.inputPane;
@@ -3376,15 +3397,9 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			// ESC is scoped to the selected orchestrator agent. Cancelling it must not abort the root
-			// run, which would stop every sibling through the scheduler's root-abort hook.
-			const selectedAgentId = this.orchestratorPanel?.getSelectedAgentId();
-			if (selectedAgentId !== undefined) {
-				this.cancelOrchestratorAgent(selectedAgentId);
-				return;
-			}
-			// ESC stops the turn the user is looking at: the root orchestrator's own turn here, since no
-			// agent row is selected. Bash and the double-escape navigation follow as before.
+			// ESC always stops the orchestrator's (root session's) own turn, whatever the sidebar has
+			// selected; a sub agent is cancelled with its own key from the sidebar. Bash and the
+			// double-escape navigation follow as before.
 			if (this.session.isStreaming) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
@@ -3515,13 +3530,14 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The read-only child transcript replaces the input frame instead of sitting above it: the whole
-	 * frame (border, title, editor slot, status line, footer) is not rendered while it owns the pane,
-	 * so the conversation takes its rows. Dialogs and selectors borrow the editor slot, so the frame
-	 * comes back whenever one of them is open.
+	 * The read-only child transcript and the pending-decision view replace the input frame instead of
+	 * sitting above it: the whole frame (border, title, editor slot, status line, footer) is not
+	 * rendered while one of them owns the pane, so it takes those rows. The pending view brings its
+	 * own answer field. Dialogs and selectors borrow the editor slot, so the frame comes back whenever
+	 * one of them is open.
 	 */
 	private isInputFrameVisible(): boolean {
-		if (!this.agentView) return true;
+		if (!this.agentView && !this.pendingView) return true;
 		return this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
 	}
 
@@ -3555,7 +3571,10 @@ export class InteractiveMode {
 		return this.ui instanceof TuiAltScreen ? this.ui.isTerminalFocused : this.terminalFocused;
 	}
 
-	/** Escape in a non-editor pane cancels the running turn, if there is one. */
+	/**
+	 * Escape outside the editor (sidebar, conversation pane) interrupts the root session's running
+	 * turn, if there is one. It never cancels a sub agent; the sidebar's cancel-agent key does that.
+	 */
 	private cancelRunningTurn(): void {
 		if (this.session.isStreaming) {
 			this.restoreQueuedMessagesToEditor({ abort: true });
@@ -3571,21 +3590,6 @@ export class InteractiveMode {
 		void scheduler
 			.cancel(taskId)
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
-	}
-
-	/**
-	 * ESC scope: cancel the selected orchestrator agent when the panel has one. In orchestration mode
-	 * with no agent selected, ESC does not abort the root run. Outside orchestration it keeps the
-	 * previous cancel-the-running-turn behavior.
-	 */
-	private cancelCurrentOperation(): void {
-		const selectedAgentId = this.orchestratorPanel?.getSelectedAgentId();
-		if (selectedAgentId !== undefined) {
-			this.cancelOrchestratorAgent(selectedAgentId);
-			return;
-		}
-		if (this.runtimeHost.orchestrator !== undefined) return;
-		this.cancelRunningTurn();
 	}
 
 	/**
@@ -3705,8 +3709,20 @@ export class InteractiveMode {
 			worktrees ? (id) => this.orchestratorWorktreeControls()?.isInUse(id) ?? true : undefined,
 		);
 		if (worktrees) void this.refreshWorktreeStatusesOnce(worktrees);
+		// Activity lines name worktrees for humans; the internal ids never reach the transcript.
+		setWorktreeNameResolver(orchestrator ? (id) => orchestrator.worktreeName?.(id) : undefined);
+		this.attentionTracker.reset();
 		if (!orchestrator) return;
 		const refresh = () => this.orchestratorPanel?.refresh();
+		// Tier-3 watchdog notices go straight to the human, like a task that needs a decision.
+		const unsubscribeNotices = orchestrator.subscribeNotices?.((notice) => {
+			const title = notice.taskId
+				? orchestrator.taskTrees?.().find((task) => task.taskId === notice.taskId)?.title
+				: undefined;
+			this.notifyHuman(t("orchestrator.notify.watchdogTitle"), title ? `${title}: ${notice.text}` : notice.text);
+			refresh();
+		});
+		if (unsubscribeNotices) this.orchestratorPanelUnsubscribes.push(unsubscribeNotices);
 		this.orchestratorPanelUnsubscribes.push(
 			orchestrator.scheduler.subscribe((event) => {
 				if (event.type === "task") refresh();
@@ -3919,33 +3935,41 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Task trees with the token spend, elapsed duration and attempt count each task row shows. */
+	/**
+	 * Task trees with what each task row shows: token spend (lead included), elapsed duration and
+	 * attempt count, plus whether the lead or a subtask is working.
+	 */
 	private orchestratorTaskRows(): OrchestratorPanelTask[] {
 		const orchestrator = this.runtimeHost.orchestrator;
 		const trees = orchestrator?.taskTrees?.() ?? [];
 		if (!orchestrator) return trees;
 		const assignments = orchestrator.scheduler.list();
+		const working = new Set(
+			(orchestrator.taskStates?.() ?? []).filter((state) => state.working).map((state) => state.taskId),
+		);
 		const now = Date.now();
 		// A task whose cost is above one of the thresholds renders its label red; the thresholds are
 		// settings because "over the threshold" stays the user's call, not a hard limit.
 		const orchestration = this.settingsManager.getSettings().orchestration;
 		const redMinutes = orchestration?.costRedMinutes ?? 120;
 		const redTokens = orchestration?.costRedTokens ?? 1_000_000;
+		const sessionTokens = (assignmentId: string): number => {
+			const assignment = assignments.find((item) => item.id === assignmentId);
+			return findTaskSession(orchestrator, assignmentId, assignment?.agentId)?.getSessionStats().tokens.total ?? 0;
+		};
 		return trees.map((tree) => {
-			let tokens = 0;
+			let tokens = tree.leadAssignmentId ? sessionTokens(tree.leadAssignmentId) : 0;
 			let attempts = 0;
 			for (const worktree of tree.worktrees) {
 				for (const subtask of worktree.subtasks) {
 					attempts += subtask.attempt ?? 1;
-					if (!subtask.assignmentId) continue;
-					const assignment = assignments.find((item) => item.id === subtask.assignmentId);
-					const session = findTaskSession(orchestrator, subtask.assignmentId, assignment?.agentId);
-					if (session) tokens += session.getSessionStats().tokens.total;
+					if (subtask.assignmentId) tokens += sessionTokens(subtask.assignmentId);
 				}
 			}
 			const durationMs = (tree.endedAt ?? now) - tree.startedAt;
 			return {
 				...tree,
+				working: working.has(tree.taskId),
 				cost: {
 					tokens,
 					attempts,
@@ -3956,31 +3980,132 @@ export class InteractiveMode {
 		});
 	}
 
-	/** Open the pending-decision window and hand every answer back to the lead that asked. */
-	private async openPendingDecisions(): Promise<void> {
+	/**
+	 * Session-level sidebar state, pulled on every panel refresh: the root's own running state, the
+	 * tasks that need the user, and the stuck facts. It also keeps the human-attention side effects
+	 * in step: a desktop notification the first time a task's notice appears, the terminal's blocked
+	 * indicator while any notice is up, and the open pending view.
+	 */
+	private syncOrchestrationStatus(): OrchestratorPanelStatus {
+		const rootRunning = this.session.isStreaming;
 		const orchestrator = this.runtimeHost.orchestrator;
-		const items = orchestrator?.pendingItems?.() ?? [];
-		if (!items.length || !orchestrator?.answerPending) {
-			this.showStatus(t("orchestrator.pending.none"));
-			return;
+		if (!orchestrator) {
+			this.programStatus.setBlocked("orchestration-attention", undefined);
+			return { rootRunning, attention: 0, health: [] };
 		}
 		const titles = new Map((orchestrator.taskTrees?.() ?? []).map((task) => [task.taskId, task.title]));
-		const tasks = groupPendingDecisions(items, titles);
-		const answers = await this.showExtensionCustom<PendingWindowResult>(
-			(tui, theme, _keybindings, done) => createPendingWindow(tui, theme, tasks, done),
-			{ blocked: { kind: "question", message: t("orchestrator.panel.pending", { count: items.length }) } },
+		const notices = attentionNotices(
+			(orchestrator.pendingItems?.() ?? []).map(({ item }) => item),
+			orchestrator.taskStates?.() ?? [],
 		);
-		if (!answers) return;
-		// One failed delivery must not strand the answers still queued behind it: each decision is
-		// delivered on its own, and the ones the orchestrator no longer knows about are skipped.
-		for (const answer of answers) {
-			try {
-				await orchestrator.answerPending(answer.id, answer.answer);
-			} catch (error) {
-				this.showStatus(error instanceof Error ? error.message : String(error));
-			}
+		for (const notice of this.attentionTracker.update(notices)) {
+			const task = notice.taskId
+				? (titles.get(notice.taskId) ?? t("orchestrator.pending.untitled"))
+				: t("orchestrator.pending.crossTask");
+			this.notifyHuman(
+				t("orchestrator.notify.title"),
+				t("orchestrator.notify.body", { task, what: notice.blocksWhat.join(" · ") }),
+			);
 		}
-		this.showStatus(t("orchestrator.pending.done"));
+		this.programStatus.setBlocked(
+			"orchestration-attention",
+			notices.length > 0
+				? { kind: "question", message: t("orchestrator.attention.status", { count: notices.length }) }
+				: undefined,
+		);
+		this.pendingView?.refresh();
+		const now = Date.now();
+		const health: OrchestratorPanelHealth[] = [];
+		for (const fact of orchestrator.healthFacts?.() ?? []) {
+			// The sidebar only answers "is something stuck, and where"; pending and leak facts stay in
+			// the status command.
+			if (fact.kind !== "dead" && fact.kind !== "retry" && fact.kind !== "silent" && fact.kind !== "integration") {
+				continue;
+			}
+			const where =
+				(fact.taskId ? titles.get(fact.taskId) : undefined) ??
+				(/^wt-[\da-f]{8}$/i.test(fact.subject) ? worktreeDisplayName(fact.subject) : fact.subject);
+			health.push({ kind: fact.kind, where, elapsedMs: Math.max(0, now - fact.since) });
+		}
+		return { rootRunning, attention: notices.length, health };
+	}
+
+	/** One desktop notification for something that needs the user, under the user's notification mode. */
+	private notifyHuman(title: string, message: string): void {
+		notifyDesktop(
+			{ title, message },
+			this.settingsManager.getTaskCompletionNotificationMode(),
+			!this.isTerminalWindowFocused(),
+		);
+	}
+
+	/**
+	 * Show the pending-decision view in the conversation pane. It is a view of its own, like the
+	 * read-only transcript: the root keeps running, answers never pass through the root chat, and the
+	 * view's state lives in {@link pendingWindowState}, so leaving and coming back loses nothing.
+	 */
+	private openPendingView(): void {
+		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
+		if (this.extensionDialogs.length > 0 || this.activeSelectorToken) {
+			this.showStatus(t("orchestrator.agentView.busy"));
+			return;
+		}
+		this.closeAgentView();
+		const view =
+			this.pendingView ??
+			createPendingWindow({
+				tui: this.ui,
+				theme,
+				state: this.pendingWindowState,
+				load: () => this.pendingWindowTasks(),
+				onAnswer: (question, answer) => this.answerPendingFromView(question, answer),
+				onClose: () => this.closePendingView(),
+			});
+		this.pendingView = view;
+		view.focused = true;
+		this.transcriptScrollView?.selection.clear();
+		this.transcriptHost.show(view);
+		this.showAgentViewSlot();
+		view.refresh();
+		this.ui.requestRender();
+	}
+
+	private closePendingView(): void {
+		const view = this.pendingView;
+		if (!view) return;
+		view.focused = false;
+		this.pendingView = undefined;
+		this.transcriptScrollView?.selection.clear();
+		this.transcriptHost.show(this.chatContainer);
+		this.restoreEditorSlot();
+		this.orchestratorPanel?.refresh();
+	}
+
+	/** Open questions and answered history, grouped per task, for the pending view. */
+	private pendingWindowTasks(): PendingWindowTask[] {
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (!orchestrator) return [];
+		const titles = new Map((orchestrator.taskTrees?.() ?? []).map((task) => [task.taskId, task.title]));
+		return groupPendingDecisions(
+			(orchestrator.pendingItems?.() ?? []).map(({ item }) => item),
+			orchestrator.answeredPending?.() ?? [],
+			titles,
+			this.pendingWindowState.selectedKey,
+		);
+	}
+
+	/** Deliver one answer to the item it answers, right away; the lead gets it from the orchestrator. */
+	private async answerPendingFromView(question: PendingWindowQuestion, answer: string): Promise<boolean> {
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (!orchestrator?.answerPending) return false;
+		try {
+			await orchestrator.answerPending(question.id, answer);
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+			return false;
+		}
+		this.orchestratorPanel?.refresh();
+		return true;
 	}
 
 	/**
@@ -4030,7 +4155,7 @@ export class InteractiveMode {
 	}
 
 	private restoreEditorSlot(editor: Component = this.editor as Component): void {
-		if (this.agentView) {
+		if (this.agentView || this.pendingView) {
 			this.showAgentViewSlot();
 			return;
 		}
@@ -4045,17 +4170,17 @@ export class InteractiveMode {
 		this.setEditorSlot(editor);
 	}
 
-	/** Show the read-only transcript full-pane and keep the keyboard on it. */
+	/** Show the read-only transcript or the pending view full-pane and keep the keyboard on it. */
 	private showAgentViewSlot(): void {
-		const active = this.agentView;
+		const active = this.agentView?.view ?? this.pendingView;
 		if (!active) {
 			this.setEditorSlot(this.editor as Component);
 			return;
 		}
 		// The view hides the whole input frame, so the slot stays empty: no submittable editor can sit
-		// behind the transcript while the read-only view owns the keyboard.
+		// behind the view while it owns the keyboard.
 		this.editorContainer.clear();
-		this.ui.setFocus(this.conversationFocusTarget() ?? active.view);
+		this.ui.setFocus(this.conversationFocusTarget() ?? active);
 		this.ui.requestRender();
 	}
 
@@ -4066,6 +4191,7 @@ export class InteractiveMode {
 			this.showStatus(t("orchestrator.agentView.busy"));
 			return;
 		}
+		if (this.pendingView) this.closePendingView();
 		const view = new AgentTranscriptView();
 		view.onBack = () => this.closeAgentView();
 		this.agentView = { taskId, view };
@@ -4089,11 +4215,13 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Panel entry that leaves a read-only child transcript. Closing it restores the editor slot and
-	 * gives the keyboard back to the main conversation; without an open view it does nothing.
+	 * Panel entry that leaves a read-only child transcript or the pending view. Closing either
+	 * restores the editor slot and gives the keyboard back to the main conversation; without an open
+	 * view it does nothing.
 	 */
 	private openMainSession(): void {
 		this.closeAgentView();
+		if (this.pendingView) this.closePendingView();
 	}
 
 	/** Re-read only the selected child session, so unrelated orchestration events never rebuild it. */
@@ -4552,6 +4680,8 @@ export class InteractiveMode {
 					this.defaultEditor.onEscape = this.retryEscapeHandler;
 					this.retryEscapeHandler = undefined;
 				}
+				// The orchestrator row reads the root's own running state.
+				this.orchestratorPanel?.refresh();
 				break;
 
 			case "turn_start":
@@ -4800,12 +4930,18 @@ export class InteractiveMode {
 				break;
 
 			case "agent_settled":
-				notifyTaskCompletion(
-					this.session,
-					event.aborted,
-					this.settingsManager.getTaskCompletionNotificationMode(),
-					!this.isTerminalWindowFocused(),
-				);
+				// In orchestration execution stays silent: the user is only notified when a decision
+				// actually blocks work (see syncOrchestrationStatus), never because the root settled.
+				if (!this.runtimeHost.orchestrator) {
+					notifyTaskCompletion(
+						this.session,
+						event.aborted,
+						this.settingsManager.getTaskCompletionNotificationMode(),
+						!this.isTerminalWindowFocused(),
+					);
+				}
+				// The orchestrator row reads the root's own running state.
+				this.orchestratorPanel?.refresh();
 				await this.checkShutdownRequested();
 				break;
 

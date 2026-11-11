@@ -100,6 +100,14 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "shift+d",
 		description: "Delete the selected task, worktree or sub agent",
 	},
+	"app.orchestrator.expand": {
+		defaultKeys: "right",
+		description: "Expand the selected task or worktree in the orchestration panel",
+	},
+	"app.orchestrator.collapse": {
+		defaultKeys: "left",
+		description: "Collapse the selected task or worktree, or move to its parent row",
+	},
 	"app.orchestrator.worktree.create": {
 		defaultKeys: "c",
 		description: "Create a worktree from the orchestration panel",

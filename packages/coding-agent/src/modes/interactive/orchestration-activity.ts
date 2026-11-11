@@ -1,3 +1,5 @@
+import { t } from "../../core/i18n/index.ts";
+
 type RecordValue = Record<string, unknown>;
 
 function asRecord(value: unknown): RecordValue | undefined {
@@ -9,8 +11,25 @@ function stringField(record: RecordValue | undefined, key: string): string | und
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+/** Worktree ids are internal handles; humans read the worktree name instead. */
+const WORKTREE_ID = /\bwt-[\da-f]{8}\b/gi;
+let worktreeNameResolver: ((id: string) => string | undefined) | undefined;
+
+/** The host names worktrees for activity lines; unknown ids read as a neutral placeholder. */
+export function setWorktreeNameResolver(resolver: ((id: string) => string | undefined) | undefined): void {
+	worktreeNameResolver = resolver;
+}
+
+/** Human label of a worktree id: its name, the root label, or the unnamed placeholder; never the id. */
+export function worktreeDisplayName(id: string): string {
+	if (id === "root") return t("orchestrator.worktree.root");
+	const name = worktreeNameResolver?.(id)?.trim();
+	return name && !/\bwt-[\da-f]{8}\b/i.test(name) ? name : t("orchestrator.worktree.unnamed");
+}
+
 function cleanLine(value: string, maxLength = 100): string {
 	const line = value
+		.replace(WORKTREE_ID, (id) => worktreeDisplayName(id.toLowerCase()))
 		.replace(/[\x00-\x1f\x7f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -249,13 +268,12 @@ export function formatOrchestrationActivityOutcome(
 				const message = stringField(result, "message");
 				return join([state ? cleanLine(state) : undefined, message ? cleanLine(message, 120) : undefined]);
 			}
+			// The id is the model's handle; the line names the worktree instead.
 			const id = stringField(worktree, "id");
-			const name = stringField(worktree, "name");
-			if (action === "remove") return `worktree ${shortId(stringField(result, "id") ?? "removed")} removed`;
-			return join([
-				name ? `${action === "create" ? "created" : "worktree"} ${cleanLine(name, 72)}` : undefined,
-				id ? `id ${shortId(id)}` : undefined,
-			]);
+			const name = stringField(worktree, "name") ?? (id ? worktreeDisplayName(id) : undefined);
+			if (action === "remove")
+				return `worktree ${cleanLine(name ?? t("orchestrator.worktree.unnamed"), 72)} removed`;
+			return name ? `${action === "create" ? "created" : "worktree"} ${cleanLine(name, 72)}` : undefined;
 		}
 		case "create_goal":
 		case "get_goal":
