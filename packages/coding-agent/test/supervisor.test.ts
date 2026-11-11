@@ -35,8 +35,9 @@ function harness(listWorktrees?: SupervisorOptions["listWorktrees"]) {
 	let assignments: Assignment[] = [];
 	const clock = { now: 0 };
 	const root: string[] = [];
-	const human: { taskId?: string; text: string }[] = [];
+	const changes = { count: 0 };
 	const reruns: { subtaskId: string; reason: string }[] = [];
+	const rerunFailure: { message?: string } = {};
 	const scheduler: SupervisorScheduler = {
 		list: () => assignments,
 		progress,
@@ -54,9 +55,12 @@ function harness(listWorktrees?: SupervisorOptions["listWorktrees"]) {
 		notifyRoot: async (text) => {
 			root.push(text);
 		},
-		notifyHuman: (notice) => human.push(notice),
+		onPendingChanged: () => {
+			changes.count += 1;
+		},
 		rerunSubtask: async (subtaskId, reason) => {
 			reruns.push({ subtaskId, reason });
+			if (rerunFailure.message) throw new Error(rerunFailure.message);
 		},
 		...(listWorktrees ? { listWorktrees } : {}),
 		now: () => clock.now,
@@ -69,7 +73,8 @@ function harness(listWorktrees?: SupervisorOptions["listWorktrees"]) {
 		progress,
 		sessions,
 		root,
-		human,
+		changes,
+		rerunFailure,
 		reruns,
 		supervisor,
 		task,
@@ -131,7 +136,7 @@ describe("tier 1: a dead child session with a running assignment", () => {
 		await h.tick();
 		expect(h.reruns).toHaveLength(2);
 		expect(h.reruns[1]?.reason).toContain("gone");
-		expect(h.human).toEqual([]);
+		expect(h.globalPendings()).toEqual([]);
 		h.supervisor.dispose();
 	});
 
@@ -147,9 +152,9 @@ describe("tier 1: a dead child session with a running assignment", () => {
 		h.run(assignment({ id: "a2", agentId: "agent-2" }), "cancelled");
 		await h.tick();
 		expect(h.reruns).toHaveLength(1);
-		expect(h.human).toHaveLength(1);
-		expect(h.human[0]).toMatchObject({ taskId: h.task.id });
 		expect(h.globalPendings()).toHaveLength(1);
+		expect(h.globalPendings()[0]).toMatchObject({ taskId: h.task.id });
+		expect(h.changes.count).toBe(1);
 		expect(h.globalPendings()[0]?.blocksWhat).toEqual(["任务「parser」的进展"]);
 		h.supervisor.dispose();
 	});
@@ -164,7 +169,7 @@ describe("tier 1: a dead child session with a running assignment", () => {
 		expect(h.root[0]).toContain("lead assignment lead-1");
 		await h.tick();
 		expect(h.root).toHaveLength(1);
-		expect(h.human).toHaveLength(1);
+		expect(h.globalPendings()).toHaveLength(1);
 		h.supervisor.dispose();
 	});
 
@@ -174,7 +179,23 @@ describe("tier 1: a dead child session with a running assignment", () => {
 		h.run(assignment({ id: "a1", agentId: "agent-1", status: "interrupted" }), "interrupted");
 		await h.tick();
 		await h.tick();
-		expect([h.reruns, h.root, h.human]).toEqual([[], [], []]);
+		expect([h.reruns, h.root, h.globalPendings()]).toEqual([[], [], []]);
+		h.supervisor.dispose();
+	});
+
+	it("tells the root when the rerun fails instead of swallowing it, then the human if nothing changes", async () => {
+		const h = harness();
+		const subtask = h.worker("a1");
+		h.rerunFailure.message = "Worker assignments require a complete structured execution packet";
+		h.run(assignment({ id: "a1", agentId: "agent-1" }), "failed");
+		await h.tick();
+		expect(h.reruns).toHaveLength(1);
+		expect(h.root).toHaveLength(1);
+		expect(h.root[0]).toContain(`subtask ${subtask.id}`);
+		expect(h.root[0]).toContain("Rerunning it with a new agent failed: Worker assignments require");
+		await h.tick();
+		expect(h.reruns).toHaveLength(1);
+		expect(h.globalPendings()).toHaveLength(1);
 		h.supervisor.dispose();
 	});
 });
@@ -195,20 +216,46 @@ describe("tier 2 and 3: a live attempt without progress", () => {
 		expect(h.root[0]).toContain("last action: attempt started");
 		expect(h.root[0]).toContain("not retrying the model");
 
-		// Seen again with nothing handled: the human hears it once.
+		// Seen again with nothing handled: one pending item for the human, and nothing else that notifies.
 		await h.tick();
 		await h.tick();
 		expect(h.root).toHaveLength(1);
-		expect(h.human).toHaveLength(1);
 		expect(h.globalPendings()).toHaveLength(1);
+		const raised = h.globalPendings()[0]!;
+		expect(h.changes.count).toBe(1);
 
-		// Progress ends the episode; a new silence is a new episode.
+		// Progress ends the episode and withdraws its item; a new silence is a new episode.
 		h.progress.observe("a1", toolEnd, h.clock.now + 100);
 		await h.tick();
+		expect(h.globalPendings()).toEqual([]);
+		expect(h.store.answeredPending().find((item) => item.id === raised.id)?.answer).toBe("resolved");
+		expect(h.changes.count).toBe(2);
 		expect(h.root).toHaveLength(1);
 		await h.tick();
 		expect(h.root).toHaveLength(2);
-		expect(h.human).toHaveLength(1);
+		expect(h.globalPendings()).toEqual([]);
+		h.supervisor.dispose();
+	});
+
+	it("reports one long tool call to the root as a fact and never takes it to the human", async () => {
+		const h = harness();
+		h.worker("a1");
+		h.clock.now = 500;
+		h.run(assignment({ id: "a1", agentId: "agent-1" }));
+		h.progress.observe(
+			"a1",
+			{ type: "tool_execution_start", toolCallId: "c", toolName: "validation", args: {} } as AgentSessionEvent,
+			600,
+		);
+		await h.tick();
+		await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.root[0]).toContain("inside one tool call");
+		expect(h.root[0]).toContain("tool validation running for");
+		for (let scan = 0; scan < 5; scan += 1) await h.tick();
+		expect(h.root).toHaveLength(1);
+		expect(h.globalPendings()).toEqual([]);
+		expect(h.changes.count).toBe(0);
 		h.supervisor.dispose();
 	});
 
@@ -238,7 +285,7 @@ describe("tier 2 and 3: a live attempt without progress", () => {
 			}),
 		);
 		await h.tick();
-		expect(h.human).toEqual([]);
+		expect(h.globalPendings()).toEqual([]);
 		expect(h.root).toHaveLength(2);
 		h.supervisor.dispose();
 	});

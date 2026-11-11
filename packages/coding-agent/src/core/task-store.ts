@@ -12,6 +12,7 @@ import {
 	moveSubtask,
 	moveTask,
 	type PendingItem,
+	type PendingKind,
 	type Prohibition,
 	pendingOrder,
 	queueOrder,
@@ -31,6 +32,9 @@ type Records = {
 	pending: PendingItem;
 	landing: Landing;
 };
+
+/** Kinds whose newer item is a redraft of the open one and replaces it. */
+const REDRAFT_KINDS: Partial<Record<PendingKind, true>> = { expectation: true, delivery: true };
 
 export type StoreKind = keyof typeof RECORD_SCHEMAS;
 
@@ -577,15 +581,16 @@ export class TaskStore {
 	}
 
 	/**
-	 * Raise one decision for the user. A task has at most one unanswered item: a newer item of the
-	 * same kind supersedes the open one, an item of another kind is refused until it is answered.
+	 * Raise one decision for the user. A task has at most one unanswered item: a redraft (a newer
+	 * expectation or delivery) supersedes the open item of its kind; anything else is refused until
+	 * the open item is answered, so an unanswered question is never dropped.
 	 */
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
 		const ops: StoreOp[] = [];
 		if (input.taskId) {
 			for (const existing of this.openPending()) {
 				if (existing.taskId !== input.taskId) continue;
-				if (existing.kind !== input.kind)
+				if (existing.kind !== input.kind || !input.kind || !REDRAFT_KINDS[input.kind])
 					throw new Error(
 						`Task ${input.taskId} already waits on the user for ${existing.kind ?? "a decision"} (${existing.id}); one open question per task`,
 					);

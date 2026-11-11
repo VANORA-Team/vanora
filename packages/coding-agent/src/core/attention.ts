@@ -7,12 +7,14 @@
 import type { PendingKind } from "./task-tree.ts";
 
 /**
- * Kinds that may ever reach the user: expectation, open questions, blocked reports, delivery and
- * landing gates. Anything else (no kind, or a kind this build does not know) only lands in the ledger.
+ * Kinds that may ever reach the user: expectation, open questions (a plan proposal is one),
+ * blocked reports, delivery and landing gates. Anything else (no kind, or a kind this build does
+ * not know) only lands in the ledger.
  */
 export const ATTENTION_KINDS: Readonly<Record<PendingKind, true>> = {
 	expectation: true,
 	question: true,
+	plan: true,
 	blocked: true,
 	delivery: true,
 	landing_request: true,

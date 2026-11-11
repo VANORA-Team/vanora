@@ -16,7 +16,15 @@ describe("attention notices", () => {
 	test("a kind outside the whitelist never notifies", () => {
 		expect(attentionNotices([item({ id: "p-1", kind: "progress" })], [])).toEqual([]);
 		expect(attentionNotices([item({ id: "p-2", kind: undefined })], [])).toEqual([]);
-		for (const kind of ["expectation", "question", "blocked", "delivery", "landing_request", "landing_land"]) {
+		for (const kind of [
+			"expectation",
+			"question",
+			"plan",
+			"blocked",
+			"delivery",
+			"landing_request",
+			"landing_land",
+		]) {
 			expect(attentionNotices([item({ id: kind, kind })], [])).toHaveLength(1);
 		}
 	});

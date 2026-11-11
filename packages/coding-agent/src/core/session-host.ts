@@ -155,9 +155,21 @@ export class SessionHost {
 	private readonly reservedDeliveries = new Map<string, number>();
 	private readonly creations = new Set<Promise<HostedSessionInfo>>();
 	private readonly openings = new Map<string, Promise<HostedSessionInfo>>();
+	private readonly childConfigurers = new Set<(child: AgentSession, parentId: string) => void>();
 
 	constructor(options: SessionHostOptions) {
 		this.factory = options.createSession;
+	}
+
+	/**
+	 * Run `configure` on every child this host creates or reopens from now on, before it takes any
+	 * work; the caller decides from the parent chain which children it applies to.
+	 */
+	configureChildren(configure: (child: AgentSession, parentId: string) => void): () => void {
+		this.childConfigurers.add(configure);
+		return () => {
+			this.childConfigurers.delete(configure);
+		};
 	}
 
 	attach(session: AgentSession, options: { parentId?: string; owned?: boolean } = {}): HostedSessionInfo {
@@ -236,6 +248,9 @@ export class SessionHost {
 			}),
 		};
 		this.sessions.set(session.sessionId, hosted);
+		// Every hosted child, created or reopened, takes the host-wide configuration before any work.
+		if (hosted.owned && hosted.parentId !== undefined)
+			for (const configure of this.childConfigurers) configure(session, hosted.parentId);
 		if (saved?.execution === "running") {
 			const settled = saved.delivery && reports.get(saved.delivery.id);
 			if (settled) {

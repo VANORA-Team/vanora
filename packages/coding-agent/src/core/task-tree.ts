@@ -80,6 +80,8 @@ export interface ReadOnlyViolation {
 	at: number;
 	command: string;
 	files: string[];
+	/** False when a writer was live in the worktree, so the files were left as they were. */
+	reverted?: boolean;
 }
 
 export interface Expectation {
@@ -274,7 +276,27 @@ export function queueOrder(tasks: readonly Task[]): Task[] {
 export type PendingCategory = "acceptance" | "plan";
 
 /** What the answer decides; the orchestrator routes a answered item by this. */
-export type PendingKind = "expectation" | "question" | "delivery" | "landing_request" | "landing_land" | "blocked";
+export type PendingKind =
+	| "expectation"
+	| "question"
+	| "plan"
+	| "delivery"
+	| "landing_request"
+	| "landing_land"
+	| "blocked";
+
+/** Answers that mean “the user confirmed”: they freeze an expectation and pass a delivery or merge gate. */
+export const CONFIRM_ANSWERS: ReadonlySet<string> = new Set([
+	"确认",
+	"confirm",
+	"confirmed",
+	"yes",
+	"y",
+	"是",
+	"ok",
+	"同意",
+	"批准",
+]);
 
 /** One answer the user can pick; `effect` says what picking it does, `branch` names a pre-built variant. */
 export interface PendingOption {

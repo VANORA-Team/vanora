@@ -26,8 +26,10 @@ export interface ChildExecResult {
 	refused?: string;
 	exitCode: number | null;
 	output: string;
-	/** Files the command changed; they are reverted before the result is returned. */
+	/** Files the command changed; they are reverted before the result is returned unless `reverted` is false. */
 	changed: string[];
+	/** False when a writer was live in the worktree and the changes were left in place. */
+	reverted?: boolean;
 }
 
 interface SpawnOutcome {
@@ -145,7 +147,7 @@ async function removeCreated(cwd: string, path: string): Promise<void> {
  * file whose content hash changed, or that the command cleaned, gets its earlier content back.
  * Returns every path that was touched.
  */
-async function auditAndRevert(cwd: string, before: WorktreeState | undefined): Promise<string[]> {
+async function auditAndRevert(cwd: string, before: WorktreeState | undefined, revert: boolean): Promise<string[]> {
 	if (!before) return [];
 	const after = await worktreeState(cwd);
 	if (!after) return [];
@@ -179,6 +181,8 @@ async function auditAndRevert(cwd: string, before: WorktreeState | undefined): P
 		changed.add(path);
 		putBack.push(path);
 	}
+	// A writer live in the same worktree may own any of these changes: they are recorded, never undone.
+	if (!revert) return [...changed].sort();
 	if (unstage.length)
 		await spawnCollect(["git", "rm", "-q", "-f", "--cached", "--", ...unstage], cwd, new AbortController(), 30_000);
 	if (restoreFromHead.length)
@@ -196,15 +200,21 @@ async function auditAndRevert(cwd: string, before: WorktreeState | undefined): P
 	return [...changed].sort();
 }
 
-/** A command of a read-only role that changed the worktree, recorded once its changes were reverted. */
+/** A command of a read-only role that changed the worktree, recorded once its changes were reverted (or kept for a live writer). */
 export interface ChildExecViolation {
 	at: number;
 	command: string;
 	files: string[];
+	/** False when a writer was live in the worktree, so the changes were left in place. */
+	reverted: boolean;
 }
 
-const revertNote = (changed: readonly string[]): string =>
-	changed.length === 0 ? "" : `\n\n[reverted: ${changed.join(", ")}]`;
+const revertNote = (changed: readonly string[], reverted: boolean): string =>
+	changed.length === 0
+		? ""
+		: reverted
+			? `\n\n[reverted: ${changed.join(", ")}]`
+			: `\n\n[changed while a writer works in this worktree, not reverted: ${changed.join(", ")}]`;
 
 /** Run one command for a read-only subtask to completion, then undo anything it wrote. */
 export async function runChildExec(input: {
@@ -213,14 +223,17 @@ export async function runChildExec(input: {
 	timeoutMs?: number;
 	/** Called when the command changed the worktree, after the changes were reverted. */
 	onViolation?: (violation: ChildExecViolation) => void;
+	/** A writer subtask is live in this worktree: changes are recorded but not reverted. */
+	writerLive?: () => boolean;
 }): Promise<ChildExecResult> {
 	const reason = deniedReason(input.argv);
 	if (reason) return { refused: reason, exitCode: null, output: "", changed: [] };
 	const before = await worktreeState(input.cwd);
 	const ran = await spawnCollect(input.argv, input.cwd, new AbortController(), input.timeoutMs ?? 5 * 60_000);
-	const changed = await auditAndRevert(input.cwd, before);
-	if (changed.length) input.onViolation?.({ at: Date.now(), command: input.argv.join(" "), files: changed });
-	return { exitCode: ran.exitCode, output: ran.output, changed };
+	const reverted = !input.writerLive?.();
+	const changed = await auditAndRevert(input.cwd, before, reverted);
+	if (changed.length) input.onViolation?.({ at: Date.now(), command: input.argv.join(" "), files: changed, reverted });
+	return { exitCode: ran.exitCode, output: ran.output, changed, reverted };
 }
 
 export interface ChildExecJob {
@@ -246,15 +259,18 @@ export async function runChildExecJobbed(input: {
 	timeoutMs?: number;
 	/** Called when the command changed the worktree, after the changes were reverted. */
 	onViolation?: (violation: ChildExecViolation) => void;
+	/** A writer subtask is live in this worktree: changes are recorded but not reverted. */
+	writerLive?: () => boolean;
 }): Promise<ChildExecOutcome> {
 	const reason = deniedReason(input.argv);
 	if (reason) return { refused: reason, exitCode: null, output: "", changed: [] };
 	const before = await worktreeState(input.cwd);
 	const command = input.argv.join(" ");
-	const audit = async (): Promise<string[]> => {
-		const changed = await auditAndRevert(input.cwd, before);
-		if (changed.length) input.onViolation?.({ at: Date.now(), command, files: changed });
-		return changed;
+	const audit = async (): Promise<{ changed: string[]; reverted: boolean }> => {
+		const reverted = !input.writerLive?.();
+		const changed = await auditAndRevert(input.cwd, before, reverted);
+		if (changed.length) input.onViolation?.({ at: Date.now(), command, files: changed, reverted });
+		return { changed, reverted };
 	};
 	const abort = new AbortController();
 	const job = startJob({
@@ -267,8 +283,8 @@ export async function runChildExecJobbed(input: {
 	const settle = async (ran: SpawnOutcome): Promise<void> => {
 		// What the revert did matters to a call that returned long ago, so the delivery note
 		// joins the job's output before the finish steers the snapshot into the session.
-		const changed = await audit();
-		job.update(revertNote(changed));
+		const { changed, reverted } = await audit();
+		job.update(revertNote(changed, reverted));
 		job.finish(ran.exitCode === null ? "killed" : "exited", ran.exitCode);
 	};
 	const running = spawnCollect(input.argv, input.cwd, abort, input.timeoutMs ?? 5 * 60_000);
@@ -287,9 +303,9 @@ export async function runChildExecJobbed(input: {
 	}
 	// Delivered inline in this tool call's result, so the finish must not steer the session again.
 	markJobDelivered(job.id);
-	const changed = await audit();
+	const { changed, reverted } = await audit();
 	// The inline result carries `changed` itself, but `job_output` readers only see the snapshot.
-	job.update(revertNote(changed));
+	job.update(revertNote(changed, reverted));
 	job.finish(raced.ran.exitCode === null ? "killed" : "exited", raced.ran.exitCode);
-	return { exitCode: raced.ran.exitCode, output: raced.ran.output, changed };
+	return { exitCode: raced.ran.exitCode, output: raced.ran.output, changed, reverted };
 }

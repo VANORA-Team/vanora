@@ -73,6 +73,11 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	/** A confirmed task went back to drafting: its slot frees for the queue head. */
 	onSlotReleased?: () => Promise<void>;
 	/**
+	 * Stop the task's lead and wait for every agent of the task to stop, then commit what they left
+	 * in its worktree on the task branch. Returns what the caller has to hear, empty when all went through.
+	 */
+	handOverTask?: (taskId: string) => Promise<string[]>;
+	/**
 	 * Create a task: its worktree and the lead that runs it. `baseTaskId` names the task whose
 	 * branch HEAD the new worktree starts from; the host resolves it to a commit SHA right away.
 	 */
@@ -96,6 +101,8 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	}) => void;
 	/** Validation facts recorded on one assignment. */
 	assignmentValidations?: (assignmentId: string) => readonly ValidationFact[] | undefined;
+	/** What a subtask was asked to do, in the words it was dispatched with; for notices the user reads. */
+	subtaskObjective?: (subtaskId: string) => string | undefined;
 	/** Files the task's branch changed since its base commit; delivery only touches this when called. */
 	deliverChangedFiles?: (taskId: string) => Promise<string[]>;
 	/** The project's confirmed UI capture declaration; visuals without `capture` take its mode. */
@@ -108,6 +115,13 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	unreadMessages?: (taskId: string) => UnreadMessage[];
 	/** Supervisor facts: what is stuck and where. */
 	healthFacts?: () => readonly unknown[];
+}
+
+/** What a blocked subtask holds up, in the user's words: its role and what it was asked to do. */
+function blockedWork(role: SubtaskRole, objective: string | undefined): string {
+	const trimmed = objective?.trim().replace(/\s+/g, " ");
+	if (!trimmed) return `${role} 子任务的进展`;
+	return `${role} 子任务「${trimmed.length > 60 ? `${trimmed.slice(0, 59)}…` : trimmed}」的进展`;
 }
 
 /** Resolve one task and refuse it when this session is scoped to another task.
@@ -588,6 +602,11 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 				return result({ taskId: task.id, phase: store.requireTask(task.id).phase, redrafting: true });
 			}
 			if (!host.createTask) throw new Error("This session cannot create tasks");
+			// The successor branches from the old branch's HEAD: everything the old task's agents did
+			// must be on that branch first, so they stop and the harness commits their work before
+			// the HEAD is read.
+			const stopped = await stopLiveSubtasks(host, task.id);
+			const handover = (await host.handOverTask?.(task.id)) ?? [];
 			const successor = await host.createTask({
 				title: task.title,
 				request: amendment,
@@ -602,13 +621,19 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 				// The predecessor's prohibitions were verified against the user's words; they still hold.
 				...(task.prohibitions?.length ? { prohibitions: task.prohibitions } : {}),
 			});
-			const stopped = await stopLiveSubtasks(host, task.id);
 			for (const open of store.openPending()) {
 				if (open.taskId === task.id) store.answerPending(open.id, "superseded");
 			}
 			store.supersedeTask(task.id, successor.taskId);
 			await host.onTaskClosed?.(task.id);
-			return result({ taskId: task.id, phase: "abandoned", supersededBy: successor.taskId, stopped, successor });
+			return result({
+				taskId: task.id,
+				phase: "abandoned",
+				supersededBy: successor.taskId,
+				stopped,
+				successor,
+				...(handover.length ? { notes: handover } : {}),
+			});
 		},
 	});
 }
@@ -710,7 +735,7 @@ export function createOrchestratorDeleteTool(host: OrchestratorToolHost) {
 		name: "orchestrator_delete",
 		label: "Delete node",
 		description:
-			"Delete one node on the user's order: a `task` (only done or abandoned; its worktree and subtasks go with it), a `worktree` (refused with uncommitted changes; the root worktree stays; its subtasks go with it), or a `subtask`.",
+			"Delete one node on the user's order: a `task` (only done or abandoned; its worktree and subtasks go with it), a `worktree` (refused while an unfinished task owns it, another assignment uses it, or it has uncommitted changes, all checked before anything stops; the root worktree stays; its subtasks go with it), or a `subtask`.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -958,11 +983,13 @@ export function createOrchestratorProposeTool(host: OrchestratorToolHost) {
 			const pending = host.store.addPending({
 				taskId: task.id,
 				category: "plan",
+				kind: "plan",
 				question: params.plannerPath
 					? `${params.summary.trim()}（计划：${params.plannerPath}）`
 					: params.summary.trim(),
 				options: [],
 				blocking: "none",
+				blocksWhat: ["按此计划执行"],
 			});
 			return result({ taskId: task.id, pendingId: pending.id, requested: true });
 		},
@@ -1278,7 +1305,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 							question,
 							options: [],
 							blocking: "task",
-							blocksWhat: [subtask.id],
+							blocksWhat: [blockedWork(subtask.role, host.subtaskObjective?.(subtask.id))],
 						}).id;
 					} catch {
 						// The task already waits on the user for something else; the lead still hears it.

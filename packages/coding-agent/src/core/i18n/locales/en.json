@@ -988,7 +988,5 @@
 	"orchestrator.pending.crossTask": "Cross-task",
 	"orchestrator.notify.title": "Your decision is needed",
 	"orchestrator.notify.body": "{task}: blocks {what}",
-	"orchestrator.notify.watchdogTitle": "Orchestration needs attention",
-	"orchestrator.attention.status": "{count} decisions waiting on you",
-	"orchestrator.delete.unknownAgent": "This sub agent has no subtask to delete"
+	"orchestrator.attention.status": "{count} decisions waiting on you"
 }

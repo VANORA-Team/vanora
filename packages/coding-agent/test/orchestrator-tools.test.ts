@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { attentionNotices } from "../src/core/attention.ts";
+import { deleteNode } from "../src/core/delete-node.ts";
 import { TaskStore } from "../src/core/task-store.ts";
 import {
 	createLeadOrchestratorTools,
@@ -7,6 +9,7 @@ import {
 	createOrchestratorDeliverTool,
 	createOrchestratorExpectationTool,
 	createOrchestratorNoteTool,
+	createOrchestratorProposeTool,
 	createOrchestratorReadTool,
 	createOrchestratorReportTool,
 	createOrchestratorScoutTool,
@@ -318,10 +321,28 @@ describe("orchestrator_task_amend", () => {
 		store.setSubtaskAssignment(worker.id, "as-w");
 		store.moveSubtask(worker.id, "running");
 		store.moveTask(task.id, "active");
-		const details = (await run(createOrchestratorTaskAmendTool(host), {
-			taskId: task.id,
-			text: "改成 Save changes",
-		})) as { supersededBy: string };
+		const order: string[] = [];
+		const details = (await run(
+			createOrchestratorTaskAmendTool({
+				...host,
+				stopSubtask: async (subtaskId) => {
+					order.push(`stop ${subtaskId}`);
+					await host.stopSubtask?.(subtaskId);
+				},
+				handOverTask: async (taskId) => {
+					order.push(`hand over ${taskId}`);
+					return ["改动未能提交"];
+				},
+				createTask: async (input) => {
+					order.push("create successor");
+					return host.createTask!(input);
+				},
+			}),
+			{ taskId: task.id, text: "改成 Save changes" },
+		)) as { supersededBy: string; notes: string[] };
+		// The old agents stop and their work is committed before the successor reads the branch HEAD.
+		expect(order).toEqual([`stop ${worker.id}`, `hand over ${task.id}`, "create successor"]);
+		expect(details.notes).toEqual(["改动未能提交"]);
 		expect(created[0]).toMatchObject({ request: "改成 Save changes", parentTaskId: task.id, baseTaskId: task.id });
 		expect(stopped).toEqual([worker.id]);
 		expect(store.requireTask(task.id)).toMatchObject({ phase: "abandoned", supersededBy: details.supersededBy });
@@ -589,7 +610,11 @@ describe("orchestrator_report", () => {
 		const { host, task, store, steered } = setup();
 		store.setTaskLeadAssignment(task.id, "lead-1");
 		const subtask = store.addSubtask({ taskId: task.id, role: "scout" });
-		const report = createOrchestratorReportTool({ ...host, resolveSubtaskId: () => subtask.id });
+		const report = createOrchestratorReportTool({
+			...host,
+			resolveSubtaskId: () => subtask.id,
+			subtaskObjective: () => "查找导出接口",
+		});
 		await expect(run(report, { state: "blocked", summary: "卡住", question: "用哪个接口？" })).rejects.toThrow(
 			/blocked needs `missing`/,
 		);
@@ -597,12 +622,41 @@ describe("orchestrator_report", () => {
 		await run(report, { state: "blocked", summary: "还卡着", missing: "decision", question: "用哪个接口？" });
 		const pending = store.openPending();
 		expect(pending).toHaveLength(1);
-		expect(pending[0]).toMatchObject({ kind: "blocked", blocksWhat: [subtask.id], taskId: task.id });
+		expect(pending[0]).toMatchObject({
+			kind: "blocked",
+			blocksWhat: ["scout 子任务「查找导出接口」的进展"],
+			taskId: task.id,
+		});
 		expect(pending[0]?.question).toContain("decision");
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toMatchObject({ assignmentId: "lead-1" });
 		expect(steered[0]?.text).toContain("用哪个接口？");
 		expect(store.requireSubtask(subtask.id).state).toBe("running");
+	});
+
+	it("keeps an unanswered blocked question when another subtask of the task is blocked too", async () => {
+		const { host, task, store, steered } = setup();
+		store.setTaskLeadAssignment(task.id, "lead-1");
+		const first = store.addSubtask({ taskId: task.id, role: "scout" });
+		const second = store.addSubtask({ taskId: task.id, role: "worker" });
+		await run(createOrchestratorReportTool({ ...host, resolveSubtaskId: () => first.id }), {
+			state: "blocked",
+			summary: "卡住",
+			missing: "decision",
+			question: "用哪个接口？",
+		});
+		await run(createOrchestratorReportTool({ ...host, resolveSubtaskId: () => second.id }), {
+			state: "blocked",
+			summary: "也卡住",
+			missing: "permission",
+			question: "能改 CI 吗？",
+		});
+		const pending = store.openPending();
+		expect(pending).toHaveLength(1);
+		expect(pending[0]?.question).toContain("用哪个接口？");
+		expect(steered).toHaveLength(2);
+		expect(steered[1]?.text).toContain("能改 CI 吗？");
+		expect(steered[1]?.text).toContain("未能登记");
 	});
 
 	it("refuses reviewer evidence that cites no validation of its own attempt", async () => {
@@ -782,5 +836,84 @@ describe("orchestrator_approve and orchestrator_delete", () => {
 		await run(tool, { node: "worktree", id: "wt-2" });
 		expect(removed).toEqual(["wt-2"]);
 		expect(store.subtasksOf(task.id).map((item) => item.id)).not.toContain(subtask.id);
+	});
+
+	it("refuses a worktree deletion before stopping any sub agent working in it", async () => {
+		const { store, task } = setup();
+		const stopped: string[] = [];
+		const removed: string[] = [];
+		const checked: Array<{ id: string; stopping: readonly string[] }> = [];
+		let refusal: string | undefined = "Refusing to remove a worktree with uncommitted changes: /wt-3";
+		const tool = createOrchestratorDeleteTool({
+			store,
+			stopSubtask: async (id) => {
+				stopped.push(id);
+			},
+			checkWorktreeRemovable: async (id, stopping) => {
+				checked.push({ id, stopping });
+				if (refusal) throw new Error(refusal);
+			},
+			removeWorktree: async (id) => {
+				removed.push(id);
+			},
+		});
+		// The worktree of an unfinished task goes only with that task.
+		store.setTaskWorktree(task.id, "wt-1");
+		const worker = store.addSubtask({ taskId: task.id, role: "worker", worktreeId: "wt-1" });
+		store.moveSubtask(worker.id, "running");
+		await expect(run(tool, { node: "worktree", id: "wt-1" })).rejects.toThrow(/unfinished task/);
+		// A worktree with uncommitted changes keeps its running sub agents.
+		const other = store.addTask({ requestId: task.requestId, title: "已放弃" });
+		store.moveTask(other.id, "abandoned");
+		const straggler = store.addSubtask({ taskId: other.id, role: "scout", worktreeId: "wt-3" });
+		store.setSubtaskAssignment(straggler.id, "as-straggler");
+		store.moveSubtask(straggler.id, "running");
+		await expect(run(tool, { node: "worktree", id: "wt-3" })).rejects.toThrow(/uncommitted changes/);
+		expect(checked).toEqual([{ id: "wt-3", stopping: ["as-straggler"] }]);
+		expect([stopped, removed]).toEqual([[], []]);
+		expect(store.requireSubtask(straggler.id).state).toBe("running");
+		refusal = undefined;
+		await run(tool, { node: "worktree", id: "wt-3" });
+		expect([stopped, removed]).toEqual([[straggler.id], ["wt-3"]]);
+	});
+});
+
+describe("deleting a sub agent row", () => {
+	it("removes an agent no subtask owns, routes a subtask's agent through its subtask, and keeps a lead", async () => {
+		const { store, task } = setup();
+		const removed: string[] = [];
+		const host = {
+			store,
+			removeAgent: async (assignmentId: string) => {
+				removed.push(assignmentId);
+			},
+		};
+		expect(await deleteNode(host, { assignmentId: "root-scout" })).toEqual({
+			deleted: true,
+			assignmentId: "root-scout",
+		});
+		const subtask = store.addSubtask({ taskId: task.id, role: "scout" });
+		store.setSubtaskAssignment(subtask.id, "as-scout");
+		expect(await deleteNode(host, { assignmentId: "as-scout" })).toEqual({ deleted: true, subtaskId: subtask.id });
+		expect(store.subtasksOf(task.id)).toEqual([]);
+		store.setTaskLeadAssignment(task.id, "lead-1");
+		await expect(deleteNode(host, { assignmentId: "lead-1" })).rejects.toThrow(/delete the task instead/);
+		expect(removed).toEqual(["root-scout", "as-scout"]);
+	});
+});
+
+describe("orchestrator_propose", () => {
+	it("raises a plan decision that reaches the user once the task stops working", async () => {
+		const { host, task, store } = setup();
+		await run(createOrchestratorProposeTool({ ...host, scopeTaskId: task.id }), {
+			summary: "分两步：先改按钮，再改测试",
+			plannerPath: "plan.json",
+		});
+		const open = store.openPending();
+		expect(open).toHaveLength(1);
+		expect(open[0]).toMatchObject({ kind: "plan", category: "plan", blocksWhat: ["按此计划执行"] });
+		expect(attentionNotices(open, [{ taskId: task.id, working: false }])).toMatchObject([
+			{ taskId: task.id, blocksWhat: ["按此计划执行"] },
+		]);
 	});
 });

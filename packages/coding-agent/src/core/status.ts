@@ -134,7 +134,10 @@ export interface SessionStatus {
 
 export interface AggregateStatus {
 	exitCode: StatusExitCode;
+	/** Sessions whose writer is running (or whose file cannot be read); these decide the exit code. */
 	sessions: SessionStatus[];
+	/** Reports left by processes that are gone (a crash or kill skipped the clean removal); safe to delete. */
+	stale: SessionStatus[];
 }
 
 /** A report is stale once this many heartbeats passed without a rewrite. */
@@ -147,25 +150,30 @@ export function evaluateStatus(
 	files: readonly StatusFile[],
 	options: { now: number; isAlive: (pid: number) => boolean },
 ): AggregateStatus {
-	const sessions = files.map((file): SessionStatus => {
+	const sessions: SessionStatus[] = [];
+	const stale: SessionStatus[] = [];
+	for (const file of files) {
 		const report = file.report;
-		if (!report) return { path: file.path, exitCode: 1, problem: "unreadable status file" };
-		if (!options.isAlive(report.pid))
-			return { path: file.path, exitCode: 1, problem: `process ${report.pid} is not running`, report };
+		if (!report) {
+			sessions.push({ path: file.path, exitCode: 1, problem: "unreadable status file" });
+			continue;
+		}
+		// A dead writer's report says nothing about the processes still running.
+		if (!options.isAlive(report.pid)) {
+			stale.push({ path: file.path, exitCode: 1, problem: `process ${report.pid} is not running`, report });
+			continue;
+		}
 		const age = options.now - report.writtenAt;
-		if (age > report.heartbeatMs * STALE_HEARTBEATS)
-			return {
-				path: file.path,
-				exitCode: 1,
-				problem: `heartbeat stale for ${formatDuration(age)}`,
-				report,
-			};
-		return { path: file.path, exitCode: report.exitCode, report };
-	});
-	// No session reporting means no live process to be healthy.
-	if (sessions.length === 0) return { exitCode: 1, sessions };
+		if (age > report.heartbeatMs * STALE_HEARTBEATS) {
+			sessions.push({ path: file.path, exitCode: 1, problem: `heartbeat stale for ${formatDuration(age)}`, report });
+			continue;
+		}
+		sessions.push({ path: file.path, exitCode: report.exitCode, report });
+	}
+	// No live session reporting means no live process to be healthy.
+	if (sessions.length === 0) return { exitCode: 1, sessions, stale };
 	const exitCode = SEVERITY.find((code) => sessions.some((session) => session.exitCode === code)) ?? 0;
-	return { exitCode, sessions };
+	return { exitCode, sessions, stale };
 }
 
 /** Whether a process with this pid exists; a pid owned by another user still counts as running. */
@@ -191,7 +199,7 @@ export function formatDuration(ms: number): string {
 export function formatStatus(status: AggregateStatus, format: "text" | "json" = "text", now = Date.now()): string {
 	if (format === "json") return `${JSON.stringify(status, null, 2)}\n`;
 	const lines = [`exit ${status.exitCode}`];
-	if (status.sessions.length === 0) lines.push("no running session reports status");
+	if (status.sessions.length === 0) lines.push("no live process reports status");
 	for (const session of status.sessions) {
 		const report = session.report;
 		lines.push(
@@ -212,5 +220,9 @@ export function formatStatus(status: AggregateStatus, format: "text" | "json" = 
 			);
 		}
 	}
+	for (const session of status.stale)
+		lines.push(
+			`stale report ${session.path}${session.report ? ` (session ${session.report.sessionId})` : ""}: ${session.problem}; safe to delete`,
+		);
 	return `${lines.join("\n")}\n`;
 }

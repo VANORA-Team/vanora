@@ -45,6 +45,18 @@ describe("native child sessions", () => {
 		await expect(host.create({ parentId: third.id })).rejects.toThrow("Subagents may nest at most 3 levels deep");
 	});
 
+	it("configures every created child, nested ones included, with its parent id", async () => {
+		const { host, root } = await setup();
+		const configured: Array<{ child: string; parent: string }> = [];
+		host.configureChildren((child, parentId) => configured.push({ child: child.sessionId, parent: parentId }));
+		const first = await host.create({ parentId: root.session.sessionId });
+		const nested = await host.create({ parentId: first.id });
+		expect(configured).toEqual([
+			{ child: first.id, parent: root.session.sessionId },
+			{ child: nested.id, parent: first.id },
+		]);
+	});
+
 	it("continues the same conversation after review without recreating its runtime", async () => {
 		const { host, root, children } = await setup();
 		const child = await host.create({ parentId: root.session.sessionId });

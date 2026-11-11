@@ -39,8 +39,11 @@ export interface SupervisorOptions {
 	scheduler: () => SupervisorScheduler;
 	/** Tier 2: one fact to the root; starts a hidden root turn. */
 	notifyRoot: (text: string) => Promise<unknown>;
-	/** Tier 3: the human is told once per unhandled anomaly. */
-	notifyHuman: (notice: { taskId?: string; text: string }) => void;
+	/**
+	 * Tier 3 raised or withdrew a pending item for the human. The item itself is the one notice: the
+	 * attention rule notifies it and retracts it; this only tells the UI the window changed.
+	 */
+	onPendingChanged?: () => void;
 	/** Tier 1: run the same subtask again with a new agent, keeping the worktree's code. */
 	rerunSubtask: (subtaskId: string, reason: string) => Promise<unknown>;
 	/** Registered worktrees, for the leak scan. */
@@ -74,6 +77,10 @@ interface Anomaly {
 	/** What would change if anyone handled it: the attempt, its state, a note sent, progress made. */
 	signature: string;
 	escalated: boolean;
+	/** An open tool call is the attempt working, not stalling: reported as a fact, never escalated. */
+	toolOpen?: boolean;
+	/** The pending item tier 3 raised; withdrawn when the episode ends. */
+	pendingId?: string;
 }
 
 const ACTION_LABELS: Record<ProgressActionKind, string> = {
@@ -86,16 +93,18 @@ const ACTION_LABELS: Record<ProgressActionKind, string> = {
 };
 
 function describeProgress(progress: ProgressFacts, at: number): string {
-	const action = progress.lastAction;
-	const label = `${ACTION_LABELS[action.kind]}${action.toolName ? ` (${action.toolName})` : ""}`;
 	const retry = progress.retry.inRetry
 		? `; stuck in model retry (attempt ${progress.retry.attempt}${progress.retry.lastError ? `: ${progress.retry.lastError}` : ""})`
 		: "; not retrying the model";
+	if (progress.openTool)
+		return `last action: tool ${progress.openTool.toolName} running for ${formatDuration(at - progress.openTool.since)}${retry}`;
+	const action = progress.lastAction;
+	const label = `${ACTION_LABELS[action.kind]}${action.toolName ? ` (${action.toolName})` : ""}`;
 	return `last action: ${label} ${formatDuration(at - action.at)} ago; no progress for ${formatDuration(at - progress.lastProgressAt)}${retry}`;
 }
 
 export function createSupervisor(options: SupervisorOptions): Supervisor {
-	const { store, scheduler, notifyRoot, notifyHuman, rerunSubtask, listWorktrees } = options;
+	const { store, scheduler, notifyRoot, onPendingChanged, rerunSubtask, listWorktrees } = options;
 	const now = options.now ?? (() => Date.now());
 	const scanIntervalMs = options.scanIntervalMs ?? DEFAULT_SCAN_INTERVAL_MS;
 	/** Open episodes by `kind:subject`. */
@@ -135,14 +144,18 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 		return execution === "running" ? undefined : `its child session is ${execution} while the assignment is running`;
 	};
 
+	/** Tier 3: one pending item for the human; the attention rule turns it into the one notice. */
 	const escalate = (anomaly: Anomaly): void => {
 		anomaly.escalated = true;
 		const task = anomaly.taskId ? store.allTasks().find((candidate) => candidate.id === anomaly.taskId) : undefined;
 		const where = task ? `任务「${task.title}」的` : "";
 		const kindLabel = anomaly.kind === "dead" ? "会话已死" : anomaly.kind === "retry" ? "卡在模型重试" : "无进展";
 		const question = `${where}子任务 ${anomaly.subject}（${kindLabel}）连续两次未处置：${anomaly.detail}。需要你决定如何处理。`;
-		notifyHuman({ ...(anomaly.taskId ? { taskId: anomaly.taskId } : {}), text: question });
-		if (store.openPending().some((item) => item.kind === "blocked" && item.question === question)) return;
+		const known = store.openPending().find((item) => item.kind === "blocked" && item.question === question);
+		if (known) {
+			anomaly.pendingId = known.id;
+			return;
+		}
 		const item = {
 			category: "acceptance" as const,
 			kind: "blocked" as const,
@@ -152,10 +165,20 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 			blocksWhat: [task ? `任务「${task.title}」的进展` : `子任务 ${anomaly.subject} 的进展`],
 		};
 		try {
-			store.addPending({ ...(anomaly.taskId ? { taskId: anomaly.taskId } : {}), ...item });
+			anomaly.pendingId = store.addPending({ ...(anomaly.taskId ? { taskId: anomaly.taskId } : {}), ...item }).id;
 		} catch {
 			// The task already waits on a different question; the decision still reaches the window, unscoped.
-			store.addPending(item);
+			anomaly.pendingId = store.addPending(item).id;
+		}
+		onPendingChanged?.();
+	};
+
+	/** The episode ended: its pending item no longer needs the human. */
+	const withdraw = (anomaly: Anomaly): void => {
+		if (!anomaly.pendingId) return;
+		if (store.openPending().some((item) => item.id === anomaly.pendingId)) {
+			store.answerPending(anomaly.pendingId, "resolved");
+			onPendingChanged?.();
 		}
 	};
 
@@ -176,7 +199,13 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 		}
 		reran.add(key);
 		rerunPending.add(subtask.id);
-		void rerunSubtask(subtask.id, `The previous attempt's session died: ${anomaly.detail}.`).catch(() => undefined);
+		void rerunSubtask(subtask.id, `The previous attempt's session died: ${anomaly.detail}.`)
+			.catch((error: unknown) =>
+				notifyRoot(
+					`Fact (supervisor): ${assignment.request.role} subtask ${subtask.id}${anomaly.taskId ? ` of task ${anomaly.taskId}` : ""} is running but ${anomaly.detail}. Rerunning it with a new agent failed: ${error instanceof Error ? error.message : String(error)}. It is still bound to the dead attempt; decide whether to stop or resume it.`,
+				),
+			)
+			.catch(() => undefined);
 	};
 
 	const scan = async (): Promise<void> => {
@@ -196,59 +225,23 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 		const seen = new Set<string>();
 		for (const assignment of assignments) {
 			if (assignment.status !== "running") continue;
-			const { subtask, taskId, subject } = ownerOf(assignment);
-			const progress = progressOf(assignment.id);
-			if (subtask && progress && progress.lastProgressAt > progress.startedAt) rerunPending.delete(subtask.id);
-			const death = deathOf(assignment, progress);
-			const notes = assignment.inbox?.at(-1)?.seq ?? 0;
-			const candidate: Omit<Anomaly, "escalated"> | undefined = death
-				? {
-						kind: "dead",
-						subject,
-						...(taskId ? { taskId } : {}),
-						detail: death,
-						since: progress?.lastProgressAt ?? at,
-						signature: `${assignment.id}:${assignment.attempt}`,
-					}
-				: progress?.retry.inRetry
-					? {
-							kind: "retry",
-							subject,
-							...(taskId ? { taskId } : {}),
-							detail: describeProgress(progress, at),
-							since: progress.retry.since ?? progress.lastAction.at,
-							signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.retry.since}`,
-						}
-					: progress && progress.lastProgressAt <= previousScanAt
-						? {
-								kind: "silent",
-								subject,
-								...(taskId ? { taskId } : {}),
-								detail: describeProgress(progress, at),
-								since: progress.lastProgressAt,
-								signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.lastProgressAt}`,
-							}
-						: undefined;
-			if (!candidate) continue;
-			const key = `${candidate.kind}:${candidate.subject}`;
-			seen.add(key);
-			const existing = anomalies.get(key);
-			if (existing && existing.signature === candidate.signature) {
-				// Seen again with nothing handled in between: the second unhandled occurrence reaches the human.
-				existing.detail = candidate.detail;
-				if (!existing.escalated) escalate(existing);
-				continue;
+			try {
+				inspectAssignment(assignment, at, previousScanAt, progressOf(assignment.id), seen);
+			} catch {
+				// One assignment whose facts cannot be read (a store or listener throwing) does not stop
+				// the scan of the others; it is sampled again next tick.
 			}
-			const anomaly: Anomaly = { ...candidate, escalated: false };
-			anomalies.set(key, anomaly);
-			if (anomaly.kind === "dead") handleDeath(anomaly, assignment, subtask);
-			else
-				void notifyRoot(
-					`Fact (supervisor): ${assignment.request.role} ${subtask ? "subtask" : "assignment"} ${subject}${taskId ? ` of task ${taskId}` : ""} is alive but ${anomaly.kind === "retry" ? "stuck in model retries" : "made no progress since the previous scan"} — ${anomaly.detail}. You decide whether to act.`,
-				).catch(() => undefined);
 		}
 		// An episode ends when its condition is gone: progress resumed, or the attempt stopped or changed.
-		for (const key of anomalies.keys()) if (!seen.has(key)) anomalies.delete(key);
+		for (const [key, anomaly] of anomalies) {
+			if (seen.has(key)) continue;
+			anomalies.delete(key);
+			try {
+				withdraw(anomaly);
+			} catch {
+				// The item is gone from the store already; nothing to withdraw.
+			}
+		}
 		if (listWorktrees) {
 			try {
 				worktrees = await listWorktrees();
@@ -256,6 +249,76 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 				// A failed listing keeps the previous one; the leak facts stay as last sampled.
 			}
 		}
+	};
+
+	const inspectAssignment = (
+		assignment: Assignment,
+		at: number,
+		previousScanAt: number,
+		progress: ProgressFacts | undefined,
+		seen: Set<string>,
+	): void => {
+		const { subtask, taskId, subject } = ownerOf(assignment);
+		if (subtask && progress && progress.lastProgressAt > progress.startedAt) rerunPending.delete(subtask.id);
+		const death = deathOf(assignment, progress);
+		const notes = assignment.inbox?.at(-1)?.seq ?? 0;
+		const candidate: Omit<Anomaly, "escalated"> | undefined = death
+			? {
+					kind: "dead",
+					subject,
+					...(taskId ? { taskId } : {}),
+					detail: death,
+					since: progress?.lastProgressAt ?? at,
+					signature: `${assignment.id}:${assignment.attempt}`,
+				}
+			: progress?.retry.inRetry
+				? {
+						kind: "retry",
+						subject,
+						...(taskId ? { taskId } : {}),
+						detail: describeProgress(progress, at),
+						since: progress.retry.since ?? progress.lastAction.at,
+						signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.retry.since}`,
+					}
+				: progress && progress.lastProgressAt <= previousScanAt
+					? {
+							kind: "silent",
+							subject,
+							...(taskId ? { taskId } : {}),
+							detail: describeProgress(progress, at),
+							since: progress.lastProgressAt,
+							signature: `${assignment.id}:${assignment.attempt}:${subtask?.state}:${notes}:${progress.lastProgressAt}`,
+							...(progress.openTool ? { toolOpen: true } : {}),
+						}
+					: undefined;
+		if (!candidate) return;
+		const key = `${candidate.kind}:${candidate.subject}`;
+		seen.add(key);
+		const existing = anomalies.get(key);
+		if (existing && existing.signature === candidate.signature) {
+			// Seen again with nothing handled in between: the second unhandled occurrence reaches the
+			// human, unless a tool call is still open: that is the attempt working, only ever a fact.
+			existing.detail = candidate.detail;
+			if (!existing.escalated && !candidate.toolOpen) escalate(existing);
+			return;
+		}
+		// Something was handled in between: the old episode ended and a new one starts.
+		if (existing) withdraw(existing);
+		const anomaly: Anomaly = { ...candidate, escalated: false };
+		anomalies.set(key, anomaly);
+		if (anomaly.kind === "dead") {
+			handleDeath(anomaly, assignment, subtask);
+			return;
+		}
+		const state =
+			anomaly.kind === "retry"
+				? "stuck in model retries"
+				: anomaly.toolOpen
+					? "inside one tool call since the previous scan"
+					: "made no progress since the previous scan";
+		void notifyRoot(
+			`Fact (supervisor): ${assignment.request.role} ${subtask ? "subtask" : "assignment"} ${subject}${taskId ? ` of task ${taskId}` : ""} is alive but ${state} — ${anomaly.detail}. You decide whether to act.`,
+		).catch(() => undefined);
 	};
 
 	const worktreeFacts = (at: number): HealthFact[] => {
@@ -363,7 +426,8 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 	};
 
 	const timer = setInterval(() => {
-		if (!disposed) void scan();
+		// Every failure inside a scan is caught there; this keeps an unexpected one from becoming an unhandled rejection.
+		if (!disposed) void scan().catch(() => undefined);
 	}, scanIntervalMs);
 	timer.unref?.();
 	// The first leak sample need not wait a whole interval.

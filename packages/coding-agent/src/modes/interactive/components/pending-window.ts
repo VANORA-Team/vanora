@@ -8,6 +8,7 @@
 
 import { type Component, type Focusable, getKeybindings, Input, visibleWidth, wrapTextWithAnsi } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
+import { CONFIRM_ANSWERS } from "../../../core/task-tree.ts";
 import type { Theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
@@ -68,6 +69,28 @@ export function createPendingWindowState(): PendingWindowState {
 /** "Same as previous" only reuses an answer to the same kind of question. */
 export function previousAnswerKey(question: Pick<PendingWindowQuestion, "kind" | "category">): string {
 	return question.kind ?? question.category;
+}
+
+/** Kinds whose answer only means something against this item's own options: a delivery or merge gate. */
+const OPTION_BOUND_KINDS: Readonly<Record<string, true>> = {
+	delivery: true,
+	landing_request: true,
+	landing_land: true,
+};
+
+/**
+ * Whether a remembered answer can be offered for this question. A gate's answer is only reused when
+ * it is one of this item's option labels or a plain confirmation; another task's "批准：方案X" would
+ * otherwise read as a rejection here.
+ */
+export function reusableAnswer(
+	question: Pick<PendingWindowQuestion, "kind" | "options">,
+	previous: string | undefined,
+): string | undefined {
+	if (previous === undefined || !question.kind || !OPTION_BOUND_KINDS[question.kind]) return previous;
+	const text = previous.trim();
+	if (CONFIRM_ANSWERS.has(text.toLowerCase())) return previous;
+	return question.options.some((option) => option.label === text) ? previous : undefined;
 }
 
 export const CROSS_TASK_KEY = "__cross__";
@@ -207,7 +230,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	}
 
 	function previousAnswer(question: PendingWindowQuestion | undefined): string | undefined {
-		return question ? state.previousAnswers.get(previousAnswerKey(question)) : undefined;
+		return question ? reusableAnswer(question, state.previousAnswers.get(previousAnswerKey(question))) : undefined;
 	}
 
 	/** Option rows past the real options: the "same as previous" row exists only with a match. */

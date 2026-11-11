@@ -75,3 +75,34 @@ export async function settleWorkerSubtask(input: {
 	}
 	return notes;
 }
+
+/**
+ * Commit whatever a stopped task left in its worktree on the task branch, so a successor that
+ * branches from the branch HEAD carries it. Returns what the root has to hear, empty when all went through.
+ */
+export async function commitTaskWork(input: {
+	store: TaskStore;
+	worktrees: Pick<WorktreeManager, "changedFiles" | "commitAll">;
+	taskId: string;
+	/** Why the work is committed now, e.g. the amendment that replaced the task. */
+	reason: string;
+}): Promise<string[]> {
+	const task = input.store.requireTask(input.taskId);
+	const worktreeId = task.worktreeId;
+	if (!worktreeId || worktreeId === "root") return [];
+	try {
+		const changed = await input.worktrees.changedFiles(worktreeId);
+		if (changed.length === 0) return [];
+		const type = changed.every((file) => DOC_FILE.test(file)) ? "docs" : "feat";
+		const subject = `${type}(task): ${task.title.split("\n")[0]!.trim()} — 停止前的进度`;
+		await input.worktrees.commitAll(
+			worktreeId,
+			`${subject.length > 100 ? `${subject.slice(0, 99)}…` : subject}\n\n${input.reason}`,
+		);
+		return [];
+	} catch (error) {
+		return [
+			`任务 ${task.id} 停止时留在 worktree 里的改动未能提交：${error instanceof Error ? error.message : String(error)}。改动仍留在旧 worktree，后继任务的分支不包含它们。`,
+		];
+	}
+}

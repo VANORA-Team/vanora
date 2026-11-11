@@ -11,7 +11,7 @@ function setup() {
 	let next = 0;
 	const gateway: AssignmentGateway = {
 		recreate: async (id) => {
-			cancelled.push(id);
+			if (id === "broken") throw new Error("Worker assignments require a complete structured execution packet");
 			next += 1;
 			return { id: `a-re${next}`, agentId: `agent-re${next}` };
 		},
@@ -194,5 +194,16 @@ describe("TaskDispatcher", () => {
 		// The retired assignment's late cancel event no longer touches the subtask.
 		dispatcher.finish({ id: "a1", status: "cancelled" });
 		expect(store.requireSubtask(subtask.id).state).toBe("running");
+	});
+
+	it("leaves the subtask on its old assignment when the new one cannot be created", async () => {
+		const { task, dispatcher, store, cancelled } = setup();
+		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
+		store.rebindSubtask(subtask.id, "broken");
+		await expect(dispatcher.rerun(subtask.id, "子会话已死")).rejects.toThrow(/packet/);
+		expect(cancelled).toEqual([]);
+		// Not retired: the old assignment's terminal event still settles the subtask.
+		dispatcher.finish({ id: "broken", status: "failed" });
+		expect(store.requireSubtask(subtask.id).state).toBe("failed");
 	});
 });

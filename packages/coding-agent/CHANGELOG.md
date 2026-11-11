@@ -18,6 +18,8 @@
 - `subagents` `create`/`send` return immediately by default and report completion later as a message; pass `background: false` or use `wait` for the result in the same call.
 - A finished background job is delivered as a `vanora.job.result` custom message that steers a running turn or starts a turn in an idle session, instead of a user message waiting for the next prompt. `job_output`, `job_kill` and `job_list` see only the calling session's jobs; `readJob`, `killJob` and `listJobs` take the session id, and the unused `unreadFinishedJobs` is removed.
 - Subtask completion reports reach their lead as steered messages instead of follow-ups.
+- Only a redraft (`expectation`, `delivery`) supersedes the open pending item of its task; any other item of the same kind (a question, a blocked report, a plan, a merge gate) is refused until the open one is answered, so an unanswered question is never dropped. `orchestrator_propose` items have the new kind `plan` with `blocksWhat`, and a plan proposal reaches the user like an open question.
+- The orchestrator facade replaces `subscribeNotices` and `subtaskForAssignment` with `subscribePendingChanges` and `deletedAgents()`; `deleteNode` also takes `{assignmentId}`. `SupervisorOptions.notifyHuman` is replaced by `onPendingChanged`. `AggregateStatus` gains `stale` and dead-pid reports no longer appear in `sessions`.
 
 ### Added
 
@@ -210,6 +212,19 @@
 - Fixed startup and resume lag: the serialized worktree lock no longer holds while one `git status` per worktree is spawned, and the sidebar renders the worktree list from the status cache instead of waiting for git before painting.
 - Fixed the orchestrator sidebar CACHE cell always showing 0 by showing the session cache miss count from the same computation as /session.
 - Fixed resuming a long session freezing the interface for about a second before showing it: the fullscreen transcript rendered every message before its first frame. It now renders the latest messages first and the older ones over the following frames while the interface stays responsive, and a "Resuming session" indicator shows while the session loads.
+- Fixed the watchdog rerun of a dead subtask always failing: the new assignment is rebuilt from the dead one's worktree, packet and plan link, the old one is retired only after the new one exists, and a failed rerun is reported to the root instead of being swallowed.
+- Fixed a re-check that passed while its task waited on another answer losing the second merge gate behind a false "verdict could not be recorded" message: the lead is told the gate waits, and it is raised once that answer comes in (or with `orchestrator_approve`). A verdict that truly cannot be recorded is now a `blocked` item that notifies.
+- Fixed `shift+d` and `orchestrator_delete` stopping a worktree's sub agents before refusing the deletion: an unfinished owning task, another live assignment, uncommitted changes and the other removal checks are decided before anything stops.
+- Fixed a tier-3 watchdog escalation notifying twice and never being withdrawn: its pending item is the one notice, and it is answered `resolved` once the anomaly ends.
+- Fixed a long-running tool call reaching the user as "no progress": an open tool call is reported to the root once as a fact (tool and elapsed time) and never escalated.
+- Fixed an amendment after work started branching the successor before the old task stopped: its subtasks and lead stop, the harness commits what they left in the worktree, and only then is the branch HEAD read.
+- Fixed an exception inside a watchdog scan becoming an unhandled rejection.
+- Fixed `vanora status` exiting 1 for a crashed session's leftover report while another session is healthy: reports of dead processes are listed as stale (safe to delete) and only fail the check when no live process reports.
+- Fixed "same as previous" turning a delivery approval into a rejection: for delivery and merge gates it is only offered when the previous answer is one of this item's options or a plain confirmation.
+- Fixed blocked notices naming an internal subtask id; they name the subtask's role and objective.
+- Fixed root scouts and other sub agents without a subtask not being deletable from the sidebar; a deleted sub agent's session is closed and its row leaves the sidebar.
+- Fixed plain subagents opened by an orchestration child escaping the irreversible-git guard; they carry the same guard, also after a restart.
+- Fixed a scout or reviewer command reverting a live worker's edits in the same worktree: while a worker runs there, `child_exec` records the changed files without reverting them.
 
 ## [1.4.0] - 2026-10-21
 

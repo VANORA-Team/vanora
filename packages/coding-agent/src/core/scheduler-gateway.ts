@@ -1,18 +1,48 @@
 /** The real gateway: turns a subtask the lead dispatched into a scheduler assignment. */
 
 import type { AssignmentGateway } from "./task-bridge.ts";
-import type { TaskRequest } from "./task-scheduler.ts";
+import type { Assignment, TaskRequest } from "./task-scheduler.ts";
+
+/** What the gateway reads back from an assignment to start it again. */
+export type RecreatableAssignment = Pick<
+	Assignment,
+	| "status"
+	| "request"
+	| "worktreeId"
+	| "scope"
+	| "plannerPath"
+	| "planStepId"
+	| "skipPlanningReason"
+	| "assignmentPacket"
+>;
 
 /** The scheduler surface the gateway needs; the real TaskScheduler satisfies it. */
 export interface SchedulerSurface {
 	createAssignment(request: TaskRequest): Promise<{ id: string; agentId?: string }>;
 	sendAssignment(id: string, message?: string, options?: { continueIdle?: boolean }): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
-	inspect(id: string): { status: string; request: TaskRequest };
+	inspect(id: string): RecreatableAssignment;
 }
 
-/** Scheduler statuses whose agent may still be running and must be stopped before a rerun. */
-const LIVE_STATUS: Record<string, true> = { created: true, queued: true, running: true, reported: true, stalled: true };
+/**
+ * The request that created an assignment. The stored `request` only keeps the brief; the worktree,
+ * plan link and contract live on the assignment itself. A planner-backed worker resolves its packet
+ * from the plan again, every other assignment carries the packet it was created with.
+ */
+function requestOf(assignment: RecreatableAssignment): TaskRequest {
+	const plannerBacked = assignment.request.role === "worker" && assignment.plannerPath !== undefined;
+	return {
+		...structuredClone(assignment.request),
+		...(assignment.worktreeId ? { worktreeId: assignment.worktreeId } : {}),
+		...(assignment.scope ? { scope: assignment.scope } : {}),
+		...(assignment.plannerPath ? { plannerPath: assignment.plannerPath } : {}),
+		...(assignment.planStepId ? { planStepId: assignment.planStepId } : {}),
+		...(assignment.skipPlanningReason ? { skipPlanningReason: assignment.skipPlanningReason } : {}),
+		...(plannerBacked || !assignment.assignmentPacket
+			? {}
+			: { assignmentPacket: structuredClone(assignment.assignmentPacket) }),
+	};
+}
 
 /**
  * A worker runs a plan step or, for direct implementation, the packet the lead wrote; every other
@@ -48,9 +78,7 @@ export function createSchedulerGateway(getScheduler: () => SchedulerSurface): As
 		},
 		async recreate(id) {
 			const scheduler = getScheduler();
-			const previous = scheduler.inspect(id);
-			if (LIVE_STATUS[previous.status]) await scheduler.cancel(id);
-			const assignment = await scheduler.createAssignment(structuredClone(previous.request));
+			const assignment = await scheduler.createAssignment(requestOf(scheduler.inspect(id)));
 			return { id: assignment.id, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) };
 		},
 	};

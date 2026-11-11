@@ -118,7 +118,14 @@ export const SubtaskSchema = Type.Object({
 	attempt: Type.Integer(),
 	/** Commands of a read-only role that changed the worktree, reverted by the harness. */
 	violations: Type.Optional(
-		Type.Array(Type.Object({ at: Type.Integer(), command: Type.String(), files: Type.Array(Type.String()) })),
+		Type.Array(
+			Type.Object({
+				at: Type.Integer(),
+				command: Type.String(),
+				files: Type.Array(Type.String()),
+				reverted: Type.Optional(Type.Boolean()),
+			}),
+		),
 	),
 	/** A worker's changes outside its bounds: another task's lease or the user's prohibition. */
 	boundViolations: Type.Optional(
@@ -169,6 +176,7 @@ export const PendingItemSchema = Type.Object({
 		Type.Union([
 			Type.Literal("expectation"),
 			Type.Literal("question"),
+			Type.Literal("plan"),
 			Type.Literal("delivery"),
 			Type.Literal("landing_request"),
 			Type.Literal("landing_land"),

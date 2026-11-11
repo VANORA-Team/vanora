@@ -7,13 +7,14 @@ import { runChildExec } from "./child-exec.ts";
 import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { shellToolGuard } from "./git-guard.ts";
-import { settleWorkerSubtask } from "./harness-commit.ts";
+import { commitTaskWork, settleWorkerSubtask } from "./harness-commit.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
-import { createMergeQueue, type MergeQueue } from "./merge-queue.ts";
+import { createMergeQueue, type MergeQueue, raiseLandingApproval } from "./merge-queue.ts";
 import { PlannerPlanStore, plannerPlanActions } from "./planner-plan.ts";
 import { createSchedulerGateway } from "./scheduler-gateway.ts";
 import { ScoutFindingsStore, scoutFindingActions } from "./scout-findings.ts";
 import { type CreateSessionHostOptions, createSessionHost } from "./session-host-sdk.ts";
+import { HOST_CHILD_DELETED } from "./session-host-state.ts";
 import { applyToolModifiers, isToolModifier } from "./settings-manager.ts";
 import { createSupervisor, type HealthFact, type Supervisor } from "./supervisor.ts";
 import { TaskDispatcher } from "./task-bridge.ts";
@@ -28,7 +29,7 @@ import {
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
-import { inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
+import { CONFIRM_ANSWERS, inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
 import { createAgentMessageTool } from "./tools/agent-message.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
@@ -62,8 +63,6 @@ import {
 import { WorktreeManager } from "./worktree-manager.ts";
 
 const WORKER_TOOLS_ENTRY = "vanora.orchestrator.worker-tools";
-/** Answers that mean “the user confirmed the expectation”; only these freeze a task. */
-const CONFIRM_ANSWERS = new Set(["确认", "confirm", "confirmed", "yes", "y", "是", "ok", "同意", "批准"]);
 const WorkerToolsSchema = Type.Object({ tools: Type.Array(Type.String()) });
 
 interface PlannerArtifactSnapshot {
@@ -185,8 +184,8 @@ export interface Orchestrator {
 	scheduler: TaskScheduler;
 	/** Delete a task, a worktree or a sub agent; the same rules the command tool enforces. */
 	deleteNode(target: DeleteTarget): Promise<DeleteResult>;
-	/** The sub agent an assignment runs, so a sidebar row can be deleted. */
-	subtaskForAssignment(assignmentId: string): string | undefined;
+	/** Child sessions the user deleted; their assignments stay on record but no longer list as agents. */
+	deletedAgents(): ReadonlySet<string>;
 	/** Every task tree the orchestrator owns, root and lead alike. */
 	taskTrees?(): TaskTreeSnapshot[];
 	/** Human name of a worktree; ids are internal. */
@@ -210,8 +209,8 @@ export interface Orchestrator {
 	}[];
 	/** Supervisor facts: what is stuck and where, with source and sampling time. */
 	healthFacts?(): HealthFact[];
-	/** Watchdog notices meant for the human (same anomaly unhandled twice). */
-	subscribeNotices?(listener: (notice: { taskId?: string; text: string }) => void): () => void;
+	/** The watchdog raised or withdrew a pending item outside any session event; refresh the window. */
+	subscribePendingChanges?(listener: () => void): () => void;
 	/** Decisions waiting on the user across those trees. */
 	pendingDecisions?(): number;
 	/** Answer a decision and hand it to the lead that asked. */
@@ -419,6 +418,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		steer: steerAssignment,
 		assignmentValidations,
+		subtaskObjective: (subtaskId) => {
+			const assignmentId = taskStore.requireSubtask(subtaskId).assignmentId;
+			if (!assignmentId) return undefined;
+			try {
+				const request = getScheduler().inspect(assignmentId).request;
+				return request.title ?? request.task;
+			} catch {
+				return undefined;
+			}
+		},
 		// Delivery discloses what the task's agents were told but never read.
 		unreadMessages: (taskId) => {
 			const task = taskStore.requireTask(taskId);
@@ -438,6 +447,33 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 		onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
+		handOverTask: async (taskId) => {
+			const task = taskStore.requireTask(taskId);
+			const scheduler = getScheduler();
+			const assignments = [
+				...(task.leadAssignmentId ? [task.leadAssignmentId] : []),
+				...taskStore.subtasksOf(taskId).flatMap((subtask) => (subtask.assignmentId ? [subtask.assignmentId] : [])),
+			];
+			const agents: string[] = [];
+			for (const assignmentId of assignments) {
+				try {
+					await scheduler.cancel(assignmentId);
+					const agentId = scheduler.inspect(assignmentId).agentId;
+					if (agentId && scheduler.host.inspect(agentId).execution === "running") agents.push(agentId);
+				} catch {
+					// An assignment or session the host no longer knows has no run left to stop.
+				}
+			}
+			// Cancelling only asks a run to stop; the work is committed once every run has stopped writing.
+			await Promise.all(agents.map((agentId) => scheduler.host.stop(agentId).catch(() => undefined)));
+			if (!worktreeManager) return [];
+			return commitTaskWork({
+				store: taskStore,
+				worktrees: worktreeManager,
+				taskId,
+				reason: `任务 ${taskId} 的预期在开工后变更；停止前留在 worktree 里的改动由 harness 提交，后继任务从这里继续。`,
+			});
+		},
 		// The delivery summary diffs the task branch's HEAD commit against the mainline commit it sits
 		// on: the base its landing recorded at the last rebase, else where it forked from the mainline.
 		deliverChangedFiles: worktreeManager
@@ -626,13 +662,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 				if (task.request.role === "scout" || task.request.role === "reviewer") {
 					const workspace = agent.sessionManager.getCwd();
-					// A command that wrote anyway is reverted by child_exec and persisted on the subtask.
+					// A command that wrote anyway is reverted by child_exec and persisted on the subtask;
+					// while a worker of this worktree runs, its files are left alone and only recorded.
 					ensureTool("child_exec", () =>
 						createChildExecTool(workspace, {
 							onViolation: (violation) => {
 								const subtask = taskStore.subtaskByAgent(agent.sessionId);
 								if (subtask) taskStore.recordReadOnlyViolation(subtask.id, violation);
 							},
+							writerLive: () =>
+								getScheduler()
+									.list()
+									.some(
+										(assignment) =>
+											assignment.request.role === "worker" &&
+											assignment.status === "running" &&
+											assignment.worktreeId === task.worktreeId,
+									),
 						}),
 					);
 					// Scouts and reviewers dispatch commands through child_exec, which runs slow commands
@@ -697,6 +743,20 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
+		// A plain subagent an orchestration child opens (a worker's `subagents` tool), however deep it
+		// nests and also when it is reopened after a restart, runs under the same irreversible-git guard.
+		host.configureChildren((child, parentId) => {
+			const assigned = new Set(
+				getScheduler()
+					.list()
+					.flatMap((assignment) => assignment.agentId ?? []),
+			);
+			for (let cursor: string | undefined = parentId; cursor !== undefined; cursor = host.inspect(cursor).parentId) {
+				if (!assigned.has(cursor)) continue;
+				child.addToolCallGuard(shellToolGuard);
+				return;
+			}
+		});
 		/** Applied once a review attempt ends; the verdict recorded at its start moves the landing. */
 		const applyPendingVerdict = (event: TaskSchedulerEvent) => {
 			if (event.type !== "task") return;
@@ -750,20 +810,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					for (const landing of taskStore.listLandings()) {
 						if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
-						// The second gate raises itself: a re-checked branch waits for the user's land.
-						taskStore.addPending({
-							taskId: reviewed.taskId,
-							category: "acceptance",
-							kind: "landing_land",
-							landingId: landing.id,
-							question: `复查已通过：任务「${taskStore.requireTask(reviewed.taskId).title}」的分支（landing ${landing.id}）可以合并进主线。批准？`,
-							options: [
-								{ id: "o1", label: "批准", effect: "快进合入主线，任务完成" },
-								{ id: "o2", label: "修改", effect: "退回 lead，按你的回答修改后重新请求" },
-							],
-							blocking: "task",
-							blocksWhat: ["合入主线"],
-						});
+						heldLandGates.add(landing.id);
+						raiseHeldLandGates(reviewed.taskId, true);
 					}
 				}
 			} catch (error) {
@@ -779,14 +827,52 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					taskStore.addPending({
 						...(subtaskTaskId ? { taskId: subtaskTaskId } : {}),
 						category: "acceptance",
+						kind: "blocked",
 						question: message,
 						options: [],
 						blocking: "task",
+						blocksWhat: ["复查结论生效"],
 					});
 				} catch {
 					// The task already waits on the user; its lead hears it instead.
 					const lead = subtaskTaskId ? taskStore.requireTask(subtaskTaskId).leadAssignmentId : undefined;
 					if (lead) void steerAssignment(lead, message).catch(() => undefined);
+				}
+			}
+		};
+		/** Landings whose re-check passed while their task was waiting on another answer: their second gate is held. */
+		const heldLandGates = new Set<string>();
+		/**
+		 * Raise the second merge gate of a task's held landings. A task with another open item keeps
+		 * the gate held until that item is answered (or the lead re-raises it with orchestrator_approve);
+		 * `tellLead` says so to the lead the first time.
+		 */
+		const raiseHeldLandGates = (taskId: string, tellLead = false) => {
+			for (const landingId of heldLandGates) {
+				const landing = taskStore.listLandings().find((candidate) => candidate.id === landingId);
+				if (!landing || landing.taskId !== taskId) continue;
+				if (landing.state !== "checked" || !landing.requestedAt) {
+					heldLandGates.delete(landingId);
+					continue;
+				}
+				try {
+					raiseLandingApproval(taskStore, landingId);
+					heldLandGates.delete(landingId);
+				} catch (error) {
+					if (taskStore.openPending().some((item) => item.landingId === landingId)) {
+						heldLandGates.delete(landingId);
+						continue;
+					}
+					const open = taskStore.openPending().find((item) => item.taskId === taskId);
+					const lead = taskStore.requireTask(taskId).leadAssignmentId;
+					if (tellLead && lead)
+						void steerAssignment(
+							lead,
+							open
+								? `复查已通过，landing ${landingId} 已是 checked。第二道合并闸门要等任务当前的待决定项「${open.question}」回答后才会提出（也可以在那之后用 orchestrator_approve 重新提出）。`
+								: `复查已通过，landing ${landingId} 已是 checked，但第二道合并闸门没能提出：${error instanceof Error ? error.message : String(error)}。处理后用 orchestrator_approve 重新提出。`,
+						).catch(() => undefined);
+					if (!open) heldLandGates.delete(landingId);
 				}
 			}
 		};
@@ -818,8 +904,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}
 			applyPendingVerdict(event);
 		});
-		/** Tier-3 watchdog notices: the human hears these; the UI subscribes. */
-		const noticeListeners = new Set<(notice: { taskId?: string; text: string }) => void>();
+		/** The supervisor raised or withdrew a pending item; the UI refreshes its window and attention. */
+		const pendingListeners = new Set<() => void>();
 		// The supervisor watches the same stream and reports facts: a dead attempt reruns, a silent
 		// one becomes one fact for the root, and an anomaly left unhandled twice reaches the human.
 		supervisor = createSupervisor({
@@ -830,8 +916,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					{ customType: "vanora.orchestrator.health-fact", content, display: false },
 					{ triggerTurn: true, deliverAs: "followUp" },
 				),
-			notifyHuman: (notice) => {
-				for (const listener of noticeListeners) listener(notice);
+			onPendingChanged: () => {
+				for (const listener of pendingListeners) listener();
 			},
 			rerunSubtask: (subtaskId, reason) => dispatcher.rerun(subtaskId, reason),
 			...(worktreeManager
@@ -1021,6 +1107,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			stopSubtask: async (subtaskId) => {
 				await dispatcher.stop(subtaskId).catch(() => undefined);
 			},
+			checkWorktreeRemovable: worktreeManager
+				? async (worktreeId, stopping) => {
+						const user = getScheduler()
+							.list()
+							.find(
+								(assignment) =>
+									assignment.worktreeId === worktreeId &&
+									["created", "queued", "running"].includes(assignment.status) &&
+									!stopping.includes(assignment.id),
+							);
+						if (user)
+							throw new Error(
+								`Worktree ${worktreeId} is still used by a running ${user.request.role} assignment`,
+							);
+						await worktreeManager.assertRemovable(worktreeId);
+					}
+				: undefined,
 			removeWorktree: worktreeManager
 				? async (worktreeId) => {
 						if (getScheduler().isWorktreeInUse(worktreeId))
@@ -1036,6 +1139,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				) {
 					await getScheduler().cancel(requestId);
 				}
+			},
+			removeAgent: async (assignmentId) => {
+				const scheduler = getScheduler();
+				const agentId = scheduler.inspect(assignmentId).agentId;
+				await scheduler.closeAssignment(assignmentId);
+				// The host records the deletion on the root, so a restore never reopens the child.
+				if (agentId && scheduler.host.list().some((child) => child.id === agentId))
+					await scheduler.host.delete(agentId);
 			},
 		};
 		releaseTaskSlot = (taskId) =>
@@ -1127,6 +1238,161 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		await scheduler.restore();
 		// A restart leaves the queue running: keep starting heads while slots are free.
 		while (await startNextQueued()) {}
+		/** Route an answered pending item to whoever acts on it. */
+		const routeAnswer = async (item: PendingItem, answer: string): Promise<void> => {
+			// The expectations' answer is the freezing gate: a confirmation freezes the task, and
+			// anything else goes back to the lead as an amendment request.
+			if (item.kind === "expectation" && item.taskId) {
+				const task = taskStore.requireTask(item.taskId);
+				if (!task.leadAssignmentId) return;
+				if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+					const frozen = taskStore.freezeExpectation(item.taskId);
+					await getScheduler().sendAssignment(
+						task.leadAssignmentId,
+						frozen.phase === "queued"
+							? "用户确认了预期并已冻结；当前 5 个并发执行槽位已满，任务已进入队列，槽位释放后会自动通知你开始执行。"
+							: "用户确认了预期并已冻结，预期从此不可改。用 orchestrator_subtask_create 派 planner 或 worker 开始执行。",
+						{ kind: "answer", continueIdle: true },
+					);
+					return;
+				}
+				await getScheduler().sendAssignment(
+					task.leadAssignmentId,
+					`用户没有确认预期，回答是：「${answer}」。请据此修改预期并再次提交。`,
+					{ kind: "answer", continueIdle: true },
+				);
+				return;
+			}
+			// The delivery's answer is the exit gate: approving records every item as passed,
+			// registers the branch as one landing, and moves the task to integrating. Anything
+			// else goes back to the lead as a change request.
+			if (item.kind === "delivery" && item.taskId) {
+				const task = taskStore.requireTask(item.taskId);
+				if (!task.leadAssignmentId) return;
+				const trimmedAnswer = answer.trim();
+				const chosen = item.options.find(
+					(option) =>
+						option.label.startsWith("批准：") &&
+						(trimmedAnswer === option.label || trimmedAnswer === option.label.slice("批准：".length).trim()),
+				);
+				const chosenCandidate = chosen ? chosen.label.slice("批准：".length).trim() : undefined;
+				const chosenText = chosen
+					? `（选用方案：「${chosenCandidate}」${chosen.branch ? `，分支 ${chosen.branch}` : ""}）`
+					: "";
+				if (CONFIRM_ANSWERS.has(trimmedAnswer.toLowerCase()) || chosenCandidate !== undefined) {
+					const total = task.expectation?.done.length ?? 0;
+					for (let index = 0; index < total; index++) {
+						taskStore.recordDoneResult(
+							item.taskId,
+							index,
+							true,
+							chosenCandidate ? `选用方案：${chosenCandidate}` : undefined,
+						);
+					}
+					let current = taskStore.requireTask(item.taskId);
+					if (current.phase === "ready") current = taskStore.moveTask(item.taskId, "active");
+					// One branch, one landing: a re-delivery re-checks the branch it already has
+					// instead of registering a second landing that can never merge.
+					const existing = taskStore
+						.listLandings()
+						.find((landing) => landing.taskId === item.taskId && landing.state !== "merged");
+					// The landing records the mainline commit the branch sits on, as a SHA.
+					const worktreeId = task.worktreeId ?? "root";
+					const baseSha =
+						existing || !worktreeManager || worktreeId === "root"
+							? undefined
+							: await worktreeManager.mergeBase("root", worktreeId).catch(() => undefined);
+					const landing =
+						existing ??
+						taskStore.addLanding({ taskId: item.taskId, worktreeId, ...(baseSha ? { baseSha } : {}) });
+					taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
+					await getScheduler().sendAssignment(
+						task.leadAssignmentId,
+						`用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,
+						{ kind: "answer", continueIdle: true },
+					);
+					return;
+				}
+				await getScheduler().sendAssignment(
+					task.leadAssignmentId,
+					`用户没有批准交付，回答是：「${answer}」。请修改工作后再次请求交付。`,
+					{ kind: "answer", continueIdle: true },
+				);
+				return;
+			}
+			// The merge gates are the user's: the first admits the branch to the flow, the second
+			// lands it. Anything else goes back to the lead as a change request.
+			if ((item.kind === "landing_request" || item.kind === "landing_land") && item.landingId) {
+				if (!CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
+					const landing = taskStore.requireLanding(item.landingId);
+					const task = taskStore.requireTask(landing.taskId);
+					if (task.leadAssignmentId)
+						await getScheduler().sendAssignment(
+							task.leadAssignmentId,
+							`用户没有批准合并，回答是：「${answer}」。请修改后重新请求。`,
+							{ kind: "ruling", continueIdle: true },
+						);
+					return;
+				}
+				if (item.kind === "landing_land") await landLanding(item.landingId);
+				else await admitLanding(item.landingId);
+				return;
+			}
+			// The project's capture declaration: the answer is written to project settings and the
+			// lead resubmits its draft, whose visuals then take the confirmed mode.
+			if (item.kind === "question" && item.blocksWhat?.includes(CAPTURE_BLOCKS) && item.taskId) {
+				const confirmed = captureFromAnswer(answer, item.options, CONFIRM_ANSWERS);
+				if (!confirmed) {
+					taskStore.addPending({
+						taskId: item.taskId,
+						category: item.category,
+						kind: "question",
+						question: `没能从回答「${answer}」认出采集方式，请选一个选项。\n${item.question}`,
+						options: item.options,
+						blocking: item.blocking,
+						blocksWhat: [CAPTURE_BLOCKS],
+					});
+					return;
+				}
+				let stored = "已写入项目配置";
+				try {
+					root.settingsManager.setProjectOrchestrationCapture({
+						mode: confirmed.mode,
+						source: confirmed.source,
+						confirmedAt: new Date().toISOString(),
+					});
+				} catch (error) {
+					sessionCapture = { mode: confirmed.mode };
+					stored = `项目配置写不进去（${error instanceof Error ? error.message : String(error)}），本会话内有效`;
+				}
+				const lead = taskStore.requireTask(item.taskId).leadAssignmentId;
+				if (lead)
+					await getScheduler().sendAssignment(
+						lead,
+						`用户确认了本项目的界面采集方式：${confirmed.mode}（${stored}）。请用 orchestrator_expectation 重新提交预期草稿；没写 capture 的界面按 ${confirmed.mode} 采集${confirmed.mode === "none" ? "，交付时每个界面都要给出带文件行号的事实、未核实清单、建议与依据" : ""}。`,
+						{ kind: "answer", continueIdle: true },
+					);
+				return;
+			}
+			// No task scopes it: the arbitration happens in the root conversation itself.
+			if (!item.taskId) {
+				await root.sendCustomMessage(
+					{
+						customType: "vanora.orchestrator.pending-decision",
+						content: `用户裁决「${item.question}」：${answer}`,
+						display: false,
+					},
+					{ triggerTurn: true, deliverAs: "steer" },
+				);
+				return;
+			}
+			const task = taskStore.requireTask(item.taskId);
+			if (!task.leadAssignmentId) return;
+			await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`, {
+				kind: "answer",
+				continueIdle: true,
+			});
+		};
 		return {
 			scheduler,
 			deleteNode: (target) => deleteNode(deleteHost, target),
@@ -1134,7 +1400,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			refreshWorktreeNames: async () => {
 				await worktreeManager?.refreshNames();
 			},
-			subtaskForAssignment: (assignmentId) => dispatcher.subtaskFor(assignmentId),
+			deletedAgents: () =>
+				new Set(
+					root.sessionManager
+						.getEntries()
+						.flatMap((entry) =>
+							entry.type === "custom" &&
+							entry.customType === HOST_CHILD_DELETED &&
+							typeof entry.data === "string"
+								? [entry.data]
+								: [],
+						),
+				),
 			// One row per unfinished task; the payload keys on what the lead, not its children, reports.
 			taskStates: () =>
 				taskStore.unfinishedTasks().map((task) => {
@@ -1167,10 +1444,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			pendingItems: () => taskStore.openPending().map((item) => ({ ownerId: root.sessionId, item })),
 			answeredPending: (taskId) => taskStore.answeredPending(taskId),
 			healthFacts: () => supervisor?.facts() ?? [],
-			subscribeNotices: (listener) => {
-				noticeListeners.add(listener);
+			subscribePendingChanges: (listener) => {
+				pendingListeners.add(listener);
 				return () => {
-					noticeListeners.delete(listener);
+					pendingListeners.delete(listener);
 				};
 			},
 			pendingDecisions: () => taskStore.openPending().length,
@@ -1178,158 +1455,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				const item = taskStore.openPending().find((candidate) => candidate.id === pendingId);
 				if (!item) throw new Error(`Unknown pending decision: ${pendingId}`);
 				taskStore.answerPending(pendingId, answer);
-				// The expectations' answer is the freezing gate: a confirmation freezes the task, and
-				// anything else goes back to the lead as an amendment request.
-				if (item.kind === "expectation" && item.taskId) {
-					const task = taskStore.requireTask(item.taskId);
-					if (!task.leadAssignmentId) return;
-					if (CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
-						const frozen = taskStore.freezeExpectation(item.taskId);
-						await getScheduler().sendAssignment(
-							task.leadAssignmentId,
-							frozen.phase === "queued"
-								? "用户确认了预期并已冻结；当前 5 个并发执行槽位已满，任务已进入队列，槽位释放后会自动通知你开始执行。"
-								: "用户确认了预期并已冻结，预期从此不可改。用 orchestrator_subtask_create 派 planner 或 worker 开始执行。",
-							{ kind: "answer", continueIdle: true },
-						);
-						return;
-					}
-					await getScheduler().sendAssignment(
-						task.leadAssignmentId,
-						`用户没有确认预期，回答是：「${answer}」。请据此修改预期并再次提交。`,
-						{ kind: "answer", continueIdle: true },
-					);
-					return;
+				try {
+					await routeAnswer(item, answer);
+				} finally {
+					// The answer frees the task's one open slot: a second merge gate held behind it rises now.
+					if (item.taskId) raiseHeldLandGates(item.taskId);
 				}
-				// The delivery's answer is the exit gate: approving records every item as passed,
-				// registers the branch as one landing, and moves the task to integrating. Anything
-				// else goes back to the lead as a change request.
-				if (item.kind === "delivery" && item.taskId) {
-					const task = taskStore.requireTask(item.taskId);
-					if (!task.leadAssignmentId) return;
-					const trimmedAnswer = answer.trim();
-					const chosen = item.options.find(
-						(option) =>
-							option.label.startsWith("批准：") &&
-							(trimmedAnswer === option.label || trimmedAnswer === option.label.slice("批准：".length).trim()),
-					);
-					const chosenCandidate = chosen ? chosen.label.slice("批准：".length).trim() : undefined;
-					const chosenText = chosen
-						? `（选用方案：「${chosenCandidate}」${chosen.branch ? `，分支 ${chosen.branch}` : ""}）`
-						: "";
-					if (CONFIRM_ANSWERS.has(trimmedAnswer.toLowerCase()) || chosenCandidate !== undefined) {
-						const total = task.expectation?.done.length ?? 0;
-						for (let index = 0; index < total; index++) {
-							taskStore.recordDoneResult(
-								item.taskId,
-								index,
-								true,
-								chosenCandidate ? `选用方案：${chosenCandidate}` : undefined,
-							);
-						}
-						let current = taskStore.requireTask(item.taskId);
-						if (current.phase === "ready") current = taskStore.moveTask(item.taskId, "active");
-						// One branch, one landing: a re-delivery re-checks the branch it already has
-						// instead of registering a second landing that can never merge.
-						const existing = taskStore
-							.listLandings()
-							.find((landing) => landing.taskId === item.taskId && landing.state !== "merged");
-						// The landing records the mainline commit the branch sits on, as a SHA.
-						const worktreeId = task.worktreeId ?? "root";
-						const baseSha =
-							existing || !worktreeManager || worktreeId === "root"
-								? undefined
-								: await worktreeManager.mergeBase("root", worktreeId).catch(() => undefined);
-						const landing =
-							existing ??
-							taskStore.addLanding({ taskId: item.taskId, worktreeId, ...(baseSha ? { baseSha } : {}) });
-						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
-						await getScheduler().sendAssignment(
-							task.leadAssignmentId,
-							`用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,
-							{ kind: "answer", continueIdle: true },
-						);
-						return;
-					}
-					await getScheduler().sendAssignment(
-						task.leadAssignmentId,
-						`用户没有批准交付，回答是：「${answer}」。请修改工作后再次请求交付。`,
-						{ kind: "answer", continueIdle: true },
-					);
-					return;
-				}
-				// The merge gates are the user's: the first admits the branch to the flow, the second
-				// lands it. Anything else goes back to the lead as a change request.
-				if ((item.kind === "landing_request" || item.kind === "landing_land") && item.landingId) {
-					if (!CONFIRM_ANSWERS.has(answer.trim().toLowerCase())) {
-						const landing = taskStore.requireLanding(item.landingId);
-						const task = taskStore.requireTask(landing.taskId);
-						if (task.leadAssignmentId)
-							await getScheduler().sendAssignment(
-								task.leadAssignmentId,
-								`用户没有批准合并，回答是：「${answer}」。请修改后重新请求。`,
-								{ kind: "ruling", continueIdle: true },
-							);
-						return;
-					}
-					if (item.kind === "landing_land") await landLanding(item.landingId);
-					else await admitLanding(item.landingId);
-					return;
-				}
-				// The project's capture declaration: the answer is written to project settings and the
-				// lead resubmits its draft, whose visuals then take the confirmed mode.
-				if (item.kind === "question" && item.blocksWhat?.includes(CAPTURE_BLOCKS) && item.taskId) {
-					const confirmed = captureFromAnswer(answer, item.options, CONFIRM_ANSWERS);
-					if (!confirmed) {
-						taskStore.addPending({
-							taskId: item.taskId,
-							category: item.category,
-							kind: "question",
-							question: `没能从回答「${answer}」认出采集方式，请选一个选项。\n${item.question}`,
-							options: item.options,
-							blocking: item.blocking,
-							blocksWhat: [CAPTURE_BLOCKS],
-						});
-						return;
-					}
-					let stored = "已写入项目配置";
-					try {
-						root.settingsManager.setProjectOrchestrationCapture({
-							mode: confirmed.mode,
-							source: confirmed.source,
-							confirmedAt: new Date().toISOString(),
-						});
-					} catch (error) {
-						sessionCapture = { mode: confirmed.mode };
-						stored = `项目配置写不进去（${error instanceof Error ? error.message : String(error)}），本会话内有效`;
-					}
-					const lead = taskStore.requireTask(item.taskId).leadAssignmentId;
-					if (lead)
-						await getScheduler().sendAssignment(
-							lead,
-							`用户确认了本项目的界面采集方式：${confirmed.mode}（${stored}）。请用 orchestrator_expectation 重新提交预期草稿；没写 capture 的界面按 ${confirmed.mode} 采集${confirmed.mode === "none" ? "，交付时每个界面都要给出带文件行号的事实、未核实清单、建议与依据" : ""}。`,
-							{ kind: "answer", continueIdle: true },
-						);
-					return;
-				}
-				// No task scopes it: the arbitration happens in the root conversation itself.
-				if (!item.taskId) {
-					await root.sendCustomMessage(
-						{
-							customType: "vanora.orchestrator.pending-decision",
-							content: `用户裁决「${item.question}」：${answer}`,
-							display: false,
-						},
-						{ triggerTurn: true, deliverAs: "steer" },
-					);
-					return;
-				}
-				const task = taskStore.requireTask(item.taskId);
-				if (!task.leadAssignmentId) return;
-				await getScheduler().sendAssignment(task.leadAssignmentId, `Decision on "${item.question}": ${answer}`, {
-					kind: "answer",
-					continueIdle: true,
-				});
 			},
 			taskTrees: () => {
 				return taskStore.allTasks().map((task) => {

@@ -34,6 +34,8 @@ export interface ProgressFacts {
 	/** Milliseconds since `lastProgressAt`. */
 	silentMs: number;
 	retry: RetryState;
+	/** The oldest tool call still running, if any: an open call is the attempt working, however long. */
+	openTool?: { toolName: string; since: number };
 }
 
 interface Entry {
@@ -43,6 +45,8 @@ interface Entry {
 	lastAction: ProgressAction;
 	lastProgressAt: number;
 	retry: RetryState;
+	/** Tool calls started and not yet ended, by call id, in start order. */
+	openTools: Map<string, { toolName: string; since: number }>;
 }
 
 /** Records the running attempt of each assignment; the supervisor decides what a silence means. */
@@ -59,6 +63,7 @@ export class ProgressTracker {
 			startedAt: at,
 			lastProgressAt: at,
 			retry: { inRetry: false, attempt: 0 },
+			openTools: new Map(),
 		});
 	}
 
@@ -75,6 +80,9 @@ export class ProgressTracker {
 					at,
 				};
 				entry.lastProgressAt = at;
+				if (event.type === "tool_execution_start")
+					entry.openTools.set(event.toolCallId, { toolName: event.toolName, since: at });
+				else entry.openTools.delete(event.toolCallId);
 				return;
 			case "message_end":
 				if (!("role" in event.message) || event.message.role !== "assistant") return;
@@ -114,6 +122,7 @@ export class ProgressTracker {
 	facts(assignmentId: string, now = Date.now()): ProgressFacts | undefined {
 		const entry = this.entries.get(assignmentId);
 		if (!entry) return undefined;
+		const openTool = entry.openTools.values().next().value;
 		return {
 			assignmentId,
 			attempt: entry.attempt,
@@ -123,6 +132,7 @@ export class ProgressTracker {
 			lastProgressAt: entry.lastProgressAt,
 			silentMs: Math.max(0, now - entry.lastProgressAt),
 			retry: { ...entry.retry },
+			...(openTool ? { openTool: { ...openTool } } : {}),
 		};
 	}
 

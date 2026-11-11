@@ -988,7 +988,5 @@
 	"orchestrator.pending.crossTask": "跨任务",
 	"orchestrator.notify.title": "需要你决定",
 	"orchestrator.notify.body": "{task}：卡住 {what}",
-	"orchestrator.notify.watchdogTitle": "编排需要关注",
-	"orchestrator.attention.status": "{count} 项决定等你",
-	"orchestrator.delete.unknownAgent": "该子 agent 没有对应的子任务，无法删除"
+	"orchestrator.attention.status": "{count} 项决定等你"
 }

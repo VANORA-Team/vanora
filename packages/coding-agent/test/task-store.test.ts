@@ -157,39 +157,34 @@ describe("TaskStore", () => {
 		const { store, task } = storeWithTask();
 		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
 		store.addPending(
-			{ taskId: second.id, category: "plan", question: "step-4 拆分吗", options: [], blocking: "none" },
-			1,
-		);
-		store.addPending(
 			{
-				taskId: task.id,
-				category: "acceptance",
-				kind: "question",
-				question: "旧问题",
+				taskId: second.id,
+				category: "plan",
+				kind: "plan",
+				question: "step-4 拆分吗",
 				options: [],
-				blocking: "task",
+				blocking: "none",
 			},
 			1,
 		);
-		// The same kind supersedes the open item.
-		store.addPending(
-			{
-				taskId: task.id,
-				category: "acceptance",
-				kind: "question",
-				question: "done[3] 范围",
-				options: [],
-				blocking: "task",
-			},
-			2,
-		);
+		const delivery = (question: string) => ({
+			taskId: task.id,
+			category: "acceptance" as const,
+			kind: "delivery" as const,
+			question,
+			options: [],
+			blocking: "task" as const,
+		});
+		store.addPending(delivery("旧交付"), 1);
+		// A redraft of the same kind supersedes the open item.
+		store.addPending(delivery("交付 v2"), 2);
 		// Another kind waits until the open one is answered.
 		expect(() =>
 			store.addPending({
 				taskId: task.id,
 				category: "acceptance",
-				kind: "delivery",
-				question: "交付",
+				kind: "question",
+				question: "done[3] 范围",
 				options: [],
 				blocking: "task",
 			}),
@@ -199,9 +194,35 @@ describe("TaskStore", () => {
 			3,
 		);
 		store.answerPending(answered.id, "ok");
-		expect(store.openPending().map((item) => item.question)).toEqual(["done[3] 范围", "step-4 拆分吗"]);
+		expect(store.openPending().map((item) => item.question)).toEqual(["交付 v2", "step-4 拆分吗"]);
 		expect(store.answeredPending(task.id)).toEqual([]);
 		expect(store.answeredPending().map((item) => item.question)).toEqual(["全局"]);
+	});
+
+	it("never drops an unanswered question, blocked report or plan for a newer one of its kind", () => {
+		const { store, task } = storeWithTask();
+		for (const kind of ["question", "blocked", "plan", "landing_land"] as const) {
+			const open = store.addPending({
+				taskId: task.id,
+				category: "acceptance",
+				kind,
+				question: `第一条 ${kind}`,
+				options: [],
+				blocking: "task",
+			});
+			expect(() =>
+				store.addPending({
+					taskId: task.id,
+					category: "acceptance",
+					kind,
+					question: `第二条 ${kind}`,
+					options: [],
+					blocking: "task",
+				}),
+			).toThrow(/one open question per task/);
+			expect(store.openPending().map((item) => item.id)).toEqual([open.id]);
+			store.answerPending(open.id, "ok");
+		}
 	});
 });
 

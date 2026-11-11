@@ -18,8 +18,8 @@ export interface AssignmentGateway {
 	sendAssignment(id: string, message?: string): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
 	/**
-	 * Start a fresh assignment carrying the same request as `id`, cancelling `id` first if it is
-	 * still live; the worktree and its code are untouched.
+	 * Start a fresh assignment carrying the full request `id` was created with (worktree, packet,
+	 * plan link); `id` itself is untouched and the worktree keeps its code.
 	 */
 	recreate(id: string): Promise<{ id: string; agentId?: string }>;
 }
@@ -138,8 +138,9 @@ export class TaskDispatcher {
 	}
 
 	/**
-	 * Run the same subtask again with a new agent: the dead attempt's assignment is retired, a new
-	 * one carries the same request, and the subtask keeps its id with attempt + 1.
+	 * Run the same subtask again with a new agent: a new assignment carries the same request, the
+	 * subtask keeps its id with attempt + 1, and only then is the dead attempt's assignment retired
+	 * and stopped. A failed recreation leaves the subtask bound to its old assignment and throws.
 	 */
 	async rerun(subtaskId: string, reason: string): Promise<{ subtask: Subtask; assignmentId: string }> {
 		const subtask = this.store.requireSubtask(subtaskId);
@@ -147,9 +148,11 @@ export class TaskDispatcher {
 		if (subtask.state === "succeeded" || subtask.state === "cancelled")
 			throw new Error(`Subtask ${subtaskId} is ${subtask.state}; only unfinished or failed work reruns`);
 		const previous = subtask.assignmentId;
-		this.retired.add(previous);
 		const created = await this.gateway.recreate(previous);
+		this.retired.add(previous);
 		const rebound = this.store.rebindSubtask(subtaskId, created.id, created.agentId);
+		// The dead attempt is stopped only when the scheduler still knows it; a vanished one has nothing to stop.
+		await this.gateway.cancel(previous).catch(() => undefined);
 		await this.gateway.sendAssignment(
 			created.id,
 			`上一次执行已终止并由新的 agent 接手（原因：${reason}）。代码保留在同一 worktree，先检查现状再继续。`,

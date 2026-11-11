@@ -73,6 +73,25 @@ describe("runChildExec", () => {
 		}
 	});
 
+	it("records but never reverts changes while a writer works in the same worktree", async () => {
+		const dir = repo();
+		const violations: { files: string[]; reverted: boolean }[] = [];
+		try {
+			// The worker's edit lands while the reviewer's command runs; undoing it would lose the worker's work.
+			const result = await runChildExec({
+				argv: ["sh", "-c", "echo worker > tracked.txt"],
+				cwd: dir,
+				writerLive: () => true,
+				onViolation: (violation) => violations.push(violation),
+			});
+			expect(result).toMatchObject({ changed: ["tracked.txt"], reverted: false });
+			expect(execFileSync("cat", ["tracked.txt"], { cwd: dir, encoding: "utf8" })).toBe("worker\n");
+			expect(violations).toEqual([expect.objectContaining({ files: ["tracked.txt"], reverted: false })]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses a denied command without running it", async () => {
 		const dir = repo();
 		try {

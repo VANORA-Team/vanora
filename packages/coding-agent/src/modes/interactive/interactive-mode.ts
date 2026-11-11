@@ -3714,15 +3714,10 @@ export class InteractiveMode {
 		this.attentionTracker.reset();
 		if (!orchestrator) return;
 		const refresh = () => this.orchestratorPanel?.refresh();
-		// Tier-3 watchdog notices go straight to the human, like a task that needs a decision.
-		const unsubscribeNotices = orchestrator.subscribeNotices?.((notice) => {
-			const title = notice.taskId
-				? orchestrator.taskTrees?.().find((task) => task.taskId === notice.taskId)?.title
-				: undefined;
-			this.notifyHuman(t("orchestrator.notify.watchdogTitle"), title ? `${title}: ${notice.text}` : notice.text);
-			refresh();
-		});
-		if (unsubscribeNotices) this.orchestratorPanelUnsubscribes.push(unsubscribeNotices);
+		// The watchdog's tier-3 item is a pending item like any other: the attention rule notifies it
+		// once and retracts it; a change only needs the window redrawn.
+		const unsubscribePending = orchestrator.subscribePendingChanges?.(refresh);
+		if (unsubscribePending) this.orchestratorPanelUnsubscribes.push(unsubscribePending);
 		this.orchestratorPanelUnsubscribes.push(
 			orchestrator.scheduler.subscribe((event) => {
 				if (event.type === "task") refresh();
@@ -3892,7 +3887,10 @@ export class InteractiveMode {
 	private collectOrchestratorAgents(): OrchestratorPanelAgent[] {
 		const orchestrator = this.runtimeHost.orchestrator;
 		if (!orchestrator) return [];
-		return orchestrator.scheduler.list().map((task) => {
+		const deleted = orchestrator.deletedAgents();
+		// A deleted sub agent leaves the sidebar; its assignment stays on record for the ledger.
+		const assignments = orchestrator.scheduler.list().filter((task) => !task.agentId || !deleted.has(task.agentId));
+		return assignments.map((task) => {
 			const session = findTaskSession(orchestrator, task.id, task.agentId);
 			return {
 				taskId: task.id,
@@ -3918,14 +3916,7 @@ export class InteractiveMode {
 		try {
 			if (target.taskId) await orchestrator.deleteNode({ taskId: target.taskId });
 			else if (target.worktreeId) await orchestrator.deleteNode({ worktreeId: target.worktreeId });
-			else if (target.assignmentId) {
-				const subtaskId = orchestrator.subtaskForAssignment(target.assignmentId);
-				if (!subtaskId) {
-					this.showError(t("orchestrator.delete.unknownAgent"));
-					return;
-				}
-				await orchestrator.deleteNode({ subtaskId });
-			}
+			else if (target.assignmentId) await orchestrator.deleteNode({ assignmentId: target.assignmentId });
 			// Deleting a task or worktree removes worktrees behind the agent/task rows, so the
 			// worktree list must re-pull as well; refresh() alone only re-renders those rows.
 			this.orchestratorPanel?.refreshWorktreesNow();

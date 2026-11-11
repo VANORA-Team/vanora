@@ -539,48 +539,17 @@ export class WorktreeManager {
 		});
 	}
 
+	/** Throws the reason `remove(id)` would refuse, without removing anything. */
+	async assertRemovable(id: string): Promise<void> {
+		await this.withLock(async () => {
+			await this.removalPlan(id);
+		});
+	}
+
 	async remove(id: string): Promise<void> {
 		await this.withLock(async () => {
-			await this.ensureReady();
-			if (id === "root") throw new Error("The primary worktree cannot be removed");
-			const records = await this.refreshRegistry();
-			const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
-			if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
-			const worktree = await this.gitWorktreeForPath(record.path);
-			if (!worktree) throw new Error(`Worktree is missing: ${record.path}`);
-			const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-			if (status.code !== 0) throw new Error(`Could not inspect worktree: ${record.path}`);
-			if (status.stdout) throw new Error(`Refusing to remove a worktree with uncommitted changes: ${record.path}`);
-			const ignored = await this.git(worktree.path, [
-				"ls-files",
-				"--others",
-				"--ignored",
-				"--exclude-standard",
-				"-z",
-			]);
-			if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
-			if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
-			// The branch created with the worktree dies with it; a branch whose commits are merged
-			// nowhere else stays so no work is lost. The registry remembers that branch because the
-			// worktree's checked-out branch can be switched by hand at any time. Legacy records have
-			// no remembered branch, so their branches survive removal.
-			let deletableBranch: string | undefined;
-			if (record.branch) {
-				const merged = await this.git(this.repoRoot, ["branch", "--contains", `${record.branch}^{commit}`]);
-				if (merged.code === 0) {
-					const others = merged.stdout
-						.split("\n")
-						.map((line) => line.replace(/^[*+]\s*/, "").trim())
-						.filter((branch) => branch && branch !== record.branch);
-					if (others.length === 0)
-						throw new Error(
-							`Refusing to remove a worktree whose branch has commits merged nowhere else: ${record.branch}. Integrate it first.`,
-						);
-					deletableBranch = record.branch;
-				}
-				// A non-zero status means the branch no longer resolves; there is nothing to delete.
-			}
-			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", worktree.path]);
+			const { path, deletableBranch } = await this.removalPlan(id);
+			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", path]);
 			if (removed.code !== 0) throw new Error(`Could not remove worktree: ${removed.stderr.trim()}`);
 			if (deletableBranch) {
 				const branch = await this.git(this.repoRoot, ["branch", "--delete", "--", deletableBranch]);
@@ -589,6 +558,40 @@ export class WorktreeManager {
 			}
 			await this.refreshRegistry();
 		});
+	}
+
+	/** Every check removal makes, under the caller's lock: the checkout to remove and the branch that dies with it. */
+	private async removalPlan(id: string): Promise<{ path: string; deletableBranch?: string }> {
+		await this.ensureReady();
+		if (id === "root") throw new Error("The primary worktree cannot be removed");
+		const records = await this.refreshRegistry();
+		const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
+		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+		const worktree = await this.gitWorktreeForPath(record.path);
+		if (!worktree) throw new Error(`Worktree is missing: ${record.path}`);
+		const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+		if (status.code !== 0) throw new Error(`Could not inspect worktree: ${record.path}`);
+		if (status.stdout) throw new Error(`Refusing to remove a worktree with uncommitted changes: ${record.path}`);
+		const ignored = await this.git(worktree.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
+		if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
+		if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
+		// The branch created with the worktree dies with it; a branch whose commits are merged
+		// nowhere else stays so no work is lost. The registry remembers that branch because the
+		// worktree's checked-out branch can be switched by hand at any time. Legacy records have
+		// no remembered branch, so their branches survive removal.
+		if (!record.branch) return { path: worktree.path };
+		const merged = await this.git(this.repoRoot, ["branch", "--contains", `${record.branch}^{commit}`]);
+		// A non-zero status means the branch no longer resolves; there is nothing to delete.
+		if (merged.code !== 0) return { path: worktree.path };
+		const others = merged.stdout
+			.split("\n")
+			.map((line) => line.replace(/^[*+]\s*/, "").trim())
+			.filter((branch) => branch && branch !== record.branch);
+		if (others.length === 0)
+			throw new Error(
+				`Refusing to remove a worktree whose branch has commits merged nowhere else: ${record.branch}. Integrate it first.`,
+			);
+		return { path: worktree.path, deletableBranch: record.branch };
 	}
 
 	private async ensureReady(): Promise<void> {

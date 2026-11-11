@@ -9,6 +9,7 @@ import {
 	groupPendingDecisions,
 	type PendingWindowQuestion,
 	type PendingWindowState,
+	reusableAnswer,
 } from "../src/modes/interactive/components/pending-window.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -203,6 +204,26 @@ describe("pending window", () => {
 		p.state.selectedKey = CROSS_TASK_KEY;
 		p.reopen();
 		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
+	});
+
+	test("offers a previous delivery answer only when it is this delivery's option or a plain confirmation", async () => {
+		const delivery = (id: string, taskId: string, createdAt: number, candidate: string) =>
+			item({
+				id,
+				taskId,
+				kind: "delivery",
+				createdAt,
+				options: [{ label: `批准：${candidate}` }, { label: "修改" }],
+			});
+		const p = harness([delivery("p-1", "t-1", 1, "方案X"), delivery("p-2", "t-2", 2, "方案Y")]);
+		await p.input(tab, tab, "1", enter);
+		expect(p.answer.mock.calls[0]?.[1]).toBe("批准：方案X");
+		// Another task's candidate would read as a rejection here, so it is not offered.
+		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "批准：方案X" }));
+		expect(reusableAnswer({ kind: "delivery", options: [{ label: "批准：方案Y" }] }, "批准：方案X")).toBeUndefined();
+		expect(reusableAnswer({ kind: "delivery", options: [{ label: "批准：方案Y" }] }, "批准")).toBe("批准");
+		expect(reusableAnswer({ kind: "landing_land", options: [{ label: "修改" }] }, "修改")).toBe("修改");
+		expect(reusableAnswer({ kind: "question", options: [] }, "随便")).toBe("随便");
 	});
 
 	test("keeps the answered task's conversation readable", async () => {

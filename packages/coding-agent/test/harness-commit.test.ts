@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { settleWorkerSubtask } from "../src/core/harness-commit.ts";
+import { commitTaskWork, settleWorkerSubtask } from "../src/core/harness-commit.ts";
 import { TaskStore } from "../src/core/task-store.ts";
 import { WorktreeManager } from "../src/core/worktree-manager.ts";
 
@@ -143,5 +143,27 @@ describe("WorktreeManager SHA baselines", () => {
 		const integrated = await manager.integrate("root", worktree.id);
 		expect(integrated).toMatchObject({ state: "rebased", sourceSha: movedMain });
 		expect(await manager.mergeBase("root", worktree.id)).toBe(movedMain);
+	});
+});
+
+describe("commitTaskWork", () => {
+	it("commits what a stopped task left so the branch HEAD a successor reads carries it", async () => {
+		const { manager, worktree, store, task } = await setup();
+		const before = await manager.headCommit(worktree.id);
+		await writeFile(join(worktree.path, "app.ts"), "export const a = 5;\n");
+		expect(await commitTaskWork({ store, worktrees: manager, taskId: task.id, reason: "预期变更" })).toEqual([]);
+		const after = await manager.headCommit(worktree.id);
+		expect(after).not.toBe(before);
+		expect(git(worktree.path, ["show", `${after}:app.ts`])).toBe("export const a = 5;");
+		expect(git(worktree.path, ["status", "--porcelain"])).toBe("");
+	});
+});
+
+describe("WorktreeManager removal checks", () => {
+	it("names the refusal without removing anything", async () => {
+		const { manager, worktree } = await setup();
+		await writeFile(join(worktree.path, "app.ts"), "export const a = 6;\n");
+		await expect(manager.assertRemovable(worktree.id)).rejects.toThrow(/uncommitted changes/);
+		expect((await manager.list()).some((item) => item.id === worktree.id)).toBe(true);
 	});
 });

@@ -53,13 +53,35 @@ describe("evaluateStatus", () => {
 		expect(evaluateStatus([], { now: 0, isAlive: alive }).exitCode).toBe(1);
 	});
 
-	it("exits 1 when the writer process is gone", () => {
+	it("exits 1 with no live process when the only writer is gone, and lists its report as stale", () => {
 		const status = evaluateStatus([{ path: "s1.json", report: report("s1", ready, 1_000, 4242) }], {
 			now: 1_500,
 			isAlive: (pid) => pid !== 4242,
 		});
 		expect(status.exitCode).toBe(1);
-		expect(status.sessions[0]?.problem).toBe("process 4242 is not running");
+		expect(status.sessions).toEqual([]);
+		expect(status.stale[0]).toMatchObject({ path: "s1.json", problem: "process 4242 is not running" });
+		expect(formatStatus(status, "text", 1_500)).toBe(
+			[
+				"exit 1",
+				"no live process reports status",
+				"stale report s1.json (session s1): process 4242 is not running; safe to delete",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("does not let a crashed session's report fail a healthy live one", () => {
+		const status = evaluateStatus(
+			[
+				{ path: "crashed.json", report: report("crashed", ready, 1_000, 4242) },
+				{ path: "live.json", report: report("live", ready, 1_000) },
+			],
+			{ now: 1_500, isAlive: (pid) => pid !== 4242 },
+		);
+		expect(status.exitCode).toBe(0);
+		expect(status.sessions.map((session) => session.path)).toEqual(["live.json"]);
+		expect(status.stale.map((session) => session.path)).toEqual(["crashed.json"]);
 	});
 
 	it("exits 1 when the heartbeat went stale", () => {
