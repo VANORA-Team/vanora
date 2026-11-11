@@ -6,6 +6,8 @@ import { SessionHost } from "../../src/core/session-host.ts";
 import { createSessionHost } from "../../src/core/session-host-sdk.ts";
 import { HOST_DELIVERED, HOST_REPORT, HOST_RESULT, HOST_STATE } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { createHostAgentMessageTool } from "../../src/core/tools/agent-message.ts";
+import { createSubagentTool } from "../../src/core/tools/subagent.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
 const harnesses: Harness[] = [];
@@ -647,5 +649,101 @@ describe("native child sessions", () => {
 		const restored = second.host.session(created.id);
 		expect(restored.model?.id).toBe("faux-a");
 		expect(restored.thinkingLevel).toBe("low");
+	});
+
+	it("deletes a child with its own children: gone from the listing and never reopened", async () => {
+		const initial = await createHarness();
+		harnesses.push(initial);
+		const manager = SessionManager.create(initial.tempDir, join(initial.tempDir, "sessions"));
+		const { host, root } = await setup(manager);
+		const rootId = root.session.sessionId;
+		const kept = await host.create({ parentId: rootId });
+		const doomed = await host.create({ parentId: rootId });
+		const grandchild = await host.create({ parentId: doomed.id });
+		const tool = createSubagentTool(host, rootId);
+		const deleted = await tool.execute(
+			"delete",
+			{ action: "delete", sessionId: doomed.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(deleted.details).toEqual({ sessionId: doomed.id, deleted: true });
+		expect(host.list(rootId).map((info) => info.id)).toEqual([kept.id]);
+		expect(() => host.inspect(grandchild.id)).toThrow("Unknown child session");
+		await host.dispose();
+		const restored = await setup(SessionManager.open(manager.getSessionFile()!));
+		await restored.host.restore(restored.root.session.sessionId);
+		expect(restored.host.list(restored.root.session.sessionId).map((info) => info.id)).toEqual([kept.id]);
+	});
+
+	it("returns from create and send at once and reports completion as a new message", async () => {
+		const { host, root, children } = await setup();
+		const rootId = root.session.sessionId;
+		const tool = createSubagentTool(host, rootId);
+		root.setResponses([fauxAssistantMessage("report received")]);
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		await tool.execute("create", { action: "create" }, undefined, undefined, undefined as never);
+		const sessionId = host.list(rootId)[0]!.id;
+		children[0].setResponses([
+			async () => {
+				await gate;
+				return fauxAssistantMessage("background answer");
+			},
+		]);
+		const sent = await tool.execute(
+			"send",
+			{ action: "send", sessionId, message: "investigate" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(sent.details).toMatchObject({ id: sessionId, execution: "running" });
+		const reported = new Promise<void>((resolve) => {
+			const unsubscribe = root.session.subscribe((event) => {
+				if (event.type === "agent_settled") {
+					unsubscribe();
+					resolve();
+				}
+			});
+		});
+		release();
+		await reported;
+		expect(root.session.messages.map(getMessageText).join("\n")).toContain("background answer");
+	});
+
+	it("queues a peer message for the recipient's next turn and ignores a repeated messageId", async () => {
+		const { host, root, children } = await setup();
+		const rootId = root.session.sessionId;
+		const sender = await host.create({ parentId: rootId, name: "scout-a" });
+		const recipient = await host.create({ parentId: rootId, name: "scout-b" });
+		const other = await setup();
+		const stranger = await other.host.create({ parentId: other.root.session.sessionId });
+		const tool = createHostAgentMessageTool(host, sender.id);
+		const first = await tool.execute(
+			"m1",
+			{ to: "scout-b", text: "entry is src/parser.ts:80", messageId: "m-1" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(first.details).toEqual({ to: recipient.id, messageId: "m-1" });
+		const repeated = await tool.execute(
+			"m2",
+			{ to: recipient.id, text: "entry is src/parser.ts:80", messageId: "m-1" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(repeated.details).toEqual({ to: recipient.id, messageId: "m-1", duplicate: true });
+		// Queued, not injected: nothing ran and the message is not in the recipient's context yet.
+		expect(children[1].faux.state.callCount).toBe(0);
+		expect(children[1].session.messages).toEqual([]);
+		children[1].setResponses([fauxAssistantMessage("checked line 80")]);
+		await host.send(recipient.id, "continue your review");
+		await host.wait(recipient.id);
+		const texts = children[1].session.messages.map(getMessageText);
+		expect(texts.filter((text) => text.includes("entry is src/parser.ts:80"))).toHaveLength(1);
+		await expect(host.message(sender.id, stranger.id, "hello")).rejects.toThrow("Unknown child session");
 	});
 });

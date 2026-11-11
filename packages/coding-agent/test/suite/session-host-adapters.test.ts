@@ -41,9 +41,10 @@ describe("native subagent adapters", () => {
 	it("lets a model create a child and continue that same session after review", async () => {
 		const { parent, children, host } = await setup();
 		parent.setResponses([
-			fauxAssistantMessage([fauxToolCall("subagents", { action: "create", message: "implement parser" })], {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				[fauxToolCall("subagents", { action: "create", message: "implement parser", background: false })],
+				{ stopReason: "toolUse" },
+			),
 			fauxAssistantMessage("ready for review"),
 		]);
 		await parent.session.prompt("delegate the implementation");
@@ -53,7 +54,14 @@ describe("native subagent adapters", () => {
 		children[0].appendResponses([fauxAssistantMessage("findings fixed")]);
 		parent.appendResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "review feedback" })],
+				[
+					fauxToolCall("subagents", {
+						action: "send",
+						sessionId: child.id,
+						message: "review feedback",
+						background: false,
+					}),
+				],
 				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage("ready for acceptance"),
@@ -323,9 +331,10 @@ describe("native subagent adapters", () => {
 			fauxAssistantMessage("partial result", { stopReason: "error", errorMessage: "request failed" }),
 		]);
 		parent.appendResponses([
-			fauxAssistantMessage([fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "task" })], {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "task", background: false })],
+				{ stopReason: "toolUse" },
+			),
 			fauxAssistantMessage("failure acknowledged"),
 		]);
 		await parent.session.prompt("start child work");
@@ -354,7 +363,14 @@ describe("native subagent adapters", () => {
 		]);
 		parent.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "work until cancelled" })],
+				[
+					fauxToolCall("subagents", {
+						action: "send",
+						sessionId: child.id,
+						message: "work until cancelled",
+						background: false,
+					}),
+				],
 				{ stopReason: "toolUse" },
 			),
 		]);

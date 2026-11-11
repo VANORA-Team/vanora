@@ -7,6 +7,8 @@ export const JOB_LIMIT_MS = 30 * 60_000;
 /** A foreground command that outlives this long hands back a job id and keeps running. */
 export const FOREGROUND_LIMIT_MS = 5_000;
 const OUTPUT_LIMIT_CHARS = 64 * 1024;
+/** The custom message a finished background job's result arrives as in its session. */
+export const JOB_RESULT = "vanora.job.result";
 const JOB_LIST_LIMIT = 50;
 
 export interface JobSnapshot {
@@ -102,7 +104,7 @@ export function startJob(start: JobStart): {
 		job.status = status;
 		job.exitCode = exitCode;
 		job.finishedAt = new Date().toISOString();
-		if (job.timer) clearTimeout(job.timer);
+		clearTimeout(job.timer);
 		const deliver = job.sessionId ? sessionDeliveries.get(job.sessionId) : undefined;
 		if (!job.delivered && deliver) {
 			job.delivered = true;
@@ -126,10 +128,10 @@ export function startJob(start: JobStart): {
 	};
 }
 
-/** One job by id, recording that a tool read it. */
-export function readJob(id: string): JobSnapshot | undefined {
+/** One of this session's jobs by id, recording that a tool read it; another session's job is unknown. */
+export function readJob(id: string, sessionId: string): JobSnapshot | undefined {
 	const job = jobs.get(id);
-	if (!job) return undefined;
+	if (!job || job.sessionId !== sessionId) return undefined;
 	job.readAt = new Date().toISOString();
 	return snapshot(job);
 }
@@ -140,9 +142,9 @@ export function getJob(id: string): JobSnapshot | undefined {
 	return job ? snapshot(job) : undefined;
 }
 
-/** Every job this process started, oldest first. */
-export function listJobs(): JobSnapshot[] {
-	return [...jobs.values()].map(snapshot);
+/** The jobs one session started, oldest first. */
+export function listJobs(sessionId: string): JobSnapshot[] {
+	return [...jobs.values()].filter((job) => job.sessionId === sessionId).map(snapshot);
 }
 
 /** Record that a running job's result was delivered another way, so finishing it steers nobody. */
@@ -151,22 +153,15 @@ export function markJobDelivered(id: string): void {
 	if (job && job.status === "running") job.delivered = true;
 }
 
-/** Kill one job; its final snapshot, or undefined when the id is unknown. */
-export function killJob(id: string): JobSnapshot | undefined {
+/** Kill one of this session's jobs; its final snapshot, or undefined when the session has no such job. */
+export function killJob(id: string, sessionId: string): JobSnapshot | undefined {
 	const job = jobs.get(id);
-	if (!job) return undefined;
+	if (!job || job.sessionId !== sessionId) return undefined;
 	if (job.status === "running") {
 		job.kill();
 		job.status = "killed";
 		job.finishedAt = new Date().toISOString();
-		if (job.timer) clearTimeout(job.timer);
+		clearTimeout(job.timer);
 	}
 	return snapshot(job);
-}
-
-/** Finished jobs nobody has read since they stopped, oldest first. */
-export function unreadFinishedJobs(): JobSnapshot[] {
-	return [...jobs.values()]
-		.filter((job) => job.status !== "running" && (job.readAt === undefined || job.readAt < (job.finishedAt ?? "")))
-		.map(snapshot);
 }

@@ -6,7 +6,7 @@ import type { TaskRequest } from "./task-scheduler.ts";
 /** The scheduler surface the gateway needs; the real TaskScheduler satisfies it. */
 export interface SchedulerSurface {
 	createAssignment(request: TaskRequest): Promise<{ id: string; agentId?: string }>;
-	sendAssignment(id: string, message?: string): Promise<unknown>;
+	sendAssignment(id: string, message?: string, options?: { continueIdle?: boolean }): Promise<unknown>;
 	cancel(id: string): Promise<unknown>;
 	inspect(id: string): { status: string; request: TaskRequest };
 }
@@ -39,8 +39,9 @@ export function createSchedulerGateway(getScheduler: () => SchedulerSurface): As
 			const assignment = await getScheduler().createAssignment(request);
 			return { id: assignment.id, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) };
 		},
+		// Dispatch and resume are explicit: a settled assignment starts its next attempt.
 		sendAssignment(id, message) {
-			return getScheduler().sendAssignment(id, message);
+			return getScheduler().sendAssignment(id, message, { continueIdle: true });
 		},
 		cancel(id) {
 			return getScheduler().cancel(id);

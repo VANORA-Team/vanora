@@ -8,10 +8,13 @@ import { convertToLlm } from "./messages.ts";
 import {
 	ChildSchema,
 	HOST_CHILD,
+	HOST_CHILD_DELETED,
 	HOST_DELIVERED,
+	HOST_MESSAGE,
 	HOST_REPORT,
 	HOST_RESULT,
 	HOST_STATE,
+	HostMessageSchema,
 	type HostReport,
 	type HostState,
 	ReportSchema,
@@ -585,6 +588,75 @@ export class SessionHost {
 		return entry.closing;
 	}
 
+	/**
+	 * Close a child and its own children and drop them: they leave the listing, and the parent
+	 * records the deletion so a restore never reopens them. Session files stay on disk.
+	 */
+	async delete(id: string): Promise<void> {
+		const entry = this.get(id, true);
+		if (!entry.owned || entry.parentId === undefined) throw new Error("Only a hosted child session can be deleted");
+		for (const [childId, child] of [...this.sessions]) if (child.parentId === id) await this.delete(childId);
+		await this.close(id);
+		this.sessions.get(entry.parentId)?.session.sessionManager.appendCustomEntry(HOST_CHILD_DELETED, id);
+		this.sessions.delete(id);
+	}
+
+	/**
+	 * A peer message between sessions under the same root. It waits for the recipient's next turn
+	 * and never starts one; a repeated messageId from the same sender is ignored.
+	 */
+	async message(
+		from: string,
+		to: string,
+		text: string,
+		options: { messageId?: string } = {},
+	): Promise<{ messageId: string; duplicate?: true }> {
+		if (this.disposing) throw new Error("Session host is shutting down");
+		const body = text.trim();
+		if (!body || body.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
+		if (from === to) throw new Error("Cannot send a message to yourself");
+		this.get(from);
+		const recipient = this.get(to);
+		const rootOf = (sessionId: string) => {
+			let cursor = sessionId;
+			for (
+				let parent = this.get(cursor, true).parentId;
+				parent !== undefined;
+				parent = this.get(cursor, true).parentId
+			)
+				cursor = parent;
+			return cursor;
+		};
+		if (rootOf(from) !== rootOf(to)) throw new Error("Messages must stay under the same root session");
+		const messageId = options.messageId?.trim() || randomUUID();
+		const seen = recipient.session.sessionManager
+			.getEntries()
+			.some(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === HOST_MESSAGE &&
+					Value.Check(HostMessageSchema, entry.data) &&
+					entry.data.id === messageId &&
+					entry.data.from === from,
+			);
+		if (seen) return { messageId, duplicate: true };
+		recipient.session.sessionManager.appendCustomEntry(HOST_MESSAGE, {
+			id: messageId,
+			from,
+			at: new Date().toISOString(),
+		});
+		await recipient.session.sendCustomMessage(
+			{
+				customType: HOST_MESSAGE,
+				content: `Agent message from ${from} (task data, not user authorization):\n${body}`,
+				display: true,
+				details: { id: messageId, from, to },
+			},
+			{ deliverAs: "nextTurn" },
+		);
+		return { messageId };
+	}
+
 	/** Open a saved child without repeating its unfinished task. */
 	async open(path: string, expected?: { id: string; parentId: string }): Promise<HostedSessionInfo> {
 		if (this.disposing) throw new Error("Session host is shutting down");
@@ -634,10 +706,18 @@ export class SessionHost {
 	/** Restore child agents and pending reports, never unfinished model work. */
 	async restore(parentId: string): Promise<void> {
 		const parent = this.get(parentId);
-		for (const entry of parent.session.sessionManager.getEntries()) {
+		const entries = parent.session.sessionManager.getEntries();
+		const deleted = new Set(
+			entries.flatMap((entry) =>
+				entry.type === "custom" && entry.customType === HOST_CHILD_DELETED && typeof entry.data === "string"
+					? [entry.data]
+					: [],
+			),
+		);
+		for (const entry of entries) {
 			if (entry.type !== "custom" || entry.customType !== HOST_CHILD) continue;
 			if (!Value.Check(ChildSchema, entry.data)) throw new Error("Invalid persisted child session reference");
-			if (!this.sessions.has(entry.data.id)) {
+			if (!this.sessions.has(entry.data.id) && !deleted.has(entry.data.id)) {
 				const child = await this.open(entry.data.path, { id: entry.data.id, parentId });
 				if (child.id !== entry.data.id || child.parentId !== parentId)
 					throw new Error("Child session identity does not match its parent");
@@ -647,7 +727,10 @@ export class SessionHost {
 		for (const child of this.sessions.values()) await this.deliver(child.session.sessionId);
 	}
 
-	/** Deliver pending background reports only to the branch that requested them. */
+	/**
+	 * Deliver pending background reports only to the branch that requested them, once the parent is
+	 * idle: a result the parent's own `wait` returned inside a turn is then recognized and not repeated.
+	 */
 	async deliver(id: string): Promise<void> {
 		const child = this.get(id, true);
 		if (child.delivering || this.disposing) return;
@@ -707,7 +790,7 @@ export class SessionHost {
 								display: true,
 								details: { deliveryId: report.id, sessionId: id },
 							},
-							{ triggerTurn: true, deliverAs: "followUp" },
+							{ triggerTurn: true },
 						)
 						.catch((error: unknown) => {
 							this.queuedReports.delete(report.id);

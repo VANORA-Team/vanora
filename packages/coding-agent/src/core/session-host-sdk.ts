@@ -13,6 +13,7 @@ import { DefaultResourceLoader, type DefaultResourceLoaderOptions } from "./reso
 import { type CreateAgentSessionOptions, createAgentSession } from "./sdk.ts";
 import { SessionHost, type SessionHostOptions } from "./session-host.ts";
 import { SettingsManager } from "./settings-manager.ts";
+import { createHostAgentMessageTool } from "./tools/agent-message.ts";
 import { createSubagentTool } from "./tools/subagent.ts";
 
 /** Resolve an exact configured role model reference or fail with a role-scoped error. */
@@ -41,7 +42,10 @@ export interface CreateSessionHostOptions extends CreateAgentSessionOptions {
 	registerSubagentTool?: boolean;
 	/** Host-owned child capabilities when the root itself only exposes orchestration tools. */
 	childToolNames?: () => string[];
-	/** Host-owned tools installed in children, such as authenticated peer messaging. */
+	/**
+	 * Host-owned tools installed in children. Defaults to plain peer messaging (`agent_message`)
+	 * when this host exposes the subagent tool; task schedulers install their own.
+	 */
 	childCustomTools?: (sessionId: string) => NonNullable<CreateAgentSessionOptions["customTools"]>;
 }
 
@@ -107,7 +111,10 @@ export async function createSessionHost(
 						.map((tool) => tool.name) ??
 					[];
 				const requested = tools ? createToolNameMatcher(tools) : undefined;
-				const customTools = options.childCustomTools?.(sessionManager.getSessionId()) ?? [];
+				const sessionId = sessionManager.getSessionId();
+				const customTools =
+					options.childCustomTools?.(sessionId) ??
+					(options.registerSubagentTool === false ? [] : [createHostAgentMessageTool(host, sessionId)]);
 				const child = (
 					await createAgentSession({
 						cwd,

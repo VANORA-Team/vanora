@@ -30,6 +30,22 @@ describe("delivery", () => {
 			].join("\n"),
 		);
 	});
+
+	it("discloses messages the task's agents were sent but never read, marking possibly stale ones", () => {
+		const text = formatDelivery({
+			checks: [],
+			uncoveredFiles: [],
+			unreadMessages: [
+				{ recipient: "lead", kind: "answer", text: "改成支持\nTSV", deliveredAt: "t1", possiblyStale: false },
+				{ recipient: "s-2", kind: "peer", text: "entry is line 80", deliveredAt: "t2", possiblyStale: true },
+			],
+		});
+		expect(text).toContain(
+			["unread messages:", "  lead answer t1: 改成支持 TSV", "  s-2 peer t2（可能已过期）: entry is line 80"].join(
+				"\n",
+			),
+		);
+	});
 });
 
 describe("uncoveredChanges", () => {

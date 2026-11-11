@@ -8,6 +8,14 @@ export const HOST_CHILD = "pi.session-host.child";
 export const HOST_RESULT = "pi.session-host.result";
 export const HOST_DELIVERED = "pi.session-host.delivered";
 export const HOST_REPORT = "pi.subagent-report";
+/** A deleted child: written in its parent so a restore never reopens it. Data is the child's id. */
+export const HOST_CHILD_DELETED = "vanora.session-host.child-deleted";
+/** A peer message between plain subagents; its persisted record in the recipient keeps delivery idempotent. */
+export const HOST_MESSAGE = "vanora.session-host.message";
+export const HostMessageSchema = Type.Object(
+	{ id: Type.String({ minLength: 1 }), from: Type.String({ minLength: 1 }), at: Type.String({ minLength: 1 }) },
+	{ additionalProperties: false },
+);
 
 export const StageSchema = Type.Union([
 	Type.Literal("working"),

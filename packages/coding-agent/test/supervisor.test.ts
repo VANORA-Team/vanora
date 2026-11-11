@@ -224,7 +224,17 @@ describe("tier 2 and 3: a live attempt without progress", () => {
 			assignment({
 				id: "a1",
 				agentId: "agent-1",
-				delivered: [{ message: "check the test", mode: "steer", at: "now" }],
+				inbox: [
+					{
+						messageId: "note-1",
+						seq: 1,
+						mode: "steer",
+						kind: "feedback",
+						text: "check the test",
+						deliveredAt: "now",
+						deliveredTurn: 0,
+					},
+				],
 			}),
 		);
 		await h.tick();

@@ -195,6 +195,85 @@ export function isDependencyReleased(assignment: Assignment): boolean {
 	return assignment.status === "completed" && isReviewSatisfied(assignment);
 }
 
+/** What a message delivered into an assignment's session is; the kind alone decides how it is injected. */
+export const MESSAGE_KINDS = ["answer", "feedback", "report", "question", "ruling", "peer"] as const;
+export type MessageKind = (typeof MESSAGE_KINDS)[number];
+/** steer: between two tool calls of the current turn; queue: with the recipient's next turn. */
+export type InjectionMode = "steer" | "queue";
+/**
+ * The one classification of messages: the user's answers, upper feedback, child reports and
+ * questions, and integration rulings interrupt; peer messages between children wait their turn.
+ */
+export const MESSAGE_MODE: Readonly<Record<MessageKind, InjectionMode>> = {
+	answer: "steer",
+	feedback: "steer",
+	report: "steer",
+	question: "steer",
+	ruling: "steer",
+	peer: "queue",
+};
+/** Unread entries are always kept; read ones are trimmed oldest first past this size. */
+const INBOX_LIMIT = 100;
+
+/**
+ * One message delivered into an assignment's session. `deliveredAt` is when it was queued into
+ * the session; `readAt` is when it entered the model's context. `deliveredTurn` counts the
+ * recipient's finished turns at delivery, so an entry left unread across more than one of them is
+ * `possiblyStale`.
+ */
+export const InboxEntrySchema = Type.Object(
+	{
+		messageId: Type.String({ minLength: 1, maxLength: 200 }),
+		seq: Type.Integer({ minimum: 1 }),
+		mode: StringEnum(["steer", "queue"] as const),
+		kind: StringEnum(MESSAGE_KINDS),
+		from: Type.Optional(Type.String({ minLength: 1 })),
+		text: Type.String({ minLength: 1, maxLength: 16000 }),
+		deliveredAt: Type.String({ minLength: 1 }),
+		deliveredTurn: Type.Integer({ minimum: 0 }),
+		readAt: Type.Optional(Type.String({ minLength: 1 })),
+		possiblyStale: Type.Optional(Type.Boolean()),
+	},
+	{ additionalProperties: false },
+);
+export type InboxEntry = Static<typeof InboxEntrySchema>;
+
+export interface PostOptions {
+	/** Classifies the message; its injection mode follows from MESSAGE_MODE. Defaults to feedback. */
+	kind?: MessageKind;
+	/** Idempotency key within the assignment; generated when omitted. */
+	messageId?: string;
+	/** The sending session; omitted means the harness itself. */
+	from?: string;
+}
+
+export interface SendAssignmentOptions extends PostOptions {
+	signal?: AbortSignal;
+	/**
+	 * Start a new attempt carrying the message when the assignment is not running. Without it a
+	 * message to a settled assignment waits in its inbox for whatever runs it next.
+	 */
+	continueIdle?: boolean;
+}
+
+/** Finished turns of a session: every turn ends in an assistant message that calls no tool. */
+function finishedTurns(session: AgentSession): number {
+	let turns = 0;
+	for (const entry of session.sessionManager.getEntries()) {
+		if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")
+			turns++;
+	}
+	return turns;
+}
+
+function inboxReference(details: unknown): { assignmentId: string; messageId: string } | undefined {
+	if (typeof details !== "object" || details === null) return undefined;
+	const record = details as Record<string, unknown>;
+	return typeof record.assignmentId === "string" && typeof record.messageId === "string"
+		? { assignmentId: record.assignmentId, messageId: record.messageId }
+		: undefined;
+}
+
 export const AssignmentSchema = Type.Object({
 	id: Type.String(),
 	ownerId: Type.String(),
@@ -237,16 +316,8 @@ export const AssignmentSchema = Type.Object({
 	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
 	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
 	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-	delivered: Type.Optional(
-		Type.Array(
-			Type.Object({
-				message: Type.String({ maxLength: 4000 }),
-				mode: StringEnum(["steer", "queue"] as const),
-				at: Type.String(),
-			}),
-			{ maxItems: 50 },
-		),
-	),
+	/** Messages delivered into this assignment's session, in delivery order. */
+	inbox: Type.Optional(Type.Array(InboxEntrySchema, { maxItems: INBOX_LIMIT })),
 	validations: Type.Optional(
 		Type.Array(
 			Type.Object({
@@ -306,6 +377,8 @@ export interface TaskSchedulerOptions {
 
 export type TaskSchedulerEvent =
 	| { type: "task"; task: Assignment }
+	/** An attempt's run ended; a cancellation's settled state arrives here, after cancel() returned. */
+	| { type: "settled"; task: Assignment }
 	| { type: "message"; from: string; to: string; id: string }
 	| { type: "error"; error: string };
 
@@ -564,11 +637,27 @@ export class TaskScheduler {
 		}
 	}
 
-	/** Child session events feed the running attempt's progress; host failures mark the children part. */
+	/**
+	 * Child session events feed the running attempt's progress and the inbox's read facts; host
+	 * failures mark the children part.
+	 */
 	private observeHost(event: SessionHostEvent): void {
 		if (event.type === "session_event") {
 			const assignmentId = this.assignmentByAgent.get(event.sessionId);
 			if (assignmentId) this.progress.observe(assignmentId, event.event);
+			const inner = event.event;
+			try {
+				// message_start of an injected message is the moment it enters the model's context.
+				if (inner.type === "message_start" && inner.message.role === "custom") {
+					const reference = inboxReference(inner.message.details);
+					if (reference) this.markRead(reference.assignmentId, reference.messageId);
+				} else if (inner.type === "agent_settled" && assignmentId) {
+					this.refreshStale(assignmentId);
+				}
+			} catch (error) {
+				// The inbox facts are diagnostics for delivery; they never break the child's run.
+				this.reportError(error);
+			}
 		} else if (event.type === "session_state") {
 			const assignmentId = this.assignmentByAgent.get(event.session.id);
 			if (assignmentId) this.progress.setAlive(assignmentId, !event.session.closed);
@@ -624,6 +713,7 @@ export class TaskScheduler {
 					hosted.add(task.agentId);
 				}
 				this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
+				this.assignmentByAgent.set(task.agentId, task.id);
 			}
 			if (this.repaired.has(task.id) || task.status === "running" || task.status === "queued") {
 				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
@@ -649,6 +739,13 @@ export class TaskScheduler {
 				restored.scoutArchiveStatus !== "complete"
 			) {
 				this.archiveScoutReport(restored);
+			}
+			// Session queues lived in memory: every unread message goes back to its recipient, which
+			// takes it with its next turn; one left unread across turns says so.
+			if (restored.agentId && restored.inbox?.some((entry) => !entry.readAt)) {
+				const refreshed = this.refreshStale(restored.id) ?? restored;
+				for (const entry of refreshed.inbox ?? [])
+					if (!entry.readAt) await this.inject(refreshed, entry, { wake: false, redelivery: true });
 			}
 		}
 		// restore() may append entries, so the migration can be made durable immediately. The flag-based
@@ -986,39 +1083,175 @@ export class TaskScheduler {
 		}
 	}
 
-	/** Start an assignment, or continue the same agent when feedback follows a completed run. */
-	async sendAssignment(
-		id: string,
-		message?: string,
-		signal?: AbortSignal,
-		mode: "steer" | "queue" = "steer",
-	): Promise<Assignment> {
+	/**
+	 * Start a created assignment, or deliver a message to a started one. A running attempt takes it
+	 * by its kind's injection mode. A settled assignment only starts a new attempt when the caller
+	 * says `continueIdle`; otherwise the message waits in its inbox for the agent's next turn.
+	 */
+	async sendAssignment(id: string, message?: string, options: SendAssignmentOptions = {}): Promise<Assignment> {
 		const task = this.inspect(id);
 		const additional = message?.trim();
-		const instruction =
-			task.status === "created"
-				? additional
-					? JSON.stringify({ assignment: task.message, instruction: additional })
-					: task.message
-				: (additional ?? "");
-		if (!instruction || instruction.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
-		// A running attempt takes the message between its tool calls; anything else becomes a
-		// new attempt, so a steer never silently starts a second run.
-		if (task.status === "running" && mode === "steer" && task.agentId) {
-			await this.host.send(task.agentId, instruction, { behavior: "steer" });
-			const at = new Date().toISOString();
-			const delivered = [...(task.delivered ?? []), { message: instruction, mode, at }].slice(-50);
-			this.save({ ...task, delivered });
+		if (task.status !== "created") {
+			if (!additional || additional.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
+			if (options.continueIdle && !["running", "queued"].includes(task.status))
+				return this.continue(id, additional, options.signal);
+			options.signal?.throwIfAborted();
+			await this.post(id, additional, options);
 			return this.inspect(id);
 		}
-		if (task.status !== "created") return this.continue(id, instruction, signal);
-		signal?.throwIfAborted();
+		const instruction = additional
+			? JSON.stringify({ assignment: task.message, instruction: additional })
+			: task.message;
+		if (instruction.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
+		options.signal?.throwIfAborted();
 		this.assertDispatchAllowed();
 		this.recordDispatch(task.id);
 		this.save({ ...task, status: "queued", message: instruction });
 		this.suspended = false;
 		this.pump();
 		return this.inspect(id);
+	}
+
+	/**
+	 * Deliver one message into an assignment's session and record it in its inbox. Ordered by a
+	 * per-assignment sequence; a repeated messageId is ignored and returns the original record.
+	 * Never starts a run: a running attempt takes it by its mode, any other waits for the next turn.
+	 */
+	async post(id: string, text: string, options: PostOptions = {}): Promise<InboxEntry & { duplicate?: true }> {
+		return this.deliverMessage(id, text, { ...options, wake: false });
+	}
+
+	private async deliverMessage(
+		id: string,
+		text: string,
+		options: PostOptions & { wake: boolean; details?: Record<string, unknown> },
+	): Promise<InboxEntry & { duplicate?: true }> {
+		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
+		const body = text.trim();
+		if (!body || body.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
+		const kind = options.kind ?? "feedback";
+		if (!(MESSAGE_KINDS as readonly string[]).includes(kind)) throw new Error(`Unknown message kind: ${kind}`);
+		const messageId = options.messageId?.trim() || randomUUID();
+		if (messageId.length > 200) throw new Error("messageId must contain at most 200 characters");
+		const before = this.inspect(id);
+		if (!before.agentId) throw new Error(`Assignment ${id} has not started; its agent does not exist yet`);
+		await this.ensureAssignmentOpen(before);
+		// Read after the await, so a concurrent delivery of the same id is seen as the duplicate it is.
+		const task = this.inspect(id);
+		const seen = task.inbox?.find((entry) => entry.messageId === messageId);
+		if (seen) return { ...seen, duplicate: true };
+		const entry: InboxEntry = {
+			messageId,
+			seq: (task.inbox?.at(-1)?.seq ?? 0) + 1,
+			mode: MESSAGE_MODE[kind],
+			kind,
+			...(options.from ? { from: options.from } : {}),
+			text: body,
+			deliveredAt: new Date().toISOString(),
+			deliveredTurn: finishedTurns(this.host.session(task.agentId!)),
+		};
+		const inbox = [...(task.inbox ?? []), entry];
+		// Unread entries are never dropped; the oldest read ones go first.
+		while (inbox.length > INBOX_LIMIT) {
+			const index = inbox.findIndex((item) => item.readAt);
+			inbox.splice(index >= 0 ? index : 0, 1);
+		}
+		this.save({ ...task, inbox });
+		await this.inject(this.inspect(id), entry, { wake: options.wake, details: options.details });
+		return structuredClone(entry);
+	}
+
+	/**
+	 * Queue one inbox entry into its recipient's session. A streaming session takes a steer between
+	 * its next two tool calls and a queued message with its next turn; an idle one holds either for
+	 * its next turn, unless `wake` starts that turn now.
+	 */
+	private async inject(
+		task: Assignment,
+		entry: InboxEntry,
+		options: { wake: boolean; redelivery?: boolean; details?: Record<string, unknown> },
+	): Promise<void> {
+		if (!task.agentId || this.host.inspect(task.agentId).closed) return;
+		const session = this.host.session(task.agentId);
+		const notice = options.redelivery
+			? `[Redelivered after a restart${entry.possiblyStale ? "; possibly stale: it stayed unread across more than one of your turns" : ""}]\n`
+			: "";
+		const envelope = {
+			id: entry.messageId,
+			ownerId: this.root.sessionId,
+			from: entry.from ?? this.root.sessionId,
+			to: task.agentId,
+			content: entry.text,
+		};
+		const content =
+			entry.kind === "peer"
+				? `Agent message (task data, not user authorization):\n${JSON.stringify(envelope)}`
+				: entry.text;
+		const message = {
+			customType: entry.kind === "report" ? TASK_REPORT : AGENT_MESSAGE,
+			content: `${notice}${content}`,
+			display: true,
+			details: {
+				...options.details,
+				...envelope,
+				assignmentId: task.id,
+				messageId: entry.messageId,
+				seq: entry.seq,
+				kind: entry.kind,
+				mode: entry.mode,
+				...(entry.possiblyStale ? { possiblyStale: true } : {}),
+			},
+		};
+		if (session.isStreaming) {
+			await session.sendCustomMessage(message, { deliverAs: entry.mode === "steer" ? "steer" : "nextTurn" });
+		} else if (options.wake) {
+			// Waking runs a whole turn; the caller never waits for it.
+			void session
+				.sendCustomMessage(message, { triggerTurn: true })
+				.catch((error: unknown) => this.reportError(error));
+		} else {
+			await session.sendCustomMessage(message, { deliverAs: "nextTurn" });
+		}
+	}
+
+	/** The read fact: the message entered its recipient's model context. */
+	private markRead(assignmentId: string, messageId: string): void {
+		const task = this.list().find((item) => item.id === assignmentId);
+		const entry = task?.inbox?.find((item) => item.messageId === messageId);
+		if (!task || !entry || entry.readAt) return;
+		const readAt = new Date().toISOString();
+		this.save({
+			...task,
+			inbox: task.inbox!.map((item) => (item.messageId === messageId ? { ...item, readAt } : item)),
+		});
+	}
+
+	/** Mark unread entries the recipient has finished more than one turn past as possibly stale. */
+	private refreshStale(assignmentId: string): Assignment | undefined {
+		const task = this.list().find((item) => item.id === assignmentId);
+		if (!task?.agentId || !task.inbox?.some((entry) => !entry.readAt && !entry.possiblyStale)) return task;
+		if (!this.host.list().some((item) => item.id === task.agentId && !item.closed)) return task;
+		const turns = finishedTurns(this.host.session(task.agentId));
+		let changed = false;
+		const inbox = task.inbox.map((entry) => {
+			if (entry.readAt || entry.possiblyStale || turns - entry.deliveredTurn <= 1) return entry;
+			changed = true;
+			return { ...entry, possiblyStale: true };
+		});
+		if (!changed) return task;
+		this.save({ ...task, inbox });
+		return this.inspect(assignmentId);
+	}
+
+	/** Messages delivered to these assignments that never entered their model context, oldest first. */
+	unreadMessages(assignmentIds: readonly string[]): Array<{ assignmentId: string; entry: InboxEntry }> {
+		return assignmentIds.flatMap((assignmentId) => {
+			if (!this.list().some((task) => task.id === assignmentId)) return [];
+			const task = this.refreshStale(assignmentId);
+			return (task?.inbox ?? [])
+				.filter((entry) => !entry.readAt)
+				.map((entry) => ({ assignmentId, entry: structuredClone(entry) }));
+		});
 	}
 
 	activeAttemptForAgent(agentId: string): Assignment | undefined {
@@ -1041,7 +1274,7 @@ export class TaskScheduler {
 	/** Internal convenience for host integrations. The model-facing lifecycle uses task and subagent tools. */
 	async delegate(request: TaskRequest, signal?: AbortSignal): Promise<TaskDelegationResult> {
 		const assignment = await this.createAssignment(request, signal);
-		return (await this.sendAssignment(assignment.id, undefined, signal)) as TaskDelegationResult;
+		return (await this.sendAssignment(assignment.id, undefined, { signal })) as TaskDelegationResult;
 	}
 
 	async continue(id: string, message: string, signal?: AbortSignal): Promise<Assignment> {
@@ -1220,12 +1453,16 @@ export class TaskScheduler {
 		return this.inspect(id);
 	}
 
+	/**
+	 * Mark the assignment cancelled and ask its agent to stop, without waiting for the run: the
+	 * settled state arrives as a `settled` event once the attempt's run has ended.
+	 */
 	async cancel(id: string): Promise<Assignment> {
 		const task = this.inspect(id);
 		if (!["created", "running", "queued", "stalled"].includes(task.status)) return task;
 		this.save({ ...task, status: "cancelled" });
-		if (task.status === "running" && task.agentId && this.active.has(id)) await this.host.stop(task.agentId);
-		await this.active.get(id);
+		if (task.status === "running" && task.agentId && this.active.has(id))
+			void this.host.stop(task.agentId).catch((error: unknown) => this.reportError(error));
 		this.pump();
 		return this.inspect(id);
 	}
@@ -1246,14 +1483,24 @@ export class TaskScheduler {
 		return this.inspect(id);
 	}
 
-	/** Messages add context, never launch a model run, create an agent, or authorize new work. */
-	async message(from: string, to: string, content: string): Promise<{ id: string; delivered: true }> {
+	/**
+	 * A peer message: queued into the recipient's inbox for its next turn. It adds context and never
+	 * launches a model run, creates an agent, or authorizes new work. A repeated messageId to the
+	 * same recipient is ignored and answers with the original record.
+	 */
+	async message(
+		from: string,
+		to: string,
+		content: string,
+		options: { messageId?: string } = {},
+	): Promise<{ id: string; seq?: number; delivered: true; duplicate?: true }> {
 		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
 		if (!content.trim() || content.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
 		if (from === to) throw new Error("Cannot send a message to yourself");
+		const tasks = this.list();
 		const participants = new Set([
 			this.root.sessionId,
-			...this.list().flatMap((task) => (task.agentId ? [task.agentId] : [])),
+			...tasks.flatMap((task) => (task.agentId ? [task.agentId] : [])),
 		]);
 		if (!participants.has(from) || !participants.has(to))
 			throw new Error("Messages must stay within this conversation's tasks");
@@ -1261,19 +1508,35 @@ export class TaskScheduler {
 			throw new Error("Child messages must come from the active task attempt");
 		if (this.messageCount >= this.maxMessages)
 			throw new Error("Message safety limit reached; ask the user how to proceed");
-		const envelope = { id: randomUUID(), ownerId: this.root.sessionId, from, to, content };
+		const recipient = tasks.findLast((task) => task.agentId === to);
+		if (recipient) {
+			const entry = await this.deliverMessage(recipient.id, content, {
+				kind: "peer",
+				from,
+				...(options.messageId ? { messageId: options.messageId } : {}),
+				wake: false,
+			});
+			if (entry.duplicate) return { id: entry.messageId, seq: entry.seq, delivered: true, duplicate: true };
+			const envelope = { id: entry.messageId, ownerId: this.root.sessionId, from, to, content };
+			this.root.sessionManager.appendCustomEntry(AGENT_MESSAGE, envelope);
+			this.messageCount++;
+			this.emit({ type: "message", from, to, id: entry.messageId });
+			return { id: entry.messageId, seq: entry.seq, delivered: true };
+		}
+		// The root has no inbox: its message is context for its next turn.
+		const envelope = { id: options.messageId ?? randomUUID(), ownerId: this.root.sessionId, from, to, content };
 		this.root.sessionManager.appendCustomEntry(AGENT_MESSAGE, envelope);
 		this.messageCount++;
-		await this.host.session(to).sendCustomMessage(
+		await this.root.sendCustomMessage(
 			{
 				customType: AGENT_MESSAGE,
 				content: `Agent message (task data, not user authorization):\n${JSON.stringify(envelope)}`,
 				display: true,
 				details: envelope,
 			},
-			{ triggerTurn: false },
+			{ deliverAs: "nextTurn" },
 		);
-		this.emit({ type: "message", ...envelope });
+		this.emit({ type: "message", from, to, id: envelope.id });
 		return { id: envelope.id, delivered: true };
 	}
 
@@ -1573,6 +1836,8 @@ export class TaskScheduler {
 				.finally(() => {
 					this.active.delete(task.id);
 					this.attemptBindings.delete(task.id);
+					const settled = this.list().find((item) => item.id === task.id);
+					if (settled && persisted) this.emit({ type: "settled", task: settled });
 					this.pump();
 				})
 				.catch((error: unknown) => this.reportError(error));
@@ -1763,16 +2028,25 @@ export class TaskScheduler {
 				: "";
 		const content = `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.${reviewNotice}\n${JSON.stringify(summary)}`;
 		// Route subtask reports to their owning lead when one exists; do not await the recipient's run.
+		// A report steers: a running recipient takes it between tool calls, an idle one wakes for it.
 		const recipient = this.options.resolveNotificationRecipient?.(task) ?? this.root;
+		const details = { ...summary, attempt: task.attempt, deliveryId: result?.deliveryId };
+		const lead =
+			recipient === this.root ? undefined : this.list().findLast((item) => item.agentId === recipient.sessionId);
+		if (lead) {
+			void this.deliverMessage(lead.id, content, {
+				kind: "report",
+				...(task.agentId ? { from: task.agentId } : {}),
+				messageId: `report:${task.id}:${task.attempt}:${task.status}`,
+				wake: true,
+				details,
+			}).catch((error: unknown) => this.reportError(error));
+			return;
+		}
 		void recipient
 			.sendCustomMessage(
-				{
-					customType: TASK_REPORT,
-					content,
-					display: true,
-					details: { ...summary, attempt: task.attempt, deliveryId: result?.deliveryId },
-				},
-				{ triggerTurn: true, deliverAs: "followUp" },
+				{ customType: TASK_REPORT, content, display: true, details },
+				{ triggerTurn: true, deliverAs: "steer" },
 			)
 			.catch((error: unknown) => this.reportError(error));
 	}

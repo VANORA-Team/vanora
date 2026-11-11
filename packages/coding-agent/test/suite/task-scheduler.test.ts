@@ -1676,7 +1676,7 @@ describe("orchestrator task scheduling", () => {
 		expect(children).toHaveLength(1);
 	});
 
-	it("keeps direct peer messages authenticated, context-only, and within the current root", async () => {
+	it("queues direct peer messages for the recipient's next turn, authenticated and within the current root", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
 		const target = persistedTask(root, "review-target", "completed");
@@ -1693,10 +1693,26 @@ describe("orchestrator task scheduling", () => {
 		const calls = children.map((child) => child.faux.state.callCount);
 		const recipient = scheduler.host.session(b.agentId!);
 		const sender = scheduler.host.session(a.agentId!);
-		await scheduler.message(a.agentId!, b.agentId!, "entry is src/parser.ts:80; please check it");
+		const sent = await scheduler.message(a.agentId!, b.agentId!, "entry is src/parser.ts:80; please check it", {
+			messageId: "peer-1",
+		});
+		expect(sent).toEqual({ id: "peer-1", seq: 1, delivered: true });
 		expect(children.map((child) => child.faux.state.callCount)).toEqual(calls);
 		gate.release();
 		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
+		// Queued, not steered: the running turn finished without it, so it is delivered and unread.
+		expect(recipient.messages.some((item) => item.role === "custom" && item.customType === AGENT_MESSAGE)).toBe(
+			false,
+		);
+		expect(scheduler.inspect(second.id).inbox).toEqual([
+			expect.objectContaining({ messageId: "peer-1", kind: "peer", mode: "queue", from: a.agentId }),
+		]);
+		expect(scheduler.inspect(second.id).inbox?.[0]?.readAt).toBeUndefined();
+		const reviewer = children.find((child) => child.session === recipient)!;
+		reviewer.appendResponses([fauxAssistantMessage("checked line 80")]);
+		await scheduler.continue(second.id, "continue the review");
+		await vi.waitFor(() => expect(scheduler.inspect(second.id).inbox?.[0]?.readAt).toBeDefined());
+		await finished(scheduler, second.id);
 		const message = recipient.messages.findLast(
 			(item) => item.role === "custom" && item.customType === AGENT_MESSAGE,
 		);
@@ -1707,7 +1723,9 @@ describe("orchestrator task scheduling", () => {
 		await expect(scheduler.message(a.agentId!, a.agentId!, "loop")).rejects.toThrow("yourself");
 		expect(root.session.getActiveToolNames()).not.toEqual(expect.arrayContaining(["edit", "write", "bash"]));
 		for (const child of children) {
-			expect(child.session.getActiveToolNames()).toContain("orchestrator_report");
+			expect(child.session.getActiveToolNames()).toEqual(
+				expect.arrayContaining(["orchestrator_report", "agent_message"]),
+			);
 			for (const name of ["delegate", "subagents", "tasks", "ask", "edit", "write", "bash"])
 				expect(child.session.getActiveToolNames()).not.toContain(name);
 		}
@@ -2042,7 +2060,7 @@ describe("orchestrator task scheduling", () => {
 		expect(root.session.systemPrompt).not.toMatch(/remaining budget|agent budget/i);
 	});
 
-	it("model-facing create stores a child without running it and send runs and continues that same agent", async () => {
+	it("model-facing create stores a child without running it; send returns at once and continues that same agent", async () => {
 		const { root, scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("first run"), fauxAssistantMessage("feedback handled")],
 		});
@@ -2084,12 +2102,20 @@ describe("orchestrator task scheduling", () => {
 			undefined,
 			undefined as never,
 		);
-		expect((sent.details as { status: string }).status).toBe("completed");
+		expect((sent.details as { execution: string }).execution).toBe("running");
+		const waited = await subagent.execute(
+			"wait",
+			{ action: "wait", sessionId: createdSummary.id },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((waited.details as { status: string }).status).toBe("completed");
 		expect(children[0]?.faux.state.callCount).toBe(1);
 
 		await subagent.execute(
 			"send",
-			{ action: "send", sessionId: createdSummary.id, message: "check one edge case" },
+			{ action: "send", sessionId: createdSummary.id, message: "check one edge case", background: false },
 			undefined,
 			undefined,
 			undefined as never,
@@ -2623,5 +2649,125 @@ describe("legacy task group restore migration", () => {
 			assignmentPacket: testAssignmentPacket("worker", "handover worker", undefined, ["src/freed.ts"]),
 		});
 		expect(second.id).toBeTruthy();
+	});
+});
+
+describe("full-duplex inbox", () => {
+	it("steers a running attempt between turns and queues a peer message for its next turn", async () => {
+		const gate = barrier("first answer");
+		const { scheduler, children } = await setup({
+			response: () => [gate.response, fauxAssistantMessage("took the steer")],
+		});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		await scheduler.sendAssignment(task.id, "also check the lexer", { kind: "feedback", messageId: "steer-1" });
+		await scheduler.sendAssignment(task.id, "peer context", { kind: "peer", messageId: "queue-1" });
+		expect(scheduler.inspect(task.id).inbox?.map((entry) => [entry.messageId, entry.seq, entry.mode])).toEqual([
+			["steer-1", 1, "steer"],
+			["queue-1", 2, "queue"],
+		]);
+		gate.release();
+		const done = await finished(scheduler, task.id);
+		expect(done).toMatchObject({ attempt: 1, result: "took the steer" });
+		expect(done.inbox?.[0]?.readAt).toBeDefined();
+		expect(done.inbox?.[1]?.readAt).toBeUndefined();
+		const texts = () => children[0]!.session.messages.map(getMessageText).join("\n");
+		expect(texts()).toContain("also check the lexer");
+		expect(texts()).not.toContain("peer context");
+
+		children[0]!.appendResponses([fauxAssistantMessage("used the context")]);
+		await scheduler.continue(task.id, "take the next step");
+		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
+		expect(scheduler.inspect(task.id).inbox?.[1]?.readAt).toBeDefined();
+		expect(texts()).toContain("peer context");
+	});
+
+	it("holds a message to a settled assignment, ignores a repeated messageId and records read only once consumed", async () => {
+		const { scheduler, children } = await setup();
+		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		await finished(scheduler, task.id);
+		const first = await scheduler.post(task.id, "remember the lexer", { messageId: "dup-1" });
+		const again = await scheduler.post(task.id, "remember the lexer, again", { messageId: "dup-1" });
+		expect(again).toEqual({ ...first, duplicate: true });
+		await scheduler.sendAssignment(task.id, "a note for later", { kind: "feedback" });
+		const held = scheduler.inspect(task.id);
+		// Without continueIdle a message never starts a new attempt.
+		expect(held).toMatchObject({ status: "completed", attempt: 1 });
+		expect(held.inbox?.map((entry) => [entry.messageId === "dup-1", entry.readAt])).toEqual([
+			[true, undefined],
+			[false, undefined],
+		]);
+		expect(children[0]!.faux.state.callCount).toBe(1);
+
+		children[0]!.appendResponses([fauxAssistantMessage("noted")]);
+		await scheduler.sendAssignment(task.id, "now continue", { continueIdle: true });
+		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
+		expect(scheduler.inspect(task.id).inbox?.every((entry) => entry.readAt)).toBe(true);
+		const texts = children[0]!.session.messages.map(getMessageText);
+		expect(texts.filter((text) => text.includes("remember the lexer"))).toHaveLength(1);
+		expect(scheduler.unreadMessages([task.id])).toEqual([]);
+	});
+
+	it("returns from cancel before the run settles and reports the settled state as an event", async () => {
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { scheduler, children } = await setup({
+			response: () => [
+				async () => {
+					await gate;
+					return fauxAssistantMessage("late answer");
+				},
+			],
+		});
+		const settledStatuses: string[] = [];
+		scheduler.subscribe((event) => {
+			if (event.type === "settled") settledStatuses.push(event.task.status);
+		});
+		const task = await scheduler.delegate({ role: "scout", task: "inspect parser" });
+		await vi.waitFor(() => expect(children[0]?.faux.state.callCount).toBe(1));
+		const cancelled = await scheduler.cancel(task.id);
+		expect(cancelled.status).toBe("cancelled");
+		// The run is still active: its model call has not returned yet.
+		expect(scheduler.isWorktreeInUse("root")).toBe(true);
+		expect(settledStatuses).toEqual([]);
+		release();
+		await vi.waitFor(() => expect(settledStatuses).toEqual(["cancelled"]));
+		expect(scheduler.isWorktreeInUse("root")).toBe(false);
+	});
+
+	it("redelivers an unread message after a restore, flagged possibly stale once a turn passed it by", async () => {
+		const storage = await createHarness();
+		harnesses.push(storage);
+		const manager = SessionManager.create(storage.tempDir, join(storage.tempDir, "sessions"));
+		const gate = barrier();
+		const original = await setup({ manager, response: () => [gate.response] });
+		const task = await original.scheduler.delegate({ role: "scout", task: "inspect parser" });
+		await vi.waitFor(() => expect(original.children[0]?.faux.state.callCount).toBe(1));
+		await original.scheduler.sendAssignment(task.id, "check the lexer too", { messageId: "lost-1" });
+		// Stopping clears the session's steering queue: the message was delivered and never read.
+		await original.scheduler.cancel(task.id);
+		gate.release();
+		await vi.waitFor(() => expect(original.scheduler.isWorktreeInUse("root")).toBe(false));
+		original.children[0]!.appendResponses([fauxAssistantMessage("second run")]);
+		await original.scheduler.continue(task.id, "carry on");
+		await vi.waitFor(() =>
+			expect(original.scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }),
+		);
+		await vi.waitFor(() =>
+			expect(original.scheduler.unreadMessages([task.id])).toEqual([
+				{ assignmentId: task.id, entry: expect.objectContaining({ messageId: "lost-1", possiblyStale: true }) },
+			]),
+		);
+		await original.root.session.waitForIdle();
+		await original.orchestrator.dispose();
+
+		const recovered = await setup({ manager: SessionManager.open(manager.getSessionFile()!) });
+		const child = recovered.children[0]!;
+		expect(child.faux.state.callCount).toBe(0);
+		await recovered.scheduler.continue(task.id, "resume after the restart");
+		await vi.waitFor(() => expect(recovered.scheduler.inspect(task.id).inbox?.[0]?.readAt).toBeDefined());
+		const redelivered = child.session.messages
+			.map(getMessageText)
+			.find((text) => text.includes("check the lexer too"));
+		expect(redelivered).toContain("[Redelivered after a restart; possibly stale");
 	});
 });

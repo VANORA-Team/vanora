@@ -200,7 +200,7 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
 			const progress = progressOf(assignment.id);
 			if (subtask && progress && progress.lastProgressAt > progress.startedAt) rerunPending.delete(subtask.id);
 			const death = deathOf(assignment, progress);
-			const notes = assignment.delivered?.length ?? 0;
+			const notes = assignment.inbox?.at(-1)?.seq ?? 0;
 			const candidate: Omit<Anomaly, "escalated"> | undefined = death
 				? {
 						kind: "dead",

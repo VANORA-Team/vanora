@@ -127,7 +127,7 @@ import {
 	latestGoal,
 	statusLine,
 } from "./goal.ts";
-import { setJobSessionDelivery } from "./jobs.ts";
+import { JOB_RESULT, setJobSessionDelivery } from "./jobs.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -525,17 +525,22 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
-		// A background command that outlived the foreground limit reports here, so its result
-		// reaches the conversation instead of waiting for the next turn to ask.
-		setJobSessionDelivery(
-			config.sessionManager.getSessionId(),
-			(job: { id: string; status: string; exitCode: number | null; command: string; output: string }) => {
-				const status = job.status === "exited" ? `exit ${job.exitCode ?? "unknown"}` : job.status;
-				void this.steer(
-					`Background job ${job.id} finished (${status}): ${job.command}\n\n${job.output.slice(-4000)}`,
-				);
-			},
-		);
+		// A background command that outlived the foreground limit reports here as an event: a running
+		// turn takes it between tool calls, an idle session starts a turn for it.
+		setJobSessionDelivery(config.sessionManager.getSessionId(), (job) => {
+			const status = job.status === "exited" ? `exit ${job.exitCode ?? "unknown"}` : job.status;
+			void this.sendCustomMessage(
+				{
+					customType: JOB_RESULT,
+					content: `Background job ${job.id} finished (${status}): ${job.command}\n\n${job.output.slice(-4000)}`,
+					display: true,
+					details: { jobId: job.id, status: job.status, exitCode: job.exitCode },
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			).catch(() => {
+				// A disposed or failing session has nobody left to tell.
+			});
+		});
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._scopedModels = config.scopedModels ?? [];

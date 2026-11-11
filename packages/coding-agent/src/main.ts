@@ -58,6 +58,8 @@ import {
 	MissingSessionCwdError,
 	type SessionCwdIssue,
 } from "./core/session-cwd.ts";
+import type { SessionHost } from "./core/session-host.ts";
+import { createSessionHost } from "./core/session-host-sdk.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
@@ -778,6 +780,19 @@ export async function main(args: string[], options?: MainOptions) {
 			name: "orchestrator-ui",
 			factory: createOrchestratorExtension(() => orchestrator),
 		};
+		// Without orchestration, interactive and print sessions still host plain subagents; RPC hosts its own.
+		const plainSubagents =
+			!orchestrationEnabled && appMode !== "rpc" && !parsed.help && parsed.listModels === undefined;
+		let plainHost: SessionHost | undefined;
+		const plainHostExtension: InlineExtension = {
+			name: "subagent-host",
+			factory: (pi) => {
+				pi.on("session_shutdown", async (event) => {
+					// A reload keeps the session and its children; anything else ends this runtime's host.
+					if (event.reason !== "reload") await plainHost?.dispose();
+				});
+			},
+		};
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -823,7 +838,9 @@ export async function main(args: string[], options?: MainOptions) {
 				appendSystemPrompt: parsed.appendSystemPrompt,
 				extensionFactories: orchestrationEnabled
 					? [...extensionFactories, orchestrationExtension]
-					: extensionFactories,
+					: plainSubagents
+						? [...extensionFactories, plainHostExtension]
+						: extensionFactories,
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -882,24 +899,25 @@ export async function main(args: string[], options?: MainOptions) {
 			noTools: sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
+		const childResources = {
+			additionalExtensionPaths: resolvedExtensionPaths,
+			additionalSkillPaths: resolvedSkillPaths,
+			additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
+			additionalThemePaths: resolvedThemePaths,
+			noExtensions: parsed.noExtensions,
+			disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+			noSkills: parsed.noSkills,
+			noPromptTemplates: parsed.noPromptTemplates,
+			noThemes: parsed.noThemes,
+			noContextFiles: parsed.noContextFiles,
+			extensionFactories,
+		};
 		if (orchestrationEnabled) {
-			orchestrator = await createOrchestrator({
-				session: created.session,
-				agentDir,
-				childResources: {
-					additionalExtensionPaths: resolvedExtensionPaths,
-					additionalSkillPaths: resolvedSkillPaths,
-					additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
-					additionalThemePaths: resolvedThemePaths,
-					noExtensions: parsed.noExtensions,
-					disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
-					noSkills: parsed.noSkills,
-					noPromptTemplates: parsed.noPromptTemplates,
-					noThemes: parsed.noThemes,
-					noContextFiles: parsed.noContextFiles,
-					extensionFactories,
-				},
-			});
+			orchestrator = await createOrchestrator({ session: created.session, agentDir, childResources });
+		} else if (plainSubagents) {
+			// Registers `subagents` on the root (the session's --tools selection still applies) and
+			// `agent_message` in every child, then reopens this session's saved children.
+			plainHost = (await createSessionHost({ session: created.session, agentDir, childResources })).host;
 		}
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
 		if (created.session.model && cliThinkingOverride) {

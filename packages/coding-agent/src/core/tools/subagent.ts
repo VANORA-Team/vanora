@@ -9,12 +9,14 @@ export function createSubagentTool(host: SessionHost, parentId: string) {
 		name: "subagents",
 		label: "Subagent",
 		description:
-			"Create or continue a persistent child agent. Reuse sessionId for review feedback; do not create a replacement agent. Background work returns immediately and reports completion automatically. Do not poll. Only delegate when the user or applicable instructions request it.",
-		promptSnippet: "Create, continue, inspect, or stop a persistent child agent",
+			"Create, message, list, stop, or delete a persistent child agent. Reuse sessionId for review feedback; do not create a replacement agent. create and send return immediately and the child's completion arrives on its own as a new message; do not poll. Pass background:false, or use the wait action, only when you need the result before continuing. delete closes the child and its own children and removes them from the listing. Only delegate when the user or applicable instructions request it.",
+		promptSnippet: "Create, message, list, stop, or delete a persistent child agent",
 		exposure: "model-only",
 		parameters: Type.Object({
 			action: Type.Union(
-				["create", "send", "inspect", "list", "wait", "stop", "close", "stage"].map((value) => Type.Literal(value)),
+				["create", "send", "inspect", "list", "wait", "stop", "close", "delete", "stage"].map((value) =>
+					Type.Literal(value),
+				),
 			),
 			sessionId: Type.Optional(Type.String()),
 			message: Type.Optional(Type.String()),
@@ -57,12 +59,13 @@ export function createSubagentTool(host: SessionHost, parentId: string) {
 				if (params.action === "send" && !params.message) throw new Error("message is required");
 				if (!params.message) output = host.inspect(id!);
 				else {
+					const background = params.background !== false;
 					await host.send(id!, params.message, {
 						behavior: params.behavior,
 						recipientId: parentId,
-						background: params.background,
+						background,
 					});
-					if (params.background) output = host.inspect(id!);
+					if (background) output = host.inspect(id!);
 					else {
 						try {
 							output = await host.wait(id!, signal);
@@ -77,6 +80,9 @@ export function createSubagentTool(host: SessionHost, parentId: string) {
 			else if (params.action === "close") {
 				await host.close(id!);
 				output = host.inspect(id!);
+			} else if (params.action === "delete") {
+				await host.delete(id!);
+				output = { sessionId: id, deleted: true };
 			} else if (params.action === "stage") {
 				if (!params.stage) throw new Error("stage is required");
 				output = host.setStage(id!, params.stage);
