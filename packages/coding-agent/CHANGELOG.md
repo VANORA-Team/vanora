@@ -59,13 +59,13 @@
 - The sidebar now shows the decisions waiting on the user and the task tree, each task with its todo progress and per-worktree subtasks.
 - A blocked subtask report now becomes one pending decision, and answering it forwards the answer to the lead that asked.
 - Clicking the sidebar's pending row asks the open decisions one at a time and sends each answer back to its lead; a repeated answer can reuse the previous one.
-- Pending decisions open in a two-pane window: tasks on the left, the open question and its options on the right, and one answer field under both.
+- Pending decisions open in a two-pane window: tasks on the left, the conversation on the right, and the answer surface inside the conversation pane ask-style — the cursor picks an option row, and enter on the supplement row turns the pane in place into a single-line field.
 - Added `validation.fullCheck`: commands the delivery pipeline runs over the whole change, each as an argument list without a shell.
 - Added the delivery pipeline: rebase, run the full checks on the rebased tree, then fast-forward the mainline; a conflict or a failing check stops it before the mainline moves.
 - `orchestrator_merges` now runs the configured full checks on the rebased mainline and keeps a failed pull request from landing.
-- Fixed an open dialog being hidden by a view switch: restoring the editor slot now keeps the dialog on top and focused, and sidebar navigation no longer takes the keyboard from it.
+- Fixed an open question dialog stranding the view the user is reading: a dialog that arrives while a child transcript or the pending view is open parks unrendered and unfocused, sidebar navigation proceeds, and returning to the root chat reinstalls it with the keyboard on it.
 - The sidebar now opens with an `Orchestration` title and an orchestrator status line; task nodes are selectable, expand to their worktrees and subtasks, and open the lead session that owns them.
-- The pending window cycles through the task list, the conversation and the answer field, keeps each settled question and answer above the open one, and reaches answered tasks to read them.
+- The pending view keeps the cursor, drafts and previous answers across closes and view switches, keeps each settled question and answer above the open one, and reaches answered tasks to read them; tab hands the keyboard to the main editor, whose enter interjects to the root conversation and closes the view.
 - The sidebar nests each worktree's agents under its task, counts their todos on the task row, shows each task's token spend, elapsed duration and attempts, and renders the cost suffix red once it is over `orchestration.costRedMinutes` (default 120) or `orchestration.costRedTokens` (default 1000000).
 - `orchestrator_note` addresses an `agentId`, and `orchestrator_read` returns a task with its expectation, subtasks and open decisions.
 - Pending decisions are grouped per task, put cross-task items first, ordered by blocking level and age, and marked ● for global and ◐ for task blocking.

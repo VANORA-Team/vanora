@@ -1,17 +1,18 @@
 /**
- * Pending-decision view: tasks on the left, the selected task's conversation on the right, one
- * answer window below. It is a view of its own, not a dialog inside the chat: it never blocks the
- * orchestrator, every answer goes straight to the orchestrator item it answers, and its draft,
- * selection and "same as previous" memory live in a host-owned state object, so closing the view or
- * switching to another view loses nothing.
+ * Pending-decision view: tasks on the left, the selected task's conversation on the right, the
+ * answer surface inside the conversation pane. It is a view of its own, not a dialog inside the
+ * chat: it never blocks the orchestrator, every answer goes straight to the orchestrator item it
+ * answers, and its draft, selection and "same as previous" memory live in a host-owned state
+ * object, so closing the view or switching to another view loses nothing.
  *
  * The view is a scroll document of its own, built the same way as the chat and the read-only
  * transcript: a stack of themed rows the transcript host scrolls, so switching tasks never resizes
- * the pane. The conversation pane is the answer surface, ask-style: the cursor moves over the option
- * rows and enter submits the picked option on the spot, the arrows switch the selected task. Tab
- * toggles only between the pane and the answer window, a component of its own that the host installs
- * in the editor slot, like the main input pane; it is the path for answers that deviate from the
- * offered options, not the routine way to answer.
+ * the pane. The conversation pane is the sole answer surface, ask-style: the cursor moves over the
+ * option rows and enter submits the picked option on the spot, the arrows switch the selected task,
+ * and enter on the supplement row turns the pane in place into a single-line input (the list stays,
+ * enter submits, escape returns to the list). The main editor below the pane stays the root
+ * conversation's input: tab hands it the keyboard to interject, which closes the view and jumps
+ * back to the chat.
  */
 
 import {
@@ -211,24 +212,15 @@ export interface PendingWindowOptions {
 	load: () => PendingWindowTask[];
 	/** Deliver one answer right away; resolves true once the orchestrator accepted it. */
 	onAnswer: (question: PendingWindowQuestion, answer: string) => Promise<boolean>;
-	/** The view hands the keyboard to the answer window (focus reached the answer stop). */
-	onFocusAnswer?: () => void;
-	/** The answer window hands the keyboard back to the conversation pane. */
-	onFocusView?: () => void;
+	/** Tab hands the keyboard to the host's main editor, the interjection surface. */
+	onFocusEditor?: () => void;
 	/** Leave the view; nothing is discarded. */
 	onClose: () => void;
 }
 
 /** The view the transcript host shows: title, hints, and the task list beside the conversation. */
-export type PendingWindowComponent = VirtualStack & Focusable & { handleInput(data: string): void; refresh(): void };
-
-/** The answer window the host installs in the editor slot while the view is open. */
-export type PendingAnswerComponent = Component & Focusable;
-
-export interface PendingWindowPair {
-	view: PendingWindowComponent;
-	answer: PendingAnswerComponent;
-}
+export type PendingWindowComponent = VirtualStack &
+	Focusable & { handleInput(data: string): void; refresh(): void; onFocusChange?(focused: boolean): void };
 
 /**
  * The scroll document of the pending view. Children render at the document width like the chat
@@ -238,7 +230,7 @@ export interface PendingWindowPair {
 export class PendingWindowView extends VirtualStack {
 	private readonly hint: () => string;
 	private readonly body: Component;
-	private readonly delegate: Pick<PendingWindowComponent, "handleInput" | "refresh">;
+	private readonly delegate: Pick<PendingWindowComponent, "handleInput" | "refresh" | "onFocusChange">;
 	private focusedValue = false;
 	private builtWidth?: number;
 
@@ -246,7 +238,7 @@ export class PendingWindowView extends VirtualStack {
 		title: () => string,
 		hint: () => string,
 		body: Component,
-		delegate: Pick<PendingWindowComponent, "handleInput" | "refresh">,
+		delegate: Pick<PendingWindowComponent, "handleInput" | "refresh" | "onFocusChange">,
 	) {
 		super();
 		this.hint = hint;
@@ -273,6 +265,7 @@ export class PendingWindowView extends VirtualStack {
 
 	set focused(value: boolean) {
 		this.focusedValue = value;
+		this.delegate.onFocusChange?.(value);
 		this.invalidate();
 	}
 
@@ -286,50 +279,12 @@ export class PendingWindowView extends VirtualStack {
 }
 
 /**
- * The answer field as an independent window: a single-line input the host puts in the editor slot,
- * where the main input pane lives. Tab hands the keyboard back to the conversation pane; every
- * other key goes to the input, whose value is synced into the host-owned draft of the selected task.
+ * The answer field lives inside the pane, ask-style: when the focus is on the supplement row and
+ * enter is pressed, the pane appends a single-line input below the list; enter submits, escape
+ * hands the keyboard back to the option list. The typed value is synced into the host-owned draft
+ * of the selected task on every keystroke.
  */
-export class PendingAnswerWindow implements Component, Focusable {
-	private readonly input: Input;
-	private readonly onTab: () => void;
-	private readonly onChanged: () => void;
-	private focusedValue = false;
-
-	constructor(input: Input, onTab: () => void, onChanged: () => void) {
-		this.input = input;
-		this.onTab = onTab;
-		this.onChanged = onChanged;
-	}
-
-	get focused(): boolean {
-		return this.focusedValue;
-	}
-
-	set focused(value: boolean) {
-		this.focusedValue = value;
-		this.input.focused = value;
-	}
-
-	render(width: number): string[] {
-		return this.input.render(width);
-	}
-
-	handleInput(data: string): void {
-		if (getKeybindings().matches(data, "tui.input.tab")) {
-			this.onTab();
-			return;
-		}
-		this.input.handleInput(data);
-		this.onChanged();
-	}
-
-	invalidate(): void {
-		this.input.invalidate();
-	}
-}
-
-export function createPendingWindow(options: PendingWindowOptions): PendingWindowPair {
+export function createPendingWindow(options: PendingWindowOptions): PendingWindowComponent {
 	const { tui, theme, state } = options;
 	let tasks = options.load();
 	let submitting = false;
@@ -364,6 +319,14 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		if (input.getValue() === draft) return;
 		input.setValue("");
 		if (draft) input.handleInput(`\x1b[200~${draft}\x1b[201~`);
+	}
+
+	/** Mirror the field's value into the host-owned draft of the selected task. */
+	function syncDraft(): void {
+		if (state.selectedKey === undefined) return;
+		const value = input.getValue();
+		if (value) state.drafts.set(state.selectedKey, value);
+		else state.drafts.delete(state.selectedKey);
 	}
 
 	function previousAnswer(question: PendingWindowQuestion | undefined): string | undefined {
@@ -402,6 +365,8 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 				state.previousAnswers.set(previousAnswerKey(question), answer);
 				state.drafts.delete(task.key);
 				state.optionIndex = -1;
+				// The answer is delivered, so the pane returns to the option list of the next question.
+				state.focus = "conversation";
 				const order = tasks.map((candidate) => candidate.key);
 				const from = order.indexOf(task.key);
 				tasks = options.load();
@@ -504,6 +469,10 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		lines.push(
 			guttered(cursorOn(supplementIndex) ? theme.fg("accent", supplementLabel) : theme.fg("muted", supplementLabel)),
 		);
+		// Inline editing: the list stays and the single-line field is appended below it.
+		if (state.focus === "input") {
+			for (const line of input.render(lineWidth)) lines.push(guttered(line));
+		}
 		return lines;
 	}
 
@@ -540,39 +509,41 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	}
 
 	function hintLine(): string {
-		const parts: string[] = [
-			state.focus === "input" ? t("orchestrator.pending.focusInput") : t("orchestrator.pending.focusConversation"),
-		];
 		if (state.focus === "input") {
-			parts.push(keyHint("tui.input.tab", t("orchestrator.pending.close")));
-		} else {
-			parts.push(
-				keyHints(
-					["app.orchestrator.pending.prevTask", "app.orchestrator.pending.nextTask"],
-					t("orchestrator.pending.switchTask"),
-				),
-				keyHint("tui.input.tab", t("orchestrator.pending.toAnswer")),
-			);
+			return [
+				keyHint("tui.input.submit", t("common.confirm")),
+				keyHint("tui.select.cancel", t("orchestrator.pending.backToOptions")),
+			].join(" · ");
 		}
-		parts.push(
+		const parts: string[] = [
 			t("orchestrator.pending.hint"),
+			keyHints(
+				["app.orchestrator.pending.prevTask", "app.orchestrator.pending.nextTask"],
+				t("orchestrator.pending.switchTask"),
+			),
+			keyHint("tui.input.tab", t("orchestrator.pending.toEditor")),
 			keyHint("app.orchestrator.agentView.back", t("orchestrator.pending.close")),
-		);
+		];
 		return parts.join(" · ");
 	}
 
 	function handleViewInput(data: string): void {
 		const kb = getKeybindings();
+		if (state.focus === "input") {
+			// Inline editing: the field owns the keys, and its escape hands them back to the list.
+			input.handleInput(data);
+			syncDraft();
+			update();
+			return;
+		}
 		if (kb.matches(data, "app.orchestrator.agentView.back") || kb.matches(data, "tui.select.cancel")) {
 			options.onClose();
 			return;
 		}
 		if (kb.matches(data, "tui.input.tab")) {
-			// Tab toggles only the pane and the answer window; the task list is reached with the
-			// arrows, so the cursor in the conversation is never disturbed.
-			state.focus = "input";
-			options.onFocusAnswer?.();
-			update();
+			// The main editor is the interjection surface: hand it the keyboard; the host closes the
+			// view when its submit lands.
+			options.onFocusEditor?.();
 			return;
 		}
 		if (kb.matches(data, "app.orchestrator.pending.prevTask")) {
@@ -585,7 +556,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		}
 		const question = selectedTask()?.open;
 		// The cursor spans the option rows, the "same as previous" row and the supplement row;
-		// enter answers the picked row on the spot, the supplement row hands over to the window.
+		// enter answers the picked row on the spot, the supplement row starts the inline field.
 		if (kb.matches(data, "tui.select.up")) {
 			moveOption(-1);
 			return;
@@ -600,7 +571,8 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 				return;
 			}
 			state.focus = "input";
-			options.onFocusAnswer?.();
+			input.focused = true;
+			loadDraft();
 			update();
 			return;
 		}
@@ -617,7 +589,15 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		body(),
 		// Function declarations hoist, so both closures are defined even though the factory calls
 		// `refresh` and `handleInput` only after construction.
-		{ handleInput: handleViewInput, refresh: refreshView },
+		{
+			handleInput: handleViewInput,
+			refresh: refreshView,
+			// The blinking cursor follows the view's focus: the field only looks editable while the
+			// pane has the keyboard and the user is editing.
+			onFocusChange: (focused) => {
+				input.focused = focused && state.focus === "input";
+			},
+		},
 	);
 
 	function refreshView(): void {
@@ -627,29 +607,13 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	}
 
 	input.onSubmit = (value) => submit(value);
+	// Escape inside the field returns to the option list; escape in the list closes the view.
 	input.onEscape = () => {
 		state.focus = "conversation";
-		options.onFocusView?.();
 		update();
 	};
 
-	const answer = new PendingAnswerWindow(
-		input,
-		() => {
-			state.focus = "conversation";
-			options.onFocusView?.();
-			update();
-		},
-		() => {
-			if (state.selectedKey === undefined) return;
-			const value = input.getValue();
-			if (value) state.drafts.set(state.selectedKey, value);
-			else state.drafts.delete(state.selectedKey);
-			update();
-		},
-	);
-
 	reconcile();
 
-	return { view, answer };
+	return view;
 }

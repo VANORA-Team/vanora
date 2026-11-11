@@ -197,9 +197,7 @@ import {
 	createPendingWindow,
 	createPendingWindowState,
 	groupPendingDecisions,
-	type PendingAnswerComponent,
 	type PendingWindowComponent,
-	type PendingWindowPair,
 	type PendingWindowQuestion,
 	type PendingWindowTask,
 } from "./components/pending-window.ts";
@@ -747,10 +745,6 @@ export class InteractiveMode {
 	private agentView: { taskId: string; sessionId?: string; view: AgentTranscriptView } | undefined;
 	/** The pending-decision view while it is shown in the conversation pane. */
 	private pendingView: PendingWindowComponent | undefined;
-	/** The pending view's answer window while it lives in the editor slot. */
-	private pendingAnswer: PendingAnswerComponent | undefined;
-	/** The pending view and its answer window, created once and reused for every open. */
-	private pendingWindows: PendingWindowPair | undefined;
 	/** Pending view state (selection, drafts, previous answers) that outlives every open of the view. */
 	private readonly pendingWindowState = createPendingWindowState();
 	/** Which task notices already reached the user, so each fires once per appearance. */
@@ -1206,19 +1200,12 @@ export class InteractiveMode {
 		// The panel's clipboard services come from the renderer, like every other pane's.
 		this.orchestratorPanel.onCopy = () =>
 			void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true });
-		this.orchestratorPanel.onOpenAgent = (taskId) => {
-			if (this.focusOpenDialog()) return;
-			this.openAgentView(taskId);
-		};
-		this.orchestratorPanel.onOpenMain = () => {
-			if (this.focusOpenDialog()) return;
-			this.openMainSession();
-		};
+		// Panel navigation always proceeds: a question dialog parks while a view is open and is
+		// reinstalled, focused, when the user returns to the root chat.
+		this.orchestratorPanel.onOpenAgent = (taskId) => this.openAgentView(taskId);
+		this.orchestratorPanel.onOpenMain = () => this.openMainSession();
 		this.orchestratorPanel.onDeleteSelection = (target) => void this.deleteOrchestrationNode(target);
-		this.orchestratorPanel.onOpenPending = () => {
-			if (this.focusOpenDialog()) return;
-			this.openPendingView();
-		};
+		this.orchestratorPanel.onOpenPending = () => this.openPendingView();
 		this.orchestratorPanel.onCancelAgent = (taskId) => this.cancelOrchestratorAgent(taskId);
 		this.orchestratorPanel.onWorktreeError = (message) => this.showError(message);
 		this.orchestratorPanel.onWorktreeBlocked = (message) => this.showStatus(message);
@@ -1264,11 +1251,15 @@ export class InteractiveMode {
 			},
 			onSearchClose: () => this.closeTranscriptSearch(),
 			requestRender: () => this.ui.requestRender(),
-			// While the pending view is open its answer window sits in the editor slot, so a click
-			// inside the input frame focuses that window, never the editor parked off-screen.
-			onFocusEditor: () =>
-				this.ui.setFocus(this.pendingView ? (this.pendingAnswer ?? this.pendingView) : this.editor),
-			canFocusEditor: () => this.extensionDialogs.length === 0 && !this.activeSelectorToken && !this.agentView,
+			// While the pending view is open the main editor stays in the slot as the interjection
+			// surface, so a click inside the input frame focuses the editor in both cases.
+			onFocusEditor: () => this.ui.setFocus(this.editor),
+			// With the pending view open the main editor is the interjection surface and always sits
+			// in the slot, even while a dialog parks. Otherwise an installed dialog owns the slot.
+			canFocusEditor: () =>
+				!this.agentView &&
+				!this.activeSelectorToken &&
+				(this.pendingView !== undefined || this.extensionDialogs.length === 0),
 			onEditorInput: (data) => this.editor.handleInput(data),
 			onEditorFocusChange: (focused) => {
 				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;
@@ -3085,8 +3076,16 @@ export class InteractiveMode {
 
 	private showTopExtensionDialog(): void {
 		const top = this.extensionDialogs.at(-1);
-		if (top) this.setEditorSlot(top.component);
-		else this.restoreEditorSlot();
+		if (top && !this.agentView && !this.pendingView) {
+			// Nothing else owns the pane: the dialog is installed into the editor slot and immediately
+			// takes the keyboard.
+			this.setEditorSlot(top.component);
+		} else {
+			// While a child-transcript or pending view is open the dialog parks: it stays in the stack
+			// unrendered and unfocused, and restoreEditorSlot installs it once the user returns to the
+			// root chat, so the view is never interrupted mid-read.
+			this.restoreEditorSlot();
+		}
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
 		this.ui.requestRender();
 	}
@@ -3541,13 +3540,14 @@ export class InteractiveMode {
 	/**
 	 * The read-only child transcript replaces the input frame instead of sitting above it: the whole
 	 * frame (border, title, editor slot, status line, footer) is not rendered while it owns the pane,
-	 * so it takes those rows. The pending-decision view keeps the frame — its answer window lives in
-	 * the editor slot like the main input pane. Dialogs and selectors borrow the editor slot, so the
-	 * frame comes back whenever one of them is open.
+	 * so it takes those rows. The pending-decision view keeps the frame — the main editor stays in
+	 * the editor slot as the interjection surface. Dialogs and selectors borrow the editor slot, so
+	 * the frame comes back whenever an installed one is visible.
 	 */
 	private isInputFrameVisible(): boolean {
 		if (!this.agentView) return true;
-		return this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
+		// A dialog parked under the child transcript is unrendered, so the frame stays hidden too.
+		return this.activeSelectorToken !== undefined;
 	}
 
 	/**
@@ -4042,36 +4042,27 @@ export class InteractiveMode {
 	/**
 	 * Show the pending-decision view in the conversation pane. It is a view of its own, like the
 	 * read-only transcript: the root keeps running, answers never pass through the root chat, and the
-	 * view's state lives in {@link pendingWindowState}, so leaving and coming back loses nothing. Its
-	 * answer window takes the editor slot, so the input frame keeps its place below the pane.
+	 * view's state lives in {@link pendingWindowState}, so leaving and coming back loses nothing. The
+	 * main editor stays in the editor slot: its Enter interjects to the root and closes the view.
 	 */
 	private openPendingView(): void {
-		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
-		if (this.extensionDialogs.length > 0 || this.activeSelectorToken) {
+		// A selector owns the slot and focus; taking it now would strand that UI. A parked extension
+		// dialog does not: it is refocused when the user returns to the root chat.
+		if (this.activeSelectorToken) {
 			this.showStatus(t("orchestrator.agentView.busy"));
 			return;
 		}
 		this.closeAgentView();
-		if (!this.pendingWindows) {
-			this.pendingWindows = createPendingWindow({
-				tui: this.ui,
-				theme,
-				state: this.pendingWindowState,
-				load: () => this.pendingWindowTasks(),
-				onAnswer: (question, answer) => this.answerPendingFromView(question, answer),
-				onFocusAnswer: () => {
-					if (this.pendingAnswer) this.ui.setFocus(this.pendingAnswer);
-				},
-				onFocusView: () => {
-					const target = this.conversationFocusTarget() ?? this.pendingView;
-					if (target) this.ui.setFocus(target);
-				},
-				onClose: () => this.closePendingView(),
-			});
-		}
-		const view = this.pendingWindows.view;
+		const view = createPendingWindow({
+			tui: this.ui,
+			theme,
+			state: this.pendingWindowState,
+			load: () => this.pendingWindowTasks(),
+			onAnswer: (question, answer) => this.answerPendingFromView(question, answer),
+			onFocusEditor: () => this.ui.setFocus(this.editor),
+			onClose: () => this.closePendingView(),
+		});
 		this.pendingView = view;
-		this.pendingAnswer = this.pendingWindows.answer;
 		view.focused = true;
 		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(view);
@@ -4085,7 +4076,6 @@ export class InteractiveMode {
 		if (!view) return;
 		view.focused = false;
 		this.pendingView = undefined;
-		this.pendingAnswer = undefined;
 		this.transcriptScrollView?.selection.clear();
 		this.transcriptHost.show(this.chatContainer);
 		this.restoreEditorSlot();
@@ -4152,19 +4142,10 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Reinstall the editor slot after a dialog, selector, or reload box closes. While the read-only
-	 * agent view is open the editable editor stays out of the slot and the view keeps focus, so no
-	 * path can put a submittable editor behind the transcript.
+	 * Reinstall the editor slot after a dialog, selector, or reload box closes. A dialog that parked
+	 * while a child-transcript or pending view was open is installed and focused here, so returning
+	 * to the root chat puts the keyboard straight back on the waiting question.
 	 */
-	/** Put the keyboard back on the dialog that is waiting for an answer, if there is one. */
-	private focusOpenDialog(): boolean {
-		const top = this.extensionDialogs.at(-1);
-		if (!top) return false;
-		this.ui.setFocus(top.component);
-		this.ui.requestRender();
-		return true;
-	}
-
 	private restoreEditorSlot(editor: Component = this.editor as Component): void {
 		if (this.agentView || this.pendingView) {
 			this.showAgentViewSlot();
@@ -4196,20 +4177,17 @@ export class InteractiveMode {
 			this.ui.requestRender();
 			return;
 		}
-		// The pending view keeps the frame: its answer window takes the editor slot, and the keyboard
-		// follows the view's own focus stop between the pane and the answer window.
-		const answer = this.pendingAnswer;
-		if (!answer) return;
-		this.setEditorSlot(
-			answer,
-			this.pendingWindowState.focus === "input" ? answer : (this.conversationFocusTarget() ?? active),
-		);
+		// The pending view keeps the frame: the main editor stays in the slot as the interjection
+		// surface. Enter on it sends to the root and closes the view, so the keyboard follows the
+		// view's own focus between the pane and the editor.
+		this.setEditorSlot(this.editor as Component, this.conversationFocusTarget() ?? active);
 	}
 
 	/** Open a child session as a read-only transcript; the live chat stays intact off-screen. */
 	private openAgentView(taskId: string): void {
-		// A selector or dialog owns the slot and focus; taking it now would strand that UI.
-		if (this.extensionDialogs.length > 0 || this.activeSelectorToken) {
+		// A selector owns the slot and focus; taking it now would strand that UI. A parked extension
+		// dialog does not: it is refocused when the user returns to the root chat.
+		if (this.activeSelectorToken) {
 			this.showStatus(t("orchestrator.agentView.busy"));
 			return;
 		}
@@ -4454,6 +4432,9 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			// While the pending view is open the main editor is the interjection surface: the message
+			// goes to the root conversation, and the view closes so the chat takes over the pane.
+			if (this.pendingView) this.closePendingView();
 			// Open selectors in the current prompt, without leaving the landing page.
 			if (text === "/settings") {
 				this.showSettingsSelector();

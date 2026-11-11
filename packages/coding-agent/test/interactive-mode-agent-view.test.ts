@@ -216,7 +216,10 @@ describe("InteractiveMode read-only agent view slot", () => {
 		const dialog = new Text("dialog", 0, 0);
 		context.extensionDialogs.push({ component: dialog });
 		context.showTopExtensionDialog.call(context);
-		expect(context.editorContainer.children.at(-1)).toBe(dialog);
+		// A dialog arriving under an open view parks: it stays in the stack unrendered, the slot
+		// keeps the view.
+		expect(context.editorContainer.children).not.toContain(dialog);
+		expect(context.ui.getFocusedComponent()).toBe(view);
 
 		context.extensionDialogs.length = 0;
 		context.showTopExtensionDialog.call(context);
@@ -357,12 +360,13 @@ describe("InteractiveMode read-only agent view slot", () => {
 		expect(requestRender).toHaveBeenCalled();
 	});
 
-	it("keeps the input frame while a dialog borrows the editor slot", () => {
+	it("keeps the input frame hidden while a dialog parks under the view", () => {
 		const context = createContext();
 		context.openAgentView.call(context, "task-1");
 		context.extensionDialogs.push({ component: new Text("dialog", 0, 0) });
 
-		expect(context.isInputFrameVisible.call(context)).toBe(true);
+		// The parked dialog is unrendered, so the frame still counts as hidden.
+		expect(context.isInputFrameVisible.call(context)).toBe(false);
 
 		context.extensionDialogs.length = 0;
 		expect(context.isInputFrameVisible.call(context)).toBe(false);
