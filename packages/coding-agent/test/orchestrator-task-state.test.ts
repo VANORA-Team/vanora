@@ -21,12 +21,15 @@ function createHarness(options: {
 		leadInterrupted: boolean;
 		working: boolean;
 	}[];
-	subtasks: { id: string; role: string; state: string; ref?: string }[];
+	subtasks: { id: string; role: string; state: string; ref?: string; objective?: string }[];
 	pendingDecisions: number;
 }) {
 	let handler: ((event: BeforeAgentStartEvent, ctx: ExtensionContext) => unknown) | undefined;
+	const commands = new Map<string, (args: string, ctx: ExtensionContext) => unknown>();
 	const pi = {
-		registerCommand: () => {},
+		registerCommand: (name: string, definition: { handler: (args: string, ctx: ExtensionContext) => unknown }) => {
+			commands.set(name, definition.handler);
+		},
 		on: (name: string, registered: unknown) => {
 			if (name === "before_agent_start") handler = registered as typeof handler;
 			return () => {};
@@ -49,6 +52,14 @@ function createHarness(options: {
 	} as unknown as Orchestrator;
 	createOrchestratorExtension(() => orchestrator)(pi);
 	return {
+		/** Runs the /tasks command; returns what the UI was told. */
+		async tasks() {
+			const notified: string[] = [];
+			await commands.get("tasks")?.("", {
+				ui: { notify: (text: string) => notified.push(text) },
+			} as unknown as ExtensionContext);
+			return notified.join("\n");
+		},
 		run(supportsMidConvoSystemMessages: boolean) {
 			const event = {
 				type: "before_agent_start",
@@ -138,6 +149,25 @@ describe("orchestrator task state", () => {
 		const harness = createHarness(harnessOptions());
 		harness.run(false);
 		expect(harness.run(false).result).toBeUndefined();
+	});
+
+	it("shows each subtask's one-line objective in the table and the /tasks command", async () => {
+		const harness = createHarness({
+			...harnessOptions(),
+			subtasks: [
+				{ id: "s-1", role: "worker", state: "succeeded" },
+				{ id: "s-3", role: "reviewer", state: "running", ref: "s-2", objective: "复核导出改动" },
+			],
+		});
+		const { result } = harness.run(false);
+		const state = JSON.parse(String(result?.message?.content).replace("Current tasks:\n", "")) as {
+			tasks: { subtasks: { id: string; objective?: string }[] }[];
+		};
+		// Only the live reviewer row speaks; a settled worker stays id/role/state.
+		expect(state.tasks[0]?.subtasks).toEqual([
+			{ id: "s-3", role: "reviewer", state: "running", objective: "复核导出改动" },
+		]);
+		expect(await harness.tasks()).toContain("s-3 · reviewer · running · 复核导出改动");
 	});
 
 	it("re-sets an unchanged task_state section every turn and re-emits after a capability flip", () => {

@@ -20,7 +20,10 @@ export function createOrchestratorExtension(getOrchestrator: () => Orchestrator 
 						tree.worktrees[0]?.worktreeName ? ` · ${tree.worktrees[0].worktreeName}` : ""
 					}`;
 					const subtasks = tree.worktrees.flatMap((worktree) =>
-						worktree.subtasks.map((subtask) => `  ${subtask.id} · ${subtask.role} · ${subtask.state}`),
+						worktree.subtasks.map(
+							(subtask) =>
+								`  ${subtask.id} · ${subtask.role} · ${subtask.state}${subtask.objective ? ` · ${subtask.objective}` : ""}`,
+						),
 					);
 					return [heading, ...subtasks].join("\n");
 				});
@@ -63,7 +66,12 @@ export function createOrchestratorExtension(getOrchestrator: () => Orchestrator 
 							title: tree.title.slice(0, 240),
 							subtasks: subtasks
 								.filter((subtask) => unfinished(subtask.state) || referenced.has(subtask.id))
-								.map((subtask) => ({ id: subtask.id, role: subtask.role, state: subtask.state })),
+								.map((subtask) => ({
+									id: subtask.id,
+									role: subtask.role,
+									state: subtask.state,
+									...(subtask.objective ? { objective: subtask.objective } : {}),
+								})),
 						};
 					}),
 				scouts: orchestrator.scheduler

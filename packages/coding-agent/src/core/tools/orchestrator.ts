@@ -411,11 +411,16 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const scoped = host.scopeTaskId;
 			const taskId = resourceTaskId(params.resource);
+			/** Subtask records with the one-line objective that says what the id is working on. */
+			const withObjective = (subtask: Subtask) => {
+				const objective = host.subtaskObjective?.(subtask.id);
+				return objective ? { ...subtask, objective } : subtask;
+			};
 			if (taskId) {
 				const task = requireTaskInScope(host, taskId);
 				return result({
 					task,
-					subtasks: host.store.subtasksOf(task.id),
+					subtasks: host.store.subtasksOf(task.id).map(withObjective),
 					pending: host.store.openPending().filter((item) => item.taskId === task.id),
 				});
 			}
@@ -427,7 +432,7 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 					items = tasks;
 					break;
 				case "subtasks":
-					items = tasks.flatMap((task) => host.store.subtasksOf(task.id));
+					items = tasks.flatMap((task) => host.store.subtasksOf(task.id).map(withObjective));
 					break;
 				case "pending":
 					items = host.store.openPending().filter((item) => inScope(item.taskId));
@@ -764,7 +769,7 @@ export function createOrchestratorSubtaskCreateTool(host: OrchestratorToolHost) 
 		name: "orchestrator_subtask_create",
 		label: "Create subtask",
 		description:
-			"Start one subtask inside this task's worktree. `objective` says what it is for. scout: `question`, `targets`, `findingsTopic`, `evidenceRequirements`. planner: `goal`, `scope`, `inputs`, `requiredOutputs`. worker: either `ref` naming a ready plan step, or a direct implementation with `instructions`, `scope` (the files it writes), `acceptance`, `verification` (and optionally `files`, `symbols`, `constraints`); workers start only after the user froze the expectation. reviewer: `ref` naming the reviewed subtask, `scope`, `acceptance`. The files a worker writes are leased: one writer per file across tasks.",
+			"Start one subtask inside this task's worktree. `objective` says what it is for. scout: `question`, `targets`, `findingsTopic`, `evidenceRequirements`. planner: `goal`, `scope`, `inputs`, `requiredOutputs`. worker: either `ref` naming a ready plan step, or a direct implementation with `instructions`, `scope` (the files it writes), `acceptance`, `verification` (and optionally `files`, `symbols`, `constraints`); workers start only after the user froze the expectation, and an open plan proposal waits for the user's decision on the plan. reviewer: `ref` naming the reviewed subtask, `scope`, `acceptance`. The files a worker writes are leased: one writer per file across tasks.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -793,6 +798,13 @@ export function createOrchestratorSubtaskCreateTool(host: OrchestratorToolHost) 
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			if (!host.dispatch) throw new Error("This session cannot dispatch subtasks");
 			const task = requireTaskInScope(host, params.taskId);
+			if (params.role === "worker") {
+				const plan = host.store.openPending().find((item) => item.taskId === task.id && item.kind === "plan");
+				if (plan)
+					throw new Error(
+						`This task's plan proposal is unanswered (${plan.id}); workers wait for the user's decision on the plan`,
+					);
+			}
 			const { taskId: _taskId, plannerPath: _plannerPath, ...input } = params;
 			let packet: unknown;
 			let claims: string[] | undefined;
@@ -1313,12 +1325,13 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 					} catch {
 						// The task already waits on the user for something else; the lead still hears it.
 					}
+					const objective = host.subtaskObjective?.(subtask.id);
 					const lead = store.requireTask(subtask.taskId).leadAssignmentId;
 					if (lead && host.steer)
 						await host
 							.steer(
 								lead,
-								`子任务 ${subtask.id}（${subtask.role}）受阻，缺${params.missing}：${params.question!.trim()}${pendingId ? "（已进入待决定窗口）" : "（待决定窗口已有本任务未答问题，未能登记）"}`,
+								`子任务 ${subtask.id}（${subtask.role}${objective ? `，${objective}` : ""}）受阻，缺${params.missing}：${params.question!.trim()}${pendingId ? "（已进入待决定窗口）" : "（待决定窗口已有本任务未答问题，未能登记）"}`,
 							)
 							.catch(() => undefined);
 				}

@@ -30,7 +30,7 @@ import {
 } from "./task-scheduler.ts";
 import { TaskStore } from "./task-store.ts";
 import { STORE_ENTRY, STORE_VERSION } from "./task-store-schema.ts";
-import { CONFIRM_ANSWERS, inFlight, type Landing, type PendingItem, TASK_LIMIT } from "./task-tree.ts";
+import { CONFIRM_ANSWERS, inFlight, type Landing, type PendingItem, type Subtask, TASK_LIMIT } from "./task-tree.ts";
 import { createAgentMessageTool } from "./tools/agent-message.ts";
 import { createChildExecTool } from "./tools/child-exec.ts";
 import {
@@ -178,6 +178,8 @@ export interface TaskTreeSnapshot {
 			attempt: number;
 			/** The plan step (worker) or reviewed subtask (reviewer) it acts on. */
 			ref?: string;
+			/** What the subtask is for, from its assignment request; long text is cut. */
+			objective?: string;
 		}[];
 	}[];
 }
@@ -414,6 +416,20 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			return [];
 		}
 	};
+	/** The subtask's one-line objective, taken from its scheduler assignment request. */
+	const objectiveOf = (subtaskId: string): string | undefined => {
+		const assignmentId = taskStore.requireSubtask(subtaskId).assignmentId;
+		if (!assignmentId) return undefined;
+		try {
+			const request = getScheduler().inspect(assignmentId).request;
+			return request.title ?? request.task;
+		} catch {
+			return undefined;
+		}
+	};
+	/** The one-liner shown beside a subtask id; a long objective is cut for display. */
+	const oneLiner = (text: string | undefined) =>
+		text ? (text.length > 120 ? `${text.slice(0, 119)}…` : text) : undefined;
 	/** What every orchestration tool shares, root and lead alike; scope is added per session. */
 	const toolHost: OrchestratorToolHost = {
 		store: taskStore,
@@ -432,16 +448,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		steer: steerAssignment,
 		assignmentValidations,
-		subtaskObjective: (subtaskId) => {
-			const assignmentId = taskStore.requireSubtask(subtaskId).assignmentId;
-			if (!assignmentId) return undefined;
-			try {
-				const request = getScheduler().inspect(assignmentId).request;
-				return request.title ?? request.task;
-			} catch {
-				return undefined;
-			}
-		},
+		subtaskObjective: objectiveOf,
 		// Delivery discloses what the task's agents were told but never read; a finished background
 		// job's result is not a message and stays out of the summary.
 		unreadMessages: (taskId) => {
@@ -1537,14 +1544,30 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							{
 								worktreeId,
 								...(worktreeName ? { worktreeName } : {}),
-								subtasks: subtasks.map((subtask) => ({
-									id: subtask.id,
-									role: subtask.role,
-									state: subtask.state,
-									...(subtask.assignmentId ? { assignmentId: subtask.assignmentId } : {}),
-									attempt: subtask.attempt,
-									...(subtask.ref ? { ref: subtask.ref } : {}),
-								})),
+								subtasks: subtasks.map(
+									(
+										subtask,
+									): {
+										id: string;
+										role: Subtask["role"];
+										state: Subtask["state"];
+										assignmentId?: string;
+										attempt: number;
+										ref?: string;
+										objective?: string;
+									} => {
+										const objective = oneLiner(objectiveOf(subtask.id));
+										return {
+											id: subtask.id,
+											role: subtask.role,
+											state: subtask.state,
+											...(subtask.assignmentId ? { assignmentId: subtask.assignmentId } : {}),
+											attempt: subtask.attempt,
+											...(subtask.ref ? { ref: subtask.ref } : {}),
+											...(objective ? { objective } : {}),
+										};
+									},
+								),
 							},
 						],
 					};

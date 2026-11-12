@@ -171,6 +171,31 @@ describe("orchestrator_subtask_create", () => {
 		);
 	});
 
+	it("refuses a worker while the task's plan proposal is unanswered, and dispatches once it is answered", async () => {
+		const { host, task, store, dispatched } = setup();
+		store.setTaskPlannerPath(task.id, "plan.json");
+		store.addPending({
+			taskId: task.id,
+			category: "plan",
+			kind: "plan",
+			question: "按步骤 1-3 拆分（计划：plan.json）",
+			options: [],
+			blocking: "none",
+			blocksWhat: ["按此计划执行"],
+		});
+		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
+		await expect(run(tool, { role: "worker", objective: "按计划改", ref: "step-1" })).rejects.toThrow(
+			/plan proposal is unanswered/,
+		);
+		await expect(run(tool, { role: "planner", objective: "修计划" })).resolves.toBeDefined();
+		await expect(run(tool, { role: "scout", objective: "补查" })).resolves.toBeDefined();
+		store.answerPending(store.openPending()[0]!.id, "确认");
+		await run(tool, { role: "worker", objective: "按计划改", ref: "step-1" });
+		const workerDispatch = dispatched.filter((d) => d.role === "worker");
+		expect(workerDispatch).toHaveLength(1);
+		expect(workerDispatch[0]).toMatchObject({ role: "worker", ref: "step-1" });
+	});
+
 	it("leases a direct implementation's scope and a plan step's files", async () => {
 		const { host, task, store, dispatched } = setup();
 		store.setTaskPlannerPath(task.id, "plan.json");
@@ -631,6 +656,7 @@ describe("orchestrator_report", () => {
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toMatchObject({ assignmentId: "lead-1" });
 		expect(steered[0]?.text).toContain("用哪个接口？");
+		expect(steered[0]?.text).toContain("查找导出接口");
 		expect(store.requireSubtask(subtask.id).state).toBe("running");
 	});
 
@@ -756,6 +782,23 @@ describe("orchestrator_read", () => {
 		};
 		expect(details.task.id).toBe(task.id);
 		expect(details.subtasks.map((item) => item.id)).toEqual([subtask.id]);
+	});
+
+	it("labels subtask rows with their one-line objective", async () => {
+		const { store, task, host } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "worker" });
+		const read = createOrchestratorReadTool({
+			...host,
+			subtaskObjective: (id) => (id === subtask.id ? "把按钮文案改成 Save" : undefined),
+		});
+		const page = (await run(read, { resource: "subtasks" })) as {
+			items: { id: string; objective?: string }[];
+		};
+		expect(page.items[0]).toMatchObject({ id: subtask.id, role: "worker", objective: "把按钮文案改成 Save" });
+		const details = (await run(read, { resource: `task/${task.id}` })) as {
+			subtasks: { id: string; objective?: string }[];
+		};
+		expect(details.subtasks[0]).toMatchObject({ id: subtask.id, objective: "把按钮文案改成 Save" });
 	});
 
 	it("lists landings in landing order with their next gate, and health facts", async () => {

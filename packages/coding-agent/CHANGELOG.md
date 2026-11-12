@@ -117,6 +117,8 @@
 
 ### Changed
 
+- Worker dispatch refuses to start while the task's plan proposal is still unanswered: the user decides on the plan first, then workers go out. Planner and scout dispatches are unaffected.
+- Subtask rows say what the id is working on: the task_state table, the `/tasks` command, `orchestrator_read` pages, and a blocked report's note to the lead all carry the subtask's one-line objective (cut at 120 characters).
 - The orchestration sidebar groups by task: one row per task with its worktree name shown inline, and its child agents (the lead and subtasks) expand beneath it. Confirming or clicking a task row only toggles the expansion; opening a lead's view happens from the lead's own row. Worktree rows no longer duplicate the task tree; a worktree survives only as a group row for agents no task claims.
 - The pending-decision view answers from the conversation pane, ask-style: the cursor moves over the option rows and enter submits the picked option on the spot, with the "same as previous" row as one more option. The view is a scroll document like the chat, with the task list beside the conversation instead of a per-question block, and the answer field is again an independent window in the input frame (typed answers and digit options unchanged); enter in the task list jumps to the conversation instead of answering.
 - In the pending-decision view, tab toggles between the conversation pane and the answer window (the task-list stop is gone) and the arrows switch tasks; a click inside the input frame focuses the pending answer window instead of the hidden chat editor.

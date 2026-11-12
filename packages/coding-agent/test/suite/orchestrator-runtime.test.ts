@@ -737,6 +737,9 @@ describe("interactive orchestration bindings", () => {
 		);
 		const taskRecord = (page.details as { task: { landings: string[] } }).task;
 		expect(taskRecord.landings).toHaveLength(1);
+		// A subtask row says what the id is working on, from the assignment request.
+		const subtaskRows = (page.details as { subtasks: { role: string; objective?: string }[] }).subtasks;
+		expect(subtaskRows).toContainEqual(expect.objectContaining({ role: "planner", objective: "实现导出" }));
 		const landingId = taskRecord.landings[0];
 		const listLandingState = async () => {
 			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
