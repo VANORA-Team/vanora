@@ -882,19 +882,32 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					heldLandGates.delete(landingId);
 				} catch (error) {
 					if (taskStore.openPending().some((item) => item.landingId === landingId)) {
+						// The gate is already raised under this landing's own pending; the hold is redundant.
 						heldLandGates.delete(landingId);
 						continue;
 					}
 					const open = taskStore.openPending().find((item) => item.taskId === taskId);
 					const lead = taskStore.requireTask(taskId).leadAssignmentId;
-					if (tellLead && lead)
-						void steerAssignment(
-							lead,
-							open
-								? `复查已通过，landing ${landingId} 已是 checked。第二道合并闸门要等任务当前的待决定项「${open.question}」回答后才会提出（也可以在那之后用 orchestrator_approve 重新提出）。`
-								: `复查已通过，landing ${landingId} 已是 checked，但第二道合并闸门没能提出：${error instanceof Error ? error.message : String(error)}。处理后用 orchestrator_approve 重新提出。`,
-						).catch(() => undefined);
-					if (!open) heldLandGates.delete(landingId);
+					const message = error instanceof Error ? error.message : String(error);
+					if (open) {
+						// Held behind the task's other answer; answering it re-raises this gate, so the
+						// hold survives and only the first wait is announced.
+						if (tellLead && lead)
+							void steerAssignment(
+								lead,
+								`复查已通过，landing ${landingId} 已是 checked。第二道合并闸门要等任务当前的待决定项「${open.question}」回答后才会提出。`,
+							).catch(() => undefined);
+					} else {
+						// Nothing else holds the gate: the raise failed on its own merits, and re-raising
+						// now would hit the same refusal. Drop the hold and say why — a silently dropped
+						// gate is how a passed re-check stalls without a trace.
+						heldLandGates.delete(landingId);
+						if (lead)
+							void steerAssignment(
+								lead,
+								`复查已通过，landing ${landingId} 已是 checked，但第二道合并闸门没能提出：${message}。请先消除这个原因，再用 orchestrator_approve 重新提出。`,
+							).catch(() => undefined);
+					}
 				}
 			}
 		};
@@ -1077,7 +1090,17 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 				return;
 			}
-			await dispatchLandingRecheck(landing);
+			try {
+				await dispatchLandingRecheck(landing);
+			} catch (error) {
+				// The first-gate approval is already consumed: a re-check that never dispatches would
+				// otherwise strand the landing in "rebased" with nobody told. Retreating past gate one
+				// makes the next cycle redo the flow; the rebase repeats as already-integrated.
+				const message = error instanceof Error ? error.message : String(error);
+				await sendBack(
+					`用户批准纳入合并，但派发复查失败：landing 已回退到第一道闸门之前（${message}）。分支保留 rebase 后的改动，处理后重新请求交付。`,
+				);
+			}
 		};
 
 		/** The second gate confirmed: land the checked branch, then complete and dequeue the queue. */

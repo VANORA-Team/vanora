@@ -117,6 +117,8 @@
 
 ### Changed
 
+- A held second merge gate is no longer dropped silently: when raising the `land` approval fails because another pending item of the task is open, the hold survives and the lead is told the gate waits behind that answer; when it fails on its own merits (nothing else pending), the hold is dropped and the lead always learns the concrete reason and what to clear before re-raising with `orchestrator_approve` — before, the hold vanished without a trace and the guidance pointed at an approval that would hit the identical refusal.
+- A failed re-check dispatch after the first gate's approval no longer strands the landing in `rebased`: the landing retreats past gate one (checked with the check time cleared, task out of integrating) and the lead gets the failure reason, so the next cycle redoes the rebase and re-check instead of stalling with the approval consumed.
 - Reviewer creation refuses a target that is not completed: a reviewer can no longer be dispatched against a running or freshly created attempt, so its packet can never name an attempt that does not exist yet.
 - A passed review records the last passing validation citation, not the reviewer's last citation: a later failed run cited in an issue report no longer shadows the passing run the verdict stands on.
 - Approving a re-delivery restarts the branch's merge gates: the landing goes back to checked and the first-gate request is cleared, so re-delivered content cannot land through a second gate its old content passed — a fresh rebase and reviewer re-check are required again.
