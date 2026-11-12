@@ -180,6 +180,7 @@
 
 ### Fixed
 
+- A removed worktree keeps its last-known name: labels and activity lines name it instead of reading 未命名工作区 after the registry refresh drops it.
 - Clicking an already-selected expanded task row in the orchestration panel collapses its subtask list instead of doing nothing; the next click expands and opens the lead again.
 - Removing a worktree no longer refuses when its branch has commits merged nowhere else: the remembered branch is force-deleted and the worktree removed.
 - `orchestrator_task_resume` takes a cancelled task back: it is restored to drafting and its lead reopens the expectation round; a task whose worktree was deleted must be recreated instead.

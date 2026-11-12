@@ -209,6 +209,8 @@ export class WorktreeManager {
 	private readonly statusCache = new Map<string, boolean>();
 	/** Names from the last registry read, so display never waits on git. */
 	private readonly nameCache = new Map<string, string>();
+	/** Names ever seen: a removed worktree keeps its name for labels and activity lines instead of reading unnamed. */
+	private readonly lastKnownNames = new Map<string, string>();
 	private statusRefresh?: Promise<void>;
 
 	private constructor(options: WorktreeManagerOptions) {
@@ -298,9 +300,9 @@ export class WorktreeManager {
 		return this.statusRefresh;
 	}
 
-	/** Name of a worktree from the last registry read; read-only, for display. */
+	/** Name of a worktree from the last registry read; a removed one keeps its last-known name. Read-only, for display. */
 	cachedName(id: string): string | undefined {
-		return this.nameCache.get(id);
+		return this.nameCache.get(id) ?? this.lastKnownNames.get(id);
 	}
 
 	async inspect(id: string): Promise<WorktreeSnapshot> {
@@ -544,11 +546,15 @@ export class WorktreeManager {
 		});
 	}
 
-	/** Refresh the display names from the registry. */
+	/** Refresh the display names from the registry; names seen before stay remembered after removal. */
 	async refreshNames(): Promise<void> {
 		const records = await this.refreshRegistry();
+		for (const [id, name] of this.nameCache) this.lastKnownNames.set(id, name);
 		this.nameCache.clear();
-		for (const record of records) this.nameCache.set(record.id, record.name);
+		for (const record of records) {
+			this.nameCache.set(record.id, record.name);
+			this.lastKnownNames.set(record.id, record.name);
+		}
 	}
 
 	/** The commit a worktree's branch currently points at. */

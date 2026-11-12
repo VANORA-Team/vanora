@@ -61,6 +61,17 @@ describe("WorktreeManager", () => {
 		expect(JSON.parse(await readFile(join(repo, ".git", "vanora-worktrees.json"), "utf8")).worktrees).toHaveLength(2);
 	});
 
+	it("remembers a removed worktree's name for display", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const created = await manager.create({ name: "Remembered" });
+		await manager.refreshNames();
+		expect(manager.cachedName(created.id)).toBe("Remembered");
+		await manager.remove(created.id);
+		// Labels and activity lines name the removal, not "unnamed worktree".
+		expect(manager.cachedName(created.id)).toBe("Remembered");
+	});
+
 	it("scopes worktrees to their owning session", async () => {
 		const repo = await createRepository();
 		const managerA = await openManager(repo, "session-a");
