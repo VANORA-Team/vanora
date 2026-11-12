@@ -843,28 +843,22 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					}
 				}
 			} catch (error) {
-				// A verdict that cannot be recorded is a decision for the user, not a silent drop.
-				let subtaskTaskId: string | undefined;
-				try {
-					subtaskTaskId = taskStore.requireSubtask(pending.subtaskId).taskId;
-				} catch {
-					// The subtask vanished; the decision waits unscoped at the window's top.
-				}
+				// A verdict that cannot be recorded is not a decision for the user: the recording rules were
+				// already checked at report time, so a failure here means the review's situation changed —
+				// the lead learns it and arranges another review.
 				const message = `Review verdict could not be recorded: ${error instanceof Error ? error.message : String(error)}`;
 				try {
-					taskStore.addPending({
-						...(subtaskTaskId ? { taskId: subtaskTaskId } : {}),
-						category: "acceptance",
-						kind: "blocked",
-						question: message,
-						options: [],
-						blocking: "task",
-						blocksWhat: ["复查结论生效"],
-					});
+					const task = taskStore.requireTask(taskStore.requireSubtask(pending.subtaskId).taskId);
+					if (task.leadAssignmentId)
+						void getScheduler()
+							.sendAssignment(
+								task.leadAssignmentId,
+								`复查结论未能记录（${message}）。请重新安排审查，或重新请求交付。`,
+								{ kind: "feedback", continueIdle: true },
+							)
+							.catch(() => undefined);
 				} catch {
-					// The task already waits on the user; its lead hears it instead.
-					const lead = subtaskTaskId ? taskStore.requireTask(subtaskTaskId).leadAssignmentId : undefined;
-					if (lead) void steerAssignment(lead, message).catch(() => undefined);
+					// The subtask or task is gone; the leaked entry is what this consumed.
 				}
 			}
 		};

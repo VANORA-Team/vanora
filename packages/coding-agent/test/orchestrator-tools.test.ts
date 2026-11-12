@@ -724,6 +724,26 @@ describe("orchestrator_report", () => {
 		expect(store.requireSubtask(reviewer.id).state).toBe("succeeded");
 	});
 
+	it("rejects a conclusive verdict that claims no evidence", async () => {
+		const { host, reviewer } = frozenTask([{ claim: "命令可跑", check: "test" }]);
+		const verdicts: string[] = [];
+		const report = createOrchestratorReportTool({
+			...host,
+			resolveSubtaskId: () => reviewer.id,
+			recordVerdict: (input) => {
+				verdicts.push(input.verdict);
+			},
+		});
+		await expect(run(report, { state: "ready", summary: "没发现", verdict: "issues_found" })).rejects.toThrow(
+			/conclusive verdict needs at least one evidence claim/,
+		);
+		await expect(run(report, { state: "ready", summary: "通过", verdict: "passed" })).rejects.toThrow(
+			/conclusive verdict needs at least one evidence claim/,
+		);
+		await run(report, { state: "ready", summary: "还没跑完", verdict: "incomplete" });
+		expect(verdicts).toEqual(["incomplete"]);
+	});
+
 	it("refuses a child report it cannot attribute", async () => {
 		const tool = createOrchestratorReportTool({ store: new TaskStore() });
 		await expect(run(tool, { state: "progress", summary: "still working" })).rejects.toThrow(

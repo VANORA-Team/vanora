@@ -1276,6 +1276,10 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 				// Each claim points at a real call of this review attempt; a pass needs a passing one.
 				const facts = current.assignmentId ? (host.assignmentValidations?.(current.assignmentId) ?? []) : [];
 				const evidence = params.evidence ?? [];
+				if (params.verdict !== "incomplete" && evidence.length === 0)
+					throw new Error(
+						"A conclusive verdict needs at least one evidence claim — an issue report or a passing run",
+					);
 				const cited: ValidationFact[] = [];
 				for (const item of evidence) {
 					if (!item.validationCallId)
