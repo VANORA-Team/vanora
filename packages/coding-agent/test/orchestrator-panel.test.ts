@@ -2205,7 +2205,7 @@ describe("read-only agent transcript", () => {
 		);
 	});
 
-	test("confirms a task row to open the lead, and the expand key grows the subtask list", () => {
+	test("confirms a task row to open the lead and expand its subtask list in one go", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([
 			agent({ taskId: "lead-1", role: "lead", task: "lead work" }),
@@ -2238,26 +2238,23 @@ describe("read-only agent transcript", () => {
 		expect(text()).toContain("save-button");
 		expect(text()).not.toContain("worker work");
 
-		// Enter on the task row opens the lead transcript — the task row is the lead.
+		// Enter on the task row opens the lead transcript and expands the subtask list in one go —
+		// the task row is the lead, and its children show without another key.
 		panel.handleInput("\r");
 		expect(open).toHaveBeenCalledWith("lead-1");
-
-		// Right expands the task's subtask list; the lead row no longer hangs off the task.
-		panel.handleInput(right);
 		expect(text()).toContain("worker work");
 		expect(text()).toContain("edit the form");
 		expect(text()).not.toContain("lead work");
 
-		// Left from a subtask row returns to its task, and a second left collapses the task.
-		panel.handleInput("\x1b[B");
-		expect(panel.getSelectedTaskId()).toBe("worker-1");
+		// Left collapses the subtask list again and right re-expands it; the lead view
+		// stays a separate thing.
 		panel.handleInput(left);
-		panel.handleInput(left);
-		expect(panel.getSelectedTaskId()).toBeUndefined();
 		expect(text()).not.toContain("worker work");
+		panel.handleInput(right);
+		expect(text()).toContain("worker work");
 	});
 
-	test("a click on the task row opens the lead and hands the keyboard over", () => {
+	test("a click on the task row opens the lead, expands the subtask list, and hands the keyboard over", () => {
 		const panel = new OrchestratorPanelComponent();
 		panel.setAgents([agent({ taskId: "lead-1", role: "lead", task: "lead work" })]);
 		panel.setTaskProvider(() => [
@@ -2273,10 +2270,12 @@ describe("read-only agent transcript", () => {
 		panel.refresh();
 		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
 
-		// A click on the task row opens the lead transcript — the task row is the lead.
+		// A click on the task row opens the lead transcript, expands the subtask list, and hands
+		// the keyboard over.
 		const result = panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
 		expect(open).toHaveBeenCalledWith("lead-1");
 		expect(result?.focus).toBeUndefined();
+		expect(lines().join("\n")).toContain("scout succeeded");
 	});
 
 	test("keeps the selected row across data refreshes until it disappears", () => {

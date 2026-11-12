@@ -1394,14 +1394,13 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 				return;
 			}
 			if (this.selectedTaskTreeId !== undefined) {
-				// The task row is the lead: confirming opens the lead's transcript, and the expand and
-				// collapse keys grow and shrink the subtask list. Without a lead yet, confirm expands.
+				// The task row is the lead: confirming opens the lead's transcript and expands the
+				// subtask list, so both stay reachable from one row. Without a lead yet, only expands.
 				const task = this.tasks.find((candidate) => candidate.taskId === this.selectedTaskTreeId);
-				if (task?.leadAssignmentId) {
-					this.onOpenAgent?.(task.leadAssignmentId);
-					return;
+				if (!this.expandedTaskIds.has(this.selectedTaskTreeId)) {
+					this.toggleTaskExpansion(this.selectedTaskTreeId);
 				}
-				this.toggleTaskExpansion(this.selectedTaskTreeId);
+				if (task?.leadAssignmentId) this.onOpenAgent?.(task.leadAssignmentId);
 				return;
 			}
 			// A selected worktree row toggles its expansion; an agent row opens its transcript.
@@ -1496,17 +1495,17 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		if (row?.kind === "worktreeGroup" && row.worktreeId !== undefined) {
 			this.toggleWorktreeExpansion(row.worktreeId);
 		}
-		// A task row matches the keyboard: the click opens the lead's transcript and hands the
-		// keyboard over, like an agent row; without a lead yet the click toggles the subtask list.
+		// A task row matches the keyboard: the click opens the lead's transcript and expands the
+		// subtask list, and hands the keyboard over, like an agent row. Without a lead yet, the
+		// click only toggles the subtask list.
 		let navigates =
 			row?.kind === "main" || row?.kind === "pending" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "task" && row.taskId !== undefined) {
 			const task = this.tasks.find((candidate) => candidate.taskId === row.taskId);
+			if (!this.expandedTaskIds.has(row.taskId)) this.toggleTaskExpansion(row.taskId);
 			if (task?.leadAssignmentId) {
 				this.onOpenAgent?.(task.leadAssignmentId);
 				navigates = true;
-			} else {
-				this.toggleTaskExpansion(row.taskId);
 			}
 		}
 		if (row?.kind === "main") this.onOpenMain?.();
