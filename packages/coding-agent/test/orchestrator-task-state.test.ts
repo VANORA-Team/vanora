@@ -23,6 +23,7 @@ function createHarness(options: {
 	}[];
 	subtasks: { id: string; role: string; state: string; ref?: string; objective?: string }[];
 	pendingDecisions: number;
+	abandoned?: { taskId: string; title: string; settledAt?: number }[];
 }) {
 	let handler: ((event: BeforeAgentStartEvent, ctx: ExtensionContext) => unknown) | undefined;
 	const commands = new Map<string, (args: string, ctx: ExtensionContext) => unknown>();
@@ -48,6 +49,7 @@ function createHarness(options: {
 				phase: state.phase,
 				worktrees: [{ worktreeId: "wt-1", subtasks: options.subtasks }],
 			})),
+		abandonedTasks: () => options.abandoned ?? [],
 		pendingDecisions: () => options.pendingDecisions,
 	} as unknown as Orchestrator;
 	createOrchestratorExtension(() => orchestrator)(pi);
@@ -107,7 +109,7 @@ describe("orchestrator task state", () => {
 
 	it("uses a task_state section when the model accepts mid-conversation system messages", () => {
 		const { event, result } = createHarness(harnessOptions()).run(true);
-		expect(event.systemPromptOptions.sections.task_state).toContain("Current tasks:");
+		expect(event.systemPromptOptions.sections.task_state).toMatch(/^Current tasks[^:\n]*:/);
 		expect(result?.message).toBeUndefined();
 	});
 
@@ -119,7 +121,7 @@ describe("orchestrator task state", () => {
 
 	it("summarizes tasks from the store, active scouts from the scheduler, and pending decisions", () => {
 		const { result } = createHarness(harnessOptions()).run(false);
-		const state = JSON.parse(String(result?.message?.content).replace("Current tasks:\n", "")) as {
+		const state = JSON.parse(String(result?.message?.content).replace(/^Current tasks[^:\n]*:\n/, "")) as {
 			tasks: { taskId: string; phase: string }[];
 			scouts: { assignmentId: string }[];
 			pendingDecisions: number;
@@ -145,6 +147,17 @@ describe("orchestrator task state", () => {
 		expect(state.pendingDecisions).toBe(2);
 	});
 
+	it("lists restorable cancelled tasks under abandoned", () => {
+		const { result } = createHarness({
+			...harnessOptions(),
+			abandoned: [{ taskId: "t9", title: "已取消任务", settledAt: 123 }],
+		}).run(false);
+		const state = JSON.parse(String(result?.message?.content).replace(/^Current tasks[^:\n]*:\n/, "")) as {
+			abandoned: { id: string; title: string; settledAt?: number }[];
+		};
+		expect(state.abandoned).toEqual([{ id: "t9", title: "已取消任务", settledAt: 123 }]);
+	});
+
 	it("does not repeat an unchanged task state", () => {
 		const harness = createHarness(harnessOptions());
 		harness.run(false);
@@ -160,7 +173,7 @@ describe("orchestrator task state", () => {
 			],
 		});
 		const { result } = harness.run(false);
-		const state = JSON.parse(String(result?.message?.content).replace("Current tasks:\n", "")) as {
+		const state = JSON.parse(String(result?.message?.content).replace(/^Current tasks[^:\n]*:\n/, "")) as {
 			tasks: { subtasks: { id: string; objective?: string }[] }[];
 		};
 		// Only the live reviewer row speaks; a settled worker stays id/role/state.

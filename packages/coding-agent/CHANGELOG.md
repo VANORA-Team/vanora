@@ -117,6 +117,7 @@
 
 ### Changed
 
+- A cancelled task is gone from the task tree, /tasks and the sidebar; the root's task_state payload lists it under `abandoned` as restorable.
 - `orchestrator_task_amend` never abandons a task: a started task's subtasks stop, their leftover work is committed to the task branch, and the same task re-enters the expectation round with its same lead and branch; the user re-freezes and dispatch resumes.
 - A reviewer's conclusive verdict defers the subtask settle: `orchestrator_report` settles the reviewer subtask only for non-verdict reports; a verdict registers when the review attempt completes, and a failed registration marks the subtask failed and sends the reason to the lead to arrange another review.
 - A held second merge gate is no longer dropped silently: when raising the `land` approval fails because another pending item of the task is open, the hold survives and the lead is told the gate waits behind that answer; when it fails on its own merits (nothing else pending), the hold is dropped and the lead always learns the concrete reason and what to clear before re-raising with `orchestrator_approve` — before, the hold vanished without a trace and the guidance pointed at an approval that would hit the identical refusal.

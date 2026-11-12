@@ -190,8 +190,10 @@ export interface Orchestrator {
 	deleteNode(target: DeleteTarget): Promise<DeleteResult>;
 	/** Child sessions the user deleted; their assignments stay on record but no longer list as agents. */
 	deletedAgents(): ReadonlySet<string>;
-	/** Every task tree the orchestrator owns, root and lead alike. */
+	/** Every task tree the orchestrator owns, root and lead alike; cancelled (abandoned) tasks are excluded. */
 	taskTrees?(): TaskTreeSnapshot[];
+	/** Tasks the user cancelled, restorable through orchestrator_task_resume. */
+	abandonedTasks?(): { taskId: string; title: string; settledAt?: number }[];
 	/** Human name of a worktree; ids are internal. */
 	worktreeName?(id: string): string | undefined;
 	refreshWorktreeNames?(): Promise<void>;
@@ -1572,6 +1574,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 								.some((subtask) => subtask.state === "running" || subtask.state === "queued"),
 					};
 				}),
+			// The task tree hides what the user cancelled; the root still sees what it can take back.
+			abandonedTasks: () =>
+				taskStore
+					.allTasks()
+					.filter((task) => task.phase === "abandoned")
+					.map((task) => ({
+						taskId: task.id,
+						title: task.title,
+						...(task.settledAt ? { settledAt: task.settledAt } : {}),
+					})),
 			pendingItems: () => taskStore.openPending().map((item) => ({ ownerId: root.sessionId, item })),
 			answeredPending: (taskId) => taskStore.answeredPending(taskId),
 			healthFacts: () => supervisor?.facts() ?? [],
@@ -1599,60 +1611,66 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				}
 			},
 			taskTrees: () => {
-				return taskStore.allTasks().map((task) => {
-					const subtasks = taskStore.subtasksOf(task.id);
-					// One worktree per task: every subtask works in the task's worktree.
-					const worktreeId = task.worktreeId ?? subtasks[0]?.worktreeId ?? "root";
-					const worktreeName = worktreeId === "root" ? "root" : worktreeManager?.cachedName(worktreeId);
-					const settled = task.phase === "done" || task.phase === "abandoned";
-					return {
-						taskId: task.id,
-						...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
-						title: task.title,
-						phase: task.phase,
-						done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
-						total: subtasks.length,
-						startedAt: task.frozenAt > 0 ? task.frozenAt : task.createdAt,
-						// A settled task's end is its settle stamp unless a later delivery result says otherwise.
-						...(settled
-							? {
-									endedAt:
-										Math.max(task.settledAt ?? 0, ...(task.doneResults ?? []).map((result) => result.at)) ||
-										undefined,
-								}
-							: {}),
-						worktrees: [
-							{
-								worktreeId,
-								...(worktreeName ? { worktreeName } : {}),
-								subtasks: subtasks.map(
-									(
-										subtask,
-									): {
-										id: string;
-										role: Subtask["role"];
-										state: Subtask["state"];
-										assignmentId?: string;
-										attempt: number;
-										ref?: string;
-										objective?: string;
-									} => {
-										const objective = oneLiner(objectiveOf(subtask.id));
-										return {
-											id: subtask.id,
-											role: subtask.role,
-											state: subtask.state,
-											...(subtask.assignmentId ? { assignmentId: subtask.assignmentId } : {}),
-											attempt: subtask.attempt,
-											...(subtask.ref ? { ref: subtask.ref } : {}),
-											...(objective ? { objective } : {}),
-										};
-									},
-								),
-							},
-						],
-					};
-				});
+				// A cancelled task is gone from the user's view; abandonedTasks lists what is restorable.
+				return taskStore
+					.allTasks()
+					.filter((task) => task.phase !== "abandoned")
+					.map((task) => {
+						const subtasks = taskStore.subtasksOf(task.id);
+						// One worktree per task: every subtask works in the task's worktree.
+						const worktreeId = task.worktreeId ?? subtasks[0]?.worktreeId ?? "root";
+						const worktreeName = worktreeId === "root" ? "root" : worktreeManager?.cachedName(worktreeId);
+						const settled = task.phase === "done" || task.phase === "abandoned";
+						return {
+							taskId: task.id,
+							...(task.leadAssignmentId ? { leadAssignmentId: task.leadAssignmentId } : {}),
+							title: task.title,
+							phase: task.phase,
+							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
+							total: subtasks.length,
+							startedAt: task.frozenAt > 0 ? task.frozenAt : task.createdAt,
+							// A settled task's end is its settle stamp unless a later delivery result says otherwise.
+							...(settled
+								? {
+										endedAt:
+											Math.max(
+												task.settledAt ?? 0,
+												...(task.doneResults ?? []).map((result) => result.at),
+											) || undefined,
+									}
+								: {}),
+							worktrees: [
+								{
+									worktreeId,
+									...(worktreeName ? { worktreeName } : {}),
+									subtasks: subtasks.map(
+										(
+											subtask,
+										): {
+											id: string;
+											role: Subtask["role"];
+											state: Subtask["state"];
+											assignmentId?: string;
+											attempt: number;
+											ref?: string;
+											objective?: string;
+										} => {
+											const objective = oneLiner(objectiveOf(subtask.id));
+											return {
+												id: subtask.id,
+												role: subtask.role,
+												state: subtask.state,
+												...(subtask.assignmentId ? { assignmentId: subtask.assignmentId } : {}),
+												attempt: subtask.attempt,
+												...(subtask.ref ? { ref: subtask.ref } : {}),
+												...(objective ? { objective } : {}),
+											};
+										},
+									),
+								},
+							],
+						};
+					});
 			},
 			...(worktrees ? { worktrees } : {}),
 			refreshTools,

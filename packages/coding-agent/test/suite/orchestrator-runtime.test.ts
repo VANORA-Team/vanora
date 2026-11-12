@@ -2029,6 +2029,51 @@ describe("interactive orchestration bindings", () => {
 		});
 	});
 
+	it("keeps a cancelled task out of the task tree and restores it on resume", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-restore-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const created = await runTool<{ taskId: string; assignmentId?: string }>(
+			root.session,
+			"orchestrator_task_create",
+			{ title: "to cancel", request: "to cancel" },
+		);
+		await runTool(root.session, "orchestrator_task_cancel", { taskId: created.taskId, reason: "不要了" });
+		// A cancelled task is gone from the user's view; the root still sees it as restorable.
+		await vi.waitFor(() =>
+			expect(orchestrator.taskTrees?.().some((tree) => tree.taskId === created.taskId)).toBe(false),
+		);
+		expect(orchestrator.abandonedTasks?.().map((task) => task.taskId)).toContain(created.taskId);
+		// Taking it back restores it to drafting and reopens its lead.
+		if (created.assignmentId) {
+			harnesses
+				.find((item) => item.session.sessionId === orchestrator.scheduler.inspect(created.assignmentId!).agentId)
+				?.appendResponses([fauxAssistantMessage("led")]);
+		}
+		const resumed = await runTool<{ phase: string; restored: boolean }>(root.session, "orchestrator_task_resume", {
+			taskId: created.taskId,
+			message: "重新开始",
+		});
+		expect(resumed).toMatchObject({ phase: "drafting", restored: true });
+		await vi.waitFor(() =>
+			expect(orchestrator.taskTrees?.().some((tree) => tree.taskId === created.taskId)).toBe(true),
+		);
+		expect(orchestrator.abandonedTasks?.().map((task) => task.taskId)).not.toContain(created.taskId);
+	});
+
 	it("creates and sends a plain subagent without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({
