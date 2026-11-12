@@ -493,6 +493,23 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 		onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
+		// The lead's base sync: the task's branch is rebased onto the source branch, but only once
+		// no agent still runs in either worktree.
+		integrateWorktree: worktreeManager
+			? async (sourceId, targetId) => {
+					const scheduler = getScheduler();
+					const inUse = scheduler.isWorktreeInUse(sourceId) || scheduler.isWorktreeInUse(targetId);
+					if (inUse) {
+						const id = scheduler.isWorktreeInUse(sourceId) ? sourceId : targetId;
+						const name = worktreeManager.cachedName(id) ?? id;
+						throw new Error(
+							`Worktree "${name}" is used by a running agent; stop its subtasks, then integrate again`,
+						);
+					}
+					const outcome = await worktreeManager.integrate(sourceId, targetId);
+					return { state: outcome.state, ...(outcome.message ? { message: outcome.message } : {}) };
+				}
+			: undefined,
 		// The delivery summary diffs the task branch's HEAD commit against the mainline commit it sits
 		// on: the base its landing recorded at the last rebase, else where it forked from the mainline.
 		deliverChangedFiles: worktreeManager
