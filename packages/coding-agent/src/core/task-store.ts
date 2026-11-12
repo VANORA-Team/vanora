@@ -256,8 +256,6 @@ export class TaskStore {
 			context?: string[];
 			scoutFindings?: string[];
 			parentTaskId?: string;
-			/** The commit the task's worktree will branch from; resolved when the task is created. */
-			baseSha?: string;
 			prohibitions?: Prohibition[];
 		},
 		now = Date.now(),
@@ -275,7 +273,6 @@ export class TaskStore {
 			...(input.context?.length ? { context: input.context } : {}),
 			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 			...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
-			...(input.baseSha ? { baseSha: input.baseSha } : {}),
 			...(input.prohibitions?.length ? { prohibitions: input.prohibitions } : {}),
 			createdAt: now,
 		};
@@ -457,12 +454,13 @@ export class TaskStore {
 		return moved;
 	}
 
-	/** Abandon a task for the one that replaces it; the old branch stays as the successor's base. */
-	supersedeTask(id: string, successorId: string, now = Date.now()): Task {
-		this.requireTask(successorId);
-		const moved: Task = { ...moveTask(this.requireTask(id), "abandoned", now), supersededBy: successorId };
-		this.apply([{ op: "put", kind: "task", record: moved }]);
-		return moved;
+	/** Clear a task's recorded done conclusions: the expectation they graded is being re-drafted. */
+	clearDoneResults(id: string): Task {
+		const task = this.requireTask(id);
+		if (!task.doneResults?.length) return task;
+		const updated: Task = { ...task, doneResults: [] };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
 	}
 
 	/**

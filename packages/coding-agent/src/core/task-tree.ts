@@ -119,13 +119,13 @@ export interface Task {
 	scoutFindings?: string[];
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt?: number;
-	/** When the task reached a terminal phase (done or abandoned); those phases have no way back, so it is stamped once. */
+	/** When the task reached done or abandoned. Done is final; an abandoned task that returns to drafting clears the stamp. */
 	settledAt?: number;
-	/** The task this one continues: an amendment after work started, or a related new request. */
+	/** The task this one continues: a related new request. */
 	parentTaskId?: string;
-	/** The task that replaced this abandoned one when its expectation changed after work started. */
+	/** Legacy: the task that replaced this one when amendments still abandoned them; no longer written. */
 	supersededBy?: string;
-	/** The commit this task's worktree branches from; an amendment's successor starts at its predecessor's HEAD. */
+	/** Legacy: the commit the task's worktree branched from; no longer written. */
 	baseSha?: string;
 	/** Explicit prohibitions from the user's request; a change touching their paths is out of bounds. */
 	prohibitions?: Prohibition[];
@@ -176,13 +176,14 @@ const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
 	// Confirming the expectation freezes a task into ready, or queues it when five slots are full.
 	drafting: ["awaiting_user", "ready", "queued", "abandoned"],
 	awaiting_user: ["drafting", "ready", "queued", "abandoned"],
-	// An amendment before any worker ran sends a confirmed task back to drafting; once work started,
-	// a changed expectation abandons the task for a successor instead.
+	// An amendment sends a confirmed task back to drafting, started or not: the same task redrafts
+	// its expectation with the same lead and branch. Only the user's cancel abandons a task.
 	ready: ["drafting", "active", "abandoned"],
-	active: ["integrating", "abandoned"],
-	integrating: ["done", "active", "abandoned"],
+	active: ["integrating", "drafting", "abandoned"],
+	integrating: ["done", "active", "drafting", "abandoned"],
 	done: [],
-	abandoned: [],
+	// A cancelled task the user takes back re-enters drafting and re-freezes through the user.
+	abandoned: ["drafting"],
 };
 
 const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly SubtaskState[]>> = {

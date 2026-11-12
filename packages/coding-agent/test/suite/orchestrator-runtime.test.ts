@@ -1692,7 +1692,7 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(gateTwo.id, "先不");
 	});
 
-	it("commits a succeeded worker on the task branch and starts an amendment's successor at that commit", async () => {
+	it("amends a started task in place: the worker's commit stays on the task branch and the lead redrafts", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-harness-commit-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -1759,18 +1759,16 @@ describe("interactive orchestration bindings", () => {
 		expect(runGit(worktree.path, ["status", "--porcelain"])).toBe("");
 		const amendedHead = runGit(worktree.path, ["rev-parse", "HEAD"]);
 
-		const amended = await runTool<{ supersededBy: string }>(root.session, "orchestrator_task_amend", {
+		const amended = await runTool<{ taskId: string; phase: string }>(root.session, "orchestrator_task_amend", {
 			taskId,
 			text: "notes 改成两行",
 		});
-		const successorId = amended.supersededBy;
-		const page = await runTool<{ task: { baseSha?: string } }>(root.session, "orchestrator_read", {
-			resource: `task/${successorId}`,
-		});
-		expect(page.task.baseSha).toBe(amendedHead);
-		await vi.waitFor(() => expect(tree(successorId)?.worktrees[0]?.worktreeId).not.toBe("root"));
-		const successorWorktree = await orchestrator.worktrees!.inspect(tree(successorId)!.worktrees[0]!.worktreeId);
-		expect(successorWorktree.head).toBe(amendedHead);
+		// The task keeps its identity, lead and worktree: the worker's commit stays on the task
+		// branch and the lead re-enters the expectation round with the amendment.
+		expect(amended).toMatchObject({ taskId, phase: "drafting" });
+		expect(orchestrator.taskTrees?.()).toHaveLength(1);
+		const amendedWorktree = await orchestrator.worktrees!.inspect(tree(taskId)!.worktrees[0]!.worktreeId);
+		expect(amendedWorktree.head).toBe(amendedHead);
 	});
 
 	it("deletes an abandoned task whose worker is still stopping once that run has ended", async () => {

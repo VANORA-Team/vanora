@@ -77,14 +77,15 @@ export async function settleWorkerSubtask(input: {
 }
 
 /**
- * Commit whatever a stopped task left in its worktree on the task branch, so a successor that
- * branches from the branch HEAD carries it. Returns what the root has to hear, empty when all went through.
+ * Commit whatever a stopped task left in its worktree on the task branch, so nothing the task's
+ * agents did is lost when the task pauses or ends. Returns what the root has to hear, empty when
+ * all went through.
  */
 export async function commitTaskWork(input: {
 	store: TaskStore;
 	worktrees: Pick<WorktreeManager, "changedFiles" | "commitAll">;
 	taskId: string;
-	/** Why the work is committed now, e.g. the amendment that replaced the task. */
+	/** Why the work is committed now, e.g. the amendment that sent the task back to drafting. */
 	reason: string;
 }): Promise<string[]> {
 	const task = input.store.requireTask(input.taskId);
@@ -102,7 +103,7 @@ export async function commitTaskWork(input: {
 		return [];
 	} catch (error) {
 		return [
-			`任务 ${task.id} 停止时留在 worktree 里的改动未能提交：${error instanceof Error ? error.message : String(error)}。改动仍留在旧 worktree，后继任务的分支不包含它们。`,
+			`任务 ${task.id} 停止时留在 worktree 里的改动未能提交：${error instanceof Error ? error.message : String(error)}。改动仍留在 worktree，任务分支不包含它们。`,
 		];
 	}
 }

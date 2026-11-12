@@ -73,14 +73,16 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	/** A confirmed task went back to drafting: its slot frees for the queue head. */
 	onSlotReleased?: () => Promise<void>;
 	/**
-	 * Stop the task's lead and wait for every agent of the task to stop, then commit what they left
-	 * in its worktree on the task branch. Returns what the caller has to hear, empty when all went through.
+	 * A started task's amendment keeps the task: its subtasks have already stopped, so wait for
+	 * their runs to end and commit what they left in the worktree on the task branch. The lead
+	 * keeps running. Returns what the caller has to hear, empty when all went through.
 	 */
-	handOverTask?: (taskId: string) => Promise<string[]>;
-	/**
-	 * Create a task: its worktree and the lead that runs it. `baseTaskId` names the task whose
-	 * branch HEAD the new worktree starts from; the host resolves it to a commit SHA right away.
-	 */
+	settleTaskWork?: (taskId: string) => Promise<string[]>;
+	/** Whether a worktree record still exists; a restored task needs its worktree. */
+	worktreeExists?: (worktreeId: string) => Promise<boolean>;
+	/** Start a restored task that never ran: create its worktree and lead, then open the round. */
+	startTask?: (taskId: string) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
+	/** Create a task: its worktree and the lead that runs it. */
 	createTask?: (input: {
 		title: string;
 		request: string;
@@ -88,7 +90,6 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		scoutFindings?: string[];
 		priority?: number;
 		parentTaskId?: string;
-		baseTaskId?: string;
 		prohibitions?: Prohibition[];
 	}) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
@@ -566,7 +567,7 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 		name: "orchestrator_task_amend",
 		label: "Amend task",
 		description:
-			"Route the user's addition or correction to one task's expectation; `text` is the user's words. Before any worker ran, the task pauses and its lead redrafts, asking only what is new or conflicting. Once work started, the task is replaced: a new task carries the amendment with lineage (its branch starts from the old branch's HEAD) and the old one is abandoned.",
+			"Route the user's addition or correction to one task's expectation; `text` is the user's words. The task keeps its identity, lead, branch and worktree: it pauses, its lead redrafts and asks only what is new or conflicting, and the user re-freezes. A started task's subtasks stop and their leftover work is committed to the task branch first.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ taskId: Type.String({ minLength: 1 }), text: text(16000) },
@@ -582,62 +583,47 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 				task.phase === "active" ||
 				task.phase === "integrating" ||
 				store.subtasksOf(task.id).some((subtask) => subtask.role === "worker" && subtask.assignmentId);
-			if (!started) {
-				const heldSlot = task.phase === "ready";
-				if (task.phase !== "drafting") store.moveTask(task.id, "drafting");
-				// The draft under confirmation is stale; answered questions stay as history.
-				for (const open of store.openPending()) {
-					if (open.taskId === task.id && open.kind === "expectation") store.answerPending(open.id, "superseded");
-				}
-				if (heldSlot) await host.onSlotReleased?.();
-				const answered = store.answeredPending(task.id).filter((item) => item.kind === "question");
-				const lead = store.requireTask(task.id).leadAssignmentId;
-				if (lead && host.steer)
-					await host.steer(
-						lead,
-						[
-							`用户追加/修正了预期：「${amendment}」`,
-							"任务已暂停派工，回到预期草拟。",
-							answered.length
-								? `已回答过的问题（不要重复问）：\n${answered.map((item) => `- ${item.question} → ${item.answer}`).join("\n")}`
-								: "此前没有已回答的问题。",
-							"只就新增项与冲突项逐条提问，然后用 orchestrator_expectation 重新提交预期草稿。",
-						].join("\n"),
-					);
-				return result({ taskId: task.id, phase: store.requireTask(task.id).phase, redrafting: true });
+			let stopped: string[] = [];
+			let notes: string[] = [];
+			if (started) {
+				// Everything the task's agents did stays on the task branch: subtasks stop and the
+				// harness commits what they left before the lead re-enters the expectation round.
+				if (!host.settleTaskWork) throw new Error("This session cannot amend a started task");
+				stopped = await stopLiveSubtasks(host, task.id);
+				notes = await host.settleTaskWork(task.id);
 			}
-			if (!host.createTask) throw new Error("This session cannot create tasks");
-			// The successor branches from the old branch's HEAD: everything the old task's agents did
-			// must be on that branch first, so they stop and the harness commits their work before
-			// the HEAD is read.
-			const stopped = await stopLiveSubtasks(host, task.id);
-			const handover = (await host.handOverTask?.(task.id)) ?? [];
-			const successor = await host.createTask({
-				title: task.title,
-				request: amendment,
-				context: [
-					...(task.context ?? []),
-					`延续任务 ${task.id}「${task.title}」，代码随分支保留；本次变更：${amendment}`,
-				],
-				...(task.scoutFindings?.length ? { scoutFindings: task.scoutFindings } : {}),
-				priority: task.priority,
-				parentTaskId: task.id,
-				baseTaskId: task.id,
-				// The predecessor's prohibitions were verified against the user's words; they still hold.
-				...(task.prohibitions?.length ? { prohibitions: task.prohibitions } : {}),
-			});
+			const heldSlot = task.phase === "ready" || started;
+			if (task.phase !== "drafting") store.moveTask(task.id, "drafting");
+			// The draft under confirmation is stale; answered questions stay as history.
 			for (const open of store.openPending()) {
 				if (open.taskId === task.id) store.answerPending(open.id, "superseded");
 			}
-			store.supersedeTask(task.id, successor.taskId);
-			await host.onTaskClosed?.(task.id);
+			// A started task may carry graded conclusions from the old expectation round.
+			store.clearDoneResults(task.id);
+			if (heldSlot) await host.onSlotReleased?.();
+			const answered = store.answeredPending(task.id).filter((item) => item.kind === "question");
+			const lead = store.requireTask(task.id).leadAssignmentId;
+			if (lead && host.steer)
+				await host.steer(
+					lead,
+					[
+						`用户追加/修正了预期：「${amendment}」`,
+						stopped.length
+							? "任务已停止派工，回到预期草拟；子任务停止前留在 worktree 的改动已提交到本任务分支，分支与工作区不变。"
+							: "任务已暂停派工，回到预期草拟。",
+						...(notes.length ? [`需要知悉：\n${notes.join("\n")}`] : []),
+						answered.length
+							? `已回答过的问题（不要重复问）：\n${answered.map((item) => `- ${item.question} → ${item.answer}`).join("\n")}`
+							: "此前没有已回答的问题。",
+						"只就新增项与冲突项逐条提问，然后用 orchestrator_expectation 重新提交预期草稿。",
+					].join("\n"),
+				);
 			return result({
 				taskId: task.id,
-				phase: "abandoned",
-				supersededBy: successor.taskId,
-				stopped,
-				successor,
-				...(handover.length ? { notes: handover } : {}),
+				phase: store.requireTask(task.id).phase,
+				redrafting: true,
+				...(stopped.length ? { stopped } : {}),
+				...(notes.length ? { notes } : {}),
 			});
 		},
 	});
@@ -673,7 +659,8 @@ export function createOrchestratorTaskResumeTool(host: OrchestratorToolHost) {
 	return defineTool({
 		name: "orchestrator_task_resume",
 		label: "Resume task",
-		description: "Continue an interrupted task lead in its same agent; `message` names where it left off.",
+		description:
+			"Continue an interrupted task lead in its same agent; `message` names where it left off. A cancelled (abandoned) task the user takes back is restored to drafting first and its lead reopens the expectation round.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{ taskId: Type.String({ minLength: 1 }), message: text(8000) },
@@ -682,6 +669,23 @@ export function createOrchestratorTaskResumeTool(host: OrchestratorToolHost) {
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const task = host.store.requireTask(params.taskId);
 			if (!host.resume) throw new Error("This session cannot resume tasks");
+			if (task.phase === "abandoned") {
+				// Taking a cancelled task back: it re-enters drafting and re-freezes through the user.
+				if (task.worktreeId && host.worktreeExists && !(await host.worktreeExists(task.worktreeId)))
+					throw new Error(`Task ${task.id}'s worktree was deleted; create a new task with parentTaskId instead`);
+				host.store.moveTask(task.id, "drafting");
+				const restored = host.store.requireTask(task.id);
+				if (!restored.leadAssignmentId) {
+					if (!host.startTask) throw new Error("This session cannot start a restored task");
+					await host.startTask(task.id);
+				} else {
+					await host.resume({
+						taskId: task.id,
+						message: `${params.message.trim()}\n\n任务已从废弃撤回，回到预期草拟。与用户增量对齐预期（已回答过的问题不重复问），确认冻结后再派工。`,
+					});
+				}
+				return result({ taskId: task.id, phase: host.store.requireTask(task.id).phase, restored: true });
+			}
 			const phase = (await host.resume({ taskId: task.id, message: params.message.trim() })).phase;
 			return result({ taskId: task.id, ...(phase ? { phase } : {}) });
 		},

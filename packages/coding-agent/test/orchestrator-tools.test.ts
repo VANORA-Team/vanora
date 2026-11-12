@@ -35,7 +35,7 @@ function setup() {
 	const steered: Array<{ assignmentId: string; text: string }> = [];
 	const scouts: Array<{ task: string; packet?: unknown }> = [];
 	const resumed: Array<{ subtaskId?: string; taskId?: string; message: string }> = [];
-	const created: Array<{ title: string; request: string; parentTaskId?: string; baseTaskId?: string }> = [];
+	const created: Array<{ title: string; request: string; parentTaskId?: string }> = [];
 	const closed: string[] = [];
 	let released = 0;
 	const host: OrchestratorToolHost = {
@@ -87,6 +87,7 @@ function setup() {
 		onSlotReleased: async () => {
 			released += 1;
 		},
+		settleTaskWork: async () => [],
 	};
 	return {
 		store,
@@ -262,6 +263,52 @@ describe("subtask and task control", () => {
 		expect(resumed).toEqual([{ taskId: task.id, message: "继续" }]);
 	});
 
+	it("restores an abandoned task to drafting and reopens its lead", async () => {
+		const { host, task, store, resumed } = setup();
+		store.setTaskLeadAssignment(task.id, "lead-1");
+		store.moveTask(task.id, "abandoned");
+		const details = (await run(createOrchestratorTaskResumeTool(host), { taskId: task.id, message: "重新开始" })) as {
+			phase: string;
+			restored: boolean;
+		};
+		expect(details).toMatchObject({ phase: "drafting", restored: true });
+		expect(store.requireTask(task.id).settledAt).toBeUndefined();
+		expect(resumed[0]).toMatchObject({ taskId: task.id });
+		expect(resumed[0]?.message).toContain("任务已从废弃撤回");
+	});
+
+	it("refuses to restore a task whose worktree was deleted", async () => {
+		const { host, task, store } = setup();
+		store.setTaskWorktree(task.id, "wt-1");
+		store.moveTask(task.id, "abandoned");
+		await expect(
+			run(createOrchestratorTaskResumeTool({ ...host, worktreeExists: async () => false }), {
+				taskId: task.id,
+				message: "重新开始",
+			}),
+		).rejects.toThrow(/worktree was deleted/);
+		expect(store.requireTask(task.id).phase).toBe("abandoned");
+	});
+
+	it("starts a restored task that never ran", async () => {
+		const { host, task, store, resumed } = setup();
+		store.moveTask(task.id, "abandoned");
+		const started: string[] = [];
+		const details = (await run(
+			createOrchestratorTaskResumeTool({
+				...host,
+				startTask: async (taskId) => {
+					started.push(taskId);
+					return { taskId };
+				},
+			}),
+			{ taskId: task.id, message: "重新开始" },
+		)) as { restored: boolean };
+		expect(details.restored).toBe(true);
+		expect(started).toEqual([task.id]);
+		expect(resumed).toEqual([]);
+	});
+
 	it("cancels a task: stops its live subtasks and frees its slot", async () => {
 		const { host, task, store, stopped, closed } = setup();
 		const scout = store.addSubtask({ taskId: task.id, role: "scout" });
@@ -338,10 +385,12 @@ describe("orchestrator_task_amend", () => {
 		expect(steered[0]?.text).toContain("截图要更新吗？ → 要");
 	});
 
-	it("replaces a task whose worker already ran with a successor carrying lineage", async () => {
-		const { host, task, store, created, stopped, closed } = setup();
+	it("amends a started task in place: subtasks stop, their work commits to the branch, the lead redrafts", async () => {
+		const { host, task, store, created, steered, released } = setup();
+		store.setTaskLeadAssignment(task.id, "lead-1");
 		store.setExpectation(task.id, draft, []);
 		store.freezeExpectation(task.id);
+		store.recordDoneResult(task.id, 0, true);
 		const worker = store.addSubtask({ taskId: task.id, role: "worker", ref: "step-1" });
 		store.setSubtaskAssignment(worker.id, "as-w");
 		store.moveSubtask(worker.id, "running");
@@ -354,28 +403,32 @@ describe("orchestrator_task_amend", () => {
 					order.push(`stop ${subtaskId}`);
 					await host.stopSubtask?.(subtaskId);
 				},
-				handOverTask: async (taskId) => {
-					order.push(`hand over ${taskId}`);
+				settleTaskWork: async (taskId) => {
+					order.push(`settle ${taskId}`);
 					return ["改动未能提交"];
-				},
-				createTask: async (input) => {
-					order.push("create successor");
-					return host.createTask!(input);
 				},
 			}),
 			{ taskId: task.id, text: "改成 Save changes" },
-		)) as { supersededBy: string; notes: string[] };
-		// The old agents stop and their work is committed before the successor reads the branch HEAD.
-		expect(order).toEqual([`stop ${worker.id}`, `hand over ${task.id}`, "create successor"]);
-		expect(details.notes).toEqual(["改动未能提交"]);
-		expect(created[0]).toMatchObject({ request: "改成 Save changes", parentTaskId: task.id, baseTaskId: task.id });
-		expect(stopped).toEqual([worker.id]);
-		expect(store.requireTask(task.id)).toMatchObject({ phase: "abandoned", supersededBy: details.supersededBy });
-		expect(store.requireTask(details.supersededBy).parentTaskId).toBe(task.id);
-		expect(closed).toEqual([task.id]);
+		)) as { phase: string; redrafting: boolean; stopped: string[]; notes: string[] };
+		// The task keeps its identity: the subtasks stop, their leftover work commits to the same
+		// branch, and the same lead re-enters the expectation round.
+		expect(order).toEqual([`stop ${worker.id}`, `settle ${task.id}`]);
+		expect(details).toMatchObject({
+			phase: "drafting",
+			redrafting: true,
+			stopped: [worker.id],
+			notes: ["改动未能提交"],
+		});
+		expect(created).toEqual([]);
+		expect(store.requireTask(task.id)).toMatchObject({ phase: "drafting", frozenAt: 0, doneResults: [] });
+		expect(released()).toBe(1);
+		expect(store.openPending()).toEqual([]);
+		expect(steered[0]?.assignmentId).toBe("lead-1");
+		expect(steered[0]?.text).toContain("改成 Save changes");
+		expect(steered[0]?.text).toContain("分支与工作区不变");
 	});
 
-	it("carries the predecessor's prohibitions to the successor", async () => {
+	it("keeps the task's prohibitions on the amended task itself", async () => {
 		const { host, store, created } = setup();
 		const guarded = store.addTask({
 			requestId: store.addRequest("改按钮，别碰 vendor").id,
@@ -385,9 +438,15 @@ describe("orchestrator_task_amend", () => {
 		store.setExpectation(guarded.id, draft, []);
 		store.freezeExpectation(guarded.id);
 		store.moveTask(guarded.id, "active");
-		await run(createOrchestratorTaskAmendTool(host), { taskId: guarded.id, text: "按钮改蓝色" });
-		expect(created[0]).toMatchObject({
-			baseTaskId: guarded.id,
+		const details = (await run(createOrchestratorTaskAmendTool(host), {
+			taskId: guarded.id,
+			text: "按钮改蓝色",
+		})) as {
+			phase: string;
+		};
+		expect(details.phase).toBe("drafting");
+		expect(created).toEqual([]);
+		expect(store.requireTask(guarded.id)).toMatchObject({
 			prohibitions: [{ quote: "别碰 vendor", paths: ["vendor/"] }],
 		});
 	});

@@ -7,10 +7,10 @@ The design is hard at both ends and loose in the middle: the entry (an expectati
 ## Object model
 
 - **Request**: the user's own words. The root splits one request into one or more tasks.
-- **Task**: one expectation, one file lease, one worktree with one branch, one lead, and at most one open pending decision. A task may name a `parentTaskId` (lineage) and, once replaced, its `supersededBy`.
+- **Task**: one expectation, one file lease, one worktree with one branch, one lead, and at most one open pending decision. A task may name a `parentTaskId` (a related request).
 - **Subtask**: one unit of work inside a task (`scout`, `planner`, `worker`, `reviewer`). `subtaskId` is stable; the `agentId` running it may change when the harness reruns it (attempt + 1). Tool parameters use `subtaskId`; `agentId` appears only in results and records.
 
-Phases: `queued` → `drafting` → `awaiting_user` → `ready` → `active` → `integrating` → `done`, or `abandoned`. Only confirmed work (`ready`, `active`, `integrating`) takes one of the 5 execution slots; drafting tasks never do. A sixth confirmed task queues (user priority, then freeze time) and starts when a slot frees.
+Phases: `queued` → `drafting` → `awaiting_user` → `ready` → `active` → `integrating` → `done`, or `abandoned` (a cancelled task; the user can take it back, which returns it to `drafting`). Only confirmed work (`ready`, `active`, `integrating`) takes one of the 5 execution slots; drafting tasks never do. A sixth confirmed task queues (user priority, then freeze time) and starts when a slot frees.
 
 ## Tools
 
@@ -38,10 +38,10 @@ A lead drafts the expectation in two rounds with `orchestrator_expectation`: fir
 - Without `question`, the draft goes to the user as the confirmation decision; visuals, their drafts and their capture are shown inside it (see [UI expectation](#ui-expectation)).
 - Only the user's confirmation freezes the expectation. A frozen expectation is final: `orchestrator_expectation` and `TaskStore.setExpectation` refuse it and point at the root's `orchestrator_task_amend`. Workers cannot start before the freeze.
 
-`orchestrator_task_amend` routes the user's addition or correction:
+`orchestrator_task_amend` routes the user's addition or correction; the task keeps its identity, lead, branch and worktree:
 
 - No worker was ever dispatched: the task returns to `drafting` (frees its slot if it held one), the stale confirmation is superseded, answered questions are kept, and the lead is told the user's words, the questions already answered, and to ask only new or conflicting items.
-- A worker already ran (or the task is `active`/`integrating`): the old task's live subtasks and lead stop first, and once every run has stopped the harness commits what they left in the worktree on the task branch. Then a new task carries the amendment with `parentTaskId` set and the predecessor's prohibitions; the predecessor branch's HEAD commit (now including that work) is persisted as the successor's `baseSha`, and its worktree branches from that SHA. The old task becomes `abandoned` with `supersededBy`.
+- A worker already ran (or the task is `active`/`integrating`): the task's live subtasks stop first, and once every run has stopped the harness commits what they left in the worktree on the task branch. The lead is not cancelled: it re-enters the expectation round with the amendment, and the user re-freezes.
 
 ## Pending decisions
 

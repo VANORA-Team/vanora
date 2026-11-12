@@ -432,6 +432,25 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	/** The one-liner shown beside a subtask id; a long objective is cut for display. */
 	const oneLiner = (text: string | undefined) =>
 		text ? (text.length > 120 ? `${text.slice(0, 119)}…` : text) : undefined;
+	/** Wait for the given assignments' runs to end (stopping their agents when still marked running),
+	 * then commit what they left in the task's worktree on the task branch. */
+	const commitAfterRunsStop = async (
+		taskId: string,
+		reason: string,
+		assignments: readonly string[],
+		agents: readonly string[],
+	) => {
+		await Promise.all([
+			...agents.map((agentId) =>
+				getScheduler()
+					.host.stop(agentId)
+					.catch(() => undefined),
+			),
+			...assignments.map((assignmentId) => getScheduler().whenSettled(assignmentId)),
+		]);
+		if (!worktreeManager) return [];
+		return commitTaskWork({ store: taskStore, worktrees: worktreeManager, taskId, reason });
+	};
 	/** What every orchestration tool shares, root and lead alike; scope is added per session. */
 	const toolHost: OrchestratorToolHost = {
 		store: taskStore,
@@ -472,37 +491,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 		onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
-		handOverTask: async (taskId) => {
-			const task = taskStore.requireTask(taskId);
-			const scheduler = getScheduler();
-			const assignments = [
-				...(task.leadAssignmentId ? [task.leadAssignmentId] : []),
-				...taskStore.subtasksOf(taskId).flatMap((subtask) => (subtask.assignmentId ? [subtask.assignmentId] : [])),
-			];
-			const agents: string[] = [];
-			for (const assignmentId of assignments) {
-				try {
-					await scheduler.cancel(assignmentId);
-					const agentId = scheduler.inspect(assignmentId).agentId;
-					if (agentId && scheduler.host.inspect(agentId).execution === "running") agents.push(agentId);
-				} catch {
-					// An assignment or session the host no longer knows has no run left to stop.
-				}
-			}
-			// Cancelling only asks a run to stop; the work is committed and HEAD read once every run
-			// has ended, so no agent is still mid-tool-call writing into the worktree.
-			await Promise.all([
-				...agents.map((agentId) => scheduler.host.stop(agentId).catch(() => undefined)),
-				...assignments.map((assignmentId) => scheduler.whenSettled(assignmentId)),
-			]);
-			if (!worktreeManager) return [];
-			return commitTaskWork({
-				store: taskStore,
-				worktrees: worktreeManager,
-				taskId,
-				reason: `任务 ${taskId} 的预期在开工后变更；停止前留在 worktree 里的改动由 harness 提交，后继任务从这里继续。`,
-			});
-		},
 		// The delivery summary diffs the task branch's HEAD commit against the mainline commit it sits
 		// on: the base its landing recorded at the last rebase, else where it forked from the mainline.
 		deliverChangedFiles: worktreeManager
@@ -1014,7 +1002,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			let worktreeId = task.worktreeId;
 			if (!worktreeId) {
 				if (worktreeManager) {
-					// An amendment's successor starts at the commit its predecessor's branch held when amended.
+					// A legacy task records the commit its worktree branches from.
 					worktreeId = (
 						await worktreeManager.create({ name: task.title, ...(task.baseSha ? { baseRef: task.baseSha } : {}) })
 					).id;
@@ -1267,10 +1255,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			healthFacts: () => supervisor?.facts() ?? [],
 			// A task owns one worktree and one lead; the lead then dispatches everything inside it.
 			createTask: async (input) => {
-				// The successor's base is resolved now, while the predecessor's branch still holds the amended work.
-				const baseWorktree = input.baseTaskId ? taskStore.requireTask(input.baseTaskId).worktreeId : undefined;
-				const baseSha =
-					worktreeManager && baseWorktree ? await worktreeManager.headCommit(baseWorktree) : undefined;
 				const request = taskStore.requestByText(input.request);
 				const task = taskStore.addTask({
 					requestId: request.id,
@@ -1279,13 +1263,40 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					...(input.context?.length ? { context: input.context } : {}),
 					...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 					...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
-					...(baseSha ? { baseSha } : {}),
 					...(input.prohibitions?.length ? { prohibitions: input.prohibitions } : {}),
 				});
 				// Over the in-flight limit the task keeps its queue place; it starts when a slot frees.
 				if (task.phase === "queued") return { taskId: task.id };
 				return startTask(task.id);
 			},
+			// Root-only: a started task's amendment keeps the task on its branch; the stopped runs
+			// settle before their leftover work is committed, then the lead re-enters the round.
+			settleTaskWork: async (taskId) => {
+				const scheduler = getScheduler();
+				const assignments = taskStore
+					.subtasksOf(taskId)
+					.flatMap((subtask) => (subtask.assignmentId ? [subtask.assignmentId] : []));
+				const agents: string[] = [];
+				for (const assignmentId of assignments) {
+					try {
+						const agentId = scheduler.inspect(assignmentId).agentId;
+						if (agentId && scheduler.host.inspect(agentId).execution === "running") agents.push(agentId);
+					} catch {
+						// An assignment the host no longer knows has no run left to wait for.
+					}
+				}
+				return commitAfterRunsStop(
+					taskId,
+					`任务 ${taskId} 的预期变更回到草拟；停止前留在 worktree 里的改动由 harness 提交，仍属本任务分支。`,
+					assignments,
+					agents,
+				);
+			},
+			// Root-only: a restored task needs its worktree to still exist.
+			worktreeExists: worktreeManager
+				? async (worktreeId) => !!(await worktreeManager.resolveWorktree(worktreeId))
+				: async (worktreeId) => worktreeId === "root",
+			startTask,
 			// Root-only: a standalone scout is not attached to a task and does not take a slot.
 			scout: async (input) => {
 				const assignment = await getScheduler().createAssignment({

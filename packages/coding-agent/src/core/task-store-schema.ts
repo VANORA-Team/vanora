@@ -85,13 +85,13 @@ export const TaskSchema = Type.Object({
 	plannerPath: Type.Optional(Type.String()),
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt: Type.Optional(Type.Integer()),
-	/** When the task reached a terminal phase (done or abandoned); absent while it can still run. */
+	/** When the task reached done or abandoned; an abandoned task that returns to drafting clears it. */
 	settledAt: Type.Optional(Type.Integer()),
-	/** The task this one continues; set for amendments after work started and related new requests. */
+	/** A related request this task continues. */
 	parentTaskId: Type.Optional(Type.String()),
-	/** The task that replaced this abandoned one. */
+	/** Legacy: the task that replaced this abandoned one; no longer written. */
 	supersededBy: Type.Optional(Type.String()),
-	/** The commit the task's worktree branches from. */
+	/** Legacy: the commit the task's worktree branched from; no longer written. */
 	baseSha: Type.Optional(Type.String()),
 	/** Explicit prohibitions quoted from the user's request. */
 	prohibitions: Type.Optional(Type.Array(Type.Object({ quote: Type.String(), paths: Type.Array(Type.String()) }))),
