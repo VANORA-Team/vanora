@@ -629,7 +629,8 @@ export class WorktreeManager {
 			const removed = await this.git(this.repoRoot, ["worktree", "remove", "--", path]);
 			if (removed.code !== 0) throw new Error(`Could not remove worktree: ${removed.stderr.trim()}`);
 			if (deletableBranch) {
-				const branch = await this.git(this.repoRoot, ["branch", "--delete", "--", deletableBranch]);
+				// Force: the user ordered the deletion, and an unmerged branch is not a reason to refuse.
+				const branch = await this.git(this.repoRoot, ["branch", "-D", "--", deletableBranch]);
 				if (branch.code !== 0)
 					throw new Error(`Could not delete worktree branch ${deletableBranch}: ${branch.stderr.trim()}`);
 			}
@@ -652,22 +653,14 @@ export class WorktreeManager {
 		const ignored = await this.git(worktree.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
 		if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
 		if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
-		// The branch created with the worktree dies with it; a branch whose commits are merged
-		// nowhere else stays so no work is lost. The registry remembers that branch because the
-		// worktree's checked-out branch can be switched by hand at any time. Legacy records have
-		// no remembered branch, so their branches survive removal.
+		// The branch created with the worktree dies with it, merged or not; the branch delete is
+		// forced. The registry remembers that branch because the worktree's checked-out branch can
+		// be switched by hand at any time. Legacy records have no remembered branch, so their
+		// branches survive removal.
 		if (!record.branch) return { path: worktree.path };
-		const merged = await this.git(this.repoRoot, ["branch", "--contains", `${record.branch}^{commit}`]);
 		// A non-zero status means the branch no longer resolves; there is nothing to delete.
-		if (merged.code !== 0) return { path: worktree.path };
-		const others = merged.stdout
-			.split("\n")
-			.map((line) => line.replace(/^[*+]\s*/, "").trim())
-			.filter((branch) => branch && branch !== record.branch);
-		if (others.length === 0)
-			throw new Error(
-				`Refusing to remove a worktree whose branch has commits merged nowhere else: ${record.branch}. Integrate it first.`,
-			);
+		const resolves = await this.git(this.repoRoot, ["rev-parse", "--verify", `${record.branch}^{commit}`]);
+		if (resolves.code !== 0) return { path: worktree.path };
 		return { path: worktree.path, deletableBranch: record.branch };
 	}
 

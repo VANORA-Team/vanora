@@ -201,19 +201,17 @@ describe("WorktreeManager", () => {
 		await expect(manager.remove("root")).rejects.toThrow("primary worktree cannot be removed");
 	});
 
-	it("refuses to remove a worktree whose branch has commits merged nowhere else", async () => {
+	it("removes a worktree whose branch has commits merged nowhere else, deleting that branch", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");
 		const created = await manager.create({ name: "Feature" });
 		await writeFile(join(created.path, "feature.txt"), "feature\n");
 		git(created.path, ["add", "feature.txt"]);
 		git(created.path, ["commit", "-m", "feature"]);
-		await expect(manager.remove(created.id)).rejects.toThrow("merged nowhere else");
-		expect(git(repo, ["branch", "--list", created.branch as string])).toContain(created.branch as string);
-
-		await manager.integrate(created.id, "root");
+		// Deletion is the user's order; an unmerged branch is not a reason to refuse.
 		await manager.remove(created.id);
 		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
+		expect(await manager.resolveWorktree(created.id)).toBeUndefined();
 	});
 
 	it("deletes the branch it created, not the branch the worktree was switched to", async () => {
