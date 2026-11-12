@@ -1008,6 +1008,10 @@ export class TaskScheduler {
 					throw new Error(
 						`Only worker and planner assignments are reviewable; ${target.request.role} assignments are not`,
 					);
+				if (target.status !== "completed")
+					throw new Error(
+						`Reviewer target ${targetId} is ${target.status}; only a completed attempt can be reviewed`,
+					);
 				const targetWorktree = target.worktreeId;
 				if (targetWorktree && targetWorktree !== request.worktreeId)
 					throw new Error(`Reviewer assignment must use the reviewed assignment's worktree ${targetWorktree}`);
@@ -1441,11 +1445,30 @@ export class TaskScheduler {
 		if (validationCallId && !recorded && !this.findValidationResult(task, validationCallId))
 			throw new Error("validationCallId must identify an actual validation call in this task attempt");
 		if (outcome === "passed") {
-			if (!recorded) throw new Error("A passed review requires a validation call recorded on the reviewer attempt");
-			if (recorded.termination !== "exited" || recorded.exitCode !== 0 || !recorded.snapshotStable)
+			// The caller's top-level id stands only if its run actually passed; an issue report
+			// citing a failed run must not shadow an earlier passing citation, so the last
+			// passing citation is what gets recorded.
+			const passed = (fact?: { termination: string; exitCode: number | null; snapshotStable: boolean }) =>
+				fact !== undefined && fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable;
+			let passing: { callId: string } | undefined;
+			if (passed(recorded)) passing = recorded;
+			else {
+				for (let i = normalizedEvidence.length - 1; i >= 0; i -= 1) {
+					const callId = normalizedEvidence[i].validationCallId;
+					const fact = callId ? task.validations?.find((item) => item.callId === callId) : undefined;
+					if (passed(fact)) {
+						passing = fact;
+						break;
+					}
+				}
+			}
+			if (!passing)
 				throw new Error(
-					`Validation ${recorded.callId} did not pass: ${recorded.termination}, exit ${recorded.exitCode ?? "unknown"}`,
+					recorded
+						? `Validation ${recorded.callId} did not pass: ${recorded.termination}, exit ${recorded.exitCode ?? "unknown"}`
+						: "A passed review requires a validation call recorded on the reviewer attempt",
 				);
+			validationCallId = passing.callId;
 		}
 		// Save the reviewed assignment first so a partially applied write can only leave the stricter state.
 		this.save({

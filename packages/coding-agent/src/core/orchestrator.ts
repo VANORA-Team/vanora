@@ -1351,7 +1351,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					const landing =
 						existing ??
 						taskStore.addLanding({ taskId: item.taskId, worktreeId, ...(baseSha ? { baseSha } : {}) });
-					taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
+					// A re-delivery is new content on the branch: whatever gates its old content already
+					// passed restart, so a mid-flow landing cannot land without a fresh rebase and re-check.
+					if (landing.state !== "merging")
+						taskStore.updateLanding(landing.id, {
+							state: "checked",
+							checkedAt: Date.now(),
+							...(landing.requestedAt !== undefined ? { requestedAt: undefined } : {}),
+						});
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
 						`用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,

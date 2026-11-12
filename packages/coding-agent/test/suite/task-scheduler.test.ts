@@ -596,6 +596,88 @@ describe("orchestrator task scheduling", () => {
 		});
 	});
 
+	it("refuses a reviewer whose reviewed attempt is not completed", async () => {
+		const { scheduler } = await setup({
+			configureChild: initializeValidationRepo,
+			response: () => [fauxAssistantMessage("worker finished")],
+		});
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		expect(["running", "queued"]).toContain(scheduler.inspect(target.id).status);
+		await expect(
+			scheduler.delegate({
+				role: "reviewer",
+				task: "review the running patch",
+				assignmentPacket: testAssignmentPacket("reviewer", "review the running patch", target.id),
+			}),
+		).rejects.toThrow("only a completed attempt can be reviewed");
+	});
+
+	it("records the last passing citation for a passed verdict even when a later one failed", async () => {
+		const { scheduler } = await setup({
+			configureChild: initializeValidationRepo,
+			response: (index) =>
+				index === 0
+					? [fauxAssistantMessage("worker finished")]
+					: [
+							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+								stopReason: "toolUse",
+							}),
+							fauxAssistantMessage("Review complete; diff-check passed."),
+						],
+		});
+		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
+		await finished(scheduler, target.id);
+		const task = await scheduler.delegate({
+			role: "reviewer",
+			task: "review the patch",
+			assignmentPacket: testAssignmentPacket("reviewer", "review the patch", target.id),
+		});
+		await finished(scheduler, task.id);
+		const completed = scheduler.inspect(task.id);
+		const child = scheduler.host.session(completed.agentId!);
+		const branch = child.sessionManager.getBranch();
+		const call = branch
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
+					: [],
+			)
+			.at(-1);
+		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
+		// A later run that reported an issue cites the failed call after the passing one.
+		scheduler.recordValidation(task.id, {
+			callId: "v-issue",
+			profile: "diff-check",
+			termination: "exited",
+			exitCode: 1,
+			snapshotStable: true,
+			startedAt: new Date().toISOString(),
+			finishedAt: new Date().toISOString(),
+		});
+		expect(() =>
+			scheduler.recordReviewOutcome(
+				task.id,
+				"passed",
+				["diff-check"],
+				[{ claim: "the last run found a whitespace issue", validationCallId: "v-issue" }],
+				[],
+				"v-issue",
+			),
+		).toThrow(/did not pass/);
+		scheduler.recordReviewOutcome(
+			task.id,
+			"passed",
+			["diff-check"],
+			[
+				{ claim: "diff-check passed", validationCallId: call.id },
+				{ claim: "the last run found a whitespace issue", validationCallId: "v-issue" },
+			],
+		);
+		const reviewed = scheduler.inspect(task.id);
+		expect(reviewed.reviewOutcome).toBe("passed");
+		expect(reviewed.validationCallId).toBe(call.id);
+	});
+
 	it("requires a real persisted validation call/result when a reviewer cites one", async () => {
 		const { scheduler } = await setup({
 			configureChild: initializeValidationRepo,

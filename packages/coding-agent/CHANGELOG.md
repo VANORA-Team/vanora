@@ -117,6 +117,9 @@
 
 ### Changed
 
+- Reviewer creation refuses a target that is not completed: a reviewer can no longer be dispatched against a running or freshly created attempt, so its packet can never name an attempt that does not exist yet.
+- A passed review records the last passing validation citation, not the reviewer's last citation: a later failed run cited in an issue report no longer shadows the passing run the verdict stands on.
+- Approving a re-delivery restarts the branch's merge gates: the landing goes back to checked and the first-gate request is cleared, so re-delivered content cannot land through a second gate its old content passed — a fresh rebase and reviewer re-check are required again.
 - A reviewer's conclusive verdict (`passed`/`issues_found`) is rejected at report time when it carries no evidence claims, matching the scheduler's recording rule instead of failing later; and a verdict that still cannot be recorded on the review attempt's completion is sent back to the lead as feedback to arrange another review, instead of registering an unanswerable blocking item in the pending window.
 - Worker dispatch refuses to start while the task's plan proposal is still unanswered: the user decides on the plan first, then workers go out. Planner and scout dispatches are unaffected. The lead's role prompt now narrates the order — planner runs, the lead proposes the plan with `orchestrator_propose`, and only after the user's decision do workers go out — instead of leaving the flow to the tool description and the refusal error.
 - The orchestrator's prompts name the id policy: `t-N`/`s-N` codes are keys for tool calls only, and questions, proposals and delivery summaries address work by task title and subtask objective, never by code.

@@ -286,10 +286,10 @@ describe("review gate", () => {
 			assignmentPacket: testAssignmentPacket("worker", "implement the parser"),
 		});
 		expect(scheduler.inspect(worker.id).status).toBe("created");
-		const reviewer = await completeReviewer(scheduler, worker.id);
-		expect(() =>
-			scheduler.recordReviewOutcome(reviewer.id, "passed", ["parser scope"], ["reviewed the created assignment"]),
-		).toThrow(`Review requires the reviewed assignment to be completed; ${worker.id} is created`);
+		// The scheduler refuses to even create a reviewer against a non-completed attempt.
+		await expect(completeReviewer(scheduler, worker.id)).rejects.toThrow(
+			`Reviewer target ${worker.id} is created; only a completed attempt can be reviewed`,
+		);
 	});
 
 	it("rejects a re-review recorded against an outdated attempt snapshot", async () => {
