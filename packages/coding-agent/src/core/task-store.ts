@@ -615,6 +615,11 @@ export class TaskStore {
 		return answered;
 	}
 
+	/** Put a pending record back exactly as it was, undoing an answer; used when routing that answer failed. */
+	restorePending(item: PendingItem): void {
+		this.apply([{ op: "put", kind: "pending", record: item }]);
+	}
+
 	openPending(): PendingItem[] {
 		return pendingOrder([...this.pending.values()]);
 	}

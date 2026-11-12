@@ -729,6 +729,20 @@ export function createOrchestratorApproveTool(host: OrchestratorToolHost) {
 		exposure: "model-only",
 		parameters: Type.Object({ landingId: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			// A first-gate raise on a checked landing with no pending rebase requests a reviewer
+			// re-check after approval; without a dispatched worker or planner to anchor that re-check,
+			// the approval would be consumed and the landing could never move. Refuse before asking.
+			const landing = host.store.listLandings().find((candidate) => candidate.id === params.landingId);
+			if (landing && landing.state === "checked" && !landing.requestedAt) {
+				const anchor = host.store
+					.subtasksOf(landing.taskId)
+					.reverse()
+					.find((subtask) => subtask.assignmentId && (subtask.role === "worker" || subtask.role === "planner"));
+				if (!anchor)
+					throw new Error(
+						`Landing ${landing.id} has no dispatched worker or planner subtask to re-check against; dispatch a worker or planner for its task first, then raise the approval again`,
+					);
+			}
 			const pending = raiseLandingApproval(host.store, params.landingId);
 			return result({ landingId: params.landingId, gate: pending.kind, pendingId: pending.id });
 		},
@@ -1306,8 +1320,14 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 			// A report can arrive before the run was marked as started; take that step first, and a
 			// repeated progress or blocked report leaves the running subtask alone.
 			if (current.state === "queued") current = store.moveSubtask(subtaskId, "running");
-			const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
-			const subtask = current.state === reportState ? current : store.moveSubtask(subtaskId, reportState);
+			// A verdict-carrying report leaves the subtask running: the store only says succeeded
+			// once the verdict actually registers on the assignment's completion, and a failed
+			// registration marks the subtask failed instead.
+			if (!params.verdict) {
+				const reportState = params.state === "ready" || params.state === "dropped" ? "succeeded" : "running";
+				if (current.state !== reportState) store.moveSubtask(subtaskId, reportState);
+			}
+			const subtask = current;
 			let pendingId: string | undefined;
 			if (params.state === "blocked") {
 				const question = `[${params.missing}] ${params.question!.trim()}`;

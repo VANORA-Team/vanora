@@ -917,6 +917,7 @@ describe("orchestrator task scheduling", () => {
 			[],
 			firstCall.id,
 		);
+		expect(scheduler.inspect(task.id).validations).toHaveLength(1);
 		await scheduler.continue(task.id, "Re-review after changes");
 		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
 		expect(scheduler.inspect(task.id)).toMatchObject({
@@ -926,6 +927,8 @@ describe("orchestrator task scheduling", () => {
 			reviewNotRun: undefined,
 			validationCallId: undefined,
 		});
+		// Old attempts' runs must not endorse the new attempt's code: continue() drops them.
+		expect(scheduler.inspect(task.id).validations ?? []).toHaveLength(0);
 		// A new attempt also drops the reviewer's target link, so a stale validation call cannot be reused
 		// through this reviewer row at all: a fresh reviewer assignment is required.
 		expect(() =>

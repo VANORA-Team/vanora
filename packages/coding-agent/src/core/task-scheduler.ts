@@ -1339,6 +1339,8 @@ export class TaskScheduler {
 			reviewEvidence: undefined,
 			reviewNotRun: undefined,
 			validationCallId: undefined,
+			// Old attempts' runs must not endorse the new attempt's code: validations are per attempt.
+			validations: undefined,
 			scoutArchiveStatus: task.request.role === "scout" ? "pending" : undefined,
 			scoutArchiveError: undefined,
 		});

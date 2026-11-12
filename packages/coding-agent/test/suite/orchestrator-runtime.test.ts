@@ -10,6 +10,7 @@ import {
 	type FauxResponseFactory,
 	type FauxResponseStep,
 	fauxAssistantMessage,
+	fauxText,
 	fauxToolCall,
 	type ToolCall,
 	type TranscriptContext,
@@ -60,11 +61,18 @@ function projectSessionManager(): SessionManager {
 }
 
 function createHarness(options: HarnessOptions = {}): Promise<Harness> {
-	return createHarnessBase({ ...options, sessionManager: options.sessionManager ?? projectSessionManager() });
+	return createHarnessBase({
+		...options,
+		sessionManager: options.sessionManager ?? projectSessionManager(),
+	});
 }
 
 function runGit(cwd: string, args: string[]): string {
-	const result = spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+	const result = spawnSync("git", args, {
+		cwd,
+		encoding: "utf8",
+		shell: false,
+	});
 	if (result.status !== 0) throw new Error(result.stderr || `git ${args[0]} failed`);
 	return result.stdout.trim();
 }
@@ -203,12 +211,20 @@ async function runTool<T = Record<string, unknown>>(
 describe("orchestration tool selection", () => {
 	it("turns interactive orchestration off when the orchestrator task-create tool is filtered out", () => {
 		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["orchestrator_task_create"] })).toBe(false);
+		expect(
+			shouldEnableOrchestration("interactive", {
+				excludeTools: ["orchestrator_task_create"],
+			}),
+		).toBe(false);
 		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
 		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
 		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { tools: ["read", "orchestrator_task_create"] })).toBe(true);
+		expect(
+			shouldEnableOrchestration("interactive", {
+				tools: ["read", "orchestrator_task_create"],
+			}),
+		).toBe(true);
 		expect(shouldEnableOrchestration("print", {})).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
 		expect(isOrchestrationEnabled({ excludeTools: ["orchestrator_task_create"] })).toBe(false);
@@ -234,7 +250,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-worktree-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -293,7 +312,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -363,7 +385,10 @@ describe("interactive orchestration bindings", () => {
 		expect(lead.getToolDefinition("orchestrator_subtask_create")).toBeDefined();
 		// Closing a task frees a slot; the queue head starts with a lead of its own.
 		const queuedId = results[5]!.taskId;
-		await runTool(root.session, "orchestrator_task_cancel", { taskId: results[0]!.taskId, reason: "free a slot" });
+		await runTool(root.session, "orchestrator_task_cancel", {
+			taskId: results[0]!.taskId,
+			reason: "free a slot",
+		});
 		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("ready"));
 		const started = orchestrator.scheduler
 			.list()
@@ -402,7 +427,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-seed-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -430,7 +458,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-freeze-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -518,7 +549,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-deliver-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -604,7 +638,12 @@ describe("interactive orchestration bindings", () => {
 			.getToolDefinition("orchestrator_read")!
 			.execute("page", { resource: `task/${taskId}` } as never, undefined, undefined, undefined as never);
 		const taskRecord = (
-			page.details as { task: { doneResults: Array<{ index: number; passed: boolean }>; landings: string[] } }
+			page.details as {
+				task: {
+					doneResults: Array<{ index: number; passed: boolean }>;
+					landings: string[];
+				};
+			}
 		).task;
 		expect(taskRecord.doneResults).toEqual([expect.objectContaining({ index: 0, passed: true })]);
 		expect(taskRecord.landings).toHaveLength(1);
@@ -614,7 +653,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-gates-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -710,7 +752,11 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
 
 		// The lead runs the work as a planner subtask so the re-check has an anchor to review.
-		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "planner",
+			objective: "实现导出",
+		});
 		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
 		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
 
@@ -742,11 +788,9 @@ describe("interactive orchestration bindings", () => {
 		expect(subtaskRows).toContainEqual(expect.objectContaining({ role: "planner", objective: "实现导出" }));
 		const landingId = taskRecord.landings[0];
 		const listLandingState = async () => {
-			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
-				root.session,
-				"orchestrator_read",
-				{ resource: "merges" },
-			);
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
 			return items.find((item) => item.landingId === landingId)?.state;
 		};
 		expect(await listLandingState()).toBe("checked");
@@ -802,7 +846,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-redelivery-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -894,7 +941,11 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(expectation.id, "确认");
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
 
-		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "planner",
+			objective: "实现导出",
+		});
 		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
 		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
 
@@ -911,11 +962,9 @@ describe("interactive orchestration bindings", () => {
 		expect(tree()?.phase).toBe("integrating");
 
 		const readMerges = async () => {
-			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
-				root.session,
-				"orchestrator_read",
-				{ resource: "merges" },
-			);
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
 			return items;
 		};
 		const merges = await readMerges();
@@ -963,7 +1012,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-recheck-fail-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1023,7 +1075,11 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(expectation.id, "确认");
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
 
-		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "planner",
+			objective: "实现导出",
+		});
 		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
 		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
 
@@ -1040,11 +1096,9 @@ describe("interactive orchestration bindings", () => {
 		expect(tree()?.phase).toBe("integrating");
 
 		const readMerges = async () => {
-			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
-				root.session,
-				"orchestrator_read",
-				{ resource: "merges" },
-			);
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
 			return items;
 		};
 		const landingId = (await readMerges())[0]?.landingId;
@@ -1081,11 +1135,391 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(restart.pendingId!, "先不");
 	});
 
+	it(
+		"fails a reviewer whose verdict can no longer be recorded and keeps the landing waiting",
+		{ timeout: 120_000 },
+		async () => {
+			const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-dead-verdict-"));
+			projectDirs.push(testRoot);
+			const repo = join(testRoot, "repo");
+			const root = await createHarness({
+				cwd: testRoot,
+				sessionManager: SessionManager.inMemory(repo),
+			});
+			harnesses.push(root);
+			runGit(testRoot, ["init", "-b", "main", repo]);
+			runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+			runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+			runGit(repo, ["config", "commit.gpgsign", "false"]);
+			writeFileSync(join(repo, "README.md"), "root\n");
+			runGit(repo, ["add", "README.md"]);
+			runGit(repo, ["commit", "-m", "initial"]);
+			const orchestrator = await createOrchestrator({
+				session: root.session,
+				createChildSession: async ({ sessionManager, role }) => {
+					const child = await createHarness({
+						sessionManager,
+						// The reviewer streams slowly so the planner continue below lands mid-run;
+						// otherwise the reviewer finishes and registers its verdict before the continue.
+						...(role === "reviewer" ? { fauxTokensPerSecond: 150 } : {}),
+					});
+					harnesses.push(child);
+					if (role === "reviewer") {
+						child.setResponses([
+							// Text and the validation call in one message: a text-only message would end
+							// the run before the review report, and the long text keeps the run going
+							// long enough for the planner continue below to land mid-run.
+							fauxAssistantMessage(
+								[
+									fauxText("Re-reading the rebased diff before validating it. ".repeat(60).trim()),
+									fauxToolCall("validation", { profile: "diff-check" }),
+								],
+								{ stopReason: "toolUse" },
+							),
+							// The verdict cites this attempt's own validation call.
+							(context: TranscriptContext) => {
+								const ids: string[] = [];
+								for (const message of context.messages) {
+									if (message.role !== "assistant") continue;
+									for (const block of message.content) {
+										if (block.type === "toolCall" && block.name === "validation")
+											ids.push((block as ToolCall).id);
+									}
+								}
+								const validationCallId = ids.at(-1);
+								if (!validationCallId) throw new Error("Reviewer script ran before its validation call");
+								return fauxAssistantMessage(
+									[
+										fauxToolCall("orchestrator_report", {
+											state: "ready",
+											summary: "复查通过",
+											verdict: "passed",
+											scope: ["rebased branch"],
+											evidence: [
+												{
+													claim: "diff-check clean after the rebase",
+													validationCallId,
+												},
+											],
+										}),
+									],
+									{ stopReason: "toolUse" },
+								);
+							},
+							fauxAssistantMessage("reviewed"),
+						]);
+					} else {
+						// Two runs: the planner completes, then the test continues it while the reviewer runs.
+						child.setResponses([fauxAssistantMessage("evidence ready"), fauxAssistantMessage("refined")]);
+					}
+					return child.session;
+				},
+			});
+			orchestrators.push(orchestrator);
+			const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+				title: "wire the exporter",
+				request: "wire the exporter",
+			});
+			if (!taskId) throw new Error("Task was not created");
+			const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+			await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+			const leadAssignment = orchestrator.scheduler
+				.list()
+				.find((item) => item.request.role === "lead" && item.request.task === "wire the exporter");
+			if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+			const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+			if (!leadHarness) throw new Error("Lead harness was not recorded");
+			leadHarness.appendResponses([
+				fauxAssistantMessage("steered"),
+				fauxAssistantMessage("steered again"),
+				fauxAssistantMessage("closing"),
+			]);
+			const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+			const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+			if (!expectationTool) throw new Error("Lead expectation tool is missing");
+			leadHarness.appendResponses([fauxAssistantMessage("drafting"), fauxAssistantMessage("steered")]);
+			await expectationTool.execute(
+				"draft",
+				{
+					taskId,
+					outcome: "导出可用",
+					done: [{ claim: "导出 CSV", check: "manual" }],
+					assumptions: ["CSV 来自 stdin"],
+				} as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+			if (!expectation) throw new Error("No expectation decision was raised");
+			await orchestrator.answerPending!(expectation.id, "确认");
+			await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+
+			await runTool(lead, "orchestrator_subtask_create", {
+				taskId,
+				role: "planner",
+				objective: "实现导出",
+			});
+			const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
+			await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
+
+			const deliver = () =>
+				runTool(lead, "orchestrator_deliver", {
+					taskId,
+					summary: "导出可用",
+					done: [{ index: 0, detail: "手工核对过导出" }],
+				});
+			await deliver();
+			const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+			if (!delivery) throw new Error("No delivery decision was raised");
+			await orchestrator.answerPending!(delivery.id, "批准");
+			expect(tree()?.phase).toBe("integrating");
+
+			const readMerges = async () => {
+				const { items } = await runTool<{
+					items: Array<{ landingId: string; state: string }>;
+				}>(root.session, "orchestrator_read", { resource: "merges" });
+				return items;
+			};
+			const landingId = (await readMerges())[0]?.landingId;
+			if (!landingId) throw new Error("No landing was registered");
+
+			// Spares for the steers that the gate-one answer and the verdict failure deliver to the lead.
+			leadHarness.appendResponses([
+				fauxAssistantMessage("spare one"),
+				fauxAssistantMessage("spare two"),
+				fauxAssistantMessage("spare three"),
+			]);
+			const gateOne = await runTool<{ gate?: string; pendingId?: string }>(root.session, "orchestrator_approve", {
+				landingId,
+			});
+			expect(gateOne.gate).toBe("landing_request");
+			await orchestrator.answerPending!(gateOne.pendingId!, "批准");
+			await vi.waitFor(async () => expect((await readMerges())[0]?.state).toBe("rebased"));
+
+			// The re-check reviews planner attempt 1; continuing the planner while the reviewer runs
+			// moves the reviewed work to attempt 2, so the finished review can no longer be recorded.
+			const reviewerAssignment = () =>
+				orchestrator.scheduler.list().find((item) => item.request.role === "reviewer");
+			await vi.waitFor(() => expect(reviewerAssignment()?.status).toBe("running"));
+			await orchestrator.scheduler.continue(plannerAssignment()!.id, "refine the plan while the reviewer runs");
+			await vi.waitFor(() => expect(["completed", "stalled", "failed"]).toContain(reviewerAssignment()?.status), {
+				timeout: 30_000,
+			});
+
+			// The verdict never landed, so the landing stays in "rebased" and no second gate rises.
+			expect((await readMerges())[0]?.state).toBe("rebased");
+			expect(orchestrator.pendingItems!().some((entry) => entry.item.kind === "landing_land")).toBe(false);
+			// The reviewer's subtask must not say succeeded: its run produced no usable review.
+			const readTasks = root.session.getToolDefinition("orchestrator_read")!;
+			const page = await readTasks.execute(
+				"page",
+				{ resource: `task/${taskId}` } as never,
+				undefined,
+				undefined,
+				undefined as never,
+			);
+			const subtaskRows = (page.details as { subtasks: { role: string; state: string }[] }).subtasks;
+			expect(subtaskRows.find((row) => row.role === "reviewer")?.state).toBe("failed");
+			// The feedback steers the settled lead through continue(), so it becomes the next
+			// attempt's instruction: the append-only transcript carries it even though the later
+			// reviewer-completed notify overwrites record.message.
+			await vi.waitFor(() => {
+				const leadMessages = orchestrator.scheduler.host.session(leadAssignment.agentId!).messages;
+				expect(
+					leadMessages.some(
+						(message) => "content" in message && JSON.stringify(message.content).includes("复查结论未能记录"),
+					),
+				).toBe(true);
+			});
+		},
+	);
+
+	it("voids a stale verdict when the reviewer was continued without re-reporting", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-stale-verdict-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager, role }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				if (role === "reviewer") {
+					// A transport error with retries off settles the run as stalled, which keeps the
+					// reported verdict alive until the attempt is continued.
+					child.settingsManager.setRetryEnabled(false);
+					child.setResponses([
+						fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+							stopReason: "toolUse",
+						}),
+						(context: TranscriptContext) => {
+							const ids: string[] = [];
+							for (const message of context.messages) {
+								if (message.role !== "assistant") continue;
+								for (const block of message.content) {
+									if (block.type === "toolCall" && block.name === "validation")
+										ids.push((block as ToolCall).id);
+								}
+							}
+							const validationCallId = ids.at(-1);
+							if (!validationCallId) throw new Error("Reviewer script ran before its validation call");
+							return fauxAssistantMessage(
+								[
+									fauxToolCall("orchestrator_report", {
+										state: "ready",
+										summary: "复查通过",
+										verdict: "passed",
+										scope: ["rebased branch"],
+										evidence: [
+											{
+												claim: "diff-check clean after the rebase",
+												validationCallId,
+											},
+										],
+									}),
+								],
+								{ stopReason: "toolUse" },
+							);
+						},
+						fauxAssistantMessage("half way", {
+							stopReason: "error",
+							errorMessage: "429 Too Many Requests",
+						}),
+					]);
+				} else {
+					child.setResponses([fauxAssistantMessage("evidence ready")]);
+				}
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the exporter",
+			request: "wire the exporter",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the exporter");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+		leadHarness.appendResponses([
+			fauxAssistantMessage("steered"),
+			fauxAssistantMessage("steered again"),
+			fauxAssistantMessage("closing"),
+		]);
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		leadHarness.appendResponses([fauxAssistantMessage("drafting"), fauxAssistantMessage("steered")]);
+		await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "导出可用",
+				done: [{ claim: "导出 CSV", check: "manual" }],
+				assumptions: ["CSV 来自 stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "planner",
+			objective: "实现导出",
+		});
+		await vi.waitFor(() =>
+			expect(orchestrator.scheduler.list().find((item) => item.request.task === "实现导出")?.status).toBe(
+				"completed",
+			),
+		);
+
+		const deliver = () =>
+			runTool(lead, "orchestrator_deliver", {
+				taskId,
+				summary: "导出可用",
+				done: [{ index: 0, detail: "手工核对过导出" }],
+			});
+		await deliver();
+		const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		if (!delivery) throw new Error("No delivery decision was raised");
+		await orchestrator.answerPending!(delivery.id, "批准");
+
+		const readMerges = async () => {
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
+			return items;
+		};
+		const landingId = (await readMerges())[0]?.landingId;
+		if (!landingId) throw new Error("No landing was registered");
+
+		leadHarness.appendResponses([
+			fauxAssistantMessage("spare one"),
+			fauxAssistantMessage("spare two"),
+			fauxAssistantMessage("spare three"),
+		]);
+		const gateOne = await runTool<{ gate?: string; pendingId?: string }>(root.session, "orchestrator_approve", {
+			landingId,
+		});
+		expect(gateOne.gate).toBe("landing_request");
+		await orchestrator.answerPending!(gateOne.pendingId!, "批准");
+		await vi.waitFor(async () => expect((await readMerges())[0]?.state).toBe("rebased"));
+
+		// The re-check reports a passing verdict on attempt 1 and then stalls; continuing the
+		// reviewer to attempt 2 without a re-report must void the verdict, not land the branch.
+		const reviewerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.role === "reviewer");
+		await vi.waitFor(() => expect(reviewerAssignment()?.status).toBe("stalled"));
+		const reviewerHarness = harnesses.find((child) => child.session.sessionId === reviewerAssignment()?.agentId);
+		if (!reviewerHarness) throw new Error("Reviewer harness was not recorded");
+		reviewerHarness.appendResponses([fauxAssistantMessage("closing without a re-report")]);
+		await orchestrator.scheduler.continue(reviewerAssignment()!.id, "continue the review without re-reporting");
+		await vi.waitFor(() => expect(reviewerAssignment()?.status).toBe("completed"), { timeout: 30_000 });
+
+		// The stale verdict never applied: the landing stays in "rebased" and no second gate rises.
+		expect((await readMerges())[0]?.state).toBe("rebased");
+		expect(orchestrator.pendingItems!().some((entry) => entry.item.kind === "landing_land")).toBe(false);
+		// The feedback steers the settled lead through continue(), so it lands in the lead's
+		// append-only transcript as the next attempt's instruction.
+		await vi.waitFor(() => {
+			const leadMessages = orchestrator.scheduler.host.session(leadAssignment.agentId!).messages;
+			expect(
+				leadMessages.some(
+					(message) => "content" in message && JSON.stringify(message.content).includes("旧结论不再适用"),
+				),
+			).toBe(true);
+		});
+	});
+
 	it("holds the second gate behind the task's other open answer and raises it when freed", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-held-gate-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1193,7 +1627,11 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(expectation.id, "确认");
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
 
-		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "planner",
+			objective: "实现导出",
+		});
 		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
 		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
 
@@ -1209,11 +1647,9 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(delivery.id, "批准");
 
 		const readMerges = async () => {
-			const { items } = await runTool<{ items: Array<{ landingId: string; state: string }> }>(
-				root.session,
-				"orchestrator_read",
-				{ resource: "merges" },
-			);
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
 			return items;
 		};
 		const landingId = (await readMerges())[0]?.landingId;
@@ -1260,7 +1696,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-harness-commit-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1338,7 +1777,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-delete-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1402,7 +1844,10 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(workerStarted).toBe(true));
 
 		// Cancelling returns before the worker's run has ended; deleting right after must wait for it.
-		await runTool(root.session, "orchestrator_task_cancel", { taskId, reason: "用户不要了" });
+		await runTool(root.session, "orchestrator_task_cancel", {
+			taskId,
+			reason: "用户不要了",
+		});
 		expect(orchestrator.scheduler.isWorktreeInUse(worktreeId)).toBe(true);
 		let outcome: string | undefined;
 		const deleting = orchestrator.deleteNode({ taskId }).then(
@@ -1428,7 +1873,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-capture-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1452,13 +1900,26 @@ describe("interactive orchestration bindings", () => {
 				outcome: "按钮叫 Save",
 				done: [{ claim: "按钮文案", check: "manual" }],
 				assumptions: ["只改文案"],
-				visuals: [{ claim: "保存按钮", form: "ascii", sourceQuote: "save button", draft: "[ Save ]" }],
+				visuals: [
+					{
+						claim: "保存按钮",
+						form: "ascii",
+						sourceQuote: "save button",
+						draft: "[ Save ]",
+					},
+				],
 			});
 		expect((await draftExpectation()).asked).toBe("capture");
 		const question = orchestrator.pendingItems!().find((entry) => entry.item.blocksWhat?.includes("界面确认"))?.item;
-		expect(question?.options[0]).toMatchObject({ id: "agents-md", label: "tui" });
+		expect(question?.options[0]).toMatchObject({
+			id: "agents-md",
+			label: "tui",
+		});
 		await orchestrator.answerPending!(question!.id, "确认");
-		expect(root.settingsManager.getOrchestrationCapture()).toMatchObject({ mode: "tui", source: "agents-md" });
+		expect(root.settingsManager.getOrchestrationCapture()).toMatchObject({
+			mode: "tui",
+			source: "agents-md",
+		});
 		await vi.waitFor(() => {
 			const record = orchestrator.scheduler.inspect(leadAssignment.id);
 			expect(
@@ -1479,7 +1940,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -1555,7 +2019,10 @@ describe("interactive orchestration bindings", () => {
 		// Two closes run concurrently; each must start its own head.
 		await Promise.all(
 			[results[0]!.taskId, results[1]!.taskId].map((taskId) =>
-				runTool(root.session, "orchestrator_task_cancel", { taskId, reason: "free a slot" }),
+				runTool(root.session, "orchestrator_task_cancel", {
+					taskId,
+					reason: "free a slot",
+				}),
 			),
 		);
 		await vi.waitFor(() => {
@@ -1566,10 +2033,17 @@ describe("interactive orchestration bindings", () => {
 
 	it("creates and sends a plain subagent without a delegate path or confirmation ceremony", async () => {
 		let orchestrator: Orchestrator | undefined;
-		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });
+		const root = await createHarness({
+			extensionFactories: [createOrchestratorExtension(() => orchestrator)],
+		});
 		harnesses.push(root);
 		orchestrator = await attach(root);
-		const ui = createTestUiContext({ setWidget: vi.fn(), setStatus: vi.fn(), confirm: vi.fn(), select: vi.fn() });
+		const ui = createTestUiContext({
+			setWidget: vi.fn(),
+			setStatus: vi.fn(),
+			confirm: vi.fn(),
+			select: vi.fn(),
+		});
 		await root.session.bindExtensions({ mode: "tui", uiContext: ui });
 		root.setResponses([
 			fauxAssistantMessage(
@@ -1586,7 +2060,13 @@ describe("interactive orchestration bindings", () => {
 				const child = orchestrator!.scheduler.host.list(root.session.sessionId)[0];
 				if (!child) throw new Error("Subagent was not created");
 				return fauxAssistantMessage(
-					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "fix the parser" })],
+					[
+						fauxToolCall("subagents", {
+							action: "send",
+							sessionId: child.id,
+							message: "fix the parser",
+						}),
+					],
 					{ stopReason: "toolUse" },
 				);
 			},
@@ -1638,7 +2118,9 @@ describe("interactive orchestration bindings", () => {
 				task: `check ${role} capabilities`,
 				...(role === "worker" ? { skipPlanningReason: "trivial capability assertion" } : {}),
 				...(target
-					? { assignmentPacket: testAssignmentPacket(role, `check ${role} capabilities`, target.id) }
+					? {
+							assignmentPacket: testAssignmentPacket(role, `check ${role} capabilities`, target.id),
+						}
 					: {}),
 			});
 			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
@@ -1664,7 +2146,10 @@ describe("interactive orchestration bindings", () => {
 					capabilities: {
 						rolePolicy: {
 							allowedToolNames: string[];
-							actionRules: Array<{ toolName: string; allowedActions: string[] }>;
+							actionRules: Array<{
+								toolName: string;
+								allowedActions: string[];
+							}>;
 						};
 						expectedRoleToolsAreAvailabilityGuarantee: false;
 						attemptState: string;
@@ -1721,7 +2206,10 @@ describe("interactive orchestration bindings", () => {
 			undefined as never,
 		);
 		expect(detail.details).toMatchObject({
-			capabilities: { tools: [{ name: "write", parameters: { type: "object" } }], requestedToolName: "write" },
+			capabilities: {
+				tools: [{ name: "write", parameters: { type: "object" } }],
+				requestedToolName: "write",
+			},
 		});
 		expect(orchestrator.scheduler.list()).toEqual([]);
 	});
@@ -1742,20 +2230,32 @@ describe("interactive orchestration bindings", () => {
 					parameters: Type.Object({}),
 					exposure: tool.exposure,
 					...(tool.name === "prepared_hidden"
-						? { prepareLoadout: () => ({ hiddenDeclarations: ["prepared_hidden"] }) }
+						? {
+								prepareLoadout: () => ({
+									hiddenDeclarations: ["prepared_hidden"],
+								}),
+							}
 						: {}),
-					execute: async () => ({ content: [{ type: "text", text: "unused" }], details: {} }),
+					execute: async () => ({
+						content: [{ type: "text", text: "unused" }],
+						details: {},
+					}),
 				});
 			}
 		};
-		const root = await createHarness({ extensionFactories: [capabilityExtension] });
+		const root = await createHarness({
+			extensionFactories: [capabilityExtension],
+		});
 		harnesses.push(root);
 		let childHarness: Harness | undefined;
 		let actualProviderDeclarations: string[] = [];
 		const orchestrator = await createOrchestrator({
 			session: root.session,
 			createChildSession: async ({ sessionManager }) => {
-				const child = await createHarness({ sessionManager, extensionFactories: [capabilityExtension] });
+				const child = await createHarness({
+					sessionManager,
+					extensionFactories: [capabilityExtension],
+				});
 				childHarness = child;
 				harnesses.push(child);
 				child.setResponses([
@@ -1982,7 +2482,10 @@ describe("interactive orchestration bindings", () => {
 			execute: async (_id, _params, _signal, _onUpdate, context) => {
 				signalPauseStarted();
 				await pauseGate;
-				const nested = await context.executeTool("write", { path: target, content: "must not land\\n" });
+				const nested = await context.executeTool("write", {
+					path: target,
+					content: "must not land\\n",
+				});
 				return {
 					content: [{ type: "text", text: `nestedWriteError=${nested.isError}` }],
 					details: { nestedWriteError: nested.isError },
@@ -1999,7 +2502,9 @@ describe("interactive orchestration bindings", () => {
 				childHarness = child;
 				child.session.registerCustomTool(pauseTool);
 				child.setResponses([
-					fauxAssistantMessage([fauxToolCall("pause_for_cancellation", {})], { stopReason: "toolUse" }),
+					fauxAssistantMessage([fauxToolCall("pause_for_cancellation", {})], {
+						stopReason: "toolUse",
+					}),
 					fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], { stopReason: "toolUse" }),
 					fauxAssistantMessage(
 						[
@@ -2067,7 +2572,9 @@ describe("interactive orchestration bindings", () => {
 	});
 
 	it("binds root findings access to the active leaf token", async () => {
-		const root = await createHarness({ sessionManager: projectSessionManager() });
+		const root = await createHarness({
+			sessionManager: projectSessionManager(),
+		});
 		harnesses.push(root);
 		await attach(root);
 		const anchor = root.sessionManager.appendCustomEntry("branch.anchor", {});
@@ -2080,18 +2587,34 @@ describe("interactive orchestration bindings", () => {
 
 	it("archives every chunk of a long scout report for retrieval", async () => {
 		const report = "finding-🙂".repeat(5000);
-		const root = await createHarness({ sessionManager: projectSessionManager() });
+		const root = await createHarness({
+			sessionManager: projectSessionManager(),
+		});
 		harnesses.push(root);
 		const orchestrator = await attach(root, report);
-		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "inspect long report archive" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "scout",
+			task: "inspect long report archive",
+		});
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
 		const archived = await runFindingsTool(root, { action: "list" });
-		const listing = archived.details as { items: Array<{ path: string; title: string }> };
+		const listing = archived.details as {
+			items: Array<{ path: string; title: string }>;
+		};
 		const refs = listing.items.filter((finding) => finding.title.includes("inspect long report archive"));
 		expect(refs).toHaveLength(1);
-		const inspected = await runFindingsTool(root, { action: "inspect", path: refs[0]!.path });
+		const inspected = await runFindingsTool(root, {
+			action: "inspect",
+			path: refs[0]!.path,
+		});
 		const chunks = (
-			inspected.details as { entries: Array<{ finding: string; evidence: string[]; chunkIndex: number }> }
+			inspected.details as {
+				entries: Array<{
+					finding: string;
+					evidence: string[];
+					chunkIndex: number;
+				}>;
+			}
 		).entries;
 		expect(chunks.length).toBeGreaterThan(1);
 		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
@@ -2101,10 +2624,15 @@ describe("interactive orchestration bindings", () => {
 
 	it("keeps a completed scout archive unchanged when restoring the scheduler", async () => {
 		const report = "finding-🙂".repeat(7000);
-		const root = await createHarness({ sessionManager: projectSessionManager() });
+		const root = await createHarness({
+			sessionManager: projectSessionManager(),
+		});
 		harnesses.push(root);
 		const orchestrator = await attach(root, report);
-		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "archive report recovery" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "scout",
+			task: "archive report recovery",
+		});
 		await vi.waitFor(() =>
 			expect(orchestrator.scheduler.inspect(task.id)).toMatchObject({
 				status: "completed",
@@ -2123,18 +2651,30 @@ describe("interactive orchestration bindings", () => {
 			item.title.includes("archive report recovery"),
 		);
 		expect(refsAfter.map((item) => item.path)).toEqual(refsBefore.map((item) => item.path));
-		const inspected = await runFindingsTool(root, { action: "inspect", path: refsAfter[0]!.path });
-		const chunks = (inspected.details as { entries: Array<{ finding: string; chunkIndex: number }> }).entries;
+		const inspected = await runFindingsTool(root, {
+			action: "inspect",
+			path: refsAfter[0]!.path,
+		});
+		const chunks = (
+			inspected.details as {
+				entries: Array<{ finding: string; chunkIndex: number }>;
+			}
+		).entries;
 		chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 		expect(chunks).toHaveLength(Math.ceil(Array.from(report).length / 12000));
 		expect(chunks.map((chunk) => chunk.finding).join("")).toBe(report);
 	});
 
 	it("keeps scout attempts in one persistent artifact per assignment", async () => {
-		const root = await createHarness({ sessionManager: projectSessionManager() });
+		const root = await createHarness({
+			sessionManager: projectSessionManager(),
+		});
 		harnesses.push(root);
 		const orchestrator = await attach(root, "first scout report");
-		const task = await orchestrator.scheduler.delegate({ role: "scout", task: "continue scout attempt" });
+		const task = await orchestrator.scheduler.delegate({
+			role: "scout",
+			task: "continue scout attempt",
+		});
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).scoutArchiveStatus).toBe("complete"));
 		const previous = orchestrator.scheduler.inspect(task.id);
 		expect(previous.scoutArchiveError).toBeUndefined();
@@ -2182,8 +2722,15 @@ describe("interactive orchestration bindings", () => {
 		);
 		expect(finalItems).toHaveLength(1);
 		expect(finalItems[0]!.path).toBe(initialItems[0]!.path);
-		const result = await runFindingsTool(root, { action: "inspect", path: finalItems[0]!.path });
-		const attempts = (result.details as { entries: Array<{ sourceAttempt: number; finding: string }> }).entries;
+		const result = await runFindingsTool(root, {
+			action: "inspect",
+			path: finalItems[0]!.path,
+		});
+		const attempts = (
+			result.details as {
+				entries: Array<{ sourceAttempt: number; finding: string }>;
+			}
+		).entries;
 		expect(attempts.map((item) => item.sourceAttempt).sort()).toEqual([1, 2]);
 		expect(attempts.map((item) => item.finding).sort()).toEqual(["continued scout report", "first scout report"]);
 	});
@@ -2192,7 +2739,10 @@ describe("interactive orchestration bindings", () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-wake-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
-		const root = await createHarness({ cwd: testRoot, sessionManager: SessionManager.inMemory(repo) });
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
 		harnesses.push(root);
 		runGit(testRoot, ["init", "-b", "main", repo]);
 		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
@@ -2272,7 +2822,11 @@ describe("interactive orchestration bindings", () => {
 		leadHarness.appendResponses([fauxAssistantMessage("starting work")]);
 		await orchestrator.answerPending!(pending.id, "确认");
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
-		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "scout", objective: "inspect the parser" });
+		await runTool(lead, "orchestrator_subtask_create", {
+			taskId,
+			role: "scout",
+			objective: "inspect the parser",
+		});
 		const scoutAssignment = () =>
 			orchestrator.scheduler.list().find((item) => item.request.task === "inspect the parser");
 		await vi.waitFor(() => expect(scoutAssignment()?.status).toBe("running"));
@@ -2318,10 +2872,15 @@ describe("interactive orchestration bindings", () => {
 
 	it("keeps the orchestrator loadout after newly registered tools activate", async () => {
 		let orchestrator: Orchestrator | undefined;
-		const root = await createHarness({ extensionFactories: [createOrchestratorExtension(() => orchestrator)] });
+		const root = await createHarness({
+			extensionFactories: [createOrchestratorExtension(() => orchestrator)],
+		});
 		harnesses.push(root);
 		orchestrator = await attach(root);
-		await root.session.bindExtensions({ mode: "tui", uiContext: createTestUiContext() });
+		await root.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext(),
+		});
 		root.session.setActiveToolsByName([...root.session.getActiveToolNames(), "bash", "write"]);
 		root.setResponses([fauxAssistantMessage("no direct execution")]);
 		await root.session.prompt("continue");
@@ -2343,8 +2902,15 @@ describe("interactive orchestration bindings", () => {
 				parameters: Type.Object({}),
 				exposure: "codemode",
 				execute: async (_id, _params, _signal, _onUpdate, ctx) => {
-					const write = await ctx.executeTool("write", { path: target, content: "changed\n" });
-					const edit = await ctx.executeTool("edit", { path: target, oldText: "original", newText: "changed" });
+					const write = await ctx.executeTool("write", {
+						path: target,
+						content: "changed\n",
+					});
+					const edit = await ctx.executeTool("edit", {
+						path: target,
+						oldText: "original",
+						newText: "changed",
+					});
 					const text = [write, edit]
 						.map((outcome) => (outcome.result.content[0] as { text?: string } | undefined)?.text ?? "")
 						.join(" | ");
@@ -2357,7 +2923,10 @@ describe("interactive orchestration bindings", () => {
 		target = join(root.tempDir, "guarded.txt");
 		writeFileSync(target, "original\n");
 		await attach(root);
-		await root.session.bindExtensions({ mode: "tui", uiContext: createTestUiContext() });
+		await root.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext(),
+		});
 		root.setResponses([fauxAssistantMessage("ready")]);
 		await root.session.prompt("hello");
 		root.session.setActiveToolsByName([...root.session.getActiveToolNames(), "nested_writer", "write", "edit"]);
@@ -2396,7 +2965,10 @@ describe("interactive orchestration bindings", () => {
 		);
 		runtimes.push(runtime);
 		root.setResponses([fauxAssistantMessage("report received")]);
-		const task = await first.scheduler.delegate({ role: "scout", task: "inspect code" });
+		const task = await first.scheduler.delegate({
+			role: "scout",
+			task: "inspect code",
+		});
 		await vi.waitFor(() => expect(first.scheduler.inspect(task.id).status).toBe("completed"));
 		await root.session.waitForIdle();
 		const childId = first.scheduler.inspect(task.id).agentId!;

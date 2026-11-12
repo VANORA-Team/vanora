@@ -310,6 +310,8 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			scope: string[];
 			evidence: { claim: string; validationCallId?: string }[];
 			notRun: string[];
+			/** The attempt the reviewer reported on; a continued attempt invalidates the verdict. */
+			attempt: number;
 		}
 	>();
 	const currentBranchId = () => root.sessionManager.getLeafId() ?? root.sessionId;
@@ -664,7 +666,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							recordVerdict: (verdict) => {
 								const assignmentId = taskStore.requireSubtask(verdict.subtaskId).assignmentId;
 								if (!assignmentId) throw new Error("This subtask has no scheduler assignment to review");
-								pendingVerdicts.set(assignmentId, { ...verdict });
+								pendingVerdicts.set(assignmentId, {
+									...verdict,
+									// Stamped now, not at configure time: a resumed reviewer re-reports on its
+									// fresh attempt, and only the attempt the verdict was given on may apply.
+									attempt: getScheduler().inspect(assignmentId).attempt,
+								});
 							},
 						}),
 					);
@@ -791,8 +798,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			const pending = pendingVerdicts.get(event.task.id);
 			if (!pending) return;
 			if (event.task.status !== "completed") {
-				// An interrupted attempt still holds its verdict for when it resumes; a dead one takes
-				// it away, so the lead learns to arrange another review instead of waiting for nothing.
+				// An interrupted attempt holds its verdict until it resumes (which advances the attempt
+				// and voids the verdict below) or dies; a dead one takes it away, so the lead learns to
+				// arrange another review instead of waiting for nothing.
 				if (event.task.status === "failed" || event.task.status === "cancelled") {
 					pendingVerdicts.delete(event.task.id);
 					try {
@@ -809,6 +817,25 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					} catch {
 						// The subtask or task is gone; the leaked entry is what this consumed.
 					}
+				}
+				return;
+			}
+			if (pending.attempt !== event.task.attempt) {
+				// The attempt was continued after the reviewer reported: the verdict describes work
+				// that no longer exists, so it must not endorse the new attempt's code.
+				pendingVerdicts.delete(event.task.id);
+				try {
+					const task = taskStore.requireTask(taskStore.requireSubtask(pending.subtaskId).taskId);
+					if (task.leadAssignmentId)
+						void getScheduler()
+							.sendAssignment(
+								task.leadAssignmentId,
+								`复查结论针对第 ${pending.attempt} 次尝试，但该复查已被继续到第 ${event.task.attempt} 次，旧结论不再适用。请重新安排审查，或重新请求交付。`,
+								{ kind: "feedback", continueIdle: true },
+							)
+							.catch(() => undefined);
+				} catch {
+					// The subtask or task is gone; the leaked entry is what this consumed.
 				}
 				return;
 			}
@@ -859,6 +886,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							.catch(() => undefined);
 				} catch {
 					// The subtask or task is gone; the leaked entry is what this consumed.
+				}
+				// The attempt produced no usable review, so it must not end as succeeded in the store;
+				// a verdict-carrying report leaves the subtask running until this settles it, and
+				// finish (which runs after this) only touches running or interrupted subtasks.
+				try {
+					const subtask = taskStore.subtaskByAssignment(event.task.id);
+					if (subtask && (subtask.state === "running" || subtask.state === "interrupted"))
+						taskStore.moveSubtask(subtask.id, "failed");
+				} catch {
+					// The subtask is gone; the notification above is what this consumed.
 				}
 			}
 		};
@@ -912,6 +949,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}
 		};
 		scheduler.subscribe((event) => {
+			// A review verdict is registered before the reviewer's subtask is settled: the store only
+			// says "succeeded" for an attempt whose outcome actually landed, and a verdict that fails
+			// to register below marks the subtask failed instead.
+			applyPendingVerdict(event);
 			// Scheduler statuses end in the store: every finished or interrupted assignment updates
 			// the subtask that assignment runs, whatever the role.
 			if (event.type === "task") {
@@ -1536,6 +1577,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				taskStore.answerPending(pendingId, answer);
 				try {
 					await routeAnswer(item, answer);
+				} catch (error) {
+					// The answer is recorded but routing failed: put the open question back so the user
+					// can answer again instead of a silent slot that consumed their answer.
+					taskStore.restorePending(item);
+					throw error;
 				} finally {
 					// The answer frees the task's one open slot: a second merge gate held behind it rises now.
 					if (item.taskId) raiseHeldLandGates(item.taskId);

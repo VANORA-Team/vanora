@@ -721,7 +721,9 @@ describe("orchestrator_report", () => {
 			evidence: [{ claim: "测试通过", validationCallId: "v-pass" }],
 		});
 		expect(verdicts).toEqual(["passed"]);
-		expect(store.requireSubtask(reviewer.id).state).toBe("succeeded");
+		// A verdict-carrying report defers the settle: the subtask stays running until
+		// the verdict registers on the attempt's completion.
+		expect(store.requireSubtask(reviewer.id).state).toBe("running");
 	});
 
 	it("rejects a conclusive verdict that claims no evidence", async () => {
@@ -846,6 +848,9 @@ describe("orchestrator_approve and orchestrator_delete", () => {
 		const { store, task, host } = setup();
 		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
 		store.updateLanding(landing.id, { checkedAt: 5 });
+		// A checked landing needs a dispatched worker or planner as the re-check anchor.
+		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
+		store.setSubtaskAssignment(worker.id, "as-w");
 		const approve = createOrchestratorApproveTool(host);
 		const outcome = (await run(approve, { landingId: landing.id })) as { gate: string; pendingId: string };
 		expect(outcome.gate).toBe("landing_request");
@@ -855,6 +860,29 @@ describe("orchestrator_approve and orchestrator_delete", () => {
 		store.answerPending(pending!.id, "批准");
 		store.updateLanding(landing.id, { requestedAt: 5 });
 		expect(((await run(approve, { landingId: landing.id })) as { gate: string }).gate).toBe("landing_land");
+	});
+
+	it("refuses a checked landing's first gate without a dispatched worker or planner anchor", async () => {
+		const { store, task, host } = setup();
+		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
+		store.updateLanding(landing.id, { checkedAt: 5 });
+		const approve = createOrchestratorApproveTool(host);
+		await expect(run(approve, { landingId: landing.id })).rejects.toThrow(
+			/has no dispatched worker or planner subtask to re-check against/,
+		);
+		// Refusing must not have raised anything.
+		expect(store.openPending()).toHaveLength(0);
+		// A reviewer-only dispatch is not an anchor either.
+		const reviewer = store.addSubtask({ taskId: task.id, role: "reviewer" });
+		store.setSubtaskAssignment(reviewer.id, "as-r");
+		await expect(run(approve, { landingId: landing.id })).rejects.toThrow(
+			/has no dispatched worker or planner subtask to re-check against/,
+		);
+		// Once a worker is dispatched the raise goes through.
+		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
+		store.setSubtaskAssignment(worker.id, "as-w");
+		const outcome = (await run(approve, { landingId: landing.id })) as { gate: string };
+		expect(outcome.gate).toBe("landing_request");
 	});
 
 	it("deletes an abandoned task with its worktree and sub agents, and refuses a live one", async () => {

@@ -320,4 +320,24 @@ describe("TaskStore persistence", () => {
 		expect(answered.answeredAt).toBeGreaterThan(0);
 		expect(restored.openPending()).toHaveLength(0);
 	});
+
+	it("restores a pending item exactly as it was before its answer", () => {
+		const saved = persisting("root-session");
+		const store = new TaskStore(saved.persist);
+		store.addPending({ category: "acceptance", question: "接受吗", options: [], blocking: "global" });
+		const restored = TaskStore.restore(saved.entries, "root-session");
+		const item = restored.openPending()[0]!;
+		restored.answerPending(item.id, "是");
+		expect(restored.openPending()).toHaveLength(0);
+		expect(restored.answeredPending().map((entry) => entry.question)).toEqual(["接受吗"]);
+
+		// Routing the answer failed: put the untouched question back so it can be answered again.
+		restored.restorePending(item);
+		expect(restored.answeredPending()).toEqual([]);
+		const reopened = restored.openPending();
+		expect(reopened).toHaveLength(1);
+		expect(reopened[0]).toEqual(item);
+		const reanswered = restored.answerPending(reopened[0]!.id, "否");
+		expect(reanswered.answer).toBe("否");
+	});
 });

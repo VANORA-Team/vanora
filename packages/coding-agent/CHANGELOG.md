@@ -117,6 +117,7 @@
 
 ### Changed
 
+- A reviewer's conclusive verdict defers the subtask settle: `orchestrator_report` settles the reviewer subtask only for non-verdict reports; a verdict registers when the review attempt completes, and a failed registration marks the subtask failed and sends the reason to the lead to arrange another review.
 - A held second merge gate is no longer dropped silently: when raising the `land` approval fails because another pending item of the task is open, the hold survives and the lead is told the gate waits behind that answer; when it fails on its own merits (nothing else pending), the hold is dropped and the lead always learns the concrete reason and what to clear before re-raising with `orchestrator_approve` — before, the hold vanished without a trace and the guidance pointed at an approval that would hit the identical refusal.
 - A failed re-check dispatch after the first gate's approval no longer strands the landing in `rebased`: the landing retreats past gate one (checked with the check time cleared, task out of integrating) and the lead gets the failure reason, so the next cycle redoes the rebase and re-check instead of stalling with the approval consumed.
 - Reviewer creation refuses a target that is not completed: a reviewer can no longer be dispatched against a running or freshly created attempt, so its packet can never name an attempt that does not exist yet.
@@ -248,6 +249,10 @@
 - Fixed a scout or reviewer command recording a violation and writing back files that a concurrent harness commit of a worker cleaned.
 - Fixed inbox trimming dropping the oldest unread message once 100 unread entries piled up; unread entries are never dropped.
 - Fixed peer messages between plain subagents being lost on restart and their resend being swallowed as a duplicate: the recipient persists the text, redelivers it when reopened, and delivers a resend whose original never arrived.
+- A reviewer verdict that names an attempt the reviewed assignment has already superseded is voided instead of recorded: the verdict is dropped, the lead is told the old conclusion no longer applies, and the stale attempt's runs can no longer endorse newer code.
+- A pending answer whose routing fails is restored to its open state instead of being consumed, so the question can be answered again; the answer never half-applies.
+- Continuing a settled assignment clears its recorded validations: the old attempt's runs no longer endorse the new attempt's code.
+- Raising a first-gate re-check approval without a dispatched worker or planner subtask to anchor on is refused with a plain explanation instead of stranding the landing.
 
 ## [1.4.0] - 2026-10-21
 
