@@ -496,7 +496,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		// The lead's base sync: the task's branch is rebased onto the source branch, but only once
 		// no agent still runs in either worktree.
 		integrateWorktree: worktreeManager
-			? async (sourceId, targetId) => {
+			? async (sourceId, targetId, commitTitle) => {
 					const scheduler = getScheduler();
 					const inUse = scheduler.isWorktreeInUse(sourceId) || scheduler.isWorktreeInUse(targetId);
 					if (inUse) {
@@ -506,7 +506,11 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							`Worktree "${name}" is used by a running agent; stop its subtasks, then integrate again`,
 						);
 					}
-					const outcome = await worktreeManager.integrate(sourceId, targetId);
+					const outcome = await worktreeManager.integrate(
+						sourceId,
+						targetId,
+						commitTitle === undefined ? undefined : { commitTitle },
+					);
 					return { state: outcome.state, ...(outcome.message ? { message: outcome.message } : {}) };
 				}
 			: undefined,

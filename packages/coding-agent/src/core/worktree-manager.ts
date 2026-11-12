@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
+import { reapplyConflictedBranch } from "./merge-queue.ts";
+
 export interface WorktreeManagerOptions {
 	repoPath: string;
 	worktreeRoot?: string;
@@ -391,13 +393,15 @@ export class WorktreeManager {
 
 	/** Drops a half-done rebase in a worktree; a no-op when no rebase is in progress. */
 	async abortRebase(id: string): Promise<void> {
-		return this.withLock(async () => {
-			await this.ensureReady();
-			const records = await this.refreshRegistry();
-			const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
-			if (!record) throw new Error(`Worktree ${id} is unknown or missing`);
-			await this.git(record.path, ["rebase", "--abort"]);
-		});
+		return this.withLock(() => this.doAbortRebase(id));
+	}
+
+	private async doAbortRebase(id: string): Promise<void> {
+		await this.ensureReady();
+		const records = await this.refreshRegistry();
+		const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
+		if (!record) throw new Error(`Worktree ${id} is unknown or missing`);
+		await this.git(record.path, ["rebase", "--abort"]);
 	}
 
 	/**
@@ -409,53 +413,56 @@ export class WorktreeManager {
 	 * and committed by `commitAll`. Returns the conflicted paths.
 	 */
 	async reapplyOnto(id: string, ontoSha: string): Promise<{ conflicts: string[]; previousHead: string }> {
-		return this.withLock(async () => {
-			await this.ensureReady();
-			if (id === "root") throw new Error("The harness never rewrites the primary worktree");
-			const records = await this.refreshRegistry();
-			const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
-			if (!record) throw new Error(`Worktree ${id} is unknown or missing`);
-			const cwd = record.path;
-			await this.requireCommittable(cwd);
-			const status = await this.git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-			if (status.code !== 0 || status.stdout)
-				throw new Error(`Reapplying requires a clean worktree; ${cwd} has uncommitted changes`);
-			const head = await this.git(cwd, ["rev-parse", "HEAD"]);
-			if (head.code !== 0) throw new Error(`Could not read HEAD of ${cwd}: ${head.stderr.trim()}`);
-			const previousHead = head.stdout.trim();
-			const base = await this.git(cwd, ["merge-base", previousHead, ontoSha]);
-			if (base.code !== 0 || !base.stdout.trim())
-				throw new Error(`The branch in ${cwd} shares no history with ${ontoSha}: ${base.stderr.trim()}`);
-			// The patch goes straight to a file: decoding it would corrupt non-UTF-8 content.
-			const patch = resolve(this.gitCommonDir, `vanora-reapply-${randomUUID()}.patch`);
-			try {
-				const diff = await this.git(cwd, [
-					"diff",
-					"--binary",
-					"--full-index",
-					`--output=${patch}`,
-					base.stdout.trim(),
-					previousHead,
-				]);
-				if (diff.code !== 0) throw new Error(`Could not diff the branch in ${cwd}: ${diff.stderr.trim()}`);
-				const kept = await this.git(cwd, ["update-ref", `refs/vanora/reapplied/${id}`, previousHead]);
-				if (kept.code !== 0) throw new Error(`Could not keep the previous head of ${cwd}: ${kept.stderr.trim()}`);
-				const moved = await this.git(cwd, ["reset", "-q", "--hard", ontoSha]);
-				if (moved.code !== 0) throw new Error(`Could not move ${cwd} onto ${ontoSha}: ${moved.stderr.trim()}`);
-				if ((await lstat(patch)).size === 0) return { conflicts: [], previousHead };
-				const applied = await this.git(cwd, ["apply", "--3way", "--whitespace=nowarn", patch]);
-				const unmerged = await this.git(cwd, ["diff", "--name-only", "--diff-filter=U", "-z"]);
-				const conflicts = unmerged.stdout.split("\0").filter(Boolean);
-				if (applied.code !== 0 && conflicts.length === 0) {
-					// Nothing was left to resolve, so the patch failed outright: put the branch back.
-					await this.git(cwd, ["reset", "-q", "--hard", previousHead]);
-					throw new Error(`Could not reapply the branch in ${cwd}: ${applied.stderr.trim()}`);
-				}
-				return { conflicts, previousHead };
-			} finally {
-				await rm(patch, { force: true });
+		return this.withLock(() => this.doReapplyOnto(id, ontoSha));
+	}
+
+	private async doReapplyOnto(id: string, ontoSha: string): Promise<{ conflicts: string[]; previousHead: string }> {
+		await this.ensureReady();
+		if (id === "root") throw new Error("The harness never rewrites the primary worktree");
+		const records = await this.refreshRegistry();
+		const record = records.find((candidate) => candidate.id === id && this.ownsRecord(candidate));
+		if (!record) throw new Error(`Worktree ${id} is unknown or missing`);
+		const cwd = record.path;
+		await this.requireCommittable(cwd);
+		// Untracked files do not block a three-way apply: only the tracked tree must be clean.
+		const status = await this.git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+		if (status.code !== 0 || status.stdout)
+			throw new Error(`Reapplying requires a clean worktree; ${cwd} has uncommitted changes`);
+		const head = await this.git(cwd, ["rev-parse", "HEAD"]);
+		if (head.code !== 0) throw new Error(`Could not read HEAD of ${cwd}: ${head.stderr.trim()}`);
+		const previousHead = head.stdout.trim();
+		const base = await this.git(cwd, ["merge-base", previousHead, ontoSha]);
+		if (base.code !== 0 || !base.stdout.trim())
+			throw new Error(`The branch in ${cwd} shares no history with ${ontoSha}: ${base.stderr.trim()}`);
+		// The patch goes straight to a file: decoding it would corrupt non-UTF-8 content.
+		const patch = resolve(this.gitCommonDir, `vanora-reapply-${randomUUID()}.patch`);
+		try {
+			const diff = await this.git(cwd, [
+				"diff",
+				"--binary",
+				"--full-index",
+				`--output=${patch}`,
+				base.stdout.trim(),
+				previousHead,
+			]);
+			if (diff.code !== 0) throw new Error(`Could not diff the branch in ${cwd}: ${diff.stderr.trim()}`);
+			const kept = await this.git(cwd, ["update-ref", `refs/vanora/reapplied/${id}`, previousHead]);
+			if (kept.code !== 0) throw new Error(`Could not keep the previous head of ${cwd}: ${kept.stderr.trim()}`);
+			const moved = await this.git(cwd, ["reset", "-q", "--hard", ontoSha]);
+			if (moved.code !== 0) throw new Error(`Could not move ${cwd} onto ${ontoSha}: ${moved.stderr.trim()}`);
+			if ((await lstat(patch)).size === 0) return { conflicts: [], previousHead };
+			const applied = await this.git(cwd, ["apply", "--3way", "--whitespace=nowarn", patch]);
+			const unmerged = await this.git(cwd, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+			const conflicts = unmerged.stdout.split("\0").filter(Boolean);
+			if (applied.code !== 0 && conflicts.length === 0) {
+				// Nothing was left to resolve, so the patch failed outright: put the branch back.
+				await this.git(cwd, ["reset", "-q", "--hard", previousHead]);
+				throw new Error(`Could not reapply the branch in ${cwd}: ${applied.stderr.trim()}`);
 			}
-		});
+			return { conflicts, previousHead };
+		} finally {
+			await rm(patch, { force: true });
+		}
 	}
 
 	/** Refuses a worktree whose HEAD is detached or that is in the middle of a rebase, merge, cherry-pick or revert. */
@@ -479,6 +486,12 @@ export class WorktreeManager {
 	async integrate(
 		sourceId: string,
 		targetId: string,
+		/**
+		 * Given, a conflicted rebase is recovered in place instead of being left half-done: the
+		 * rebase is aborted, the branch's changes are reapplied onto the source, and a clean
+		 * reapply is committed under `commitTitle`.
+		 */
+		options?: { commitTitle?: string },
 	): Promise<{
 		state: "rebased" | "already_integrated" | "conflict";
 		sourceId: string;
@@ -500,7 +513,9 @@ export class WorktreeManager {
 			if (!source.branch || !target.branch)
 				throw new Error("Integration requires source and target worktrees on named branches");
 			for (const worktree of [source, target]) {
-				const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+				// Untracked files do not block a rebase: only the tracked tree must be clean, so
+				// scratch notes and reports that were never committed stay where they are.
+				const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
 				if (status.code !== 0) throw new Error(`Could not inspect worktree ${worktree.path}`);
 				if (status.stdout)
 					throw new Error(`Integration requires clean worktrees; ${worktree.path} has uncommitted changes`);
@@ -524,12 +539,34 @@ export class WorktreeManager {
 				const conflictPaths = await this.git(target.path, ["diff", "--name-only", "--diff-filter=U", "-z"]);
 				const conflicts = conflictPaths.stdout.split("\0").filter(Boolean);
 				if (conflicts.length) {
+					if (options) {
+						// No agent may run `git rebase --continue`, so the rebase is recovered here: it is
+						// aborted and the branch's changes are reapplied onto the source as plain edits.
+						// The unlocked cores are used directly: this runs inside the manager's lock.
+						const recovery = await reapplyConflictedBranch(
+							{
+								abortRebase: (id) => this.doAbortRebase(id),
+								reapplyOnto: (id, ontoSha) => this.doReapplyOnto(id, ontoSha),
+								commitAll: (id, message) => this.doCommitAll(id, message),
+							},
+							targetId,
+							sourceSha,
+							options.commitTitle,
+						);
+						return {
+							state: recovery.state,
+							sourceId,
+							targetId,
+							sourceSha,
+							message: recovery.message,
+						};
+					}
 					return {
 						state: "conflict",
 						sourceId,
 						targetId,
 						sourceSha,
-						message: `Rebase conflict in target worktree ${target.path}: ${conflicts.join(", ")}. Resolve the conflicts and run git rebase --continue there.`,
+						message: `Rebase conflict rebasing ${target.branch} onto ${source.branch} in ${target.path}: ${conflicts.join(", ")}`,
 					};
 				}
 				throw new Error(
@@ -600,26 +637,28 @@ export class WorktreeManager {
 	 * undefined when nothing changed. A failed commit unstages again and throws with git's reason.
 	 */
 	async commitAll(id: string, message: string): Promise<string | undefined> {
-		return this.withLock(async () => {
-			await this.ensureReady();
-			if (id === "root") throw new Error("The harness never commits in the primary worktree");
-			const records = await this.refreshRegistry();
-			const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
-			if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
-			await this.requireCommittable(record.path);
-			const added = await this.git(record.path, ["add", "-A"]);
-			if (added.code !== 0) throw new Error(`git add failed: ${added.stderr.trim() || added.stdout.trim()}`);
-			const staged = await this.git(record.path, ["diff", "--cached", "--quiet"]);
-			if (staged.code === 0) return undefined;
-			const committed = await this.git(record.path, ["commit", "-q", "-m", message]);
-			if (committed.code !== 0) {
-				await this.git(record.path, ["reset", "-q"]);
-				throw new Error(`git commit failed: ${committed.stderr.trim() || committed.stdout.trim()}`);
-			}
-			const head = await this.git(record.path, ["rev-parse", "HEAD"]);
-			if (head.code !== 0) throw new Error(`Could not read HEAD of ${record.path}: ${head.stderr.trim()}`);
-			return head.stdout.trim();
-		});
+		return this.withLock(() => this.doCommitAll(id, message));
+	}
+
+	private async doCommitAll(id: string, message: string): Promise<string | undefined> {
+		await this.ensureReady();
+		if (id === "root") throw new Error("The harness never commits in the primary worktree");
+		const records = await this.refreshRegistry();
+		const record = records.find((worktree) => worktree.id === id && this.ownsRecord(worktree));
+		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
+		await this.requireCommittable(record.path);
+		const added = await this.git(record.path, ["add", "-A"]);
+		if (added.code !== 0) throw new Error(`git add failed: ${added.stderr.trim() || added.stdout.trim()}`);
+		const staged = await this.git(record.path, ["diff", "--cached", "--quiet"]);
+		if (staged.code === 0) return undefined;
+		const committed = await this.git(record.path, ["commit", "-q", "-m", message]);
+		if (committed.code !== 0) {
+			await this.git(record.path, ["reset", "-q"]);
+			throw new Error(`git commit failed: ${committed.stderr.trim() || committed.stdout.trim()}`);
+		}
+		const head = await this.git(record.path, ["rev-parse", "HEAD"]);
+		if (head.code !== 0) throw new Error(`Could not read HEAD of ${record.path}: ${head.stderr.trim()}`);
+		return head.stdout.trim();
 	}
 
 	/** Throws the reason `remove(id)` would refuse, without removing anything. */

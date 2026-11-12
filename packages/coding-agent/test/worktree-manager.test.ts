@@ -298,6 +298,45 @@ describe("WorktreeManager", () => {
 		expect(await readFile(join(repo, "shared.txt"), "utf8")).toContain("<<<<<<< HEAD");
 	});
 
+	it("integrates past untracked files that were never part of a commit", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const feature = await manager.create({ name: "With scratch notes" });
+		// Scratch notes and reports the sessions keep untracked on purpose: a rebase does not need
+		// them out of the way, only the tracked tree must be clean.
+		await writeFile(join(repo, "design-record.md"), "notes\n");
+		await writeFile(join(feature.path, "scratch.log"), "noise\n");
+		await writeFile(join(feature.path, "feature.txt"), "feature\n");
+		git(feature.path, ["add", "feature.txt"]);
+		git(feature.path, ["commit", "-m", "feature edit"]);
+
+		const result = await manager.integrate(feature.id, "root");
+		expect(result.state).toBe("rebased");
+		expect(await readFile(join(repo, "design-record.md"), "utf8")).toBe("notes\n");
+		expect(await readFile(join(feature.path, "scratch.log"), "utf8")).toBe("noise\n");
+	});
+
+	it("recovers a conflicted rebase when asked: the branch sits on its source with markers, no rebase in progress", async () => {
+		const repo = await createRepository();
+		const manager = await openManager(repo, "session-a");
+		const feature = await manager.create({ name: "Conflicting task" });
+		await writeFile(join(feature.path, "shared.txt"), "feature\n");
+		git(feature.path, ["add", "shared.txt"]);
+		git(feature.path, ["commit", "-m", "feature edit"]);
+		await writeFile(join(repo, "shared.txt"), "main\n");
+		git(repo, ["add", "shared.txt"]);
+		git(repo, ["commit", "-m", "main edit"]);
+
+		// No agent may run `git rebase --continue`, so a lead's integration recovers on its own.
+		const recovered = await manager.integrate("root", feature.id, { commitTitle: "Conflicting task" });
+		expect(recovered.state).toBe("conflict");
+		// The branch moved onto the source and HEAD is on the branch again: the half-done rebase
+		// is gone, and the conflicted file keeps its markers for a worker to resolve.
+		expect(git(feature.path, ["symbolic-ref", "--short", "HEAD"])).toBe(feature.branch);
+		expect(git(feature.path, ["rev-parse", "HEAD"])).toBe(git(repo, ["rev-parse", "HEAD"]));
+		expect(await readFile(join(feature.path, "shared.txt"), "utf8")).toContain("<<<<<<<");
+	});
+
 	it("refuses to commit inside a half-done rebase, and reapplies a conflicted branch as plain edits on the mainline", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");

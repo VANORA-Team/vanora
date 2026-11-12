@@ -87,6 +87,7 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	integrateWorktree?: (
 		sourceId: string,
 		targetId: string,
+		commitTitle?: string,
 	) => Promise<{ state: "rebased" | "already_integrated" | "conflict"; message?: string }>;
 	/** Start a restored task that never ran: create its worktree and lead, then open the round. */
 	startTask?: (taskId: string) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
@@ -1400,7 +1401,7 @@ export function createOrchestratorTaskIntegrateTool(host: OrchestratorToolHost) 
 		name: "orchestrator_task_integrate",
 		label: "Integrate task branch",
 		description:
-			"Rebase this task's worktree branch onto a source branch (`sourceId`, default the primary worktree) so the task works on an up-to-date base. Every live subtask must have stopped first; on conflict the tool reports it and the lead resolves or re-dispatches. The lead owns base sync: workers never rebase.",
+			"Rebase this task's worktree branch onto a source branch (`sourceId`, default the primary worktree) so the task works on an up-to-date base. Every live subtask must have stopped first. A conflicted rebase never stays half-done: the branch's changes are reapplied onto the source as plain edits, and if conflict markers remain you dispatch a worker to resolve them without git commands, then run this tool again once that worker settles. The lead owns base sync: workers never rebase.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -1414,11 +1415,18 @@ export function createOrchestratorTaskIntegrateTool(host: OrchestratorToolHost) 
 			if (!host.integrateWorktree) throw new Error("This session cannot integrate worktrees");
 			if (!task.worktreeId || task.worktreeId === "root")
 				throw new Error(`Task ${task.id} has no worktree branch to integrate`);
-			const outcome = await host.integrateWorktree(params.sourceId?.trim() || "root", task.worktreeId);
+			const outcome = await host.integrateWorktree(params.sourceId?.trim() || "root", task.worktreeId, task.title);
 			return result({
 				taskId: task.id,
 				state: outcome.state,
-				...(outcome.message ? { message: outcome.message } : {}),
+				...(outcome.message
+					? {
+							message:
+								outcome.state === "conflict"
+									? `${outcome.message}. Dispatch a worker to resolve the markers without git commands, then run this tool again once that worker settles.`
+									: outcome.message,
+						}
+					: {}),
 			});
 		},
 	});

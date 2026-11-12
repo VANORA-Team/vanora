@@ -181,6 +181,7 @@
 
 ### Fixed
 
+- Branch integration no longer refuses a worktree that holds untracked non-code files (scratch notes, reports): only the tracked tree must be clean, matching git's own rebase rules. A conflicted rebase is now recovered in place — the half-done rebase is aborted and the branch's changes are reapplied onto the source as plain edits, committed when they apply cleanly, with conflict markers left for a worker otherwise — instead of being left half-done with an instruction to run `git rebase --continue`, which no agent may run.
 - A removed worktree keeps its last-known name: labels and activity lines name it instead of reading 未命名工作区 after the registry refresh drops it.
 - Clicking an already-selected expanded task row in the orchestration panel collapses its subtask list instead of doing nothing; the next click expands and opens the lead again.
 - Removing a worktree no longer refuses when its branch has commits merged nowhere else: the remembered branch is force-deleted and the worktree removed.

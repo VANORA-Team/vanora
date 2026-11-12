@@ -76,6 +76,36 @@ export function raiseLandingApproval(store: TaskStore, landingId: string): Pendi
 	});
 }
 
+/**
+ * Recover a rebase that conflicted: end the half-done rebase and lay the branch's own changes
+ * onto `ontoSha` as plain edits. When they apply cleanly the harness commits them under
+ * `commitTitle` (a task title or fallback) and the branch counts as rebased; otherwise the
+ * conflicted files keep their markers, uncommitted, for a worker to resolve.
+ */
+export async function reapplyConflictedBranch(
+	worktrees: Pick<MergeWorktrees, "abortRebase" | "reapplyOnto" | "commitAll">,
+	worktreeId: string,
+	ontoSha: string,
+	commitTitle?: string,
+): Promise<{ state: "rebased" | "conflict"; conflicts: string[]; message: string }> {
+	await worktrees.abortRebase(worktreeId);
+	const { conflicts } = await worktrees.reapplyOnto(worktreeId, ontoSha);
+	const onto = ontoSha.slice(0, 12);
+	if (conflicts.length === 0) {
+		const title = (commitTitle ?? "branch").split("\n")[0]!.trim();
+		await worktrees.commitAll(
+			worktreeId,
+			`chore(task): reapply ${title.length > 60 ? `${title.slice(0, 59)}…` : title} onto ${onto}\n\nThe rebase onto the mainline conflicted commit by commit; the branch's combined change applied cleanly.`,
+		);
+		return { state: "rebased", conflicts: [], message: `Reapplied the branch's changes onto ${onto} as one commit` };
+	}
+	return {
+		state: "conflict",
+		conflicts,
+		message: `The branch's changes were laid onto ${onto} as uncommitted edits; conflict markers remain in ${conflicts.join(", ")}`,
+	};
+}
+
 /** The worktree operations landing needs; the real WorktreeManager satisfies it. */
 export interface MergeWorktrees {
 	integrate(
@@ -124,20 +154,15 @@ export function createMergeQueue(options: {
 				// No agent may run `git rebase`, so a rebase left in progress could only be finished by
 				// hand, and a commit made inside it would land on a detached HEAD. Drop it, and lay the
 				// branch's changes onto the mainline as plain edits instead.
-				await worktrees.abortRebase(landing.worktreeId);
-				const { conflicts } = await worktrees.reapplyOnto(landing.worktreeId, integrated.sourceSha);
-				const onto = integrated.sourceSha.slice(0, 12);
-				if (conflicts.length === 0) {
-					const title = store.requireTask(landing.taskId).title.split("\n")[0]!.trim();
-					await worktrees.commitAll(
-						landing.worktreeId,
-						`chore(task): reapply ${title.length > 60 ? `${title.slice(0, 59)}…` : title} onto ${onto}\n\nThe rebase onto the mainline conflicted commit by commit; the branch's combined change applied cleanly.`,
-					);
+				const outcome = await reapplyConflictedBranch(
+					worktrees,
+					landing.worktreeId,
+					integrated.sourceSha,
+					store.requireTask(landing.taskId).title,
+				);
+				if (outcome.state === "rebased") {
 					store.updateLanding(landingId, { state: "rebased", checkedAt: 0, baseSha: integrated.sourceSha });
-					return {
-						state: "rebased",
-						message: `Reapplied the branch's changes onto mainline ${onto} as one commit`,
-					};
+					return { state: "rebased", message: outcome.message };
 				}
 				// The branch now sits on the mainline with its conflicts uncommitted; the approval was for
 				// a tree that no longer exists, so the landing retreats past the first gate.
@@ -147,11 +172,7 @@ export function createMergeQueue(options: {
 					requestedAt: 0,
 					baseSha: integrated.sourceSha,
 				});
-				return {
-					state: "conflict",
-					conflicts,
-					message: `The branch's changes were laid onto mainline ${onto} as uncommitted edits; conflict markers remain in ${conflicts.join(", ")}`,
-				};
+				return { state: "conflict", conflicts: outcome.conflicts, message: outcome.message };
 			}
 			// The tree moved, so the previous review no longer describes it; the branch now sits on
 			// the mainline commit it was rebased onto.
