@@ -2278,6 +2278,37 @@ describe("read-only agent transcript", () => {
 		expect(lines().join("\n")).toContain("scout succeeded");
 	});
 
+	test("a second click on the expanded task row collapses it without re-opening the lead", () => {
+		const panel = new OrchestratorPanelComponent();
+		panel.setAgents([agent({ taskId: "lead-1", role: "lead", task: "lead work" })]);
+		panel.setTaskProvider(() => [
+			{
+				taskId: "t-1",
+				leadAssignmentId: "lead-1",
+				title: "保存按钮",
+				worktrees: [{ worktreeId: "root", subtasks: [{ role: "scout", state: "succeeded" }] }],
+			},
+		]);
+		const open = vi.fn();
+		panel.onOpenAgent = open;
+		panel.refresh();
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+
+		// The first click selects, expands and opens; the second collapses and stays on the panel.
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(lines().join("\n")).toContain("scout succeeded");
+		const second = panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(lines().join("\n")).not.toContain("scout succeeded");
+		expect(second?.focus).toBe(true);
+
+		// The collapsed row opens again on the next click.
+		panel.handleMouse(mouseEvent(lines().findIndex((line) => line.includes("保存按钮"))));
+		expect(open).toHaveBeenCalledTimes(2);
+		expect(lines().join("\n")).toContain("scout succeeded");
+	});
+
 	test("keeps the selected row across data refreshes until it disappears", () => {
 		const panel = new OrchestratorPanelComponent();
 		let tasks: OrchestratorPanelTask[] = [

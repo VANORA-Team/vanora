@@ -180,6 +180,7 @@
 
 ### Fixed
 
+- Clicking an already-selected expanded task row in the orchestration panel collapses its subtask list instead of doing nothing; the next click expands and opens the lead again.
 - Removing a worktree no longer refuses when its branch has commits merged nowhere else: the remembered branch is force-deleted and the worktree removed.
 - `orchestrator_task_resume` takes a cancelled task back: it is restored to drafting and its lead reopens the expectation round; a task whose worktree was deleted must be recreated instead.
 - A message that wakes a settled assignment now runs through the scheduler's lifecycle again (`continue` starts a new attempt with the message as its instruction): before, a subtask report raw-started a turn on the settled lead, whose later tool calls were then rejected by the attempt guard, so the model kept retrying; the report also never reached the root because the settled lead's outcome was never delivered.

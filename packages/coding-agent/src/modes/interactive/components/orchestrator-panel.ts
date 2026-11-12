@@ -1497,15 +1497,20 @@ export class OrchestratorPanelComponent extends VStack implements Focusable {
 		}
 		// A task row matches the keyboard: the click opens the lead's transcript and expands the
 		// subtask list, and hands the keyboard over, like an agent row. Without a lead yet, the
-		// click only toggles the subtask list.
+		// click only toggles the subtask list. A second click on the already-selected expanded
+		// task row collapses it instead of re-opening the transcript.
 		let navigates =
 			row?.kind === "main" || row?.kind === "pending" || (row?.kind === "agent" && row.taskId !== undefined);
 		if (row?.kind === "task" && row.taskId !== undefined) {
-			const task = this.tasks.find((candidate) => candidate.taskId === row.taskId);
-			if (!this.expandedTaskIds.has(row.taskId)) this.toggleTaskExpansion(row.taskId);
-			if (task?.leadAssignmentId) {
-				this.onOpenAgent?.(task.leadAssignmentId);
-				navigates = true;
+			if (this.expandedTaskIds.has(row.taskId) && this.selectedTaskTreeId === row.taskId) {
+				this.toggleTaskExpansion(row.taskId);
+			} else {
+				const task = this.tasks.find((candidate) => candidate.taskId === row.taskId);
+				if (!this.expandedTaskIds.has(row.taskId)) this.toggleTaskExpansion(row.taskId);
+				if (task?.leadAssignmentId) {
+					this.onOpenAgent?.(task.leadAssignmentId);
+					navigates = true;
+				}
 			}
 		}
 		if (row?.kind === "main") this.onOpenMain?.();
