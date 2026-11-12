@@ -103,12 +103,24 @@ describe("formatResumeCommand", () => {
 		);
 	});
 
-	it("returns undefined when stdout is not a TTY", () => {
+	it("prints the resume command even when stdout is not a TTY", () => {
 		setStdoutIsTTY(false);
 		const sessionFile = createTempFile();
-		const sessionManager = createSessionManager({ sessionFile });
+		const sessionManager = createSessionManager({ sessionFile, sessionId: "test-session" });
 
-		expect(formatResumeCommand(sessionManager)).toBeUndefined();
+		expect(formatResumeCommand(sessionManager)).toBe(`${APP_NAME} --session test-session`);
+	});
+
+	it("returns identical commands regardless of the stdout isTTY flag", () => {
+		const sessionFile = createTempFile();
+		const sessionManager = createSessionManager({ sessionFile, sessionId: "test-session" });
+
+		setStdoutIsTTY(true);
+		const ttyCommand = formatResumeCommand(sessionManager);
+		setStdoutIsTTY(false);
+		const nonTtyCommand = formatResumeCommand(sessionManager);
+
+		expect(nonTtyCommand).toBe(ttyCommand);
 	});
 
 	it("returns undefined for in-memory sessions", () => {

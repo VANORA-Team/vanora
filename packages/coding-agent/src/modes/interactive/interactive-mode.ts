@@ -55,7 +55,6 @@ import {
 	VirtualStack,
 	visibleWidth,
 } from "@vanora/tui";
-import chalk from "chalk";
 import { spawn } from "child_process";
 import { Value } from "typebox/value";
 import {
@@ -170,6 +169,7 @@ import { CustomMessageComponent } from "./components/custom-message.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
 import { playArmin3d, playVanoraLogo3d } from "./components/easter-egg-3d.lazy.ts";
+import { formatExitBanner } from "./components/exit-banner.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
@@ -482,7 +482,6 @@ function quoteIfNeeded(value: string): string {
 }
 
 export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
-	if (!process.stdout.isTTY) return undefined;
 	if (!sessionManager.isPersisted()) return undefined;
 
 	const sessionFile = sessionManager.getSessionFile();
@@ -5683,7 +5682,16 @@ export class InteractiveMode {
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim(t("resume.exitHint"))} ${resumeCommand}\n`);
+			const banner = formatExitBanner({
+				columns: this.ui.terminal.columns,
+				sessionId: this.sessionManager.getSessionId(),
+				title: this.sessionManager.getSessionName(),
+				resumeCommand,
+				color: process.stdout.isTTY === true && !process.env.NO_COLOR,
+			});
+			await new Promise<void>((resolve) => {
+				process.stdout.write(banner, () => resolve());
+			});
 		}
 
 		process.exit(0);
