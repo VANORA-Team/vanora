@@ -8,6 +8,7 @@ import type { AgentSession } from "./agent-session.ts";
 import { HealthBoard, processHealth } from "./health.ts";
 import { JOB_RESULT, type JobSnapshot, jobResultText, routeJobResults } from "./jobs.ts";
 import { ProgressTracker } from "./progress.ts";
+import { providerCooldown } from "./provider-cooldown.ts";
 import type { SessionHost, SessionHostEvent, SubagentResult } from "./session-host.ts";
 import { ChildSchema, HOST_CHILD } from "./session-host-state.ts";
 import type { SessionEntry } from "./session-manager.ts";
@@ -339,8 +340,16 @@ export const AssignmentSchema = Type.Object({
 	),
 	scoutArchiveStatus: Type.Optional(StringEnum(["pending", "complete", "failed"] as const)),
 	scoutArchiveError: Type.Optional(Type.String()),
+	/** Rate-limit reruns already spent on this assignment; shared cooldown work, not retry settings. */
+	coolingReruns: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 export type Assignment = Static<typeof AssignmentSchema>;
+/** Auto-rerun budget for rate-limit stalls; past this the stall is escalated to the lead and user. */
+const MAX_COOLING_RERUNS = 3;
+/** Short grace after the shared cooldown closes so all cooling assignments do not fire on one tick. */
+const COOLING_RERUN_GRACE_MS = 1_000;
+const COOLING_RERUN_MESSAGE =
+	"The previous attempt hit the provider's rate limit until its retries were exhausted; the shared cooldown has now closed. Continue the work from where it stopped.";
 export type TaskDelegationResult = Assignment & { reused?: true; duplicateOf?: string; note?: string };
 
 /**
@@ -574,6 +583,8 @@ export class TaskScheduler {
 	private pendingRestoreMigration = false;
 	private readonly migrationWarnings: string[] = [];
 	private readonly active = new Map<string, Promise<void>>();
+	/** Scheduled post-cooldown reruns, by assignment id; cleared on dispose and on a newer schedule. */
+	private readonly coolingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly attemptBindings = new Map<
 		string,
 		{
@@ -1105,7 +1116,7 @@ export class TaskScheduler {
 		if (task.status !== "created") {
 			if (!additional || additional.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
 			if (options.continueIdle && !["running", "queued"].includes(task.status))
-				return this.continue(id, additional, options.signal);
+				return this.continue(id, additional, { signal: options.signal });
 			options.signal?.throwIfAborted();
 			await this.post(id, additional, options);
 			return this.inspect(id);
@@ -1304,7 +1315,12 @@ export class TaskScheduler {
 		return (await this.sendAssignment(assignment.id, undefined, { signal })) as TaskDelegationResult;
 	}
 
-	async continue(id: string, message: string, signal?: AbortSignal): Promise<Assignment> {
+	async continue(
+		id: string,
+		message: string,
+		options?: { signal?: AbortSignal; carriedCoolingReruns?: number },
+	): Promise<Assignment> {
+		const signal = options?.signal;
 		const task = this.inspect(id);
 		if (!message.trim() || message.length > 16000) throw new Error("Continuation must contain 1 to 16000 characters");
 		signal?.throwIfAborted();
@@ -1347,6 +1363,9 @@ export class TaskScheduler {
 			validations: undefined,
 			scoutArchiveStatus: task.request.role === "scout" ? "pending" : undefined,
 			scoutArchiveError: undefined,
+			// An explicit continuation is fresh work: its rate-limit rerun budget starts over. A cooling
+			// rerun carries its spent budget so the cap still bounds a persistent provider outage.
+			coolingReruns: options?.carriedCoolingReruns,
 		});
 		this.suspended = false;
 		this.pump();
@@ -1630,6 +1649,8 @@ export class TaskScheduler {
 		this.unsubscribe();
 		for (const agentId of this.assignmentByAgent.keys()) routeJobResults(agentId, undefined);
 		clearInterval(this.statusHeartbeat);
+		for (const timer of this.coolingTimers.values()) clearTimeout(timer);
+		this.coolingTimers.clear();
 		// A clean shutdown takes its report away; only a crashed session leaves one behind.
 		if (this.options.statusDir) removeStatusFile(this.options.statusDir, this.root.sessionId);
 		this.disposal = (async () => {
@@ -2003,6 +2024,24 @@ export class TaskScheduler {
 				if (!this.suspended && !this.disposed) this.notify(task, result);
 				return;
 			}
+			// A rate-limit stall is not a failure: the provider's shared cooldown clock decides when
+			// the work retries, and the assignment reruns itself when the window closes. Past the rerun
+			// budget the stall is reported to the lead and the user decides.
+			if (result.status === "stalled" && providerCooldown.isRateLimited(result.error)) {
+				providerCooldown.note(result.error);
+				const coolingReruns = (current.coolingReruns ?? 0) + 1;
+				task = {
+					...current,
+					status: "stalled",
+					result: result.output,
+					error: result.error,
+					coolingReruns,
+				};
+				this.save(task);
+				if (coolingReruns <= MAX_COOLING_RERUNS) this.scheduleCoolingRerun(id, current.attempt, coolingReruns);
+				else if (!this.suspended && !this.disposed) this.notify(this.inspect(id), result);
+				return;
+			}
 			task = {
 				...current,
 				status: result.status,
@@ -2023,6 +2062,31 @@ export class TaskScheduler {
 			this.save({ ...current, status: "failed", error: error instanceof Error ? error.message : String(error) });
 			if (!this.suspended && !this.disposed) this.notify(this.inspect(id));
 		}
+	}
+
+	/**
+	 * A rate-limit stall self-heals: when the shared cooldown closes, the assignment reruns with its
+	 * conversation intact and the rerun budget carried over. Guards at fire time — a stopped,
+	 * suspended or manually advanced assignment never reruns.
+	 */
+	private scheduleCoolingRerun(assignmentId: string, attempt: number, coolingReruns: number): void {
+		const previous = this.coolingTimers.get(assignmentId);
+		if (previous) clearTimeout(previous);
+		this.coolingTimers.set(
+			assignmentId,
+			setTimeout(() => {
+				this.coolingTimers.delete(assignmentId);
+				if (this.disposed || this.suspended || this.stopping || this.storageFailed) return;
+				const task = this.tasks.get(assignmentId);
+				if (!task || task.status !== "stalled" || task.attempt !== attempt) return;
+				this.resumeCooled(assignmentId, coolingReruns).catch((error: unknown) => this.reportError(error));
+			}, providerCooldown.remainingMs() + COOLING_RERUN_GRACE_MS),
+		);
+	}
+
+	/** Continue a cooled-out assignment, keeping its spent rerun budget across the attempt. */
+	private async resumeCooled(assignmentId: string, coolingReruns: number): Promise<void> {
+		await this.continue(assignmentId, COOLING_RERUN_MESSAGE, { carriedCoolingReruns: coolingReruns });
 	}
 
 	private isActiveAttemptBindingCurrent(binding: {

@@ -134,6 +134,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import { providerCooldown } from "./provider-cooldown.ts";
 import { computeRequestMetrics, type RequestMetrics } from "./request-metrics.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
@@ -4160,7 +4161,15 @@ export class AgentSession {
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		// A rate limit is a shared provider condition, not this agent's alone: extend the process-wide
+		// window and hold past it, so every agent under the root waits out the same limit instead of
+		// each burning its own retry budget against a still-open cap.
+		const rateLimited = providerCooldown.isRateLimited(message.errorMessage);
+		if (rateLimited) providerCooldown.note(message.errorMessage);
+		const delayMs = Math.max(
+			retryDelayMs(settings, this._retryAttempt),
+			rateLimited ? providerCooldown.remainingMs() : 0,
+		);
 
 		this._emit({
 			type: "auto_retry_start",
@@ -4177,6 +4186,8 @@ export class AgentSession {
 		this._retryAbortController = new AbortController();
 		try {
 			await sleep(delayMs, this._retryAbortController.signal);
+			// Other agents' later rate-limit notes may have pushed the window past our own backoff.
+			if (rateLimited) await providerCooldown.waitUntilOpen(this._retryAbortController.signal);
 		} catch {
 			// Aborted during sleep - emit end event so UI can clean up
 			this._finishCancelledRetry();

@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
 import { startJob } from "../../src/core/jobs.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
+import { providerCooldown } from "../../src/core/provider-cooldown.ts";
 import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
 import { createSessionHost } from "../../src/core/session-host-sdk.ts";
 import { HOST_CHILD } from "../../src/core/session-host-state.ts";
@@ -1765,6 +1766,62 @@ describe("orchestrator task scheduling", () => {
 		await finished(scheduler, second.id, "stalled");
 		await finished(scheduler, third.id, "stalled");
 		expect(children).toHaveLength(3);
+	});
+
+	it("auto-reruns a rate-limited stall once the shared cooldown closes", async () => {
+		const { scheduler, children } = await setup({
+			configureChild: (child) => child.settingsManager.setRetryEnabled(false),
+			response: () => [
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+			],
+		});
+		// The rerun timer must live on the fake clock: switch before the first attempt runs.
+		vi.useFakeTimers();
+		const task = await scheduler.delegate({ role: "worker", task: "cool under rate limit" });
+		const stalled = await finished(scheduler, task.id, "stalled");
+		expect(stalled.coolingReruns).toBe(1);
+
+		children[0].appendResponses([fauxAssistantMessage("completed after the cooldown")]);
+		try {
+			await vi.advanceTimersByTimeAsync(65_000);
+			await finished(scheduler, task.id, "completed");
+		} finally {
+			vi.useRealTimers();
+			(providerCooldown as unknown as { openUntil: number }).openUntil = 0;
+		}
+		const resumed = scheduler.inspect(task.id);
+		expect(resumed.attempt).toBe(2);
+		// The cooling rerun itself is not fresh work: the budget carries across attempts.
+		expect(resumed.coolingReruns).toBe(1);
+		expect(resumed.result).toBe("completed after the cooldown");
+		expect(children).toHaveLength(1);
+	});
+
+	it("stops auto-rerunning past the cooling budget and reports the stall", async () => {
+		const { scheduler } = await setup({
+			configureChild: (child) => child.settingsManager.setRetryEnabled(false),
+			response: () => [
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+				fauxAssistantMessage("partial work", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+			],
+		});
+		vi.useFakeTimers();
+		const task = await scheduler.delegate({ role: "worker", task: "outage outlasts the budget" });
+		try {
+			await finished(scheduler, task.id, "stalled");
+			// Three cooling reruns fire; the fourth stall exhausts the budget and stays put.
+			for (let rerun = 0; rerun < 3; rerun++) await vi.advanceTimersByTimeAsync(65_000);
+			expect(scheduler.inspect(task.id).coolingReruns).toBe(4);
+			expect(scheduler.inspect(task.id).attempt).toBe(4);
+			await vi.advanceTimersByTimeAsync(65_000);
+			expect(scheduler.inspect(task.id).status).toBe("stalled");
+			expect(scheduler.inspect(task.id).attempt).toBe(4);
+		} finally {
+			vi.useRealTimers();
+			(providerCooldown as unknown as { openUntil: number }).openUntil = 0;
+		}
 	});
 
 	it("re-queues a stalled assignment through continue and resets its previous outcome", async () => {

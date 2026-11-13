@@ -293,7 +293,9 @@ describe("native child sessions", () => {
 		const child = await host.create({ parentId: root.session.sessionId });
 		children[0].settingsManager.applyOverrides({ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } });
 		children[0].setResponses([
-			fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded" }),
+			// Retryable but not a rate limit: a rate-limited retry holds past the shared provider
+			// cooldown window (60s), which is covered in agent-session-retry-events.
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
 			fauxAssistantMessage("recovered result"),
 		]);
 		await host.send(child.id, "task");

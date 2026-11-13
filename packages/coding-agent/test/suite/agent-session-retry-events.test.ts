@@ -1,7 +1,8 @@
 import { Type } from "typebox";
 import type { AgentTool } from "vanora/agent";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "vanora/ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { providerCooldown } from "../../src/core/provider-cooldown.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
@@ -394,5 +395,34 @@ describe("AgentSession retry and event characterization", () => {
 		if (lastMessage?.role === "assistant") {
 			expect(lastMessage.stopReason).toBe("aborted");
 		}
+	});
+
+	it("a rate-limited retry waits out the shared provider cooldown, not just its own backoff", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } } });
+		harnesses.push(harness);
+		const starts: { delayMs: number }[] = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "auto_retry_start") starts.push({ delayMs: event.delayMs });
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+			fauxAssistantMessage("recovered after the cooldown"),
+		]);
+
+		vi.useFakeTimers();
+		try {
+			const prompt = harness.session.prompt("test");
+			for (let i = 0; starts.length === 0 && i < 200; i++) await vi.advanceTimersByTimeAsync(1);
+			// The 1ms own backoff loses to the 60s shared window the error just opened.
+			expect(starts[0]?.delayMs).toBeGreaterThanOrEqual(55_000);
+			await vi.advanceTimersByTimeAsync(65_000);
+			await prompt;
+		} finally {
+			vi.useRealTimers();
+			(providerCooldown as unknown as { openUntil: number }).openUntil = 0;
+		}
+
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.session.isRetrying).toBe(false);
 	});
 });

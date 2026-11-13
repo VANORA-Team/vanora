@@ -186,6 +186,8 @@ With orchestration off:
 
 ## Supervision and status
 
+**Rate limits are shared, not per agent.** A process-wide cooldown clock opens a window (60s, or the provider's retry-after hint, capped) whenever any agent meets a rate limit. A retrying agent holds past the window instead of burning its retry budget against a still-open cap. When retries are exhausted anyway, the assignment stalls instead of failing, and the scheduler reruns it automatically once the window closes — with the conversation intact, up to three cross-window reruns. Past that budget the stall is reported to the root and the user decides. A restart does not re-arm the clock; a restored stall waits for the user.
+
 The supervisor reports facts; it never decides that a silence is too long. Every 5 minutes it scans running assignments:
 
 1. **Dead session, status still running.** The child session is gone, closed, or no longer executing while its assignment says `running`. The harness ends that attempt and reruns the same subtask with a new agent (attempt + 1); the code in the worktree stays. A rerun that dies again before making any progress is not rerun; the user is asked instead. A dead lead is reported to the root and not rerun.
