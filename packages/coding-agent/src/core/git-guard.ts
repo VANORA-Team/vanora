@@ -4,17 +4,25 @@
  * Both look through git's global options and through wrappers that would otherwise hide git.
  *
  * The scope decides how strict the guard is. Without a scope (read-only roles) every state
- * change is refused. Inside the child's own task worktree, the state changes that are its
- * normal work — committing, rebasing, merging, stashing — are allowed; what stays refused
- * everywhere is publishing beyond the repository (`push`) and raw ref plumbing
- * (`update-ref`), and an own-worktree allowance never follows a path redirect
- * (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) out of that worktree.
+ * change is refused. With the caller's own task worktree, everything inside that tree is the
+ * subtask's normal work — committing, resetting, stashing, rebasing, merging, checking out
+ * branches. What stays refused is exactly the work that reaches beyond the tree: publishing
+ * beyond the repository (`push`), raw ref plumbing on refs other than the caller's own branch
+ * (`update-ref`), deleting or moving branches other than its own, mutating tags, managing
+ * other worktrees, and changing state shared by every worktree (remotes, configuration,
+ * reflog expiry, history filters, object pruning). An allowance never follows a path
+ * redirect (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) out of that worktree.
  */
 
 /** How strict the guard runs for this call. */
 export interface GitGuardScope {
 	/** The caller works inside its own task worktree: its git state changes there are allowed. */
 	ownWorktree?: boolean;
+	/**
+	 * The branch the caller's worktree was created on. Deleting or force-moving branches is
+	 * allowed only for this one; undefined refuses every branch mutation form.
+	 */
+	ownBranch?: string;
 }
 
 interface GuardOptions extends GitGuardScope {
@@ -24,17 +32,14 @@ interface GuardOptions extends GitGuardScope {
 }
 
 /**
- * Subcommands that move branches, rewrite history or discard work, split by how far the
- * allowance goes. `push` publishes beyond the repository and `update-ref` moves any ref by
- * raw plumbing: both are refused for subagents everywhere. The rest are the same operation in
- * different clothes — `pull` merges or rebases, `am` applies and commits, `cherry-pick` and
- * `revert` commit — and are refused except inside the child's own task worktree. `restore`,
- * `branch` and `tag` are refused only in the forms that discard work or move refs (see
- * `conditionalRefusal`).
+ * `push` publishes beyond the repository: refused for subagents everywhere. The rest of this
+ * table is the tree-local state changes in different clothes — `pull` merges or rebases, `am`
+ * applies and commits, `cherry-pick` and `revert` commit — and are refused outside the
+ * caller's own task worktree. `restore`, `branch`, `tag`, `update-ref` and the shared-state
+ * subcommands are decided per form in `conditionalRefusal`.
  */
 const REFUSED_EVERYWHERE: Readonly<Record<string, true>> = {
 	push: true,
-	"update-ref": true,
 };
 
 const REFUSED_OUTSIDE_OWN_WORKTREE: Readonly<Record<string, true>> = {
@@ -65,40 +70,166 @@ const isRefused = (subcommand: string, options: GuardOptions): boolean =>
 	REFUSED_EVERYWHERE[subcommand] === true ||
 	(REFUSED_OUTSIDE_OWN_WORKTREE[subcommand] === true && !options.ownWorktree);
 
-/** Long options of `git branch` that delete, force-move or rename a branch. */
-const BRANCH_REF_OPTIONS: Readonly<Record<string, true>> = {
-	"--delete": true,
-	"--force": true,
-	"--move": true,
-};
-
 /** Whether a word is a short-flag cluster (`-df`) holding any of the letters in `flags`. */
 function hasShortFlag(word: string, flags: string): boolean {
 	return /^-[A-Za-z]+$/.test(word) && [...word.slice(1)].some((flag) => flags.includes(flag));
 }
 
-/** Why `restore`, `branch` or `tag` with these arguments discards work or moves refs; undefined otherwise. */
+/** Options of these subcommands that take the next word as their value instead of being a positional. */
+const SUBCOMMAND_VALUE_OPTIONS: Readonly<Record<string, Readonly<Record<string, true>>>> = {
+	branch: {
+		"--points-at": true,
+		"--contains": true,
+		"--no-contains": true,
+		"--merged": true,
+		"--no-merged": true,
+		"--sort": true,
+		"--format": true,
+		"--column": true,
+		"--abbrev": true,
+		"--set-upstream-to": true,
+		"-u": true,
+	},
+	tag: {
+		"--points-at": true,
+		"--contains": true,
+		"--no-contains": true,
+		"--merged": true,
+		"--no-merged": true,
+		"--sort": true,
+		"--format": true,
+		"-m": true,
+		"-F": true,
+	},
+	"update-ref": { "-m": true },
+	config: { "--file": true, "--blob": true },
+};
+
+const CONFIG_READ_OPTIONS: Readonly<Record<string, true>> = {
+	"--get": true,
+	"--get-all": true,
+	"--get-regexp": true,
+	"--get-urlmatch": true,
+	"--get-color": true,
+	"--get-colorbool": true,
+	"--list": true,
+	"-l": true,
+};
+
+const CONFIG_WRITE_OPTIONS: Readonly<Record<string, true>> = {
+	"--add": true,
+	"--unset": true,
+	"--unset-all": true,
+	"--replace-all": true,
+	"--remove-section": true,
+	"--rename-section": true,
+	"--edit": true,
+	"-e": true,
+};
+
+const REMOTE_MUTATIONS: Readonly<Record<string, true>> = {
+	add: true,
+	remove: true,
+	rename: true,
+	"set-url": true,
+	"set-head": true,
+	"set-branches": true,
+	prune: true,
+	update: true,
+};
+
+/** The non-option words of a subcommand's arguments: options (and their values) are skipped. */
+function positionalArgs(args: readonly string[], valueOptions: Readonly<Record<string, true>>): string[] {
+	const out: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const word = args[index]!;
+		if (word === "--") {
+			out.push(...args.slice(index + 1));
+			break;
+		}
+		const [name, inlineValue] = word.startsWith("--") && word.includes("=") ? word.split(/=(.*)/s, 2) : [word];
+		if (valueOptions[name!] === true && inlineValue === undefined) index += 1;
+		if (word.startsWith("-") && word !== "-") continue;
+		out.push(word);
+	}
+	return out;
+}
+
+/**
+ * Why this subcommand's form reaches beyond the caller's tree (or, without an allowance,
+ * discards work at all); undefined when the form stays inside the allowance.
+ */
 function conditionalRefusal(subcommand: string, args: readonly string[], guard: GuardOptions): string | undefined {
 	const options = args.slice(0, args.includes("--") ? args.indexOf("--") : undefined);
-	// These verbs are safe unless their form moves refs or discards work; the own-worktree
-	// allowance covers those forms too, and a redirect has already dropped the allowance.
-	const refused = (why: string): string | undefined =>
-		guard.ownWorktree ? undefined : refusal(subcommand, guard, why);
+	if (subcommand === "branch") {
+		const deletes = options.some((word) => word.split("=")[0] === "--delete" || hasShortFlag(word, "dD"));
+		const forces = options.some((word) => word.split("=")[0] === "--force" || hasShortFlag(word, "f"));
+		const renames = options.some((word) => word.split("=")[0] === "--move" || hasShortFlag(word, "mM"));
+		const copies = options.some((word) => word.split("=")[0] === "--copy" || hasShortFlag(word, "cC"));
+		if (!deletes && !forces && !renames && !copies) return undefined; // listing and creating are safe
+		if (!guard.ownWorktree) return refusal(subcommand, guard, "it deletes, moves or overwrites a branch");
+		if (renames || copies)
+			return refusal(subcommand, guard, "it renames or copies branches; the task's branch name must stay");
+		// Deleting or force-moving: only the caller's own branch may be touched.
+		const touched = positionalArgs(args, SUBCOMMAND_VALUE_OPTIONS.branch!)[0];
+		return touched === guard.ownBranch
+			? undefined
+			: refusal(subcommand, guard, "it changes a branch beyond the caller's own task branch");
+	}
+	if (subcommand === "tag") {
+		const mutating = options.some(
+			(word) => word.split("=")[0] === "--delete" || word.split("=")[0] === "--force" || hasShortFlag(word, "df"),
+		);
+		return mutating ? refusal(subcommand, guard, "it deletes or moves a tag shared by every worktree") : undefined;
+	}
+	if (subcommand === "update-ref") {
+		if (options.some((word) => word.split("=")[0] === "--stdin"))
+			return refusal(subcommand, guard, "it reads ref changes from stdin, which cannot be checked");
+		// `git update-ref -d <ref>` deletes, `<ref> [<new>]` moves: both touch the first positional.
+		const touched = positionalArgs(args, SUBCOMMAND_VALUE_OPTIONS["update-ref"]!)[0];
+		return touched === `refs/heads/${guard.ownBranch}`
+			? undefined
+			: refusal(subcommand, guard, "it moves a ref beyond the caller's own task branch");
+	}
 	if (subcommand === "restore") {
 		// Only `--staged` alone touches nothing but the index; the working tree is where work lives.
 		const staged = options.some((word) => word === "--staged" || hasShortFlag(word, "S"));
 		const worktree = options.some((word) => word === "--worktree" || hasShortFlag(word, "W"));
-		return staged && !worktree ? undefined : refused("it overwrites working-tree files");
+		return (staged && !worktree) || guard.ownWorktree
+			? undefined
+			: refusal(subcommand, guard, "it overwrites working-tree files");
 	}
-	if (subcommand === "branch") {
-		const moves = options.some(
-			(word) => BRANCH_REF_OPTIONS[word.split("=")[0]!] === true || hasShortFlag(word, "dDfmMC"),
-		);
-		return moves ? refused("it deletes, moves or overwrites a branch") : undefined;
+	if (subcommand === "worktree") {
+		const verb = positionalArgs(args, {})[0];
+		return !verb || verb === "list"
+			? undefined
+			: refusal(subcommand, guard, "it manages worktrees beyond the caller's own");
 	}
-	if (subcommand === "tag") {
-		const moves = options.some((word) => word === "--delete" || word === "--force" || hasShortFlag(word, "df"));
-		return moves ? refused("it deletes or moves a tag") : undefined;
+	if (subcommand === "remote") {
+		const verb = positionalArgs(args, {})[0];
+		return verb && REMOTE_MUTATIONS[verb] === true
+			? refusal(subcommand, guard, "it changes remotes shared by every worktree")
+			: undefined;
+	}
+	if (subcommand === "config") {
+		if (options.some((word) => CONFIG_READ_OPTIONS[word.split("=")[0]!] === true)) return undefined;
+		const writes = options.some((word) => CONFIG_WRITE_OPTIONS[word.split("=")[0]!] === true);
+		// `git config <key> <value>` writes the shared configuration; a lone key reads it.
+		return writes || positionalArgs(args, SUBCOMMAND_VALUE_OPTIONS.config!).length >= 2
+			? refusal(subcommand, guard, "it writes configuration shared by every worktree")
+			: undefined;
+	}
+	if (subcommand === "reflog") {
+		const verb = positionalArgs(args, {})[0];
+		return verb === "expire" || verb === "delete"
+			? refusal(subcommand, guard, "it drops reflog history shared by every worktree")
+			: undefined;
+	}
+	if (subcommand === "filter-branch" || subcommand === "filter-repo")
+		return refusal(subcommand, guard, "it rewrites history shared by every worktree");
+	if (subcommand === "gc") {
+		const prunes = options.some((word) => word.split("=")[0]!.startsWith("--prune"));
+		return prunes ? refusal(subcommand, guard, "it prunes objects shared by every worktree") : undefined;
 	}
 	return undefined;
 }
@@ -212,11 +343,11 @@ function refusal(
 ): string {
 	if (subcommand === "push")
 		return `git push is refused for subagents: it publishes beyond this repository, which only the user's session does.`;
-	if (subcommand === "update-ref")
-		return `git update-ref is refused for subagents: it moves any ref through raw plumbing.`;
 	if (guard.redirected)
 		return `git ${subcommand} is refused for subagents: ${why}. This command points outside the task's worktree (-C, --git-dir, --work-tree, --super-prefix); run it inside the task's worktree instead.`;
-	return `git ${subcommand} is refused for subagents: ${why}. Inside the task's own worktree it is the subtask's normal work; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available everywhere.`;
+	if (guard.ownWorktree)
+		return `git ${subcommand} is refused for subagents: ${why}. A subtask's git reaches only its own worktree and its own branch; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available everywhere.`;
+	return `git ${subcommand} is refused for subagents: ${why}. \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available everywhere.`;
 }
 
 /** Skip a wrapper's options and positionals; the rest is the command it runs. */

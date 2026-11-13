@@ -7,7 +7,7 @@ import type { AgentSession } from "./agent-session.ts";
 import { runChildExec } from "./child-exec.ts";
 import { type DeleteNodeHost, type DeleteResult, type DeleteTarget, deleteNode } from "./delete-node.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
-import { shellToolGuard } from "./git-guard.ts";
+import { type GitGuardScope, shellToolGuard } from "./git-guard.ts";
 import { commitTaskWork, settleWorkerSubtask } from "./harness-commit.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { createMergeQueue, type MergeQueue, type RebaseOutcome, raiseLandingApproval } from "./merge-queue.ts";
@@ -95,6 +95,15 @@ function asPlannerArtifact(value: unknown, path: string): PlannerArtifactSnapsho
 	)
 		return undefined;
 	return artifact;
+}
+
+/**
+ * The git guard's scope for an assignment's worktree: full freedom on the primary worktree
+ * (the mainline's home needs no guard), the task worktree's branch inside a managed one.
+ */
+function gitScopeOf(worktreeId: string | undefined, branch: string | undefined): GitGuardScope | undefined {
+	if (worktreeId === undefined || worktreeId === "root") return undefined;
+	return { ownWorktree: true, ...(branch ? { ownBranch: branch } : {}) };
 }
 
 function childHostTools(role: AgentRole): string[] {
@@ -750,13 +759,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						return `Host-owned tool ${name} no longer matches its trusted implementation.`;
 					return !tools.has(name) ? `Tool ${name} is not available to ${task.request.role} tasks.` : undefined;
 				});
-				// Every child with a shell (workers keep bash) runs under the irreversible-git guard. A
-				// child whose active attempt is bound to a task worktree gets that worktree's scope: the
-				// git state changes inside it — commit, rebase, merge — are the subtask's normal work.
+				// Every child with a shell (workers keep bash) runs under the irreversible-git guard, but
+				// only when its work sits in a managed task worktree: there the tree's state changes —
+				// commit, rebase, merge — are the subtask's normal work, and only work that crosses the
+				// tree's boundary is refused. On the primary worktree (the mainline) no guard runs.
 				agent.addToolCallGuard((name, args) => {
 					const activeTask = getScheduler().activeAttemptForAgent(agent.sessionId);
-					const ownWorktree = activeTask?.worktreeId !== undefined && activeTask.worktreeId !== "root";
-					return shellToolGuard(name, args, ownWorktree ? { ownWorktree: true } : {});
+					if (!activeTask) return undefined; // the tool guard above already refuses every call
+					const branch =
+						activeTask.branch ??
+						(activeTask.worktreeId ? worktreeManager?.cachedBranch(activeTask.worktreeId) : undefined);
+					const scope: GitGuardScope | undefined = gitScopeOf(activeTask.worktreeId, branch);
+					return scope ? shellToolGuard(name, args, scope) : undefined;
 				});
 				agent.setActiveToolsByName(
 					[...new Set([...agent.getActiveToolNames(), ...requiredTools])].filter(
@@ -769,20 +783,27 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		// it nests and also when it is reopened after a restart, runs under its owning ancestor's
 		// git scope, resolved per call so a scope never outlives the assignment that earned it.
 		host.configureChildren((child, parentId) => {
-			const byAgent = new Map(
-				getScheduler()
-					.list()
-					.flatMap((assignment) => (assignment.agentId ? [[assignment.agentId, assignment] as const] : [])),
-			);
-			for (let cursor: string | undefined = parentId; cursor !== undefined; cursor = host.inspect(cursor).parentId) {
-				const assignment = byAgent.get(cursor);
-				if (!assignment) continue;
-				const ownWorktree = assignment.worktreeId !== undefined && assignment.worktreeId !== "root";
-				child.addToolCallGuard((name, args) =>
-					shellToolGuard(name, args, ownWorktree ? { ownWorktree: true } : {}),
+			const ancestors: string[] = [];
+			for (let cursor: string | undefined = parentId; cursor !== undefined; cursor = host.inspect(cursor).parentId)
+				ancestors.push(cursor);
+			child.addToolCallGuard((name, args) => {
+				const byAgent = new Map(
+					getScheduler()
+						.list()
+						.flatMap((assignment) => (assignment.agentId ? [[assignment.agentId, assignment] as const] : [])),
 				);
-				return;
-			}
+				for (const cursor of ancestors) {
+					const assignment = byAgent.get(cursor);
+					if (!assignment) continue;
+					const branch =
+						assignment.branch ??
+						(assignment.worktreeId ? worktreeManager?.cachedBranch(assignment.worktreeId) : undefined);
+					const scope: GitGuardScope | undefined = gitScopeOf(assignment.worktreeId, branch);
+					return scope ? shellToolGuard(name, args, scope) : undefined;
+				}
+				// No owning assignment: an ordinary subagent, under no git guard.
+				return undefined;
+			});
 		});
 		/** Remember the branch head a finished check described, so an unchanged re-delivery reuses it. */
 		const stampLandingHead = async (landingId: string): Promise<void> => {

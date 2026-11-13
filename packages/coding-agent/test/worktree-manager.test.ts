@@ -50,14 +50,22 @@ describe("WorktreeManager", () => {
 		expect(created.id).toMatch(/^wt-[0-9a-f]{8}$/);
 		expect(created.branch).toBe("agent/auth");
 		expect(created.path.startsWith(worktreeRoot())).toBe(true);
-		expect(await manager.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
+		expect(await manager.resolveWorktree(created.id)).toEqual({
+			id: created.id,
+			cwd: created.path,
+			branch: created.branch,
+		});
 		expect(await manager.resolveWorktree("unknown")).toBeUndefined();
 		expect((await manager.list()).map((worktree) => worktree.id)).toEqual(
 			expect.arrayContaining(["root", created.id]),
 		);
 
 		const reopened = await openManager(repo, "session-a");
-		expect(await reopened.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
+		expect(await reopened.resolveWorktree(created.id)).toEqual({
+			id: created.id,
+			cwd: created.path,
+			branch: created.branch,
+		});
 		expect(JSON.parse(await readFile(join(repo, ".git", "vanora-worktrees.json"), "utf8")).worktrees).toHaveLength(2);
 	});
 
@@ -161,7 +169,11 @@ describe("WorktreeManager", () => {
 		await manager.refreshStatuses();
 		await writeFile(join(created.path, "shared.txt"), "changed\n");
 
-		expect(await manager.resolveWorktree(created.id)).toEqual({ id: created.id, cwd: created.path });
+		expect(await manager.resolveWorktree(created.id)).toEqual({
+			id: created.id,
+			cwd: created.path,
+			branch: created.branch,
+		});
 		// The cache still holds the pre-warm clean value because resolveWorktree is metadata-only.
 		expect((await manager.listCached()).find((worktree) => worktree.id === created.id)?.dirty).toBe(false);
 

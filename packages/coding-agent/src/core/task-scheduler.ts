@@ -296,6 +296,8 @@ export const AssignmentSchema = Type.Object({
 	// @deprecated Legacy restore only: read by the one-way TASK_GROUP_ENTRY migration; never written.
 	taskGroupId: Type.Optional(Type.String()),
 	worktreeId: Type.Optional(Type.String()),
+	/** The branch the assignment's worktree checks out; the git guard scopes ref changes to it. */
+	branch: Type.Optional(Type.String({ minLength: 1 })),
 	plannerPath: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	skipPlanningReason: Type.Optional(Type.String({ maxLength: 500 })),
 	planStepId: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
@@ -368,7 +370,7 @@ export interface TaskSchedulerOptions {
 	getWorkerTools: () => string[];
 	archiveScoutReport?: (task: Assignment) => void;
 	/** Resolve a registered worktree to its checkout cwd. A missing result must fail closed. */
-	resolveWorktree?: (worktreeId: string) => Promise<{ id: string; cwd: string } | undefined>;
+	resolveWorktree?: (worktreeId: string) => Promise<{ id: string; cwd: string; branch?: string } | undefined>;
 	/** Resolve a planner step by stable artifact path and step ID. A missing result must fail closed. */
 	resolvePlannerStep?: (path: string, stepId: string) => Promise<ResolvedPlannerStep | undefined>;
 	/**
@@ -397,7 +399,6 @@ const ROOT_TOOLS = new Set([
 	"orchestrator_delete",
 	"orchestrator_subtask_stop",
 	"orchestrator_subtask_resume",
-	"subagents",
 	"child_observe",
 	"findings",
 	"planner_plan",
@@ -941,12 +942,14 @@ export class TaskScheduler {
 			if (!knownIds.has(dependency)) throw new Error(`Unknown dependency assignment: ${dependency}`);
 		}
 		let cwd: string | undefined;
+		let resolvedBranch: string | undefined;
 		if (request.worktreeId) {
 			if (!this.options.resolveWorktree) throw new Error(`Cannot resolve worktree ${request.worktreeId}`);
 			const resolved = await this.options.resolveWorktree(request.worktreeId);
 			if (!resolved || resolved.id !== request.worktreeId || !isAbsolute(resolved.cwd))
 				throw new Error(`Cannot resolve worktree ${request.worktreeId}`);
 			cwd = resolved.cwd;
+			resolvedBranch = resolved.branch;
 		}
 		if (request.planStepId && !request.plannerPath)
 			throw new Error("planStepId requires a task assignment linked to a plannerPath");
@@ -1036,6 +1039,7 @@ export class TaskScheduler {
 			id: randomUUID(),
 			ownerId: this.root.sessionId,
 			...(request.worktreeId ? { worktreeId: request.worktreeId } : {}),
+			...(cwd ? { branch: resolvedBranch } : {}),
 			...(request.plannerPath ? { plannerPath: request.plannerPath } : {}),
 			...(normalized.skipPlanningReason ? { skipPlanningReason: normalized.skipPlanningReason } : {}),
 			...(request.planStepId ? { planStepId: request.planStepId } : {}),

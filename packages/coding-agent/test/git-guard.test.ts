@@ -34,28 +34,46 @@ describe("deniedGitReason", () => {
 		expect(deniedGitReason(["git", "-c", "alias.up=push", "up"])).toContain("aliases");
 	});
 
-	it("scoped to its own worktree, a child's normal git work is allowed and publishing is not", () => {
-		const scope = { ownWorktree: true };
+	it("scoped to its own worktree and branch, a child's normal git work is allowed and everything beyond the tree is not", () => {
+		const scope = { ownWorktree: true, ownBranch: "task-branch" };
 		for (const command of [
 			"git commit -m step done",
 			"git rebase main",
 			"git merge --ff-only main",
 			"git checkout -b task-branch",
+			"git checkout main",
 			"git stash",
 			"git reset --hard",
 			"git clean -fd",
 			"git restore .",
-			"git branch -D old-attempt",
-			"git tag -d v1",
+			"git branch -D task-branch",
+			"git branch -f task-branch HEAD~1",
+			"git branch work-branch",
+			"git tag v2",
+			"git update-ref refs/heads/task-branch HEAD~1",
 			"sh -c 'git rebase main'",
 		])
 			expect(deniedShellReason(command, scope), command).toBeUndefined();
-		for (const command of ["git push origin HEAD", "git update-ref refs/heads/main HEAD~1"])
+		for (const command of [
+			"git push origin HEAD",
+			"git update-ref refs/heads/main HEAD~1",
+			"git branch -D old-attempt",
+			"git branch -f main HEAD~3",
+			"git branch -m task-branch renamed",
+			"git tag -d v1",
+			"git tag -f v1 HEAD",
+			"git worktree remove ../other",
+			"git remote set-url origin https://example.invalid",
+			"git config user.name a",
+			"git reflog expire --expire=now",
+			"git gc --prune=now",
+			"git filter-branch -- main",
+		])
 			expect(deniedShellReason(command, scope), command).toContain(command.split(" ")[1]!);
 	});
 
 	it("an own-worktree allowance never follows a path redirect out of the worktree", () => {
-		const scope = { ownWorktree: true };
+		const scope = { ownWorktree: true, ownBranch: "task-branch" };
 		expect(deniedShellReason("git -C .. rebase main", scope)).toContain("outside the task's worktree");
 		expect(deniedShellReason("git --git-dir=../other/.git rebase main", scope)).toContain(
 			"outside the task's worktree",

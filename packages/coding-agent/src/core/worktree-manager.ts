@@ -25,6 +25,8 @@ export interface WorktreeSnapshot {
 export interface ResolvedWorktree {
 	id: string;
 	cwd: string;
+	/** The branch the worktree checks out, when it has one. */
+	branch?: string;
 }
 
 interface GitWorktree {
@@ -256,6 +258,9 @@ export class WorktreeManager {
 	private readonly nameCache = new Map<string, string>();
 	/** Names ever seen: a removed worktree keeps its name for labels and activity lines instead of reading unnamed. */
 	private readonly lastKnownNames = new Map<string, string>();
+	/** Branches from the last registry read, so the git guard scopes ref changes without waiting on git. */
+	private readonly branchCache = new Map<string, string>();
+	private readonly lastKnownBranches = new Map<string, string>();
 	private statusRefresh?: Promise<void>;
 
 	private constructor(options: WorktreeManagerOptions) {
@@ -350,6 +355,11 @@ export class WorktreeManager {
 		return this.nameCache.get(id) ?? this.lastKnownNames.get(id);
 	}
 
+	/** Branch a worktree checks out, from the last registry read. Read-only, for the git guard's scope. */
+	cachedBranch(id: string): string | undefined {
+		return this.branchCache.get(id) ?? this.lastKnownBranches.get(id);
+	}
+
 	async inspect(id: string): Promise<WorktreeSnapshot> {
 		const snapshot = (await this.list()).find((worktree) => worktree.id === id);
 		if (!snapshot) throw new Error(`Unknown or missing worktree: ${id}`);
@@ -367,7 +377,7 @@ export class WorktreeManager {
 		if (pathKey(commonDir) !== pathKey(this.gitCommonDir)) {
 			throw new Error(`Worktree ${id} belongs to a different Git repository`);
 		}
-		return { id: record.id, cwd: record.path };
+		return { id: record.id, cwd: record.path, ...(record.branch ? { branch: record.branch } : {}) };
 	}
 
 	async create(input: { name: string; branch?: string; baseRef?: string; path?: string }): Promise<WorktreeSnapshot> {
@@ -634,6 +644,10 @@ export class WorktreeManager {
 		for (const record of records) {
 			this.nameCache.set(record.id, record.name);
 			this.lastKnownNames.set(record.id, record.name);
+			if (record.branch) {
+				this.branchCache.set(record.id, record.branch);
+				this.lastKnownBranches.set(record.id, record.branch);
+			}
 		}
 	}
 
