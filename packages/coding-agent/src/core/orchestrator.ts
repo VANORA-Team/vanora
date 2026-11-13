@@ -547,24 +547,16 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		restore: false,
 		childToolNames: getWorkerTools,
 	});
-	const removeRootToolGuard = root.addToolCallGuard((name) =>
-		isOrchestratorTool(name)
-			? undefined
-			: "The root conversation is an orchestrator with orchestration-only tools. Delegate repository investigation to a scout, plan writing to a planner, and implementation or verification to a worker or reviewer.",
-	);
 	const refreshTools = () => {
+		// The root keeps its own working tools (bash, read, edit, ...): the mainline must stay
+		// able to handle part of its work itself. Non-orchestrator tool names are only harvested
+		// here so children inherit the root's toolset.
 		for (const name of root.getActiveToolNames()) if (!isOrchestratorTool(name)) workerTools.add(name);
 		const next = JSON.stringify([...workerTools].sort());
 		if (next !== recordedTools) {
 			root.sessionManager.appendCustomEntry(WORKER_TOOLS_ENTRY, { tools: [...workerTools] });
 			recordedTools = next;
 		}
-		root.setActiveToolsByName([
-			...new Set([
-				...root.getActiveToolNames().filter(isOrchestratorTool),
-				...[...workerTools].filter(isOrchestratorTool),
-			]),
-		]);
 	};
 	try {
 		scheduler = new TaskScheduler({
@@ -773,9 +765,9 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				);
 			},
 		});
-		// A plain subagent an orchestration child opens (a worker's `subagents` tool), however deep it
-		// nests and also when it is reopened after a restart, runs under the same irreversible-git
-		// guard, scoped to the owning assignment's worktree.
+		// A plain subagent an orchestration child opens (a worker's `subagents` tool), however deep
+		// it nests and also when it is reopened after a restart, runs under its owning ancestor's
+		// git scope, resolved per call so a scope never outlives the assignment that earned it.
 		host.configureChildren((child, parentId) => {
 			const byAgent = new Map(
 				getScheduler()
@@ -1407,9 +1399,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			},
 		});
 		for (const tool of rootTools) root.registerCustomTool(tool);
-		// The root's own plain subagent tool: role routing and task worktree assignment stay in
-		// the scheduler; this only hosts ordinary child agents on the root conversation.
-		root.registerCustomTool(createSubagentTool(host, root.sessionId));
 
 		const capabilityProvider: ChildObserveCapabilityProvider = {
 			getRolePolicy: (role) => getChildRolePolicy(role, getWorkerTools),
@@ -1805,7 +1794,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			...(worktrees ? { worktrees } : {}),
 			refreshTools,
 			async dispose() {
-				removeRootToolGuard();
 				supervisor?.dispose();
 				await getScheduler().dispose();
 				// The session ends: its drafts go with it.
@@ -1813,7 +1801,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			},
 		};
 	} catch (error) {
-		removeRootToolGuard();
 		supervisor?.dispose();
 		if (scheduler) await scheduler.dispose();
 		else await host.dispose();

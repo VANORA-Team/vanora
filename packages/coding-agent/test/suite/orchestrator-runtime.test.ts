@@ -2254,7 +2254,7 @@ describe("interactive orchestration bindings", () => {
 		expect(orchestrator.abandonedTasks?.().map((task) => task.taskId)).not.toContain(created.taskId);
 	});
 
-	it("creates and sends a plain subagent without a delegate path or confirmation ceremony", async () => {
+	it("gives the root no plain subagent container: every delegation goes through orchestration", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({
 			extensionFactories: [createOrchestratorExtension(() => orchestrator)],
@@ -2268,44 +2268,11 @@ describe("interactive orchestration bindings", () => {
 			select: vi.fn(),
 		});
 		await root.session.bindExtensions({ mode: "tui", uiContext: ui });
-		root.setResponses([
-			fauxAssistantMessage(
-				[
-					fauxToolCall("subagents", {
-						action: "create",
-						name: "parser-helper",
-						systemPrompt: "Implement parser fixes.",
-					}),
-				],
-				{ stopReason: "toolUse" },
-			),
-			async () => {
-				const child = orchestrator!.scheduler.host.list(root.session.sessionId)[0];
-				if (!child) throw new Error("Subagent was not created");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall("subagents", {
-							action: "send",
-							sessionId: child.id,
-							message: "fix the parser",
-						}),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			fauxAssistantMessage("dispatched"),
-			fauxAssistantMessage("result received"),
-		]);
+		root.setResponses([fauxAssistantMessage("orchestrated")]);
 		await root.session.prompt("fix the parser");
-		await root.session.waitForIdle();
-		const child = orchestrator!.scheduler.host.list(root.session.sessionId)[0];
-		if (!child) throw new Error("Subagent was not created");
-		expect(orchestrator!.scheduler.host.inspect(child.id).result?.status).toBe("completed");
-		expect(getToolResult(root, "subagents").isError).toBe(false);
-		expect(ui.setWidget).not.toHaveBeenCalled();
-		expect(ui.setStatus).not.toHaveBeenCalled();
-		expect(ui.confirm).not.toHaveBeenCalled();
-		expect(ui.select).not.toHaveBeenCalled();
+		expect(root.session.getToolDefinition("subagents")).toBeUndefined();
+		expect(root.session.getActiveToolNames()).not.toContain("subagents");
+		expect(orchestrator!.scheduler.host.list(root.session.sessionId)).toHaveLength(0);
 		const sections = root.session.messages
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
@@ -2324,7 +2291,7 @@ describe("interactive orchestration bindings", () => {
 		expect(root.session.getActiveToolNames()).not.toContain("orchestrator_expectation");
 		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).not.toContain("create_goal");
-		expect(root.session.getActiveToolNames()).toContain("subagents");
+		expect(root.session.getActiveToolNames()).not.toContain("subagents");
 		expect(root.session.getActiveToolNames()).toContain("findings");
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
 	});
@@ -3093,7 +3060,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("completed"));
 	});
 
-	it("keeps the orchestrator loadout after newly registered tools activate", async () => {
+	it("keeps the orchestrator's own working tools alongside its orchestration tools", async () => {
 		let orchestrator: Orchestrator | undefined;
 		const root = await createHarness({
 			extensionFactories: [createOrchestratorExtension(() => orchestrator)],
@@ -3105,62 +3072,14 @@ describe("interactive orchestration bindings", () => {
 			uiContext: createTestUiContext(),
 		});
 		root.session.setActiveToolsByName([...root.session.getActiveToolNames(), "bash", "write"]);
-		root.setResponses([fauxAssistantMessage("no direct execution")]);
+		root.setResponses([fauxAssistantMessage("direct execution is allowed")]);
 		await root.session.prompt("continue");
-		expect(root.session.getActiveToolNames()).not.toContain("write");
-		expect(root.session.getActiveToolNames()).not.toContain("bash");
+		expect(root.session.getActiveToolNames()).toContain("write");
+		expect(root.session.getActiveToolNames()).toContain("bash");
 		expect(root.session.getActiveToolNames()).not.toContain("delegate");
 		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).not.toContain("orchestrator_expectation");
-		expect(root.session.getActiveToolNames()).toContain("subagents");
-	});
-
-	it("blocks nested write and edit calls from the root", async () => {
-		let target = "";
-		const nestedWriter = (pi: ExtensionAPI) => {
-			pi.registerTool({
-				name: "nested_writer",
-				label: "Nested writer",
-				description: "Calls write and edit through ctx.executeTool().",
-				parameters: Type.Object({}),
-				exposure: "codemode",
-				execute: async (_id, _params, _signal, _onUpdate, ctx) => {
-					const write = await ctx.executeTool("write", {
-						path: target,
-						content: "changed\n",
-					});
-					const edit = await ctx.executeTool("edit", {
-						path: target,
-						oldText: "original",
-						newText: "changed",
-					});
-					const text = [write, edit]
-						.map((outcome) => (outcome.result.content[0] as { text?: string } | undefined)?.text ?? "")
-						.join(" | ");
-					return { content: [{ type: "text", text }], details: {} };
-				},
-			});
-		};
-		const root = await createHarness({ extensionFactories: [nestedWriter] });
-		harnesses.push(root);
-		target = join(root.tempDir, "guarded.txt");
-		writeFileSync(target, "original\n");
-		await attach(root);
-		await root.session.bindExtensions({
-			mode: "tui",
-			uiContext: createTestUiContext(),
-		});
-		root.setResponses([fauxAssistantMessage("ready")]);
-		await root.session.prompt("hello");
-		root.session.setActiveToolsByName([...root.session.getActiveToolNames(), "nested_writer", "write", "edit"]);
-
-		const nested = root.session.agent.state.tools.find((tool) => tool.name === "nested_writer");
-		if (!nested) throw new Error("nested_writer is not active");
-		const result = await nested.execute("caller", {});
-		const text = (result.content[0] as { text?: string } | undefined)?.text ?? "";
-		expect(text).toContain("root conversation is an orchestrator");
-		expect(text.split(" | ")).toHaveLength(2);
-		expect(readFileSync(target, "utf8")).toBe("original\n");
+		expect(root.session.getActiveToolNames()).not.toContain("subagents");
 	});
 
 	it("replaces and disposes the scheduler with its root runtime", async () => {

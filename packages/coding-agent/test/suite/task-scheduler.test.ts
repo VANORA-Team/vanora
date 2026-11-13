@@ -16,6 +16,7 @@ import type { AgentRole } from "../../src/core/agent-roles.ts";
 import { startJob } from "../../src/core/jobs.ts";
 import { createOrchestrator, type Orchestrator, type OrchestratorOptions } from "../../src/core/orchestrator.ts";
 import { type CreateChildSessionOptions, SessionHost } from "../../src/core/session-host.ts";
+import { createSessionHost } from "../../src/core/session-host-sdk.ts";
 import { HOST_CHILD } from "../../src/core/session-host-state.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import {
@@ -36,6 +37,7 @@ import { completeAssignmentWithReview, createHarness, getMessageText, getToolRes
 
 const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
+const plainHosts: SessionHost[] = [];
 const temporaryDirs: string[] = [];
 
 function testAssignmentPacket(
@@ -182,6 +184,7 @@ function plannerStep(
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const orchestrator of orchestrators.splice(0)) await orchestrator.dispose();
+	for (const host of plainHosts.splice(0)) await host.dispose();
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 	for (const directory of temporaryDirs.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
@@ -256,6 +259,29 @@ async function setup(
 	orchestrator.scheduler.delegate = (request, signal) => delegate(withTestPacket(request), signal);
 	orchestrators.push(orchestrator);
 	return { root, children, childPrompts, orchestrator, scheduler: orchestrator.scheduler };
+}
+
+// A plain session (no orchestration) with the SDK's `subagents` container, as non-orchestrator
+// agents get it from createSessionHost.
+async function plainSubagentSetup() {
+	const projectCwd = mkdtempSync(join(tmpdir(), "pi-task-scheduler-plain-subagents-"));
+	temporaryDirs.push(projectCwd);
+	const root = await createHarness({ sessionManager: SessionManager.inMemory(projectCwd) });
+	harnesses.push(root);
+	root.setResponses(Array.from({ length: 80 }, () => fauxAssistantMessage("report received")));
+	const children: Harness[] = [];
+	const { host } = await createSessionHost({
+		session: root.session,
+		createChildSession: async ({ sessionManager }) => {
+			const child = await createHarness({ sessionManager });
+			harnesses.push(child);
+			children.push(child);
+			child.setResponses([fauxAssistantMessage("child result")]);
+			return child.session;
+		},
+	});
+	plainHosts.push(host);
+	return { root, children, host };
 }
 
 function recordHostCreate(): CreateChildSessionOptions[] {
@@ -1807,7 +1833,9 @@ describe("orchestrator task scheduling", () => {
 		expect(sender.messages.some((item) => item.role === "custom" && item.customType === AGENT_MESSAGE)).toBe(false);
 		await expect(scheduler.message("forged-sender", b.agentId!, "take over")).rejects.toThrow("within");
 		await expect(scheduler.message(a.agentId!, a.agentId!, "loop")).rejects.toThrow("yourself");
-		expect(root.session.getActiveToolNames()).not.toEqual(expect.arrayContaining(["edit", "write", "bash"]));
+		// The root keeps its working tools; only the child roles are scoped.
+		expect(root.session.getActiveToolNames()).toEqual(expect.arrayContaining(["edit", "write", "bash"]));
+		expect(root.session.getActiveToolNames()).not.toContain("subagents");
 		for (const child of children) {
 			expect(child.session.getActiveToolNames()).toEqual(
 				expect.arrayContaining(["orchestrator_report", "agent_message"]),
@@ -2034,7 +2062,7 @@ describe("orchestrator task scheduling", () => {
 		expect(payload.dependencies[0]).not.toHaveProperty("assignmentId");
 	});
 
-	it("gives worker harnesses write tools without giving the orchestrator write tools", async () => {
+	it("gives worker harnesses write tools; the orchestrator keeps its own working tools", async () => {
 		let file = "";
 		const { root, scheduler } = await setup({
 			response: () => [
@@ -2049,8 +2077,9 @@ describe("orchestrator task scheduling", () => {
 		const done = await finished(scheduler, task.id);
 		await root.session.waitForIdle();
 		expect(readFileSync(file, "utf8")).toBe("worker wrote this");
-		for (const name of ["write", "edit", "bash"]) expect(root.session.getActiveToolNames()).not.toContain(name);
-		expect(root.session.getActiveToolNames()).toContain("subagents");
+		// The root keeps its own working tools; the plain subagent container belongs to workers.
+		for (const name of ["write", "edit", "bash"]) expect(root.session.getActiveToolNames()).toContain(name);
+		expect(root.session.getActiveToolNames()).not.toContain("subagents");
 		const child = scheduler.host.session(done.agentId!);
 		expect(child.getActiveToolNames()).toContain("write");
 		expect(child.getActiveToolNames()).toContain("orchestrator_report");
@@ -2060,11 +2089,12 @@ describe("orchestrator task scheduling", () => {
 			fauxAssistantMessage([fauxToolCall("write", { path: `${file}.forbidden`, content: "root bypass" })], {
 				stopReason: "toolUse",
 			}),
-			fauxAssistantMessage("refused"),
+			fauxAssistantMessage("done"),
 		]);
+		// The root keeps its working tools: a direct write succeeds.
 		await root.session.prompt("try a direct write");
-		expect(existsSync(`${file}.forbidden`)).toBe(false);
-		expect(getToolResult(root, "write").isError).toBe(true);
+		expect(existsSync(`${file}.forbidden`)).toBe(true);
+		expect(getToolResult(root, "write").isError).toBe(false);
 	});
 
 	it("restores pending tasks as interrupted without replaying concurrent work", async () => {
@@ -2109,8 +2139,8 @@ describe("orchestrator task scheduling", () => {
 		await finished(scheduler, task.id, "completed");
 	});
 
-	it("creates and sends a plain subagent and has no delegate or task path", async () => {
-		const { scheduler, root } = await setup();
+	it("creates and sends a plain subagent through the subagents tool", async () => {
+		const { host, root } = await plainSubagentSetup();
 		root.setResponses([
 			fauxAssistantMessage(
 				[
@@ -2123,7 +2153,7 @@ describe("orchestrator task scheduling", () => {
 				{ stopReason: "toolUse" },
 			),
 			async () => {
-				const child = scheduler.host.list(root.session.sessionId)[0];
+				const child = host.list(root.session.sessionId)[0];
 				if (!child) throw new Error("Subagent was not created");
 				return fauxAssistantMessage(
 					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "inspect this repository" })],
@@ -2135,21 +2165,16 @@ describe("orchestrator task scheduling", () => {
 		]);
 		await root.session.prompt("inspect this repository");
 		await root.session.waitForIdle();
-		const child = scheduler.host.list(root.session.sessionId)[0];
+		const child = host.list(root.session.sessionId)[0];
 		if (!child) throw new Error("Subagent was not created");
-		expect(scheduler.host.inspect(child.id).result?.status).toBe("completed");
+		expect(host.inspect(child.id).result?.status).toBe("completed");
 		expect(getToolResult(root, "subagents").isError).toBe(false);
-		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
-		expect(root.session.getToolDefinition("tasks")).toBeUndefined();
-		expect(root.session.getActiveToolNames()).not.toContain("tasks");
 		expect(root.session.getActiveToolNames()).toContain("subagents");
 		expect(root.session.systemPrompt).not.toMatch(/remaining budget|agent budget/i);
 	});
 
 	it("model-facing create stores a child without running it; send returns at once and continues that same agent", async () => {
-		const { root, scheduler, children } = await setup({
-			response: () => [fauxAssistantMessage("first run"), fauxAssistantMessage("feedback handled")],
-		});
+		const { root, children, host } = await plainSubagentSetup();
 		const subagent = root.session.getToolDefinition("subagents");
 		if (!subagent) throw new Error("subagent tool is missing");
 		const created = await subagent.execute(
@@ -2206,12 +2231,12 @@ describe("orchestrator task scheduling", () => {
 			undefined,
 			undefined as never,
 		);
-		expect(scheduler.host.session(createdSummary.id).sessionId).toBe(createdSummary.id);
+		expect(host.session(createdSummary.id).sessionId).toBe(createdSummary.id);
 		expect(children[0]?.faux.state.callCount).toBe(2);
 	});
 
 	it("keeps the model-facing subagent schema to plain child fields", async () => {
-		const { root } = await setup();
+		const { root } = await plainSubagentSetup();
 		const subagent = root.session.getToolDefinition("subagents");
 		if (!subagent) throw new Error("subagent tool is missing");
 		const schema = subagent.parameters as unknown as { properties: Record<string, unknown> };
@@ -2238,14 +2263,14 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("keeps orchestration tools and prompt sections out of a subagent child", async () => {
-		const { scheduler, root, children } = await setup();
+		const { host, root, children } = await plainSubagentSetup();
 		root.setResponses([
 			fauxAssistantMessage(
 				[fauxToolCall("subagents", { action: "create", name: "plain-helper", systemPrompt: "Help with parsing." })],
 				{ stopReason: "toolUse" },
 			),
 			async () => {
-				const child = scheduler.host.list(root.session.sessionId)[0];
+				const child = host.list(root.session.sessionId)[0];
 				if (!child) throw new Error("Subagent was not created");
 				return fauxAssistantMessage(
 					[fauxToolCall("subagents", { action: "send", sessionId: child.id, message: "start" })],
