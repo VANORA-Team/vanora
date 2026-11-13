@@ -2,16 +2,42 @@
  * The irreversible-git guard every child role runs under. `child_exec` checks its argv with
  * `deniedGitReason`; a child's shell tool checks its command string with `deniedShellReason`.
  * Both look through git's global options and through wrappers that would otherwise hide git.
+ *
+ * The scope decides how strict the guard is. Without a scope (read-only roles) every state
+ * change is refused. Inside the child's own task worktree, the state changes that are its
+ * normal work — committing, rebasing, merging, stashing — are allowed; what stays refused
+ * everywhere is publishing beyond the repository (`push`) and raw ref plumbing
+ * (`update-ref`), and an own-worktree allowance never follows a path redirect
+ * (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) out of that worktree.
  */
 
+/** How strict the guard runs for this call. */
+export interface GitGuardScope {
+	/** The caller works inside its own task worktree: its git state changes there are allowed. */
+	ownWorktree?: boolean;
+}
+
+interface GuardOptions extends GitGuardScope {
+	depth?: number;
+	/** Internal: a path redirect dropped the allowance; refusals say so. */
+	redirected?: boolean;
+}
+
 /**
- * Subcommands that move branches, rewrite history or discard work. `pull` merges or rebases,
- * `am` applies and commits, `cherry-pick` and `revert` commit, `update-ref` moves any ref: they
- * are the same operations. `restore`, `branch` and `tag` are refused only in the forms that discard
- * work or move refs (see `conditionalRefusal`).
+ * Subcommands that move branches, rewrite history or discard work, split by how far the
+ * allowance goes. `push` publishes beyond the repository and `update-ref` moves any ref by
+ * raw plumbing: both are refused for subagents everywhere. The rest are the same operation in
+ * different clothes — `pull` merges or rebases, `am` applies and commits, `cherry-pick` and
+ * `revert` commit — and are refused except inside the child's own task worktree. `restore`,
+ * `branch` and `tag` are refused only in the forms that discard work or move refs (see
+ * `conditionalRefusal`).
  */
-const DENIED_GIT: Readonly<Record<string, true>> = {
+const REFUSED_EVERYWHERE: Readonly<Record<string, true>> = {
 	push: true,
+	"update-ref": true,
+};
+
+const REFUSED_OUTSIDE_OWN_WORKTREE: Readonly<Record<string, true>> = {
 	reset: true,
 	clean: true,
 	apply: true,
@@ -25,8 +51,19 @@ const DENIED_GIT: Readonly<Record<string, true>> = {
 	am: true,
 	"cherry-pick": true,
 	revert: true,
-	"update-ref": true,
 };
+
+/** Git global options that point the command at a path outside the caller's worktree. */
+const PATH_REDIRECTS: Readonly<Record<string, true>> = {
+	"-C": true,
+	"--git-dir": true,
+	"--work-tree": true,
+	"--super-prefix": true,
+};
+
+const isRefused = (subcommand: string, options: GuardOptions): boolean =>
+	REFUSED_EVERYWHERE[subcommand] === true ||
+	(REFUSED_OUTSIDE_OWN_WORKTREE[subcommand] === true && !options.ownWorktree);
 
 /** Long options of `git branch` that delete, force-move or rename a branch. */
 const BRANCH_REF_OPTIONS: Readonly<Record<string, true>> = {
@@ -41,23 +78,27 @@ function hasShortFlag(word: string, flags: string): boolean {
 }
 
 /** Why `restore`, `branch` or `tag` with these arguments discards work or moves refs; undefined otherwise. */
-function conditionalRefusal(subcommand: string, args: readonly string[]): string | undefined {
+function conditionalRefusal(subcommand: string, args: readonly string[], guard: GuardOptions): string | undefined {
 	const options = args.slice(0, args.includes("--") ? args.indexOf("--") : undefined);
+	// These verbs are safe unless their form moves refs or discards work; the own-worktree
+	// allowance covers those forms too, and a redirect has already dropped the allowance.
+	const refused = (why: string): string | undefined =>
+		guard.ownWorktree ? undefined : refusal(subcommand, guard, why);
 	if (subcommand === "restore") {
 		// Only `--staged` alone touches nothing but the index; the working tree is where work lives.
 		const staged = options.some((word) => word === "--staged" || hasShortFlag(word, "S"));
 		const worktree = options.some((word) => word === "--worktree" || hasShortFlag(word, "W"));
-		return staged && !worktree ? undefined : refusal("restore", "it overwrites working-tree files");
+		return staged && !worktree ? undefined : refused("it overwrites working-tree files");
 	}
 	if (subcommand === "branch") {
 		const moves = options.some(
 			(word) => BRANCH_REF_OPTIONS[word.split("=")[0]!] === true || hasShortFlag(word, "dDfmMC"),
 		);
-		return moves ? refusal("branch with -d/-D/-f/-m/-M/-C", "it deletes, moves or overwrites a branch") : undefined;
+		return moves ? refused("it deletes, moves or overwrites a branch") : undefined;
 	}
 	if (subcommand === "tag") {
 		const moves = options.some((word) => word === "--delete" || word === "--force" || hasShortFlag(word, "df"));
-		return moves ? refusal("tag with -d/-f", "it deletes or moves a tag") : undefined;
+		return moves ? refused("it deletes or moves a tag") : undefined;
 	}
 	return undefined;
 }
@@ -164,8 +205,18 @@ function executableName(word: string): string {
 	return base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
 }
 
-function refusal(subcommand: string, why = "it moves branches, rewrites history or discards work"): string {
-	return `git ${subcommand} is refused for subagents: ${why}. The harness commits a succeeded worker's changes itself; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available.`;
+function refusal(
+	subcommand: string,
+	guard: GuardOptions,
+	why = "it moves branches, rewrites history or discards work",
+): string {
+	if (subcommand === "push")
+		return `git push is refused for subagents: it publishes beyond this repository, which only the user's session does.`;
+	if (subcommand === "update-ref")
+		return `git update-ref is refused for subagents: it moves any ref through raw plumbing.`;
+	if (guard.redirected)
+		return `git ${subcommand} is refused for subagents: ${why}. This command points outside the task's worktree (-C, --git-dir, --work-tree, --super-prefix); run it inside the task's worktree instead.`;
+	return `git ${subcommand} is refused for subagents: ${why}. Inside the task's own worktree it is the subtask's normal work; \`git fetch\`, \`git status\`, \`git diff\` and \`git log\` stay available everywhere.`;
 }
 
 /** Skip a wrapper's options and positionals; the rest is the command it runs. */
@@ -183,12 +234,15 @@ function wrappedCommand(args: readonly string[], spec: { values: readonly string
 	return args.slice(index + spec.positionals);
 }
 
-function checkGit(args: readonly string[], depth: number): string | undefined {
+function checkGit(args: readonly string[], options: GuardOptions): string | undefined {
+	const depth = options.depth ?? 0;
 	let index = 0;
+	let redirected = false;
 	while (index < args.length) {
 		const word = args[index]!;
 		if (!word.startsWith("-")) break;
 		const [name, inlineValue] = word.startsWith("--") && word.includes("=") ? word.split(/=(.*)/s, 2) : [word];
+		if (PATH_REDIRECTS[name!] === true) redirected = true;
 		if (GIT_VALUE_OPTIONS[name!] === true) {
 			const value = inlineValue ?? args[index + 1] ?? "";
 			if ((name === "-c" || name === "--config-env") && /^alias\./i.test(value))
@@ -200,21 +254,24 @@ function checkGit(args: readonly string[], depth: number): string | undefined {
 	}
 	const subcommand = args[index];
 	if (!subcommand) return undefined;
-	if (DENIED_GIT[subcommand] === true) return refusal(subcommand);
-	const conditional = conditionalRefusal(subcommand, args.slice(index + 1));
+	// An own-worktree allowance never follows a path redirect out of that worktree.
+	const guard = redirected ? { ...options, ownWorktree: false, redirected: true } : options;
+	if (isRefused(subcommand, guard)) return refusal(subcommand, guard);
+	const conditional = conditionalRefusal(subcommand, args.slice(index + 1), guard);
 	if (conditional) return conditional;
 	if (subcommand === "submodule") {
 		const rest = args.slice(index + 1);
 		const foreach = rest.indexOf("foreach");
 		if (foreach >= 0) {
 			const script = rest.slice(foreach + 1).filter((word) => !word.startsWith("-"));
-			return deniedShellReason(script.join(" "), depth + 1);
+			return deniedShellReason(script.join(" "), { ...options, depth: depth + 1 });
 		}
 	}
 	return undefined;
 }
 
-function checkEnv(args: readonly string[], depth: number): string | undefined {
+function checkEnv(args: readonly string[], options: GuardOptions): string | undefined {
+	const depth = options.depth ?? 0;
 	let index = 0;
 	while (index < args.length) {
 		const word = args[index]!;
@@ -231,7 +288,7 @@ function checkEnv(args: readonly string[], depth: number): string | undefined {
 						: word.slice("--split-string=".length);
 			const consumed = word === "-S" || word === "--split-string" ? 2 : 1;
 			const split = shellCommands(value)[0] ?? [];
-			return deniedGitReason([...split, ...args.slice(index + consumed)], depth + 1);
+			return deniedGitReason([...split, ...args.slice(index + consumed)], { ...options, depth: depth + 1 });
 		}
 		if (word === "-u" || word === "-C" || word === "--unset" || word === "--chdir") {
 			index += 2;
@@ -243,10 +300,11 @@ function checkEnv(args: readonly string[], depth: number): string | undefined {
 		}
 		break;
 	}
-	return deniedGitReason(args.slice(index), depth + 1);
+	return deniedGitReason(args.slice(index), { ...options, depth: depth + 1 });
 }
 
-function checkShell(args: readonly string[], depth: number): string | undefined {
+function checkShell(args: readonly string[], options: GuardOptions): string | undefined {
+	const depth = options.depth ?? 0;
 	let script: string | undefined;
 	let wantsScript = false;
 	for (let index = 0; index < args.length; index++) {
@@ -267,45 +325,51 @@ function checkShell(args: readonly string[], depth: number): string | undefined 
 		if (wantsScript) script = word;
 		break;
 	}
-	return script === undefined ? undefined : deniedShellReason(script, depth + 1);
+	return script === undefined ? undefined : deniedShellReason(script, { ...options, depth: depth + 1 });
 }
 
 /** `find ... -exec cmd ... ;` runs `cmd`; every exec clause is checked. */
-function checkFind(args: readonly string[], depth: number): string | undefined {
+function checkFind(args: readonly string[], options: GuardOptions): string | undefined {
+	const depth = options.depth ?? 0;
 	for (let index = 0; index < args.length; index++) {
 		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(args[index]!)) continue;
 		const end = args.findIndex((word, at) => at > index && (word === ";" || word === "+"));
-		const reason = deniedGitReason(args.slice(index + 1, end < 0 ? undefined : end), depth + 1);
+		const reason = deniedGitReason(args.slice(index + 1, end < 0 ? undefined : end), {
+			...options,
+			depth: depth + 1,
+		});
 		if (reason) return reason;
 	}
 	return undefined;
 }
 
 /** Why this argv must not run for a subagent, or undefined when it may. */
-export function deniedGitReason(argv: readonly string[], depth = 0): string | undefined {
+export function deniedGitReason(argv: readonly string[], options: GuardOptions = {}): string | undefined {
+	const depth = options.depth ?? 0;
 	if (depth > MAX_DEPTH) return "The command nests too many wrappers to check; run it directly.";
 	const [first, ...args] = argv;
 	if (!first) return undefined;
 	const name = executableName(first);
-	if (name === "git") return checkGit(args, depth);
-	if (name === "env") return checkEnv(args, depth);
+	if (name === "git") return checkGit(args, options);
+	if (name === "env") return checkEnv(args, options);
 	if (SHELLS[name] === true) {
 		// `busybox sh -c ...` and `busybox git ...` run their first argument as the applet.
-		if (name === "busybox") return deniedGitReason(args, depth + 1);
-		return checkShell(args, depth);
+		if (name === "busybox") return deniedGitReason(args, { ...options, depth: depth + 1 });
+		return checkShell(args, options);
 	}
-	if (name === "eval") return deniedShellReason(args.join(" "), depth + 1);
-	if (name === "find") return checkFind(args, depth);
+	if (name === "eval") return deniedShellReason(args.join(" "), { ...options, depth: depth + 1 });
+	if (name === "find") return checkFind(args, options);
 	const wrapper = WRAPPERS[name];
-	if (wrapper) return deniedGitReason(wrappedCommand(args, wrapper), depth + 1);
+	if (wrapper) return deniedGitReason(wrappedCommand(args, wrapper), { ...options, depth: depth + 1 });
 	return undefined;
 }
 
 /** Why this shell command line must not run for a subagent, or undefined when it may. */
-export function deniedShellReason(script: string, depth = 0): string | undefined {
+export function deniedShellReason(script: string, options: GuardOptions = {}): string | undefined {
+	const depth = options.depth ?? 0;
 	if (depth > MAX_DEPTH) return "The command nests too many shells to check; run it directly.";
 	for (const argv of shellCommands(script)) {
-		const reason = deniedGitReason(argv, depth);
+		const reason = deniedGitReason(argv, options);
 		if (reason) return reason;
 	}
 	return undefined;
@@ -314,20 +378,22 @@ export function deniedShellReason(script: string, depth = 0): string | undefined
 /**
  * The tool-call guard of every child session: any tool call that carries a command — a `command`
  * or `script` string such as `bash` or `powershell` take, or an `argv` array — is refused when it
- * runs irreversible git. PowerShell's backtick escapes are read through as well.
+ * runs irreversible git outside the scope the caller grants. PowerShell's backtick escapes are
+ * read through as well.
  */
-export function shellToolGuard(toolName: string, args: unknown): string | undefined {
+export function shellToolGuard(toolName: string, args: unknown, scope: GitGuardScope = {}): string | undefined {
 	if (!args || typeof args !== "object") return undefined;
 	const record = args as Record<string, unknown>;
 	if (Array.isArray(record.argv) && record.argv.every((word) => typeof word === "string")) {
-		const reason = deniedGitReason(record.argv as string[]);
+		const reason = deniedGitReason(record.argv as string[], scope);
 		if (reason) return reason;
 	}
 	for (const key of ["command", "script"]) {
 		const script = record[key];
 		if (typeof script !== "string") continue;
 		const reason =
-			deniedShellReason(script) ?? (toolName === "bash" ? undefined : deniedShellReason(script.replaceAll("`", "")));
+			deniedShellReason(script, scope) ??
+			(toolName === "bash" ? undefined : deniedShellReason(script.replaceAll("`", ""), scope));
 		if (reason) return reason;
 	}
 	return undefined;

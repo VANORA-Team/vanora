@@ -33,6 +33,40 @@ describe("deniedGitReason", () => {
 	it("refuses aliases defined on the command line", () => {
 		expect(deniedGitReason(["git", "-c", "alias.up=push", "up"])).toContain("aliases");
 	});
+
+	it("scoped to its own worktree, a child's normal git work is allowed and publishing is not", () => {
+		const scope = { ownWorktree: true };
+		for (const command of [
+			"git commit -m step done",
+			"git rebase main",
+			"git merge --ff-only main",
+			"git checkout -b task-branch",
+			"git stash",
+			"git reset --hard",
+			"git clean -fd",
+			"git restore .",
+			"git branch -D old-attempt",
+			"git tag -d v1",
+			"sh -c 'git rebase main'",
+		])
+			expect(deniedShellReason(command, scope), command).toBeUndefined();
+		for (const command of ["git push origin HEAD", "git update-ref refs/heads/main HEAD~1"])
+			expect(deniedShellReason(command, scope), command).toContain(command.split(" ")[1]!);
+	});
+
+	it("an own-worktree allowance never follows a path redirect out of the worktree", () => {
+		const scope = { ownWorktree: true };
+		expect(deniedShellReason("git -C .. rebase main", scope)).toContain("outside the task's worktree");
+		expect(deniedShellReason("git --git-dir=../other/.git rebase main", scope)).toContain(
+			"outside the task's worktree",
+		);
+		expect(deniedShellReason("git -C .. status", scope)).toBeUndefined();
+	});
+
+	it("the scope is opt-in: read-only callers keep the full refusal", () => {
+		expect(deniedShellReason("git commit -m x")).toContain("git commit");
+		expect(deniedShellReason("git commit -m x", {})).toContain("git commit");
+	});
 });
 
 describe("deniedShellReason", () => {

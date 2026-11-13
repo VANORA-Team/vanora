@@ -19,7 +19,6 @@ import {
 	createOrchestratorTaskAmendTool,
 	createOrchestratorTaskCancelTool,
 	createOrchestratorTaskCreateTool,
-	createOrchestratorTaskIntegrateTool,
 	createOrchestratorTaskResumeTool,
 	createRootOrchestratorTools,
 	type OrchestratorToolHost,
@@ -308,54 +307,6 @@ describe("subtask and task control", () => {
 		expect(details.restored).toBe(true);
 		expect(started).toEqual([task.id]);
 		expect(resumed).toEqual([]);
-	});
-
-	it("rebases the task's worktree onto the primary worktree as the lead's base sync", async () => {
-		const { host, task, store } = setup();
-		store.setTaskWorktree(task.id, "wt-1");
-		const calls: Array<[string, string, string?]> = [];
-		const details = (await run(
-			createOrchestratorTaskIntegrateTool({
-				...host,
-				integrateWorktree: async (sourceId, targetId, commitTitle) => {
-					calls.push([sourceId, targetId, commitTitle]);
-					return { state: "rebased", message: "Rebased wt-1 onto main" };
-				},
-			}),
-			{ taskId: task.id },
-		)) as { state: string; message: string };
-		expect(calls).toEqual([["root", "wt-1", task.title]]);
-		expect(details).toMatchObject({ taskId: task.id, state: "rebased", message: "Rebased wt-1 onto main" });
-	});
-
-	it("guides the lead to a resolving worker when integration conflicts", async () => {
-		const { host, task, store } = setup();
-		store.setTaskWorktree(task.id, "wt-1");
-		const details = (await run(
-			createOrchestratorTaskIntegrateTool({
-				...host,
-				integrateWorktree: async () => ({
-					state: "conflict",
-					message: "conflict markers remain in shared.txt",
-				}),
-			}),
-			{ taskId: task.id },
-		)) as { state: string; message: string };
-		expect(details.state).toBe("conflict");
-		expect(details.message).toContain("shared.txt");
-		expect(details.message).toMatch(/worker/i);
-	});
-
-	it("refuses a task without its own worktree branch and a session without integrate", async () => {
-		const { host, task } = setup();
-		await expect(run(createOrchestratorTaskIntegrateTool(host), { taskId: task.id })).rejects.toThrow(
-			/cannot integrate worktrees/,
-		);
-		await expect(
-			run(createOrchestratorTaskIntegrateTool({ ...host, integrateWorktree: async () => ({ state: "rebased" }) }), {
-				taskId: task.id,
-			}),
-		).rejects.toThrow(/no worktree branch to integrate/);
 	});
 
 	it("cancels a task: stops its live subtasks and frees its slot", async () => {

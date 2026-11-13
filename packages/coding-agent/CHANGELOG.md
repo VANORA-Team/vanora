@@ -117,7 +117,7 @@
 
 ### Changed
 
-- The lead owns base sync: a new lead-only `orchestrator_task_integrate` rebases the task's worktree branch onto a source branch (default the primary worktree) once no agent still runs in either worktree; workers never rebase, and a subtask's `blocked` report is reserved for what only the user can decide — plumbing questions go to the lead as a message.
+- Base sync is plain git: a subagent may run the git state changes that are its work — commit, rebase, merge, checkout, stash, restore — inside its own task worktree; `push` and `update-ref` stay refused everywhere, a path redirect (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) drops the allowance, and read-only roles keep the full refusal. The lead-only `orchestrator_task_integrate` tool is gone: rebasing the task branch is `git rebase` from inside the task's worktree, and a subtask's `blocked` report stays reserved for what only the user can decide.
 - The orchestrator addresses the user in prose, not codes: the communication rule now opens the orchestration section, sits in the re-set task_state block the model reads every turn, and governs the lead's questions, proposals and delivery summaries; the old trailing clause is gone.
 - A cancelled task is gone from the task tree, /tasks and the sidebar; the root's task_state payload lists it under `abandoned` as restorable.
 - `orchestrator_task_amend` never abandons a task: a started task's subtasks stop, their leftover work is committed to the task branch, and the same task re-enters the expectation round with its same lead and branch; the user re-freezes and dispatch resumes.

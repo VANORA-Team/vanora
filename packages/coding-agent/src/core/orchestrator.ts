@@ -493,27 +493,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		},
 		onTaskClosed: (taskId) => releaseTaskSlot?.(taskId) ?? Promise.resolve(),
 		onSlotReleased: () => releaseTaskSlot?.("") ?? Promise.resolve(),
-		// The lead's base sync: the task's branch is rebased onto the source branch, but only once
-		// no agent still runs in either worktree.
-		integrateWorktree: worktreeManager
-			? async (sourceId, targetId, commitTitle) => {
-					const scheduler = getScheduler();
-					const inUse = scheduler.isWorktreeInUse(sourceId) || scheduler.isWorktreeInUse(targetId);
-					if (inUse) {
-						const id = scheduler.isWorktreeInUse(sourceId) ? sourceId : targetId;
-						const name = worktreeManager.cachedName(id) ?? id;
-						throw new Error(
-							`Worktree "${name}" is used by a running agent; stop its subtasks, then integrate again`,
-						);
-					}
-					const outcome = await worktreeManager.integrate(
-						sourceId,
-						targetId,
-						commitTitle === undefined ? undefined : { commitTitle },
-					);
-					return { state: outcome.state, ...(outcome.message ? { message: outcome.message } : {}) };
-				}
-			: undefined,
 		// The delivery summary diffs the task branch's HEAD commit against the mainline commit it sits
 		// on: the base its landing recorded at the last rebase, else where it forked from the mainline.
 		deliverChangedFiles: worktreeManager
@@ -779,9 +758,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						return `Host-owned tool ${name} no longer matches its trusted implementation.`;
 					return !tools.has(name) ? `Tool ${name} is not available to ${task.request.role} tasks.` : undefined;
 				});
-				// Every child with a shell (workers keep bash) runs under the same irreversible-git guard
-				// as child_exec; the harness commits a succeeded worker's changes itself.
-				agent.addToolCallGuard(shellToolGuard);
+				// Every child with a shell (workers keep bash) runs under the irreversible-git guard. A
+				// child whose active attempt is bound to a task worktree gets that worktree's scope: the
+				// git state changes inside it — commit, rebase, merge — are the subtask's normal work.
+				agent.addToolCallGuard((name, args) => {
+					const activeTask = getScheduler().activeAttemptForAgent(agent.sessionId);
+					const ownWorktree = activeTask?.worktreeId !== undefined && activeTask.worktreeId !== "root";
+					return shellToolGuard(name, args, ownWorktree ? { ownWorktree: true } : {});
+				});
 				agent.setActiveToolsByName(
 					[...new Set([...agent.getActiveToolNames(), ...requiredTools])].filter(
 						(name) => tools.has(name) && agent.getAllTools().some((tool) => tool.name === name),
@@ -790,16 +774,21 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			},
 		});
 		// A plain subagent an orchestration child opens (a worker's `subagents` tool), however deep it
-		// nests and also when it is reopened after a restart, runs under the same irreversible-git guard.
+		// nests and also when it is reopened after a restart, runs under the same irreversible-git
+		// guard, scoped to the owning assignment's worktree.
 		host.configureChildren((child, parentId) => {
-			const assigned = new Set(
+			const byAgent = new Map(
 				getScheduler()
 					.list()
-					.flatMap((assignment) => assignment.agentId ?? []),
+					.flatMap((assignment) => (assignment.agentId ? [[assignment.agentId, assignment] as const] : [])),
 			);
 			for (let cursor: string | undefined = parentId; cursor !== undefined; cursor = host.inspect(cursor).parentId) {
-				if (!assigned.has(cursor)) continue;
-				child.addToolCallGuard(shellToolGuard);
+				const assignment = byAgent.get(cursor);
+				if (!assignment) continue;
+				const ownWorktree = assignment.worktreeId !== undefined && assignment.worktreeId !== "root";
+				child.addToolCallGuard((name, args) =>
+					shellToolGuard(name, args, ownWorktree ? { ownWorktree: true } : {}),
+				);
 				return;
 			}
 		});

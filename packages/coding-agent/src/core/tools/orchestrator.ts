@@ -80,15 +80,6 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	settleTaskWork?: (taskId: string) => Promise<string[]>;
 	/** Whether a worktree record still exists; a restored task needs its worktree. */
 	worktreeExists?: (worktreeId: string) => Promise<boolean>;
-	/**
-	 * Rebase the target worktree's branch onto the source worktree's branch. The lead's base
-	 * sync; workers never rebase. Refuses while an agent still runs in either worktree.
-	 */
-	integrateWorktree?: (
-		sourceId: string,
-		targetId: string,
-		commitTitle?: string,
-	) => Promise<{ state: "rebased" | "already_integrated" | "conflict"; message?: string }>;
 	/** Start a restored task that never ran: create its worktree and lead, then open the round. */
 	startTask?: (taskId: string) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
 	/** Create a task: its worktree and the lead that runs it. */
@@ -1246,7 +1237,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		name: "orchestrator_report",
 		label: "Orchestrator report",
 		description:
-			"Report your subtask's state: `progress` while working, `ready` when done, `blocked` when something concrete is missing — name `missing` (human, permission, dependency or decision) and the `question` that would unblock you — and `dropped` when nothing needs doing. A `blocked` report reaches the user: ask only what only the user can decide; division-of-work or tooling questions (who rebases, who commits) go to your lead as a message instead. A reviewer's `ready` carries its `verdict`; every evidence item cites a validationCallId from your own validation runs, and `passed` needs at least one that exited 0 on a stable snapshot.",
+			"Report your subtask's state: `progress` while working, `ready` when done, `blocked` when something concrete is missing — name `missing` (human, permission, dependency or decision) and the `question` that would unblock you — and `dropped` when nothing needs doing. A `blocked` report reaches the user: ask only what only the user can decide; coordination questions go to your lead as a message instead. A reviewer's `ready` carries its `verdict`; every evidence item cites a validationCallId from your own validation runs, and `passed` needs at least one that exited 0 on a stable snapshot.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -1395,43 +1386,6 @@ export function createRootOrchestratorTools(host: OrchestratorToolHost): ToolDef
 }
 
 /** A lead's tools, scoped to its task: it never creates, abandons, amends, deletes or approves. */
-/** The lead's base sync: its task's branch is rebased onto a source branch, live subtasks stopped first. */
-export function createOrchestratorTaskIntegrateTool(host: OrchestratorToolHost) {
-	return defineTool({
-		name: "orchestrator_task_integrate",
-		label: "Integrate task branch",
-		description:
-			"Rebase this task's worktree branch onto a source branch (`sourceId`, default the primary worktree) so the task works on an up-to-date base. Every live subtask must have stopped first. A conflicted rebase never stays half-done: the branch's changes are reapplied onto the source as plain edits, and if conflict markers remain you dispatch a worker to resolve them without git commands, then run this tool again once that worker settles. The lead owns base sync: workers never rebase.",
-		exposure: "model-only",
-		parameters: Type.Object(
-			{
-				taskId: Type.Optional(Type.String({ minLength: 1 })),
-				sourceId: Type.Optional(Type.String({ minLength: 1 })),
-			},
-			{ additionalProperties: false },
-		),
-		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			const task = requireTaskInScope(host, params.taskId);
-			if (!host.integrateWorktree) throw new Error("This session cannot integrate worktrees");
-			if (!task.worktreeId || task.worktreeId === "root")
-				throw new Error(`Task ${task.id} has no worktree branch to integrate`);
-			const outcome = await host.integrateWorktree(params.sourceId?.trim() || "root", task.worktreeId, task.title);
-			return result({
-				taskId: task.id,
-				state: outcome.state,
-				...(outcome.message
-					? {
-							message:
-								outcome.state === "conflict"
-									? `${outcome.message}. Dispatch a worker to resolve the markers without git commands, then run this tool again once that worker settles.`
-									: outcome.message,
-						}
-					: {}),
-			});
-		},
-	});
-}
-
 export function createLeadOrchestratorTools(host: OrchestratorToolHost): ToolDefinition[] {
 	return [
 		createOrchestratorReadTool(host),
@@ -1441,7 +1395,6 @@ export function createLeadOrchestratorTools(host: OrchestratorToolHost): ToolDef
 		createOrchestratorDeliverTool(host),
 		createOrchestratorProposeTool(host),
 		createOrchestratorExpectationTool(host),
-		createOrchestratorTaskIntegrateTool(host),
 		createOrchestratorNoteTool(host),
 	] as ToolDefinition[];
 }
