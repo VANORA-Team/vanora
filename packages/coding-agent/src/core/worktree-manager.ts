@@ -109,6 +109,49 @@ function runGit(cwd: string, args: string[]): Promise<GitResult> {
 	});
 }
 
+/**
+ * Streams a command's stdout and reports the first slice that holds anything but separators:
+ * the child is killed as soon as content appears, so huge listings (every ignored file in a
+ * big repository) never get buffered. Undefined means the listing is empty.
+ */
+function firstOutputContent(cwd: string, args: string[]): Promise<string | undefined> {
+	return new Promise((resolveProbe, reject) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn("git", args, {
+				cwd,
+				shell: false,
+				windowsHide: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		let buffered = "";
+		let settled = false;
+		let stderrTail = "";
+		child.stdout?.on("data", (chunk: Buffer | string) => {
+			if (settled) return;
+			buffered += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+			if (buffered.split("").some((character) => character !== "\0" && character.trim().length > 0)) {
+				settled = true;
+				child.kill();
+				resolveProbe(buffered.slice(0, 200));
+			}
+		});
+		child.stderr?.on("data", (chunk: Buffer | string) => {
+			if (stderrTail.length < 4096) stderrTail += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+		});
+		child.once("error", reject);
+		child.once("close", (code) => {
+			if (settled) return;
+			if ((code ?? 1) !== 0) reject(new Error(stderrTail.trim() || `git ${args[0]} failed with code ${code}`));
+			else resolveProbe(undefined);
+		});
+	});
+}
+
 function parseWorktreeList(output: string): GitWorktree[] {
 	const worktrees: GitWorktree[] = [];
 	let current: Partial<GitWorktree> = {};
@@ -692,12 +735,16 @@ export class WorktreeManager {
 		if (!record) throw new Error(`Unknown or missing worktree: ${id}`);
 		const worktree = await this.gitWorktreeForPath(record.path);
 		if (!worktree) throw new Error(`Worktree is missing: ${record.path}`);
-		const status = await this.git(worktree.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-		if (status.code !== 0) throw new Error(`Could not inspect worktree: ${record.path}`);
-		if (status.stdout) throw new Error(`Refusing to remove a worktree with uncommitted changes: ${record.path}`);
-		const ignored = await this.git(worktree.path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
-		if (ignored.code !== 0) throw new Error(`Could not inspect ignored files in worktree: ${record.path}`);
-		if (ignored.stdout) throw new Error(`Refusing to remove a worktree containing ignored files: ${record.path}`);
+		// Probed streaming: only the first entry matters, so listings that exceed any output cap
+		// (every ignored file in a big repository) still run.
+		const status = await firstOutputContent(worktree.path, [
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--untracked-files=all",
+		]);
+		if (status !== undefined)
+			throw new Error(`Refusing to remove a worktree with uncommitted changes: ${record.path}`);
 		// The branch created with the worktree dies with it, merged or not; the branch delete is
 		// forced. The registry remembers that branch because the worktree's checked-out branch can
 		// be switched by hand at any time. Legacy records have no remembered branch, so their

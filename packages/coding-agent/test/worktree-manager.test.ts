@@ -190,7 +190,7 @@ describe("WorktreeManager", () => {
 		await expect(manager.inspect("missing")).rejects.toThrow("Unknown or missing worktree");
 	});
 
-	it("requires clean worktrees before removal and deletes the merged branch", async () => {
+	it("requires committed work before removal, ignores ignored files and deletes the merged branch", async () => {
 		const repo = await createRepository();
 		const manager = await openManager(repo, "session-a");
 		const created = await manager.create({ name: "Storage" });
@@ -201,11 +201,10 @@ describe("WorktreeManager", () => {
 			unusedTool.execute("remove", { action: "remove", id: created.id }, undefined, undefined, undefined as never),
 		).rejects.toThrow("uncommitted changes");
 
+		// Ignored files (dependency directories in every real checkout) do not hold a deletion.
 		await rm(join(created.path, "uncommitted.txt"));
-		await writeFile(join(created.path, "ignored.txt"), "keep this too\n");
-		await expect(manager.remove(created.id)).rejects.toThrow("containing ignored files");
-		expect(await readFile(join(created.path, "ignored.txt"), "utf8")).toBe("keep this too\n");
-		await rm(join(created.path, "ignored.txt"));
+		await writeFile(join(created.path, "ignored.txt"), "goes with the worktree\n");
+		await writeFile(join(created.path, ".gitignore"), "ignored.txt\n");
 		await manager.remove(created.id);
 		expect(git(repo, ["branch", "--list", created.branch as string])).toBe("");
 		expect(await manager.resolveWorktree(created.id)).toBeUndefined();

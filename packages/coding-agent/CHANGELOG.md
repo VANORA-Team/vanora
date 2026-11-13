@@ -181,6 +181,7 @@
 
 ### Fixed
 
+- Deleting a worktree no longer fails on large repositories: the removal checks probed `git status` and `git ls-files` through a 1 MiB output cap that rejected before the check could decide, and an ignored-file listing (dependency directories in every real checkout) always overflows it. Both checks now stream and stop at the first entry. Ignored files no longer hold a deletion — `git worktree remove` itself removes them; uncommitted changes still do.
 - The orchestration sidebar no longer renders a worktree group for a worktree that no longer exists: a settled agent's assignment can still carry the removed worktree's id after its task is gone, which used to render an 未命名工作区 group whose deletion failed with 所选 worktree 不存在. The stale group and its agents are dropped.
 - A review that finds issues no longer strands its landing in the rebased state: the landing retreats, the task leaves integrating, and the lead is told what the review found and what was not checked, so a fixed re-delivery can restart the flow instead of the landing waiting forever. A passing review whose landing moved on while the review ran no longer applies silently either — the landing retreats and the lead is told.
 - Approving a re-delivery whose branch head and mainline are unchanged reuses the recorded re-check: only the second merge gate is asked, instead of re-raising the first gate and dispatching a fresh reviewer for the same tree.
