@@ -1,14 +1,48 @@
 import { type Component, Container, Text } from "vanora/tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
+type ExtensionDialogEntry = {
+	component: Component;
+	blocked?: { kind: "permission" | "question" | "auth"; message: string };
+	coexist?: boolean;
+};
+
+type WorktreeFixture = {
+	id: string;
+	name: string;
+	path: string;
+	branch: string;
+	head: string;
+	primary: boolean;
+	dirty: boolean;
+	changedFiles: number;
+};
+
 type DialogContext = {
-	extensionDialogs: Component[];
+	extensionDialogs: ExtensionDialogEntry[];
 	editorContainer: Container;
 	editor: Component & { getText(): string; setText(text: string): void };
 	focused: Component | undefined;
-	ui: { setFocus: (component: Component) => void; requestRender: () => void };
+	keybindings: KeybindingsManager;
+	chatContainer: Container;
+	runtimeHost: {
+		orchestrator?: {
+			worktrees: {
+				list(): Promise<WorktreeFixture[]>;
+				isInUse(id: string): boolean;
+				remove(id: string): Promise<void>;
+			};
+		};
+	};
+	ui: {
+		setFocus: (component: Component) => void;
+		getFocusedComponent: () => Component | undefined;
+		hasOverlay: () => boolean;
+		requestRender: () => void;
+	};
 	programStatus: { setBlocked: ReturnType<typeof vi.fn> };
 	disposeActiveSelector: () => void;
 	toggleToolOutputExpansion: () => void;
@@ -24,6 +58,8 @@ type DialogMethods = {
 	setCustomEditorComponent(
 		factory: ((tui: unknown, theme: unknown, keybindings: unknown) => Component) | undefined,
 	): void;
+	handleFocusInput(data: string): { consume?: boolean; data?: string } | undefined;
+	removeWorktreeFromPanel(worktreeId: string): Promise<void>;
 };
 
 function createContext(): DialogContext & DialogMethods {
@@ -40,10 +76,15 @@ function createContext(): DialogContext & DialogMethods {
 		editorContainer: new Container(),
 		editor,
 		focused: undefined,
+		keybindings: new KeybindingsManager(),
+		chatContainer: new Container(),
+		runtimeHost: {},
 		ui: {
 			setFocus: (component) => {
 				context.focused = component;
 			},
+			getFocusedComponent: () => context.focused,
+			hasOverlay: () => false,
 			requestRender: vi.fn(),
 		},
 		programStatus: { setBlocked: vi.fn() },
@@ -60,8 +101,59 @@ function createContext(): DialogContext & DialogMethods {
 }
 
 function visible(context: DialogContext): string {
-	expect(context.editorContainer.children).toEqual([context.focused]);
+	const children = context.editorContainer.children;
+	expect(children).toContain(context.focused);
+	const top = context.extensionDialogs.at(-1);
+	if (top?.coexist) {
+		// setEditorSlot installs the editor first and the dialog second, so a confirmation shares
+		// the slot instead of replacing the editor. setCustomEditorComponent can swap this.editor
+		// while a dialog is open without touching the slot, so identify the editor by its text API
+		// rather than by object identity with the current this.editor.
+		expect(children).toHaveLength(2);
+		expect(children[1]).toBe(top.component);
+		expect(typeof (children[0] as { getText?: unknown }).getText).toBe("function");
+	} else if (top) {
+		// Selectors, inline inputs, and custom components still own the slot exclusively.
+		expect(children).toEqual([top.component]);
+	} else {
+		expect(children).toEqual([context.focused]);
+	}
 	return (context.focused?.render(80) ?? []).join("\n");
+}
+
+// xterm encodings for the default app.focus.next / app.focus.previous shortcuts.
+const FOCUS_NEXT = "\x1b[1;7C";
+const FOCUS_PREVIOUS = "\x1b[1;7D";
+
+function worktreeFixture(partial: Partial<WorktreeFixture> & { id: string }): WorktreeFixture {
+	return {
+		name: partial.id,
+		path: `/tmp/${partial.id}`,
+		branch: `branch-${partial.id}`,
+		head: "0000000",
+		primary: false,
+		dirty: false,
+		changedFiles: 0,
+		...partial,
+	};
+}
+
+async function openWorktreeRemoval(
+	context: DialogContext & DialogMethods,
+	remove: (id: string) => Promise<void>,
+): Promise<{ confirm: Component; removing: Promise<void> }> {
+	context.runtimeHost.orchestrator = {
+		worktrees: {
+			list: async () => [worktreeFixture({ id: "wt-a" })],
+			isInUse: () => false,
+			remove,
+		},
+	};
+	const removing = context.removeWorktreeFromPanel("wt-a");
+	await vi.waitFor(() => expect(context.extensionDialogs).toHaveLength(1));
+	const confirm = context.extensionDialogs[0]!.component;
+	expect(context.focused).toBe(confirm);
+	return { confirm, removing };
 }
 
 describe("InteractiveMode extension dialogs", () => {
@@ -224,5 +316,54 @@ describe("InteractiveMode extension dialogs", () => {
 		context.focused?.handleInput?.("\x1b");
 		await expect(pending).resolves.toBe(false);
 		expect(context.focused).toBe(context.editor);
+	});
+
+	it("keeps the confirmation and worktree until it is answered", async () => {
+		const context = createContext();
+		const remove = vi.fn(async () => {});
+		const { confirm, removing } = await openWorktreeRemoval(context, remove);
+
+		expect(context.editorContainer.children).toEqual([context.editor, confirm]);
+		expect(remove).not.toHaveBeenCalled();
+
+		// Focus can leave the confirmation without closing it or touching the worktree.
+		expect(context.handleFocusInput(FOCUS_PREVIOUS)).toEqual({ consume: true });
+		expect(context.focused).toBe(context.editor);
+		expect(context.extensionDialogs).toHaveLength(1);
+		expect(context.editorContainer.children).toEqual([context.editor, confirm]);
+		expect(remove).not.toHaveBeenCalled();
+
+		// The same shortcut brings the keyboard back to the open confirmation.
+		expect(context.handleFocusInput(FOCUS_NEXT)).toEqual({ consume: true });
+		expect(context.focused).toBe(confirm);
+
+		context.focused?.handleInput?.("\x1b");
+		await removing;
+		expect(remove).not.toHaveBeenCalled();
+		expect(context.extensionDialogs).toHaveLength(0);
+		expect(context.focused).toBe(context.editor);
+		expect(context.editorContainer.children).toEqual([context.editor]);
+	});
+
+	it("removes the worktree once the confirmation is confirmed", async () => {
+		const context = createContext();
+		const remove = vi.fn(async () => {});
+		const { confirm, removing } = await openWorktreeRemoval(context, remove);
+
+		expect(context.editorContainer.children).toEqual([context.editor, confirm]);
+		// Leaving and returning keeps the pending removal answerable.
+		context.handleFocusInput(FOCUS_PREVIOUS);
+		expect(context.focused).toBe(context.editor);
+		expect(remove).not.toHaveBeenCalled();
+		context.handleFocusInput(FOCUS_NEXT);
+		expect(context.focused).toBe(confirm);
+
+		context.focused?.handleInput?.("\r");
+		await removing;
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(remove).toHaveBeenCalledWith("wt-a");
+		expect(context.extensionDialogs).toHaveLength(0);
+		expect(context.focused).toBe(context.editor);
+		expect(context.editorContainer.children).toEqual([context.editor]);
 	});
 });

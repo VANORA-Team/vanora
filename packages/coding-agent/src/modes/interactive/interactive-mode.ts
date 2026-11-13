@@ -1309,12 +1309,7 @@ export class InteractiveMode {
 			onFocusEditor: () => this.ui.setFocus(this.editor),
 			// With the pending view open the main editor is the interjection surface and always sits
 			// in the slot, even while a dialog parks. Otherwise an installed dialog owns the slot.
-			canFocusEditor: () => {
-				if (this.agentView || this.activeSelectorToken) return false;
-				if (this.pendingView !== undefined) return true;
-				const top = this.extensionDialogs.at(-1);
-				return top === undefined || top.coexist === true;
-			},
+			canFocusEditor: () => this.canFocusEditor(),
 			onEditorInput: (data) => this.editor.handleInput(data),
 			onEditorFocusChange: (focused) => {
 				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;
@@ -3280,6 +3275,8 @@ export class InteractiveMode {
 
 		// Save text from current editor before switching
 		const currentText = this.editor.getText();
+		const previousEditor = this.editor;
+		const previousFocus = this.ui.getFocusedComponent();
 
 		// An open extension dialog keeps the editor slot; the new editor is shown when the last dialog closes.
 		const dialogOpen = this.extensionDialogs.length > 0;
@@ -3342,6 +3339,21 @@ export class InteractiveMode {
 			this.editor = this.defaultEditor;
 		}
 
+		// A confirmation sharing the slot stays visible across the swap: reinstall the pair so the new
+		// editor is children[0], and keep focus wherever it was before the editor was replaced. A
+		// coexist entry only exists while a dialog is open, so this never runs for the plain editor.
+		if (dialogOpen) {
+			const coexistingConfirm = this.coexistingConfirmDialog();
+			if (coexistingConfirm) {
+				const focus =
+					previousFocus === previousEditor
+						? this.editor
+						: previousFocus === coexistingConfirm.component
+							? coexistingConfirm.component
+							: (previousFocus ?? this.editor);
+				this.setEditorSlot(coexistingConfirm.component, focus, { keepEditor: true });
+			}
+		}
 		if (!dialogOpen) this.restoreEditorSlot();
 		if (this.activeStatusIndicator) {
 			this.statusContainer.clear();
@@ -3617,7 +3629,19 @@ export class InteractiveMode {
 	/** Top dialog when it is a confirmation that shares the input slot with the editor. */
 	private coexistingConfirmDialog(): (typeof this.extensionDialogs)[number] | undefined {
 		const top = this.extensionDialogs.at(-1);
-		return top?.coexist === true ? top : undefined;
+		if (top?.coexist !== true || !this.editorContainer.children.includes(top.component)) return undefined;
+		// An entry left in the stack while the slot was replaced by a pending view or an editor swap is
+		// not a visible confirmation: showTopExtensionDialog's agentView/pendingView branch goes through
+		// restoreEditorSlot -> showAgentViewSlot, which only installs the editor.
+		return top;
+	}
+
+	/** Whether the input pane may move focus into the editor, given the open views and dialogs. */
+	private canFocusEditor(): boolean {
+		if (this.agentView || this.activeSelectorToken) return false;
+		if (this.pendingView !== undefined) return true;
+		const top = this.extensionDialogs.at(-1);
+		return top === undefined || top.coexist === true;
 	}
 
 	/**
