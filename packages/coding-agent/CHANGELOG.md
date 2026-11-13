@@ -68,7 +68,7 @@
 - Fixed an open question dialog stranding the view the user is reading: a dialog that arrives while a child transcript or the pending view is open parks unrendered and unfocused, sidebar navigation proceeds, and returning to the root chat reinstalls it with the keyboard on it.
 - The sidebar now opens with an `Orchestration` title and an orchestrator status line; task nodes are selectable, expand to their worktrees and subtasks, and open the lead session that owns them.
 - The pending view keeps the cursor, drafts and previous answers across closes and view switches, keeps each settled question and answer above the open one, and reaches answered tasks to read them; tab hands the keyboard to the main editor, whose enter interjects to the root conversation and closes the view.
-- The sidebar nests each worktree's agents under its task, counts their todos on the task row, shows each task's token spend, elapsed duration and attempts, and renders the cost suffix red once it is over `orchestration.costRedMinutes` (default 120) or `orchestration.costRedTokens` (default 1000000).
+- The sidebar nests each worktree's agents under its task, counts their todos on the task row, shows each task's elapsed duration and attempts, and renders the cost suffix red once it is over `orchestration.costRedMinutes` (default 120).
 - `orchestrator_note` addresses an `agentId`, and `orchestrator_read` returns a task with its expectation, subtasks and open decisions.
 - Pending decisions are grouped per task, put cross-task items first, ordered by blocking level and age, and marked ● for global and ◐ for task blocking.
 - Added a built-in custom answer input to `ask` questions, including Chinese input, editing, and combining custom text with multiple selections.
@@ -173,6 +173,7 @@
 - `ModelRuntime.fork()` no longer rebuilds providers redundantly. The child is constructed with `deferInitialRebuild`, composes once after copying registrations, and refreshes availability only, instead of recomposing the same providers about three times per fork.
 - `WorktreeManager.resolveWorktree()` is metadata-only and no longer computes worktree statuses, while still rejecting unknown and foreign ids.
 - Worktree listing resolves the Git worktree list once per read instead of re-running `git worktree list` per record, and the serialized lock now covers only the registry refresh and snapshot building; per-worktree `git status` calls run concurrently afterwards.
+- Task rows no longer show token usage: the per-task token totals are removed from the sidebar rather than hidden, so a task row reports only elapsed duration and attempts. The `orchestration.costRedTokens` setting is removed; `orchestration.costRedMinutes` alone decides when the cost label turns red.
 
 ### Removed
 - Removed the main-task gate: the `MainTask` record, `MAIN_TASK_ENTRY`/`readMainTask`, `getMainTask`, the per-assignment `mainTaskId`, the `assertWriteAllowed` main-task check, main-task confirmation in interactive mode, and the panel's main-task status. Task state is now the scheduler's assignment state.
