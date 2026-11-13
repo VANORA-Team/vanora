@@ -247,7 +247,11 @@ export class TaskStore {
 		return existing ?? this.addRequest(text, now);
 	}
 
-	/** Create a task in drafting; expectation alignment never takes a concurrency slot. */
+	/**
+	 * Create a task. With an `expectation` the task is born frozen — the user confirmed it at
+	 * creation, so it lands in `ready` (or `queued` when slots are full) and never drafts; without
+	 * one it starts in `drafting` and its lead aligns the expectation with the user.
+	 */
 	addTask(
 		input: {
 			requestId: string;
@@ -257,9 +261,12 @@ export class TaskStore {
 			scoutFindings?: string[];
 			parentTaskId?: string;
 			prohibitions?: Prohibition[];
+			expectation?: Expectation;
+			lease?: string[];
 		},
 		now = Date.now(),
 	): Task {
+		if (input.expectation) this.checkNewExpectation(input.expectation, input.lease ?? []);
 		const task: Task = {
 			id: this.nextId("t"),
 			requestId: input.requestId,
@@ -277,7 +284,9 @@ export class TaskStore {
 			createdAt: now,
 		};
 		this.apply([{ op: "put", kind: "task", record: task }]);
-		return task;
+		if (!input.expectation) return task;
+		this.setExpectation(task.id, input.expectation, input.lease ?? []);
+		return this.freezeExpectation(task.id, now);
 	}
 
 	setTaskLeadAssignment(taskId: string, assignmentId: string): Task {
@@ -472,19 +481,24 @@ export class TaskStore {
 		const task = this.requireTask(id);
 		if (task.frozenAt > 0)
 			throw new Error(`Task ${id}'s expectation is frozen; changes go through the root's orchestrator_task_amend`);
+		this.checkNewExpectation(expectation, lease, id);
+		const updated: Task = { ...task, expectation, lease };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
+	}
+
+	/** An expectation must be well-formed and its lease free of every other unfinished task's. */
+	private checkNewExpectation(expectation: Expectation, lease: string[], excludeId?: string): void {
 		const problems = expectationProblems(expectation);
 		if (problems.length) throw new Error(`Invalid expectation: ${problems.join("; ")}`);
 		const conflicting = [...this.tasks.values()].find(
 			(other) =>
-				other.id !== id &&
+				other.id !== excludeId &&
 				other.phase !== "done" &&
 				other.phase !== "abandoned" &&
 				leasesConflict(lease, other.lease),
 		);
 		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
-		const updated: Task = { ...task, expectation, lease };
-		this.apply([{ op: "put", kind: "task", record: updated }]);
-		return updated;
 	}
 
 	/** The unfinished task other than `taskId` whose lease holds one of `files`, if any. */

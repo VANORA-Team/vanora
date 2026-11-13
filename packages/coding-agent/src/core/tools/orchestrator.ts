@@ -97,6 +97,9 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		priority?: number;
 		parentTaskId?: string;
 		prohibitions?: Prohibition[];
+		/** With the user-confirmed expectation the task is born frozen and never drafts. */
+		expectation?: Expectation;
+		lease?: string[];
 	}) => Promise<{ taskId: string; worktreeId?: string; assignmentId?: string }>;
 	/** Record a reviewer's verdict; the harness applies it when the review attempt completes. */
 	recordVerdict?: (input: {
@@ -516,12 +519,25 @@ export function createOrchestratorSubtaskResumeTool(host: OrchestratorToolHost) 
 // ---------------------------------------------------------------------------------------------
 // Root tools
 
+/** Done items shared by orchestrator_task_create's born expectation and orchestrator_expectation. */
+const expectationDoneItems = Type.Array(
+	Type.Object(
+		{
+			claim: text(4000),
+			check: Type.Union([Type.Literal("test"), Type.Literal("check"), Type.Literal("diff"), Type.Literal("manual")]),
+			target: Type.Optional(Type.String({ maxLength: 2000 })),
+		},
+		{ additionalProperties: false },
+	),
+	{ minItems: 1, maxItems: 50 },
+);
+
 export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 	return defineTool({
 		name: "orchestrator_task_create",
 		label: "Create task",
 		description:
-			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. `prohibitions` carries only what the user explicitly forbade: each `quote` must be copied verbatim from `request`, and `paths` lists the files, directories (`dir/`) or globs it forbids touching; never add what you merely infer should stay untouched. The lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
+			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. `prohibitions` carries only what the user explicitly forbade: each `quote` must be copied verbatim from `request`, and `paths` lists the files, directories (`dir/`) or globs it forbids touching; never add what you merely infer should stay untouched. When the user's request is already concrete, attach the full `expectation` they confirmed (outcome, done items, assumptions, optional lease): the task is born with a frozen expectation and its lead executes without another alignment round. Without it, the lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -531,6 +547,17 @@ export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 				scoutFindings: Type.Optional(list(16000)),
 				priority: Type.Optional(Type.Integer({ minimum: 0, maximum: 100 })),
 				parentTaskId: Type.Optional(Type.String({ minLength: 1 })),
+				expectation: Type.Optional(
+					Type.Object(
+						{
+							outcome: text(4000),
+							done: expectationDoneItems,
+							assumptions: Type.Array(Type.String({ maxLength: 4000 }), { minItems: 1, maxItems: 50 }),
+						},
+						{ additionalProperties: false },
+					),
+				),
+				lease: Type.Optional(list(1000, 200)),
 				prohibitions: Type.Optional(
 					Type.Array(
 						Type.Object(
@@ -562,6 +589,9 @@ export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 				...(params.priority !== undefined ? { priority: params.priority } : {}),
 				...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
 				...(params.prohibitions?.length ? { prohibitions: params.prohibitions } : {}),
+				...(params.expectation
+					? { expectation: params.expectation, ...(params.lease?.length ? { lease: params.lease } : {}) }
+					: {}),
 			});
 			return result(created);
 		},
@@ -621,7 +651,7 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 						answered.length
 							? `已回答过的问题（不要重复问）：\n${answered.map((item) => `- ${item.question} → ${item.answer}`).join("\n")}`
 							: "此前没有已回答的问题。",
-						"只就新增项与冲突项逐条提问，然后用 orchestrator_expectation 重新提交预期草稿。",
+						"只就新增项与冲突项提问，把所有问题合并进一次 orchestrator_expectation 的 questions 批次，然后重新提交预期草稿。",
 					].join("\n"),
 				);
 			return result({
@@ -1077,7 +1107,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 		name: "orchestrator_expectation",
 		label: "Orchestrator expectation",
 		description:
-			"Draft one round of the task's expectation; the user freezes it by confirming, never you. Draft first from the user's words, then again with what a scout found. With `question`, the draft is stored and only the question goes to the user — one question at a time, with `questionContext` saying what it resolves; without `question`, the draft goes to the user for confirmation. `visuals[].draft` is the interface you understood (ASCII, text or an HTML wireframe); the harness keeps it in the repository's scratch directory and shows it for confirmation, and a mismatch never blocks. A visual without `capture` takes the project's confirmed capture declaration; while the project has none, submitting visuals for confirmation first asks the user to confirm one, and you resubmit after the answer. A frozen expectation is final: changes go through the root's orchestrator_task_amend.",
+			"Draft one round of the task's expectation; the user freezes it by confirming, never you. The draft is stored before it is shown, so one round is enough: gather everything first, then submit. With `questions`, the draft is stored and only the questions go to the user — every open question in ONE call as a `questions` batch, each entry saying what it resolves (`context`) and which done item it touches (`doneIndex`); ask a second batch only if the answer changes the draft. Without `questions`, the draft goes to the user for confirmation. `visuals[].draft` is the interface you understood (ASCII, text or an HTML wireframe); the harness keeps it in the repository's scratch directory and shows it for confirmation, and a mismatch never blocks. A visual without `capture` takes the project's confirmed capture declaration; while the project has none, submitting visuals for confirmation first asks the user to confirm one, and you resubmit after the answer. A frozen expectation is final: changes go through the root's orchestrator_task_amend.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -1130,13 +1160,27 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					),
 				),
 				lease: Type.Optional(list(1000, 200)),
-				/** One question at a time for the user; it becomes a pending decision and never blocks. */
-				question: Type.Optional(text(1000)),
-				/** What this question resolves and which expectation item it relates to. */
-				questionContext: Type.Optional(text(1000)),
-				/** Optional done-item index that `question` relates to. */
-				questionDoneIndex: Type.Optional(Type.Integer({ minimum: 0 })),
-				options: Type.Optional(Type.Array(text(200), { maxItems: 10 })),
+				/**
+				 * Every open question for the user, batched into ONE call; they become a single pending
+				 * decision and never block. Ask again only after the batch's answer changes the draft.
+				 */
+				questions: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								question: text(1000),
+								/** What this question resolves and which expectation item it relates to. */
+								context: Type.Optional(text(1000)),
+								/** Optional done-item index that this question relates to. */
+								doneIndex: Type.Optional(Type.Integer({ minimum: 0 })),
+								/** Preset answers for the user; only a single-question batch may carry them. */
+								options: Type.Optional(Type.Array(text(200), { maxItems: 10 })),
+							},
+							{ additionalProperties: false },
+						),
+						{ minItems: 1, maxItems: 10 },
+					),
+				),
 			},
 			{ additionalProperties: false },
 		),
@@ -1191,22 +1235,32 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 			}
 			if (open) store.answerPending(open.id, "superseded");
 			const drafted = store.requireTask(task.id);
-			const asksCapture = !params.question?.trim() && visuals.length > 0 && !declaration && !!host.suggestCapture;
+			const asksCapture = !params.questions?.length && visuals.length > 0 && !declaration && !!host.suggestCapture;
 			let pendingId: string;
-			if (params.question?.trim()) {
-				const relatedDone =
-					params.questionDoneIndex !== undefined ? params.done[params.questionDoneIndex]?.claim : undefined;
-				const contextLine = params.questionContext?.trim()
-					? `背景：${params.questionContext.trim()}${relatedDone ? `（关联完成标准：${relatedDone}）` : ""}`
-					: relatedDone
-						? `关联完成标准：${relatedDone}`
-						: undefined;
+			if (params.questions?.length) {
+				// Preset answers need a single question to map to; a batch of them takes free text.
+				const multiWithOptions = params.questions.length > 1 && params.questions.some((q) => q.options?.length);
+				if (multiWithOptions)
+					throw new Error(
+						"`options` applies to a single question; a batch of questions is answered in the user's own words",
+					);
+				const questions = params.questions.map((entry, index) => {
+					const relatedDone = entry.doneIndex !== undefined ? params.done[entry.doneIndex]?.claim : undefined;
+					const contextLine = entry.context?.trim()
+						? `背景：${entry.context.trim()}${relatedDone ? `（关联完成标准：${relatedDone}）` : ""}`
+						: relatedDone
+							? `关联完成标准：${relatedDone}`
+							: undefined;
+					const body = contextLine ? `${entry.question.trim()}\n${contextLine}` : entry.question.trim();
+					return params.questions!.length > 1 ? `${index + 1}. ${body}` : body;
+				});
+				const options = params.questions.length === 1 ? (params.questions[0]!.options ?? []) : [];
 				pendingId = store.addPending({
 					taskId: task.id,
 					category: "acceptance",
 					kind: "question",
-					question: contextLine ? `${params.question.trim()}\n${contextLine}` : params.question.trim(),
-					options: (params.options ?? []).map((label, index) => ({ id: `o${index + 1}`, label })),
+					question: questions.join("\n"),
+					options: options.map((label, index) => ({ id: `o${index + 1}`, label })),
 					blocking: "task",
 					blocksWhat: ["预期确认"],
 				}).id;
@@ -1242,7 +1296,7 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 				phase: store.requireTask(task.id).phase,
 				frozenAt: drafted.frozenAt,
 				pendingId,
-				asked: params.question?.trim() ? "question" : asksCapture ? "capture" : "confirmation",
+				asked: params.questions?.length ? "question" : asksCapture ? "capture" : "confirmation",
 			});
 		},
 	});

@@ -119,6 +119,7 @@
 
 ### Changed
 
+- A task can be born with a frozen expectation: `orchestrator_task_create` takes the user-confirmed `expectation` (outcome, done items, assumptions) and optional `lease`, and the task lands directly in `ready` (or the queue past five slots) — its lead is told the expectation is final and starts executing without a drafting round. `orchestrator_expectation` batches every open question into one `questions` call instead of asking one at a time.
 - Base sync is plain git: a subagent may run the git state changes that are its work — commit, rebase, merge, checkout, stash, restore — inside its own task worktree; `push` and `update-ref` stay refused everywhere, a path redirect (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) drops the allowance, and read-only roles keep the full refusal. The lead-only `orchestrator_task_integrate` tool is gone: rebasing the task branch is `git rebase` from inside the task's worktree, and a subtask's `blocked` report stays reserved for what only the user can decide.
 - The orchestrator addresses the user in prose, not codes: the communication rule now opens the orchestration section, sits in the re-set task_state block the model reads every turn, and governs the lead's questions, proposals and delivery summaries; the old trailing clause is gone.
 - A cancelled task is gone from the task tree, /tasks and the sidebar; the root's task_state payload lists it under `abandoned` as restorable.

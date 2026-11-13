@@ -329,6 +329,22 @@ describe("subtask and task control", () => {
 		expect(created[0]).toMatchObject({ title: "导出 CSV", request: "顺便做个导出", parentTaskId: task.id });
 	});
 
+	it("passes a confirmed expectation and lease through, so the task is born frozen", async () => {
+		const { host, created } = setup();
+		const expectation = {
+			outcome: "CSV 可导出",
+			done: [{ claim: "导出按钮输出 CSV 文件", check: "test" }],
+			assumptions: ["列结构与页面表格一致"],
+		};
+		await run(createOrchestratorTaskCreateTool(host), {
+			title: "导出 CSV",
+			request: "做个导出",
+			expectation,
+			lease: ["src/ui/export.ts"],
+		});
+		expect(created[0]).toMatchObject({ expectation, lease: ["src/ui/export.ts"] });
+	});
+
 	it("takes prohibitions only when the quote is verbatim in the user's request", async () => {
 		const { host, created } = setup();
 		const tool = createOrchestratorTaskCreateTool(host);
@@ -459,8 +475,7 @@ describe("orchestrator_expectation", () => {
 		await run(tool, {
 			...draft,
 			lease: ["src/ui/footer.ts"],
-			question: "截图要不要一起更新？",
-			options: ["要", "不要"],
+			questions: [{ question: "截图要不要一起更新？", options: ["要", "不要"] }],
 		});
 		expect(store.openPending().map((item) => ({ kind: item.kind, blocksWhat: item.blocksWhat }))).toEqual([
 			{ kind: "question", blocksWhat: ["预期确认"] },
@@ -474,6 +489,41 @@ describe("orchestrator_expectation", () => {
 		expect(open[0]?.options.map((option) => option.label)).toEqual(["确认", "修改"]);
 		expect(store.requireTask(task.id).frozenAt).toBe(0);
 		expect(details.phase).toBe("awaiting_user");
+	});
+
+	it("batches several questions into one pending item", async () => {
+		const { store, task, host } = setup();
+		const tool = createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id });
+		await run(tool, {
+			...draft,
+			questions: [
+				{ question: "截图要不要一起更新？", doneIndex: 0 },
+				{ question: "旧文案测试一并改吗？", context: "涉及 test/footer.test.ts", doneIndex: 0 },
+			],
+		});
+		const open = store.openPending();
+		expect(open).toHaveLength(1);
+		expect(open[0]?.kind).toBe("question");
+		expect(open[0]?.blocksWhat).toEqual(["预期确认"]);
+		expect(open[0]?.question).toContain("1. 截图要不要一起更新？");
+		expect(open[0]?.question).toContain("2. 旧文案测试一并改吗？");
+		expect(open[0]?.question).toContain("背景：涉及 test/footer.test.ts");
+		expect(open[0]?.question).toContain("关联完成标准：e2e 通过");
+		expect(open[0]?.options).toEqual([]);
+	});
+
+	it("refuses preset options on a batch of questions", async () => {
+		const { task, host } = setup();
+		const tool = createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id });
+		await expect(
+			run(tool, {
+				...draft,
+				questions: [
+					{ question: "截图要不要一起更新？", options: ["要", "不要"] },
+					{ question: "旧文案测试一并改吗？" },
+				],
+			}),
+		).rejects.toThrow(/`options` applies to a single question/);
 	});
 
 	it("shows a capture:none visual and its draft inside the confirmation", async () => {

@@ -580,6 +580,51 @@ describe("interactive orchestration bindings", () => {
 		);
 	});
 
+	it("a task born with a confirmed expectation freezes immediately and tells its lead to execute", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-born-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const orchestrator = await attach(root);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the parser",
+			request: "wire the parser",
+			expectation: {
+				outcome: "the parser wires CSV input",
+				done: [{ claim: "the parser accepts CSV", check: "test" }],
+				assumptions: ["CSV comes from stdin"],
+			},
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		expect(tree()?.phase).toBe("ready");
+		// Born frozen: no confirmation decision, no drafting round.
+		expect(orchestrator.pendingItems!()).toHaveLength(0);
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the parser");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		expect(tree()?.leadAssignmentId).toBe(leadAssignment.id);
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		expect(lead.getToolDefinition("orchestrator_expectation")).toBeDefined();
+		// The frozen instruction rides in the lead's dispatch envelope.
+		const envelope = JSON.parse(orchestrator.scheduler.inspect(leadAssignment.id).message) as {
+			instruction?: string;
+		};
+		expect(envelope.instruction).toContain("已被用户确认并冻结，无需再起草或提问");
+	});
+
 	it("records the delivery exit only through the user's approval answer", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-deliver-"));
 		projectDirs.push(testRoot);

@@ -1101,8 +1101,15 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			taskStore.setTaskLeadAssignment(task.id, assignment.id);
 			if (!assignment.agentId) throw new Error(`Lead assignment ${assignment.id} has no child agent`);
 			installLeadTools(getScheduler().host.session(assignment.agentId), task.id);
-			await getScheduler().sendAssignment(assignment.id);
-			if (taskStore.requireTask(task.id).phase === "queued") taskStore.moveTask(task.id, "drafting");
+			// A born-frozen task skips drafting: its lead executes the frozen expectation directly.
+			const frozen = taskStore.requireTask(task.id).frozenAt !== 0;
+			await getScheduler().sendAssignment(
+				assignment.id,
+				frozen
+					? "任务的预期在创建时已被用户确认并冻结，无需再起草或提问；用 orchestrator_subtask_create 派 planner 或 worker 开始执行。"
+					: undefined,
+			);
+			if (!frozen && taskStore.requireTask(task.id).phase === "queued") taskStore.moveTask(task.id, "drafting");
 			return { taskId: task.id, worktreeId, assignmentId: assignment.id };
 		};
 
@@ -1371,6 +1378,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 					...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
 					...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
 					...(input.prohibitions?.length ? { prohibitions: input.prohibitions } : {}),
+					...(input.expectation ? { expectation: input.expectation, lease: input.lease ?? [] } : {}),
 				});
 				// Over the in-flight limit the task keeps its queue place; it starts when a slot frees.
 				if (task.phase === "queued") return { taskId: task.id };

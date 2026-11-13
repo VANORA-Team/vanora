@@ -58,6 +58,40 @@ describe("TaskStore", () => {
 		expect(() => store.freezeExpectation(task.id)).toThrow(/no expectation to freeze/);
 	});
 
+	it("a task born with an expectation is born frozen and lands in ready", () => {
+		const store = new TaskStore();
+		const task = store.addTask({
+			requestId: store.addRequest("x").id,
+			title: "x",
+			expectation: expectation(),
+			lease: ["src/ui/footer.ts"],
+		});
+		const born = store.requireTask(task.id);
+		expect(born.phase).toBe("ready");
+		expect(born.frozenAt).toBeGreaterThan(0);
+		expect(born.expectation?.outcome).toBe("按钮文案改为 Save");
+		expect(born.lease).toEqual(["src/ui/footer.ts"]);
+	});
+
+	it("a born expectation still refuses a lease another task already holds", () => {
+		const store = new TaskStore();
+		store.addTask({
+			requestId: store.addRequest("x").id,
+			title: "first",
+			expectation: expectation(),
+			lease: ["src/ui/footer.ts"],
+		});
+		expect(() =>
+			store.addTask({
+				requestId: store.addRequest("y").id,
+				title: "second",
+				expectation: expectation(),
+				lease: ["src/ui/footer.ts"],
+			}),
+		).toThrow(/Lease conflicts with task/);
+		expect(store.allTasks().map((task) => task.title)).toEqual(["first"]);
+	});
+
 	it("freezing is idempotent", () => {
 		const { store, task, ready } = storeWithTask();
 		expect(store.freezeExpectation(task.id, 999)).toBe(ready);
