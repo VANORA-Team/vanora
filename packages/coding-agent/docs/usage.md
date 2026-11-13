@@ -26,7 +26,7 @@ When Vanora needs a decision, preference, or clarification, it can ask with a li
 
 Vanora shows each tool call and result while it works. Press `Ctrl+O` to expand or collapse tool output. Press `Ctrl+T` to show or hide thinking blocks.
 
-Orchestration round trips are the exception: `delegate`, `tasks`, and `todo` tool rows and delegated task reports stay out of the transcript, and peer agent messages collapse to one line. The sidebar shows task status instead. Other tool calls, your prompts, and assistant output render as usual. See [Orchestrator scheduling](orchestration.md).
+Orchestration round trips are the exception: `todo` rows stay out of the transcript, orchestration tool calls (`orchestrator_*`, `subagents`, `child_observe`, `findings`, `planner_plan`, `worktree`) collapse to compact one-line rows, task reports stay out of the transcript, and peer agent messages collapse to one line. The sidebar shows task and subtask status instead. These rules do not carry over to plain subagents: a plain child's completion report uses a visible message type instead of the hidden orchestration report, so it renders like any other message. With orchestration off, the sidebar lists each plain child as a row with its status and todos, and Enter opens its read-only transcript; select a row and press `x` to cancel the child or `shift+d` to delete it. Other tool calls, your prompts, and assistant output render as usual. See [Orchestration](orchestration.md).
 
 The startup header lists the instructions and resources Vanora loaded. The editor border indicates the current thinking level. The footer updates as the model uses context and reports usage.
 

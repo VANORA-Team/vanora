@@ -33,6 +33,7 @@ export const SETTINGS_DEFAULTS = {
 	enableInstallTelemetry: true,
 	enableAnalytics: false,
 	enableSkillCommands: true,
+	enableOrchestration: true,
 	terminal: {
 		showImages: true,
 		imageWidthCells: 60,

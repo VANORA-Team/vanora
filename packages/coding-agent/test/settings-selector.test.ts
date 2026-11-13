@@ -1,4 +1,4 @@
-import { setKeybindings } from "vanora/tui";
+import { type SettingItem, setKeybindings } from "vanora/tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import {
@@ -185,5 +185,63 @@ describe("SettingsSelectorComponent", () => {
 		output = stripAnsi(list.render(120).join("\n"));
 		expect(output).toContain("  ✓ medium");
 		expect(output).toContain("→   high");
+	});
+
+	it("shows a single orchestration toggle matching the configured state", () => {
+		const orchestrationRows = (enableOrchestration: boolean) => {
+			const config = {
+				enableOrchestration,
+				warnings: {},
+				defaultModel: "not set",
+				availableDefaultModels: [],
+				availableThinkingLevels: [],
+				modelThinkingLevels: {},
+				availableThemes: [],
+			} as unknown as SettingsConfig;
+			const list = new SettingsSelectorComponent(config, {} as unknown as SettingsCallbacks).getSettingsList();
+			const items = (list as unknown as { items: SettingItem[] }).items;
+			return items.filter((item) => item.id === "enable-orchestration");
+		};
+
+		const enabledRows = orchestrationRows(true);
+		expect(enabledRows).toHaveLength(1);
+		expect(enabledRows[0]?.values).toEqual(["true", "false"]);
+		expect(enabledRows[0]?.currentValue).toBe("true");
+
+		const disabledRows = orchestrationRows(false);
+		expect(disabledRows).toHaveLength(1);
+		expect(disabledRows[0]?.values).toEqual(["true", "false"]);
+		expect(disabledRows[0]?.currentValue).toBe("false");
+	});
+
+	it("dispatches orchestration changes only through onEnableOrchestrationChange", () => {
+		const calls: Array<{ callback: string; args: unknown[] }> = [];
+		const callbacks = new Proxy({} as SettingsCallbacks, {
+			get(_target, property) {
+				return (...args: unknown[]) => {
+					calls.push({ callback: String(property), args });
+				};
+			},
+		});
+		const config = {
+			enableOrchestration: true,
+			warnings: {},
+			defaultModel: "not set",
+			availableDefaultModels: [],
+			availableThinkingLevels: [],
+			modelThinkingLevels: {},
+			availableThemes: [],
+		} as unknown as SettingsConfig;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		list.selectItem("enable-orchestration");
+
+		list.handleInput("\r");
+		expect(calls).toEqual([{ callback: "onEnableOrchestrationChange", args: [false] }]);
+
+		list.handleInput("\r");
+		expect(calls).toEqual([
+			{ callback: "onEnableOrchestrationChange", args: [false] },
+			{ callback: "onEnableOrchestrationChange", args: [true] },
+		]);
 	});
 });

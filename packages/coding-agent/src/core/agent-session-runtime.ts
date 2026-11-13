@@ -13,6 +13,7 @@ import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
+import type { SessionHost } from "./session-host.ts";
 import { SessionManager } from "./session-manager.ts";
 
 /**
@@ -25,6 +26,7 @@ export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResul
 	services: AgentSessionServices;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 	orchestrator?: Orchestrator;
+	subagentHost?: SessionHost;
 }
 
 /**
@@ -82,6 +84,7 @@ export class AgentSessionRuntime {
 	private _diagnostics: AgentSessionRuntimeDiagnostic[];
 	private _modelFallbackMessage?: string;
 	private _orchestrator?: Orchestrator;
+	private _subagentHost?: SessionHost;
 
 	constructor(
 		_session: AgentSession,
@@ -90,6 +93,7 @@ export class AgentSessionRuntime {
 		_diagnostics: AgentSessionRuntimeDiagnostic[] = [],
 		_modelFallbackMessage?: string,
 		orchestrator?: Orchestrator,
+		subagentHost?: SessionHost,
 	) {
 		this._session = _session;
 		this._services = _services;
@@ -97,10 +101,15 @@ export class AgentSessionRuntime {
 		this._diagnostics = _diagnostics;
 		this._modelFallbackMessage = _modelFallbackMessage;
 		this._orchestrator = orchestrator;
+		this._subagentHost = subagentHost;
 	}
 
 	get orchestrator(): Orchestrator | undefined {
 		return this._orchestrator;
+	}
+
+	get subagentHost(): SessionHost | undefined {
+		return this._subagentHost;
 	}
 
 	get services(): AgentSessionServices {
@@ -193,6 +202,7 @@ export class AgentSessionRuntime {
 		this._diagnostics = result.diagnostics;
 		this._modelFallbackMessage = result.modelFallbackMessage;
 		this._orchestrator = result.orchestrator;
+		this._subagentHost = result.subagentHost;
 	}
 
 	private async finishSessionReplacement(withSession?: (ctx: ReplacedSessionContext) => Promise<void>): Promise<void> {
@@ -448,6 +458,7 @@ export async function createAgentSessionRuntime(
 		result.diagnostics,
 		result.modelFallbackMessage,
 		result.orchestrator,
+		result.subagentHost,
 	);
 }
 

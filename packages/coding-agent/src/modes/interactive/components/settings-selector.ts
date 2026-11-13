@@ -70,6 +70,7 @@ export interface SettingsConfig {
 	autoResizeImages: boolean;
 	blockImages: boolean;
 	enableSkillCommands: boolean;
+	enableOrchestration: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	transport: Transport;
@@ -114,6 +115,7 @@ export interface SettingsCallbacks {
 	onAutoResizeImagesChange: (enabled: boolean) => void;
 	onBlockImagesChange: (blocked: boolean) => void;
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
+	onEnableOrchestrationChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
 	onTransportChange: (transport: Transport) => void;
@@ -842,9 +844,19 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
-		// Hardware cursor toggle (insert after skill-commands)
+		// Orchestration toggle (insert after skill-commands)
 		const skillCommandsIndex = items.findIndex((item) => item.id === "skill-commands");
 		items.splice(skillCommandsIndex + 1, 0, {
+			id: "enable-orchestration",
+			label: t("settings.orchestration.label"),
+			description: t("settings.orchestration.description"),
+			currentValue: String(config.enableOrchestration),
+			values: ["true", "false"],
+		});
+
+		// Hardware cursor toggle (insert after enable-orchestration)
+		const orchestrationIndex = items.findIndex((item) => item.id === "enable-orchestration");
+		items.splice(orchestrationIndex + 1, 0, {
 			id: "show-hardware-cursor",
 			label: t("settings.hardwareCursor.label"),
 			description: t("settings.hardwareCursor.description"),
@@ -938,6 +950,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
+						break;
+					case "enable-orchestration":
+						callbacks.onEnableOrchestrationChange(newValue === "true");
 						break;
 					case "steering-mode":
 						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");

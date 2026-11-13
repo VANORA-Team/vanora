@@ -464,13 +464,17 @@ export async function createSessionManager(
 export function shouldEnableOrchestration(
 	appMode: AppMode,
 	parsed: Pick<Args, "help" | "listModels" | "tools" | "excludeTools" | "noTools" | "noBuiltinTools">,
+	enableOrchestration: boolean,
 ): boolean {
 	if (appMode !== "interactive" || parsed.help || parsed.listModels !== undefined) return false;
-	return isOrchestrationEnabled({
-		tools: parsed.tools,
-		excludeTools: parsed.excludeTools,
-		noTools: parsed.noTools ? "all" : parsed.noBuiltinTools ? "builtin" : undefined,
-	});
+	return (
+		enableOrchestration &&
+		isOrchestrationEnabled({
+			tools: parsed.tools,
+			excludeTools: parsed.excludeTools,
+			noTools: parsed.noTools ? "all" : parsed.noBuiltinTools ? "builtin" : undefined,
+		})
+	);
 }
 
 function buildSessionOptions(
@@ -775,7 +779,11 @@ export async function main(args: string[], options?: MainOptions) {
 				(!hasTrustRequiringResources || trustStore.get(cwd) === true));
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 		let orchestrator: Orchestrator | undefined;
-		const orchestrationEnabled = shouldEnableOrchestration(appMode, parsed);
+		const orchestrationEnabled = shouldEnableOrchestration(
+			appMode,
+			parsed,
+			runtimeSettingsManager.getEnableOrchestration(),
+		);
 		const orchestrationExtension: InlineExtension = {
 			name: "orchestrator-ui",
 			factory: createOrchestratorExtension(() => orchestrator),
@@ -929,6 +937,7 @@ export async function main(args: string[], options?: MainOptions) {
 			services,
 			diagnostics,
 			orchestrator,
+			subagentHost: plainHost,
 		};
 	};
 	time("createRuntime");

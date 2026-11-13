@@ -12,6 +12,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in V
 | `/model [provider/model]` | Select a model |
 | `/thinking [level]` | Set the thinking level |
 | `/roles [role] [model\|thinking] [value\|inherit\|reset]` | Set per-role model and thinking level |
+| `/orchestrator [on\|off]` | Enable or disable orchestration for new conversations |
 | `/scoped-models` | Configure the models used by interactive cycling |
 | `/login [provider]` | Add provider authentication |
 | `/logout` | Remove provider authentication |
@@ -31,6 +32,10 @@ Extensions, prompt templates, and skills can add commands. The command menu in V
 | `/roles scout reset` | Remove the role's model and thinking level |
 
 Use `/roles scout thinking inherit` to remove only the role's thinking level so it inherits the root session thinking level. See [Per-role models](settings.md#per-role-models) for resolution and dispatch behavior.
+
+### Orchestration
+
+`/orchestrator` with no argument toggles `enableOrchestration`; `/orchestrator on` and `/orchestrator off` set it explicitly, and any other argument prints the usage. The command writes the global settings file and reports that the running conversation is unchanged: the value applies to new, resumed, forked, cloned and imported conversations and to the next process start. The `Orchestration` row (`enable-orchestration`) in `/settings` edits the same value, and a project `.vanora/settings.json` cannot override it. `/reload` does not apply the change either. See [Turning orchestration off](orchestration.md#turning-orchestration-off).
 
 ## Sessions and context
 

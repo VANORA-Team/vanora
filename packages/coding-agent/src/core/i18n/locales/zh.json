@@ -1,5 +1,9 @@
 {
 	"orchestrator.command": "查看委派任务；/tasks stop 取消全部工作",
+	"orchestrator.toggle.usage": "用法：{command} [on|off]",
+	"orchestrator.toggle.enabled": "已为新会话启用编排功能。",
+	"orchestrator.toggle.disabled": "已为新会话禁用编排功能。",
+	"orchestrator.toggle.futureOnly": "当前会话不受影响；该设置仅适用于新会话。",
 	"orchestrator.empty": "暂无委派任务。",
 	"orchestrator.tasks.pending": "待回答决定：{count}",
 	"orchestrator.created": "已创建",
@@ -757,6 +761,7 @@
 	"slash.tree": "浏览 session tree（切换 branch）",
 	"slash.thinking": "设置 thinking level",
 	"slash.roles": "设置各角色的 model 和 thinking level",
+	"slash.orchestrator": "启用或禁用新会话的编排功能",
 	"roles.inherit": "继承当前会话",
 	"roles.flow.title": "配置角色",
 	"roles.flow.model": "选择角色模型",
@@ -988,5 +993,7 @@
 	"orchestrator.pending.crossTask": "跨任务",
 	"orchestrator.notify.title": "需要你决定",
 	"orchestrator.notify.body": "{task}：卡住 {what}",
-	"orchestrator.attention.status": "{count} 项决定等你"
+	"orchestrator.attention.status": "{count} 项决定等你",
+	"settings.orchestration.label": "编排",
+	"settings.orchestration.description": "为新会话启用编排功能；当前会话不受影响"
 }

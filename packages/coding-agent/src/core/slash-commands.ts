@@ -70,6 +70,16 @@ export function parseRolesCommand(args: string): ParsedRolesCommand {
 	return { kind: "error", message: `Unknown action: ${action}. ${ROLES_USAGE}` };
 }
 
+export type ParsedOrchestratorCommand = { kind: "toggle" } | { kind: "set"; enabled: boolean } | { kind: "invalid" };
+
+export function parseOrchestratorCommand(args: string): ParsedOrchestratorCommand {
+	const arg = args.trim().toLowerCase();
+	if (arg === "") return { kind: "toggle" };
+	if (arg === "on") return { kind: "set", enabled: true };
+	if (arg === "off") return { kind: "set", enabled: false };
+	return { kind: "invalid" };
+}
+
 export function formatRoleRow(role: AgentRole, model?: string, thinkingLevel?: string): string {
 	return `${role}: model=${model ?? "inherit"}, thinkingLevel=${thinkingLevel ?? "inherit"}`;
 }
@@ -92,6 +102,11 @@ export function getBuiltinSlashCommands(): BuiltinSlashCommand[] {
 			name: "roles",
 			description: t("slash.roles"),
 			argumentHint: "[role] [model|thinking] [value|inherit|reset]",
+		},
+		{
+			name: "orchestrator",
+			description: t("slash.orchestrator"),
+			argumentHint: "[on|off]",
 		},
 		{ name: "scoped-models", description: t("slash.scopedModels") },
 		{ name: "export", description: t("slash.export") },

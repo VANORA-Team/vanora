@@ -210,22 +210,36 @@ async function runTool<T = Record<string, unknown>>(
 
 describe("orchestration tool selection", () => {
 	it("turns interactive orchestration off when the orchestrator task-create tool is filtered out", () => {
-		expect(shouldEnableOrchestration("interactive", { tools: ["read"] })).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { tools: ["read"] }, true)).toBe(false);
 		expect(
-			shouldEnableOrchestration("interactive", {
-				excludeTools: ["orchestrator_task_create"],
-			}),
+			shouldEnableOrchestration(
+				"interactive",
+				{
+					excludeTools: ["orchestrator_task_create"],
+				},
+				true,
+			),
 		).toBe(false);
-		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] })).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { noTools: true })).toBe(false);
-		expect(shouldEnableOrchestration("interactive", {})).toBe(true);
-		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true })).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { excludeTools: ["subagents"] }, true)).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { noTools: true }, true)).toBe(false);
+		expect(shouldEnableOrchestration("interactive", {}, true)).toBe(true);
+		expect(shouldEnableOrchestration("interactive", { noBuiltinTools: true }, true)).toBe(true);
 		expect(
-			shouldEnableOrchestration("interactive", {
-				tools: ["read", "orchestrator_task_create"],
-			}),
+			shouldEnableOrchestration(
+				"interactive",
+				{
+					tools: ["read", "orchestrator_task_create"],
+				},
+				true,
+			),
 		).toBe(true);
-		expect(shouldEnableOrchestration("print", {})).toBe(false);
+		expect(shouldEnableOrchestration("print", {}, true)).toBe(false);
+		// `createHarness` builds a session, not a conversation runtime, so it cannot exercise the
+		// `main.ts` gate directly. These rows cover the gate as a pure function; S7e covers the
+		// plain-host path that consumes it.
+		expect(shouldEnableOrchestration("interactive", {}, false)).toBe(false);
+		expect(shouldEnableOrchestration("print", {}, false)).toBe(false);
+		expect(shouldEnableOrchestration("interactive", { help: true }, true)).toBe(false);
 		expect(isOrchestrationEnabled({ tools: ["read"] })).toBe(false);
 		expect(isOrchestrationEnabled({ excludeTools: ["orchestrator_task_create"] })).toBe(false);
 		expect(isOrchestrationEnabled({ excludeTools: ["tasks"] })).toBe(true);

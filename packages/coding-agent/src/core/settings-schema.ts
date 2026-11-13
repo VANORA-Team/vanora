@@ -418,6 +418,13 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.enableSkillCommands,
 			}),
 		),
+		enableOrchestration: Type.Optional(
+			Type.Boolean({
+				description:
+					"Enable orchestration for newly created conversations. Read from global settings only; project settings cannot override it.",
+				default: SETTINGS_DEFAULTS.enableOrchestration,
+			}),
+		),
 		terminal: Type.Optional(TerminalSettingsSchema),
 		notifications: Type.Optional(NotificationSettingsSchema),
 		images: Type.Optional(ImageSettingsSchema),

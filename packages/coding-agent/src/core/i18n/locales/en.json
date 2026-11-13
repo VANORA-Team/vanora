@@ -1,5 +1,9 @@
 {
 	"orchestrator.command": "Show delegated tasks; /tasks stop cancels all work",
+	"orchestrator.toggle.usage": "Usage: {command} [on|off]",
+	"orchestrator.toggle.enabled": "Orchestration enabled for new conversations.",
+	"orchestrator.toggle.disabled": "Orchestration disabled for new conversations.",
+	"orchestrator.toggle.futureOnly": "The current session is unchanged; the setting applies to new conversations.",
 	"orchestrator.empty": "No delegated tasks.",
 	"orchestrator.tasks.pending": "Pending decisions: {count}",
 	"orchestrator.created": "Created",
@@ -757,6 +761,7 @@
 	"slash.tree": "Navigate session tree (switch branches)",
 	"slash.thinking": "Set thinking level",
 	"slash.roles": "Set per-role model and thinking level",
+	"slash.orchestrator": "Enable or disable orchestration for new conversations",
 	"roles.inherit": "Inherit from session",
 	"roles.flow.title": "Configure role",
 	"roles.flow.model": "Select model for role",
@@ -988,5 +993,7 @@
 	"orchestrator.pending.crossTask": "Cross-task",
 	"orchestrator.notify.title": "Your decision is needed",
 	"orchestrator.notify.body": "{task}: blocks {what}",
-	"orchestrator.attention.status": "{count} decisions waiting on you"
+	"orchestrator.attention.status": "{count} decisions waiting on you",
+	"settings.orchestration.label": "Orchestration",
+	"settings.orchestration.description": "Enable orchestration for new conversations; the current session is unchanged"
 }

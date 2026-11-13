@@ -1022,6 +1022,17 @@ export class SettingsManager {
 		this.save();
 	}
 
+	/** Read from global settings only: project settings must not re-enable orchestration. */
+	getEnableOrchestration(): boolean {
+		return this.globalSettings.enableOrchestration ?? SETTINGS_DEFAULTS.enableOrchestration;
+	}
+
+	setEnableOrchestration(enabled: boolean): void {
+		this.globalSettings.enableOrchestration = enabled;
+		this.markModified("enableOrchestration");
+		this.save();
+	}
+
 	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
 		return {
 			timeoutMs: this.settings.retry?.provider?.timeoutMs,

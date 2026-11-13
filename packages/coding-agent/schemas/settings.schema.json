@@ -571,6 +571,11 @@
       "description": "Register skills as /skill:name commands.",
       "default": true
     },
+    "enableOrchestration": {
+      "type": "boolean",
+      "description": "Enable orchestration for newly created conversations. Read from global settings only; project settings cannot override it.",
+      "default": true
+    },
     "terminal": {
       "type": "object",
       "properties": {

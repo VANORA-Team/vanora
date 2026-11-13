@@ -118,6 +118,7 @@ import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { RADIUS_MCP_URL, RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
+import type { HostedSessionInfo, SessionHost } from "../../core/session-host.ts";
 import { ChildSchema, HOST_CHILD } from "../../core/session-host-state.ts";
 import {
 	type SessionEntry,
@@ -131,11 +132,13 @@ import {
 	formatRoleRow,
 	formatRolesTable,
 	getBuiltinSlashCommands,
+	parseOrchestratorCommand,
 	parseRolesCommand,
 } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import type { Assignment } from "../../core/task-scheduler.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
-import { latestTodos } from "../../core/todo.ts";
+import { latestTodos, type TodoItem } from "../../core/todo.ts";
 import { ToolExecutionUpdateAccumulator } from "../../core/tool-update-accumulator.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import { DEFAULT_MAX_BYTES, type TruncationResult } from "../../core/tools/truncate.ts";
@@ -374,6 +377,9 @@ const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]
 /** Sentinel value for a role field that inherits the session default. */
 const INHERIT_VALUE = "__inherit__";
 
+/** Built-in command that toggles orchestration; kept in code so catalog values stay clean. */
+const ORCHESTRATOR_COMMAND = "/orchestrator";
+
 function describeRoleConfig(config: { model?: string; thinkingLevel?: ThinkingLevel } | undefined): string {
 	const model = config?.model ?? t("roles.inherit");
 	const thinkingLevel = config?.thinkingLevel ?? t("roles.inherit");
@@ -434,6 +440,63 @@ function findTaskSession(
 	}
 }
 
+/**
+ * The assignment status a plain child shows. Execution names exist in Assignment["status"] verbatim;
+ * an idle execution only says whether its last run completed, so it maps to completed or created.
+ * A non-completed idle result stays neutral: it is not a scheduler failure.
+ */
+function plainChildStatus(child: HostedSessionInfo): Assignment["status"] {
+	if (child.execution !== "idle") return child.execution;
+	if (!child.result) return "created";
+	return child.result.status === "completed" ? "completed" : "created";
+}
+
+/** The first user message as one trimmed line, short enough for a sidebar row. */
+function firstUserMessageLine(entries: readonly SessionEntry[]): string | undefined {
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const content = entry.message.content;
+		const text =
+			typeof content === "string"
+				? content
+				: content
+						.filter(
+							(part): part is { type: "text"; text: string } =>
+								part.type === "text" && typeof part.text === "string",
+						)
+						.map((part) => part.text)
+						.join(" ");
+		const line = text.replace(/\s+/g, " ").trim();
+		if (line) return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+	}
+	return undefined;
+}
+
+/** A session's own name, then its first user message, then the caller's fallback. */
+function sessionLabel(manager: SessionManager, fallback: string): string {
+	return manager.getSessionName() || firstUserMessageLine(manager.getBranch()) || fallback;
+}
+
+/** Open a closed child's persisted session from the parent's HOST_CHILD reference; read-only. */
+function findPersistedChildTranscript(parent: SessionManager, childId: string): SessionManager | undefined {
+	try {
+		const reference = parent
+			.getEntries()
+			.findLast(
+				(entry) =>
+					entry.type === "custom" &&
+					entry.customType === HOST_CHILD &&
+					Value.Check(ChildSchema, entry.data) &&
+					entry.data.id === childId,
+			);
+		if (reference?.type !== "custom" || !Value.Check(ChildSchema, reference.data)) return undefined;
+		const manager = SessionManager.open(reference.data.path);
+		return manager.getSessionId() === childId ? manager : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Resolve a task session for transcript display only; never reopen a closed session runtime. */
 function findTaskTranscriptManager(
 	orchestrator: Orchestrator | undefined,
@@ -452,22 +515,7 @@ function findTaskTranscriptManager(
 			// The persisted child reference below is the read-only fallback.
 		}
 	}
-	const reference = parentSession
-		.getEntries()
-		.findLast(
-			(entry) =>
-				entry.type === "custom" &&
-				entry.customType === HOST_CHILD &&
-				Value.Check(ChildSchema, entry.data) &&
-				entry.data.id === resolvedAgentId,
-		);
-	if (reference?.type !== "custom" || !Value.Check(ChildSchema, reference.data)) return undefined;
-	try {
-		const manager = SessionManager.open(reference.data.path);
-		return manager.getSessionId() === resolvedAgentId ? manager : undefined;
-	} catch {
-		return undefined;
-	}
+	return findPersistedChildTranscript(parentSession, resolvedAgentId);
 }
 
 function isUnknownModel(model: Model<any> | undefined): boolean {
@@ -749,6 +797,8 @@ export class InteractiveMode {
 	/** Which task notices already reached the user, so each fires once per appearance. */
 	private readonly attentionTracker = new AttentionTracker();
 	private orchestratorPanelUnsubscribes: Array<() => void> = [];
+	/** The panel's session-host subscription, which outlives a bind while the same host stays current. */
+	private orchestratorPanelHostUnsubscribe: (() => void) | undefined;
 	/** Set once a conversation message is rendered; the landing page is shown until then. */
 	private conversationStarted = false;
 	private submittedUserMessage: UserMessageComponent | undefined;
@@ -3591,13 +3641,21 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Cancel one orchestrator agent without touching the root run or its siblings. */
+	/** Cancel one child without touching the root run or its siblings. */
 	private cancelOrchestratorAgent(taskId: string): void {
-		const scheduler = this.runtimeHost.orchestrator?.scheduler;
-		if (!scheduler) return;
-		void scheduler
-			.cancel(taskId)
-			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (orchestrator) {
+			void orchestrator.scheduler
+				.cancel(taskId)
+				.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+			return;
+		}
+		const host = this.runtimeHost.subagentHost;
+		if (!host) return;
+		void host.stop(taskId).then(
+			() => this.orchestratorPanel?.refresh(),
+			(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
+		);
 	}
 
 	/**
@@ -3709,30 +3767,13 @@ export class InteractiveMode {
 	/** Rebind panel listeners after the runtime swaps its orchestrator. */
 	private bindOrchestratorPanel(): void {
 		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
+		this.orchestratorPanelHostUnsubscribe?.();
+		this.orchestratorPanelHostUnsubscribe = undefined;
 		const orchestrator = this.runtimeHost.orchestrator;
-		const worktrees = this.orchestratorWorktreeControls();
-		// Render from the status cache so binding never waits for a git status spawn.
-		this.orchestratorPanel?.setWorktreeProvider(
-			worktrees ? () => this.orchestratorWorktreeControls()?.listCached() ?? Promise.resolve([]) : undefined,
-			worktrees ? (id) => this.orchestratorWorktreeControls()?.isInUse(id) ?? true : undefined,
-		);
-		if (worktrees) void this.refreshWorktreeStatusesOnce(worktrees);
-		// Activity lines name worktrees for humans; the internal ids never reach the transcript.
-		setWorktreeNameResolver(orchestrator ? (id) => orchestrator.worktreeName?.(id) : undefined);
-		this.attentionTracker.reset();
-		if (!orchestrator) return;
 		const refresh = () => this.orchestratorPanel?.refresh();
-		// The watchdog's tier-3 item is a pending item like any other: the attention rule notifies it
-		// once and retracts it; a change only needs the window redrawn.
-		const unsubscribePending = orchestrator.subscribePendingChanges?.(refresh);
-		if (unsubscribePending) this.orchestratorPanelUnsubscribes.push(unsubscribePending);
-		this.orchestratorPanelUnsubscribes.push(
-			orchestrator.scheduler.subscribe((event) => {
-				if (event.type === "task") refresh();
-			}),
-		);
-		this.orchestratorPanelUnsubscribes.push(
-			orchestrator.scheduler.host.subscribe((event) => {
+		// The plain host emits the same session events as the orchestrator's; one mapping serves both.
+		const subscribeHost = (host: SessionHost): (() => void) =>
+			host.subscribe((event) => {
 				if (
 					event.type === "session_event" &&
 					this.agentView?.sessionId === event.sessionId &&
@@ -3755,6 +3796,30 @@ export class InteractiveMode {
 				) {
 					refresh();
 				}
+			});
+		const host = orchestrator?.scheduler.host ?? this.runtimeHost.subagentHost;
+		if (host) this.orchestratorPanelHostUnsubscribe = subscribeHost(host);
+		// Activity lines name worktrees for humans; the internal ids never reach the transcript.
+		setWorktreeNameResolver(orchestrator ? (id) => orchestrator.worktreeName?.(id) : undefined);
+		this.attentionTracker.reset();
+		if (!orchestrator) {
+			this.orchestratorPanel?.setWorktreeProvider(undefined, undefined);
+			return;
+		}
+		const worktrees = this.orchestratorWorktreeControls();
+		// Render from the status cache so binding never waits for a git status spawn.
+		this.orchestratorPanel?.setWorktreeProvider(
+			worktrees ? () => this.orchestratorWorktreeControls()?.listCached() ?? Promise.resolve([]) : undefined,
+			worktrees ? (id) => this.orchestratorWorktreeControls()?.isInUse(id) ?? true : undefined,
+		);
+		if (worktrees) void this.refreshWorktreeStatusesOnce(worktrees);
+		// The watchdog's tier-3 item is a pending item like any other: the attention rule notifies it
+		// once and retracts it; a change only needs the window redrawn.
+		const unsubscribePending = orchestrator.subscribePendingChanges?.(refresh);
+		if (unsubscribePending) this.orchestratorPanelUnsubscribes.push(unsubscribePending);
+		this.orchestratorPanelUnsubscribes.push(
+			orchestrator.scheduler.subscribe((event) => {
+				if (event.type === "task") refresh();
 			}),
 		);
 	}
@@ -3894,7 +3959,16 @@ export class InteractiveMode {
 	/** Read task state and each child's todo list only when an event asks for a refresh. */
 	private collectOrchestratorAgents(): OrchestratorPanelAgent[] {
 		const orchestrator = this.runtimeHost.orchestrator;
-		if (!orchestrator) return [];
+		if (!orchestrator) {
+			const host = this.runtimeHost.subagentHost;
+			if (!host) return [];
+			// Without orchestration the plain host's children are the only rows: no assignment, agent id
+			// or worktree stands behind them, so their session is both the row identity and its label.
+			return host
+				.list(this.sessionManager.getSessionId())
+				.filter((child) => !child.closed)
+				.map((child) => InteractiveMode.prototype.plainChildRow.call(this, host, child));
+		}
 		const deleted = orchestrator.deletedAgents();
 		// A deleted sub agent leaves the sidebar; its assignment stays on record for the ledger.
 		const assignments = orchestrator.scheduler.list().filter((task) => !task.agentId || !deleted.has(task.agentId));
@@ -3913,6 +3987,28 @@ export class InteractiveMode {
 		});
 	}
 
+	/** One row for a plain host child; its label falls back to the session id when anything is unreadable. */
+	private plainChildRow(host: SessionHost, child: HostedSessionInfo): OrchestratorPanelAgent {
+		let label = child.id;
+		let todos: TodoItem[] = [];
+		try {
+			const manager = host.session(child.id).sessionManager;
+			label = sessionLabel(manager, child.id);
+			todos = latestTodos(manager.getBranch());
+		} catch {
+			// A child that closed between list() and here keeps its row under its session id.
+			label = child.id;
+			todos = [];
+		}
+		return {
+			taskId: child.id,
+			role: "worker",
+			task: label,
+			status: plainChildStatus(child),
+			todos,
+		};
+	}
+
 	/** Delete the selected node; the orchestrator enforces the completion and worktree guards. */
 	private async deleteOrchestrationNode(target: {
 		taskId?: string;
@@ -3920,7 +4016,18 @@ export class InteractiveMode {
 		assignmentId?: string;
 	}): Promise<void> {
 		const orchestrator = this.runtimeHost.orchestrator;
-		if (!orchestrator) return;
+		if (!orchestrator) {
+			const host = this.runtimeHost.subagentHost;
+			const id = target.assignmentId ?? target.taskId;
+			if (!host || !id) return;
+			try {
+				await host.delete(id);
+				this.orchestratorPanel?.refresh();
+			} catch (error) {
+				this.showError(error instanceof Error ? error.message : String(error));
+			}
+			return;
+		}
 		try {
 			if (target.taskId) await orchestrator.deleteNode({ taskId: target.taskId });
 			else if (target.worktreeId) await orchestrator.deleteNode({ worktreeId: target.worktreeId });
@@ -4108,13 +4215,26 @@ export class InteractiveMode {
 		return true;
 	}
 
+	/** Resolve the row's live child session; deleted and closed children have none. */
+	private resolveAgentSession(id: string): AgentSession | undefined {
+		const orchestrator = this.runtimeHost.orchestrator;
+		if (orchestrator) return findTaskSession(orchestrator, id);
+		const host = this.runtimeHost.subagentHost;
+		if (!host) return undefined;
+		try {
+			return host.session(id);
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * Footer metrics follow the conversation the user is looking at: the open read-only child view
 	 * when there is one, and the root session otherwise. Selecting a panel row does not change this.
 	 */
 	private currentSessionMetrics(): OrchestratorPanelMetrics | undefined {
 		const session = this.agentView
-			? findTaskSession(this.runtimeHost.orchestrator, this.agentView.taskId)
+			? InteractiveMode.prototype.resolveAgentSession.call(this, this.agentView.taskId)
 			: this.session;
 		if (!session) return undefined;
 		const metrics = session.getRequestMetrics();
@@ -4227,34 +4347,65 @@ export class InteractiveMode {
 	private refreshAgentView(): void {
 		const active = this.agentView;
 		if (!active) return;
-		const task = this.runtimeHost.orchestrator?.scheduler.list().find((item) => item.id === active.taskId);
-		const session = findTaskSession(this.runtimeHost.orchestrator, active.taskId, task?.agentId);
-		const transcriptManager = findTaskTranscriptManager(
-			this.runtimeHost.orchestrator,
-			active.taskId,
-			this.sessionManager,
-			task?.agentId,
-		);
-		let messages: AgentMessage[] | undefined;
+		// Narrow the row id once; re-reading this.agentView would lose the guard's narrowing.
+		const taskId = active.taskId;
+		const orchestrator = this.runtimeHost.orchestrator;
+		const task = orchestrator?.scheduler.list().find((item) => item.id === taskId);
+		const session = InteractiveMode.prototype.resolveAgentSession.call(this, taskId);
+		// A live plain child reads its own manager; a closed one reads the parent's persisted
+		// HOST_CHILD reference, and orchestrated tasks keep their existing transcript lookup.
+		const transcriptManager = orchestrator
+			? findTaskTranscriptManager(orchestrator, taskId, this.sessionManager, task?.agentId)
+			: session
+				? session.sessionManager
+				: findPersistedChildTranscript(this.sessionManager, task?.agentId ?? taskId);
+		let messages: AgentMessage[] = [];
 		if (transcriptManager) {
 			try {
 				messages = transcriptManager.buildSessionProjection().messages;
 			} catch {
-				messages = undefined;
+				messages = [];
 			}
 		}
 		active.sessionId = session?.sessionId ?? transcriptManager?.getSessionId();
-		const agent = task
-			? {
-					taskId: task.id,
-					role: task.request.role,
-					task: task.request.task,
-					status: task.status,
+		const row = InteractiveMode.prototype.collectOrchestratorAgents.call(this).find((item) => item.taskId === taskId);
+		let agent: OrchestratorPanelAgent;
+		if (row) {
+			agent = row;
+		} else {
+			// A deleted or closed child has no live row. A deleted task keeps the assignment text and the
+			// recorded status it had before deletion; a closed plain child is named from its manager.
+			const manager = session?.sessionManager ?? transcriptManager;
+			let label = task?.request.task ?? taskId;
+			if (!task && manager) {
+				try {
+					label = sessionLabel(manager, taskId);
+				} catch {
+					label = taskId;
 				}
-			: undefined;
+			}
+			const host = this.runtimeHost.subagentHost;
+			let child: HostedSessionInfo | undefined;
+			if (host) {
+				try {
+					child = host.inspect(taskId);
+				} catch {
+					child = undefined;
+				}
+			}
+			agent = {
+				taskId,
+				role: "worker",
+				task: label,
+				status: task?.status ?? (child ? plainChildStatus(child) : "created"),
+				todos: [],
+			};
+		}
 		const plan = planAgentTranscript({
 			agent,
-			sessionAvailable: session !== undefined || transcriptManager !== undefined,
+			// `missing` wins whenever neither a live session nor projected messages exist; persisted
+			// messages keep a closed child readable.
+			sessionAvailable: session !== undefined || messages.length > 0,
 			messages,
 		});
 		const cwd = transcriptManager?.getCwd() ?? this.sessionManager.getCwd();
@@ -4484,6 +4635,12 @@ export class InteractiveMode {
 				const rest = text === "/roles" ? "" : text.slice("/roles ".length).trim();
 				this.editor.setText("");
 				await this.handleRolesCommand(rest);
+				return;
+			}
+			if (text === ORCHESTRATOR_COMMAND || text.startsWith(`${ORCHESTRATOR_COMMAND} `)) {
+				const rest = text === ORCHESTRATOR_COMMAND ? "" : text.slice(ORCHESTRATOR_COMMAND.length + 1).trim();
+				this.editor.setText("");
+				this.handleOrchestratorCommand(rest);
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
@@ -6311,6 +6468,7 @@ export class InteractiveMode {
 					autoResizeImages: this.settingsManager.getImageAutoResize(),
 					blockImages: this.settingsManager.getBlockImages(),
 					enableSkillCommands: this.settingsManager.getEnableSkillCommands(),
+					enableOrchestration: this.settingsManager.getEnableOrchestration(),
 					steeringMode: this.session.steeringMode,
 					followUpMode: this.session.followUpMode,
 					transport: this.settingsManager.getTransport(),
@@ -6377,6 +6535,9 @@ export class InteractiveMode {
 					onEnableSkillCommandsChange: (enabled) => {
 						this.settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
+					},
+					onEnableOrchestrationChange: (enabled) => {
+						this.settingsManager.setEnableOrchestration(enabled);
 					},
 					onSteeringModeChange: (mode) => {
 						this.session.setSteeringMode(mode);
@@ -6611,6 +6772,18 @@ export class InteractiveMode {
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", message), 1, 0));
 		this.ui.requestRender();
+	}
+
+	private handleOrchestratorCommand(args: string): void {
+		const parsed = parseOrchestratorCommand(args);
+		if (parsed.kind === "invalid") {
+			this.printRolesText(t("orchestrator.toggle.usage", { command: ORCHESTRATOR_COMMAND }));
+			return;
+		}
+		const enabled = parsed.kind === "toggle" ? !this.settingsManager.getEnableOrchestration() : parsed.enabled;
+		this.settingsManager.setEnableOrchestration(enabled);
+		const state = enabled ? t("orchestrator.toggle.enabled") : t("orchestrator.toggle.disabled");
+		this.printRolesText(`${state}\n${t("orchestrator.toggle.futureOnly")}`);
 	}
 
 	private async handleRolesCommand(args: string): Promise<boolean> {
@@ -8841,6 +9014,8 @@ ${tableHeader}
 		this.unsubscribeFocusInput?.();
 		this.unsubscribeFocusInput = undefined;
 		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
+		this.orchestratorPanelHostUnsubscribe?.();
+		this.orchestratorPanelHostUnsubscribe = undefined;
 		if (this.isInitialized) {
 			this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;

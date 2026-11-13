@@ -190,6 +190,25 @@ describe("generated configuration schemas", () => {
 		expect(SettingsSchema.properties).not.toHaveProperty("orchestrator");
 	});
 
+	it("publishes enableOrchestration as a boolean defaulting to true", () => {
+		expect(SettingsSchema.properties).toHaveProperty("enableOrchestration");
+
+		const committed = readFileSync(new URL("../schemas/settings.schema.json", import.meta.url), "utf-8");
+		expect(committed).toContain('"enableOrchestration"');
+		const schema = JSON.parse(committed) as {
+			properties: Record<string, { type?: unknown; default?: unknown; description?: unknown }>;
+		};
+		const property = schema.properties.enableOrchestration;
+		expect(property).toMatchObject({ type: "boolean", default: true });
+		expect(typeof property?.description).toBe("string");
+		expect(property?.description).toContain("global settings only");
+
+		const validator = Compile(SettingsSchema);
+		expect(validator.Check({ enableOrchestration: true })).toBe(true);
+		expect(validator.Check({ enableOrchestration: false })).toBe(true);
+		expect(validator.Check({ enableOrchestration: "true" })).toBe(false);
+	});
+
 	it("rejects settings values that runtime accessors reject", () => {
 		const validator = Compile(SettingsSchema);
 		for (const invalid of [

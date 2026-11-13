@@ -7,6 +7,7 @@ import { HOST_CHILD } from "../src/core/session-host-state.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { AgentTranscriptView } from "../src/modes/interactive/components/agent-transcript.ts";
 import type { OrchestratorPanelMetrics } from "../src/modes/interactive/components/orchestrator-panel.ts";
+import { formatAssignmentStatus } from "../src/modes/interactive/components/orchestrator-panel.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -470,6 +471,8 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			sessionManager: parentSessionManager,
 			runtimeHost: {
 				orchestrator: {
+					// The deleted agent no longer has a sidebar row, so the header must come from the assignment.
+					deletedAgents: () => new Set(["agent-1"]),
 					scheduler: {
 						list: () => [
 							{
@@ -497,6 +500,8 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 
 			expect(open).toHaveBeenCalledWith("/agent/session.jsonl");
 			expect(setContent.mock.calls.at(-1)?.[0].body).toEqual({ kind: "messages", messages: history });
+			expect(setContent.mock.calls.at(-1)?.[0].title).toContain("historical work");
+			expect(setContent.mock.calls.at(-1)?.[0].title).toContain(formatAssignmentStatus(status));
 		} finally {
 			open.mockRestore();
 			setContent.mockRestore();
@@ -517,6 +522,7 @@ describe("InteractiveMode orchestrator panel metrics", () => {
 			},
 			runtimeHost: {
 				orchestrator: {
+					deletedAgents: () => new Set<string>(),
 					scheduler: {
 						list: () => [
 							{
