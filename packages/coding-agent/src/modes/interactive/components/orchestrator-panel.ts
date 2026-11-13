@@ -122,10 +122,10 @@ export interface OrchestratorPanelTask {
 	/** The lead or a subtask is running or queued. */
 	working?: boolean;
 	/**
-	 * Cost of the task as its row shows: token spend (lead included), elapsed duration, and attempt
-	 * count. `over` marks cost above the configured thresholds, which renders the suffix in red.
+	 * Elapsed duration and attempt count as the task row shows them. `over` marks a duration above the
+	 * configured threshold, which renders the suffix in red.
 	 */
-	cost?: { tokens: number; attempts: number; durationMs?: number; over?: boolean };
+	cost?: { attempts: number; durationMs?: number; over?: boolean };
 	worktrees: readonly {
 		worktreeId: string;
 		/** What the row shows; the id stays internal. */
@@ -157,7 +157,7 @@ export interface OrchestratorPanelRow {
 	status?: Assignment["status"];
 	/** Trailing badge (worktree phase, pending attention), styled apart from the label. */
 	badge?: string;
-	/** Trailing cost suffix on a task row, styled apart from the label when over the thresholds. */
+	/** Trailing duration/attempt suffix on a task row, styled apart from the label when over the threshold. */
 	costSuffix?: string;
 	costOver?: boolean;
 }
@@ -174,11 +174,12 @@ export function formatTaskDuration(ms: number): string {
 }
 
 /** Segments of a task row's cost label; `over` is the duration mark when the cost is above it. */
-export function taskRowCost(
-	cost: { tokens: number; attempts: number; durationMs?: number; over?: boolean } | undefined,
-): { suffix: string; over: boolean } {
+export function taskRowCost(cost: { attempts: number; durationMs?: number; over?: boolean } | undefined): {
+	suffix: string;
+	over: boolean;
+} {
 	if (!cost) return { suffix: "", over: false };
-	const suffix = `${cost.tokens > 0 ? ` · ${cost.tokens}tok` : ""}${
+	const suffix = `${
 		cost.durationMs !== undefined && cost.durationMs >= 60_000 ? ` · ${formatTaskDuration(cost.durationMs)}` : ""
 	}${cost.attempts > 1 ? ` · ×${cost.attempts}` : ""}`;
 	return { suffix, over: cost.over === true };

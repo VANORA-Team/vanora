@@ -131,11 +131,6 @@
           "maximum": 1440,
           "description": "Minutes of cumulative task duration above which the sidebar renders a task's cost label in red; defaults to 120."
         },
-        "costRedTokens": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Token spend above which the sidebar renders a task's cost label in red; defaults to 1000000."
-        },
         "capture": {
           "type": "object",
           "required": [

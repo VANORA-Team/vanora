@@ -2384,21 +2384,21 @@ describe("read-only agent transcript", () => {
 		expect(stripTerminalSequences(renderPanel(panel, 40, 20)[0] ?? "").startsWith("›")).toBe(true);
 	});
 
-	test("shows token spend and attempts on the task row", () => {
+	test("shows attempts on the task row without token spend", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [],
 				selectedIndex: 0,
-				tasks: [{ taskId: "t-1", title: "保存按钮", cost: { tokens: 1234, attempts: 3 }, worktrees: [] }],
+				tasks: [{ taskId: "t-1", title: "保存按钮", cost: { attempts: 3 }, worktrees: [] }],
 			},
 			undefined,
 		);
 		const task = rows.find((row) => row.kind === "task");
-		expect(task?.text).toContain("1234tok");
+		expect(task?.text).not.toContain("tok");
 		expect(task?.text).toContain("×3");
 	});
 
-	test("shows elapsed duration between tokens and attempts on the task row", () => {
+	test("shows elapsed duration before attempts on the task row", () => {
 		const rows = buildAgentRows(
 			{
 				agents: [],
@@ -2407,7 +2407,7 @@ describe("read-only agent transcript", () => {
 					{
 						taskId: "t-1",
 						title: "保存按钮",
-						cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000 },
+						cost: { attempts: 2, durationMs: 15 * 60_000 },
 						worktrees: [],
 					},
 				],
@@ -2415,7 +2415,7 @@ describe("read-only agent transcript", () => {
 			undefined,
 		);
 		const task = rows.find((row) => row.kind === "task");
-		expect(task?.costSuffix).toBe(" · 1234tok · 15m · ×2");
+		expect(task?.costSuffix).toBe(" · 15m · ×2");
 		expect(task?.text.endsWith(task?.costSuffix ?? "")).toBe(true);
 	});
 
@@ -2433,14 +2433,14 @@ describe("read-only agent transcript", () => {
 				{
 					taskId: "t-1",
 					title: "保存按钮",
-					cost: { tokens: 1234, attempts: 2, durationMs: 15 * 60_000, ...(over ? { over: true } : {}) },
+					cost: { attempts: 2, durationMs: 15 * 60_000, ...(over ? { over: true } : {}) },
 					worktrees: [],
 				},
 			]);
 			panel.refresh();
 			return renderPanel(panel, 80, 20).join("\n");
 		};
-		const suffix = " · 1234tok · 15m · ×2";
+		const suffix = " · 15m · ×2";
 		expect(buildPanel(true)).toContain(theme.fg("error", suffix));
 		expect(buildPanel(false)).not.toContain(theme.fg("error", suffix));
 	});

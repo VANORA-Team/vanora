@@ -4042,45 +4042,34 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Task trees with what each task row shows: token spend (lead included), elapsed duration and
-	 * attempt count, plus whether the lead or a subtask is working.
+	 * Task trees with what each task row shows: elapsed duration and attempt count, plus whether the
+	 * lead or a subtask is working.
 	 */
 	private orchestratorTaskRows(): OrchestratorPanelTask[] {
 		const orchestrator = this.runtimeHost.orchestrator;
 		const trees = orchestrator?.taskTrees?.() ?? [];
 		if (!orchestrator) return trees;
-		const assignments = orchestrator.scheduler.list();
 		const working = new Set(
 			(orchestrator.taskStates?.() ?? []).filter((state) => state.working).map((state) => state.taskId),
 		);
 		const now = Date.now();
-		// A task whose cost is above one of the thresholds renders its label red; the thresholds are
-		// settings because "over the threshold" stays the user's call, not a hard limit.
+		// A task whose duration is above the threshold renders its label red; the threshold is a
+		// setting because "over the threshold" stays the user's call, not a hard limit.
 		const orchestration = this.settingsManager.getSettings().orchestration;
 		const redMinutes = orchestration?.costRedMinutes ?? 120;
-		const redTokens = orchestration?.costRedTokens ?? 1_000_000;
-		const sessionTokens = (assignmentId: string): number => {
-			const assignment = assignments.find((item) => item.id === assignmentId);
-			return findTaskSession(orchestrator, assignmentId, assignment?.agentId)?.getSessionStats().tokens.total ?? 0;
-		};
 		return trees.map((tree) => {
-			let tokens = tree.leadAssignmentId ? sessionTokens(tree.leadAssignmentId) : 0;
 			let attempts = 0;
 			for (const worktree of tree.worktrees) {
-				for (const subtask of worktree.subtasks) {
-					attempts += subtask.attempt ?? 1;
-					if (subtask.assignmentId) tokens += sessionTokens(subtask.assignmentId);
-				}
+				for (const subtask of worktree.subtasks) attempts += subtask.attempt ?? 1;
 			}
 			const durationMs = (tree.endedAt ?? now) - tree.startedAt;
 			return {
 				...tree,
 				working: working.has(tree.taskId),
 				cost: {
-					tokens,
 					attempts,
 					durationMs,
-					...(durationMs >= redMinutes * 60_000 || tokens >= redTokens ? { over: true } : {}),
+					...(durationMs >= redMinutes * 60_000 ? { over: true } : {}),
 				},
 			};
 		});

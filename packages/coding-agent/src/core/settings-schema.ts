@@ -264,13 +264,6 @@ export const SettingsSchema = Type.Object(
 								"Minutes of cumulative task duration above which the sidebar renders a task's cost label in red; defaults to 120.",
 						}),
 					),
-					costRedTokens: Type.Optional(
-						Type.Integer({
-							minimum: 1,
-							description:
-								"Token spend above which the sidebar renders a task's cost label in red; defaults to 1000000.",
-						}),
-					),
 					capture: Type.Optional(
 						Type.Object(
 							{
