@@ -768,7 +768,11 @@ export class InteractiveMode {
 	// Extension UI state
 	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
 	// The last entry is visible; see pushExtensionDialog().
-	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
+	private extensionDialogs: Array<{
+		component: ExtensionDialogComponent;
+		blocked: BlockedStatus | undefined;
+		coexist?: boolean;
+	}> = [];
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -1305,10 +1309,12 @@ export class InteractiveMode {
 			onFocusEditor: () => this.ui.setFocus(this.editor),
 			// With the pending view open the main editor is the interjection surface and always sits
 			// in the slot, even while a dialog parks. Otherwise an installed dialog owns the slot.
-			canFocusEditor: () =>
-				!this.agentView &&
-				!this.activeSelectorToken &&
-				(this.pendingView !== undefined || this.extensionDialogs.length === 0),
+			canFocusEditor: () => {
+				if (this.agentView || this.activeSelectorToken) return false;
+				if (this.pendingView !== undefined) return true;
+				const top = this.extensionDialogs.at(-1);
+				return top === undefined || top.coexist === true;
+			},
 			onEditorInput: (data) => this.editor.handleInput(data),
 			onEditorFocusChange: (focused) => {
 				if (TuiLayouts.isFocusable(this.editor)) this.editor.focused = focused;
@@ -3109,9 +3115,13 @@ export class InteractiveMode {
 	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
 	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
 	 */
-	private pushExtensionDialog(component: ExtensionDialogComponent, blocked?: BlockedStatus): void {
+	private pushExtensionDialog(
+		component: ExtensionDialogComponent,
+		blocked?: BlockedStatus,
+		options: { coexist?: boolean } = {},
+	): void {
 		this.disposeActiveSelector();
-		this.extensionDialogs.push({ component, blocked });
+		this.extensionDialogs.push({ component, blocked, ...(options.coexist === true ? { coexist: true } : {}) });
 		this.showTopExtensionDialog();
 	}
 
@@ -3128,7 +3138,7 @@ export class InteractiveMode {
 		if (top && !this.agentView && !this.pendingView) {
 			// Nothing else owns the pane: the dialog is installed into the editor slot and immediately
 			// takes the keyboard.
-			this.setEditorSlot(top.component);
+			this.setEditorSlot(top.component, top.component, { keepEditor: top.coexist === true });
 		} else {
 			// While a child-transcript or pending view is open the dialog parks: it stays in the stack
 			// unrendered and unfocused, and restoreEditorSlot installs it once the user returns to the
@@ -3145,7 +3155,7 @@ export class InteractiveMode {
 	private showExtensionSelector(
 		title: string,
 		options: string[],
-		opts?: ExtensionUIDialogOptions,
+		opts?: ExtensionUIDialogOptions & { coexistDialog?: boolean },
 		blocked: BlockedStatus = { kind: "question", message: title },
 	): Promise<string | undefined> {
 		return new Promise((resolve) => {
@@ -3170,7 +3180,7 @@ export class InteractiveMode {
 				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
 			);
-			this.pushExtensionDialog(selector, blocked);
+			this.pushExtensionDialog(selector, blocked, { coexist: opts?.coexistDialog === true });
 		});
 	}
 
@@ -3184,10 +3194,15 @@ export class InteractiveMode {
 	): Promise<boolean> {
 		const yes = t("common.yesLabel");
 		const no = t("common.noLabel");
-		const result = await this.showExtensionSelector(`${title}\n${message}`, [yes, no], opts, {
-			kind: "permission",
-			message: title,
-		});
+		const result = await this.showExtensionSelector(
+			`${title}\n${message}`,
+			[yes, no],
+			{ ...opts, coexistDialog: true },
+			{
+				kind: "permission",
+				message: title,
+			},
+		);
 		return result === yes;
 	}
 
@@ -3599,6 +3614,25 @@ export class InteractiveMode {
 		return this.activeSelectorToken !== undefined;
 	}
 
+	/** Top dialog when it is a confirmation that shares the input slot with the editor. */
+	private coexistingConfirmDialog(): (typeof this.extensionDialogs)[number] | undefined {
+		const top = this.extensionDialogs.at(-1);
+		return top?.coexist === true ? top : undefined;
+	}
+
+	/**
+	 * The input area's focus target: its nearest focusable ancestor, the InputPane wrapping the
+	 * editor slot. Falls back to the slot itself when the pane is not mounted.
+	 */
+	private inputAreaFocusTarget(): Component {
+		return this.inputPane ?? this.editorContainer;
+	}
+
+	private isInputAreaFocused(): boolean {
+		const focused = this.ui.getFocusedComponent();
+		return focused === this.editor || focused === this.inputAreaFocusTarget();
+	}
+
 	/**
 	 * Cross-pane keys: the focus traversal shortcuts and transcript search. Panes own everything else,
 	 * so nothing here compares or names a pane.
@@ -3618,8 +3652,25 @@ export class InteractiveMode {
 		const next = this.keybindings.matches(data, "app.focus.next");
 		const previous = this.keybindings.matches(data, "app.focus.previous");
 		if (!next && !previous) return undefined;
-		// Selectors, dialogs, and overlays own the keyboard while they are open.
-		if (this.extensionDialogs.length > 0 || this.activeSelectorToken || this.ui.hasOverlay()) return undefined;
+		// Selectors, dialogs, and overlays own the keyboard while they are open. A confirmation that
+		// shares the input slot with the editor is traversable, so it does not block the shortcuts.
+		if (
+			(this.extensionDialogs.length > 0 && !this.coexistingConfirmDialog()) ||
+			this.activeSelectorToken ||
+			this.ui.hasOverlay()
+		)
+			return undefined;
+		const confirm = this.extensionDialogs.length > 0 ? this.coexistingConfirmDialog() : undefined;
+		if (confirm) {
+			if (next && this.isInputAreaFocused()) {
+				this.ui.setFocus(confirm.component);
+				return { consume: true };
+			}
+			if (previous && this.ui.getFocusedComponent() === confirm.component) {
+				this.ui.setFocus(this.editor);
+				return { consume: true };
+			}
+		}
 		if (next) this.ui.focusNext();
 		else this.ui.focusPrevious();
 		return { consume: true };
@@ -4242,8 +4293,14 @@ export class InteractiveMode {
 	}
 
 	/** Install a component into the editor slot and give it focus. */
-	private setEditorSlot(component: Component, focus: Component = component): void {
+	private setEditorSlot(
+		component: Component,
+		focus: Component = component,
+		options: { keepEditor?: boolean } = {},
+	): void {
 		this.editorContainer.clear();
+		// Keep the editor first: PromptInput.getText() reads children[0] as the editor.
+		if (options.keepEditor && component !== this.editor) this.editorContainer.addChild(this.editor);
 		this.editorContainer.addChild(component);
 		this.ui.setFocus(focus);
 		this.ui.requestRender();
@@ -4263,7 +4320,7 @@ export class InteractiveMode {
 		// stays pending, which leaves the UI waiting for an answer it can no longer show.
 		const top = this.extensionDialogs.at(-1);
 		if (top) {
-			this.setEditorSlot(top.component);
+			this.setEditorSlot(top.component, top.component, { keepEditor: top.coexist === true });
 			this.programStatus.setBlocked("extension-dialog", top.blocked);
 			return;
 		}
