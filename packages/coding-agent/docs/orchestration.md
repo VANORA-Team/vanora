@@ -154,7 +154,7 @@ One table decides how a message is injected, by kind: the user's answers (`answe
 
 Messages are ordered and idempotent: each has a `messageId` (caller-supplied or generated) and a per-assignment `seq`; a repeated `(assignment, messageId)` is ignored and answers with the original record. The inbox trims the oldest read entries past 100 and never drops an unread one: an inbox of only unread entries grows past 100.
 
-`agent_message {to, text, messageId?}` sends a peer message. Inside orchestration `to` is a `subtaskId`, resolved to its current agent; a non-lead may only reach subtasks of its own task, a lead any subtask under the same root. The runtime binds the sender identity, only the sender's active attempt may send, and messages are task data that cannot create agents or grant permissions. Peer messages count toward a limit of 256 per root conversation.
+`agent_message {to, text, messageId?}` sends a peer message. Inside orchestration `to` is a `subtaskId`, resolved to its current agent; a non-lead may only reach subtasks of its own task, a lead any subtask under the same root. The runtime binds the sender identity, only the sender's active attempt may send, and messages are task data that cannot create agents or grant permissions.
 
 Session queues live in memory. After a restart every unread inbox entry is queued again into its reopened recipient and reaches it with its next turn. An entry left unread across more than one of the recipient's finished turns (for example a steer cleared by a stop) is marked `possiblyStale`; the redelivered text says so. `orchestrator_deliver` lists, for the task's lead and subtask agents, every message delivered but not read, with the possibly-stale mark. Jobs and cost are not part of the delivery summary: unread `job` entries are left out.
 
@@ -168,7 +168,7 @@ If both an assignment's starting-state write and its failure-state write fail, t
 
 Interactive tree navigation, resource reload, session replacement, and shutdown stop outstanding work. SDK hosts must stop outstanding work before navigating the root's session tree. Child transcripts are backed by persistent child sessions, so navigating a root branch does not rewind an existing child session's history.
 
-Task scheduling has no cumulative agent-creation quota or concurrency cap. Every independent ready task can start; dependencies, approval gates, and per-child single-run protection still control execution. A dispatch safety fuse allows 256 task dispatches/continuations per root conversation; reaching it rejects further dispatches explicitly. Closing agents, restarting, or moving to an earlier branch does not refund dispatches. Peer messaging retains its separate limit of 256 messages per root conversation. These are runtime safeguards, not a concurrency budget to optimize.
+Task scheduling has no agent-creation quota, concurrency cap, or dispatch/message budget. Every independent ready task can start and every dispatch or peer message goes through; dependencies, approval gates, and per-child single-run protection still control execution, and loop-shaped runaways are caught by the per-task mechanisms (a rerun happens at most once per death, rate-limit reruns are capped) rather than by counting.
 
 ## Turning orchestration off
 

@@ -155,7 +155,6 @@ export interface OrchestratorOptions {
 	agentDir?: string;
 	childResources?: CreateSessionHostOptions["childResources"];
 	createChildSession?: CreateSessionHostOptions["createChildSession"];
-	limits?: Pick<TaskSchedulerOptions, "maxDispatches" | "maxMessages">;
 	resolveWorktree?: TaskSchedulerOptions["resolveWorktree"];
 	resolvePlannerStep?: TaskSchedulerOptions["resolvePlannerStep"];
 }
@@ -569,7 +568,6 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 	};
 	try {
 		scheduler = new TaskScheduler({
-			...options.limits,
 			statusDir: getAgentDir(),
 			healthFacts: () => supervisor?.facts() ?? [],
 			resolveWorktree,

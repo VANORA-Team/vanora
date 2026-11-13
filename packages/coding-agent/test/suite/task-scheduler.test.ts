@@ -212,7 +212,6 @@ function barrier(responseText = "finished") {
 
 async function setup(
 	options: {
-		limits?: OrchestratorOptions["limits"];
 		manager?: SessionManager;
 		response?: (index: number) => FauxResponseStep[];
 		configureChild?: (child: Harness) => void;
@@ -236,7 +235,6 @@ async function setup(
 	const childPrompts: string[] = [];
 	const orchestrator = await createOrchestrator({
 		session: root.session,
-		limits: options.limits,
 		resolvePlannerStep: options.resolvePlannerStep,
 		resolveWorktree: options.resolveWorktree,
 		...(options.useDefaultChildSessions
@@ -881,26 +879,6 @@ describe("orchestrator task scheduling", () => {
 			call.id,
 		);
 		expect(scheduler.inspect(task.id).validationCallId).toBe(call.id);
-	});
-
-	it("persists dispatch entries under the literal taskId key", async () => {
-		// TASK_DISPATCH is counted by customType and its data is read without a schema. The key
-		// rename would silently stop matching persisted dispatches while new writes look fine.
-		const { scheduler, root } = await setup();
-		const task = await scheduler.delegate({ role: "scout", task: "inspect dispatch persistence" });
-		await finished(scheduler, task.id);
-		const dispatches = root.sessionManager
-			.getEntries()
-			.filter((entry) => entry.type === "custom" && entry.customType === "vanora.orchestrator.dispatch");
-		expect(dispatches).toHaveLength(1);
-		const dispatch = dispatches[0];
-		if (dispatch?.type !== "custom") throw new Error("Dispatch entry was not persisted");
-		const data = dispatch.data as Record<string, unknown>;
-		expect(Object.keys(data).sort()).toEqual(["ownerId", "taskId"]);
-		// The dispatch payload stores the assignment id under the frozen taskId key.
-		expect(data.taskId).toBe(task.id);
-		expect(data.ownerId).toBe(root.session.sessionId);
-		expect(data).not.toHaveProperty("assignmentId");
 	});
 
 	it("does not reuse validation output from a previous task attempt", async () => {
@@ -1976,9 +1954,9 @@ describe("orchestrator task scheduling", () => {
 		expect(childPrompts[0]).toContain("Do not choose among unresolved designs");
 	});
 
-	it("keeps the cumulative peer-message safety fuse while allowing unrestricted dispatch concurrency", async () => {
+	it("sends peer messages to independent running scouts without a limit", async () => {
 		const gate = barrier();
-		const { scheduler } = await setup({ limits: { maxMessages: 1 }, response: () => [gate.response] });
+		const { scheduler } = await setup({ response: () => [gate.response] });
 		const first = await scheduler.delegate({ role: "scout", task: "first independent task" });
 		const second = await scheduler.delegate({ role: "scout", task: "second independent task" });
 		await vi.waitFor(() => expect(scheduler.list().filter((task) => task.status === "running")).toHaveLength(2));
@@ -1986,20 +1964,9 @@ describe("orchestrator task scheduling", () => {
 			expect(scheduler.inspect(first.id).agentId && scheduler.inspect(second.id).agentId).toBeTruthy(),
 		);
 		await scheduler.message(scheduler.root.sessionId, scheduler.inspect(first.id).agentId!, "context only");
-		await expect(
-			scheduler.message(scheduler.root.sessionId, scheduler.inspect(second.id).agentId!, "too many messages"),
-		).rejects.toThrow("Message safety limit reached");
+		await scheduler.message(scheduler.root.sessionId, scheduler.inspect(second.id).agentId!, "more context");
 		await scheduler.stopAll();
 		gate.release();
-	});
-
-	it("reserves dispatch limits atomically across simultaneous requests", async () => {
-		const { scheduler } = await setup({ limits: { maxDispatches: 1 } });
-		const results = await Promise.allSettled(
-			[1, 2].map((index) => scheduler.delegate({ role: "scout", task: `inspect ${index}` })),
-		);
-		expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-		expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
 	});
 
 	it("cancels exactly one running agent and leaves its sibling running", async () => {
@@ -2032,28 +1999,25 @@ describe("orchestrator task scheduling", () => {
 		gate.release();
 	});
 
-	it("restores persistent tasks and agent identities without replaying work or resetting safety limits", async () => {
+	it("restores persistent tasks and agent identities without replaying work", async () => {
 		const storage = await createHarness();
 		harnesses.push(storage);
 		const manager = SessionManager.create(storage.tempDir, join(storage.tempDir, "sessions"));
-		const original = await setup({ manager, limits: { maxDispatches: 2 } });
+		const original = await setup({ manager });
 		const task = await original.scheduler.delegate({ role: "worker", task: "inspect parser" });
 		const first = await finished(original.scheduler, task.id);
 		await original.root.session.waitForIdle();
 		await original.orchestrator.dispose();
-		const recovered = await setup({
-			manager: SessionManager.open(manager.getSessionFile()!),
-			limits: { maxDispatches: 2 },
-		});
+		const recovered = await setup({ manager: SessionManager.open(manager.getSessionFile()!) });
 		expect(recovered.scheduler.inspect(task.id).agentId).toBe(first.agentId);
 		expect(recovered.children[0].faux.state.callCount).toBe(0);
 		expect(recovered.children[0].session.getActiveToolNames()).toContain("write");
 		await recovered.scheduler.continue(task.id, "inspect the empty path");
 		await finished(recovered.scheduler, task.id);
 		expect(recovered.children).toHaveLength(1);
-		await expect(recovered.scheduler.delegate({ role: "scout", task: "new unrelated work" })).rejects.toThrow(
-			"Dispatch safety limit reached",
-		);
+		// Restore no longer inherits a dispatch counter: new unrelated work dispatches freely.
+		const scout = await recovered.scheduler.delegate({ role: "scout", task: "new unrelated work" });
+		await finished(recovered.scheduler, scout.id);
 	});
 
 	it("does not expose tasks or child sessions copied from another root by a fork", async () => {

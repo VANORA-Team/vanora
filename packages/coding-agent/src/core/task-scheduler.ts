@@ -24,7 +24,6 @@ export const TASK_ENTRY = "vanora.orchestrator.task";
 export const LEGACY_TASK_GROUP_ENTRY = "vanora.orchestrator.task-group";
 export const TASK_ATTEMPT_ENTRY = "vanora.orchestrator.attempt";
 export const TASK_REPORT = "vanora.orchestrator.report";
-const TASK_DISPATCH = "vanora.orchestrator.dispatch";
 export const AGENT_MESSAGE = "vanora.orchestrator.message";
 
 const VerificationStepSchema = Type.Object(
@@ -368,8 +367,6 @@ export interface TaskSchedulerOptions {
 	host: SessionHost;
 	root: AgentSession;
 	settingsManager: SettingsManager;
-	maxDispatches?: number;
-	maxMessages?: number;
 	/** Agent directory this session's status report is written under; omitted means no report is persisted. */
 	statusDir?: string;
 	/** Where things are stuck, carried in the status report; the orchestrator wires its supervisor's facts. */
@@ -605,41 +602,21 @@ export class TaskScheduler {
 	private disposed = false;
 	private stopping?: Promise<void>;
 	private disposal?: Promise<void>;
-	private messageCount = 0;
-	private dispatchCount = 0;
-	private readonly maxDispatches: number;
-	private readonly maxMessages: number;
 
 	constructor(options: TaskSchedulerOptions) {
 		this.options = options;
 		this.host = options.host;
 		this.root = options.root;
 		this.settingsManager = options.settingsManager;
-		this.maxDispatches = options.maxDispatches ?? 256;
-		this.maxMessages = options.maxMessages ?? 256;
 		this.health.claim("scheduler").set("ready");
 		this.runtimeHealth.set("ready");
 		this.childrenHealth.set("ready");
-		for (const limit of [this.maxDispatches, this.maxMessages]) {
-			if (!Number.isSafeInteger(limit) || limit < 1)
-				throw new Error("Scheduler safety limits must be positive integers");
-		}
 		for (const entry of this.root.sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === TASK_ENTRY) {
 				const snapshot = readAssignmentSnapshot(entry.data);
 				if (!snapshot) throw new Error("Invalid persisted scheduler task");
 				if (snapshot.repaired) this.repaired.add(snapshot.task.id);
 				if (snapshot.task.ownerId === this.root.sessionId) this.tasks.set(snapshot.task.id, snapshot.task);
-			}
-			if (
-				entry.type === "custom" &&
-				typeof entry.data === "object" &&
-				entry.data !== null &&
-				"ownerId" in entry.data &&
-				entry.data.ownerId === this.root.sessionId
-			) {
-				if (entry.customType === AGENT_MESSAGE) this.messageCount++;
-				if (entry.customType === TASK_DISPATCH) this.dispatchCount++;
 			}
 		}
 		// Interrupting the root's turn leaves leads and subtasks running: the root never blocks its tasks.
@@ -1127,7 +1104,6 @@ export class TaskScheduler {
 		if (instruction.length > 16000) throw new Error("Message must contain 1 to 16000 characters");
 		options.signal?.throwIfAborted();
 		this.assertDispatchAllowed();
-		this.recordDispatch(task.id);
 		this.save({ ...task, status: "queued", message: instruction });
 		this.suspended = false;
 		this.pump();
@@ -1342,7 +1318,6 @@ export class TaskScheduler {
 			resolve(this.host.session(current.agentId).sessionManager.getCwd()) !== assignedWorktreeCwd
 		)
 			throw new Error(`Assignment ${current.id} no longer uses its registered worktree ${current.worktreeId}`);
-		this.recordDispatch(id);
 		this.save({
 			...current,
 			status: "queued",
@@ -1581,8 +1556,6 @@ export class TaskScheduler {
 			throw new Error("Messages must stay within this conversation's tasks");
 		if (from !== this.root.sessionId && !this.activeAttemptForAgent(from))
 			throw new Error("Child messages must come from the active task attempt");
-		if (this.messageCount >= this.maxMessages)
-			throw new Error("Message safety limit reached; ask the user how to proceed");
 		const recipient = tasks.findLast((task) => task.agentId === to);
 		if (recipient) {
 			const entry = await this.deliverMessage(recipient.id, content, {
@@ -1594,14 +1567,12 @@ export class TaskScheduler {
 			if (entry.duplicate) return { id: entry.messageId, seq: entry.seq, delivered: true, duplicate: true };
 			const envelope = { id: entry.messageId, ownerId: this.root.sessionId, from, to, content };
 			this.root.sessionManager.appendCustomEntry(AGENT_MESSAGE, envelope);
-			this.messageCount++;
 			this.emit({ type: "message", from, to, id: entry.messageId });
 			return { id: entry.messageId, seq: entry.seq, delivered: true };
 		}
 		// The root has no inbox: its message is context for its next turn.
 		const envelope = { id: options.messageId ?? randomUUID(), ownerId: this.root.sessionId, from, to, content };
 		this.root.sessionManager.appendCustomEntry(AGENT_MESSAGE, envelope);
-		this.messageCount++;
 		await this.root.sendCustomMessage(
 			{
 				customType: AGENT_MESSAGE,
@@ -1850,14 +1821,6 @@ export class TaskScheduler {
 		if (this.disposed || this.stopping) throw new Error("Scheduler is stopping");
 		if (this.storageFailed)
 			throw new Error("Scheduler storage failure; restore storage and recreate the runtime before dispatching work");
-		if (this.dispatchCount >= this.maxDispatches)
-			throw new Error("Dispatch safety limit reached; ask the user how to proceed");
-	}
-
-	private recordDispatch(assignmentId: string): void {
-		// The persisted key stays `taskId` so existing dispatch entries keep counting toward the fuse.
-		this.root.sessionManager.appendCustomEntry(TASK_DISPATCH, { taskId: assignmentId, ownerId: this.root.sessionId });
-		this.dispatchCount++;
 	}
 
 	private pump(): void {

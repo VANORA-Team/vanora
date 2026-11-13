@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Removed the orchestration dispatch/message count fuses and the `limits` option (`maxDispatches`, `maxMessages`) from `createOrchestrator`. The counters capped lifetime volume, not the loops they were meant to stop — a long-lived session legitimately reached 256 dispatches and was then permanently refused everything, restart included, with no mechanism for the user to proceed. Loop-shaped runaways stay covered by per-task mechanisms: one active attempt per child, one rerun per death, capped rate-limit reruns, supervisor escalation.
 - Removed Bun runtime and package-manager support, including Bun standalone executable releases. Use Node.js with npm, pnpm, or Yarn.
 - Removed goal token and elapsed-time accounting. `/goal` and `AgentSession.setGoal()` no longer accept goal budgets.
 - Removed the model-facing `delegate` tool. Non-orchestrator agents spawn subagents with one plain `subagents` tool (`subagents.create`, `subagents.send`); the orchestrator's root has no subagent container — it delegates through the orchestration tools and keeps its own working tools (`bash`, `read`, `edit`). Leads keep the orchestration command set. `createDelegateTool`, `createTaskSubagentTool`, and `createTasksTool` are no longer exported.
