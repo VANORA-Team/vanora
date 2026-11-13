@@ -1234,10 +1234,13 @@ describe("orchestrator panel", () => {
 		);
 		const labels = rows.filter((row) => row.kind === "worktreeGroup").map((row) => row.text);
 		const done = t("orchestrator.groupPhase.done", { count: 1 });
-		// A worktree the list has not loaded yet reads as the neutral placeholder, never as its id.
-		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.unnamed")} ${done}`);
-		expect(labels.join("\n")).not.toContain("wt-0a1b2c3d");
+		// A worktree the list does not know is stale: its group is dropped with its agents, so the
+		// panel never shows the raw id for it either.
+		expect(labels).not.toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.unnamed")} ${done}`);
+		expect(labels).not.toContain("wt-0a1b2c3d");
 		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} ${t("orchestrator.worktree.root")} ${done}`);
+		// The standalone known worktree has no agents, so it carries no phase count.
+		expect(labels).toContain(`  ${GROUP_GLYPH_COLLAPSED} known`);
 
 		setLocale("zh");
 		try {
@@ -1467,6 +1470,22 @@ describe("orchestrator panel", () => {
 		} finally {
 			setWorktreeNameResolver(undefined);
 		}
+	});
+
+	test("drops a stale agent group whose worktree the snapshot no longer lists", async () => {
+		// The agent's assignment survived its task and its worktree: with a snapshot list present
+		// and the referenced id gone from it, the group has nothing to show or act on.
+		const panel = await groupedPanel(
+			[worktree({ id: "wt-live", name: "live" })],
+			[
+				agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-gone" }),
+				agent({ taskId: "b1", task: "live work", worktreeId: "wt-live" }),
+			],
+		);
+		const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+		expect(lines().some((line) => line.includes("alpha work"))).toBe(false);
+		expect(lines().some((line) => line.includes(t("orchestrator.worktree.unnamed")))).toBe(false);
+		expect(lines().some((line) => line.includes("live") && line.includes(GROUP_GLYPH_COLLAPSED))).toBe(true);
 	});
 
 	test("clears expansion when grouping is disabled", async () => {

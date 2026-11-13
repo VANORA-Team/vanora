@@ -726,7 +726,12 @@ export function buildAgentRows(input: OrchestratorPanelInput, selectedTaskId?: s
 	for (const task of tasks) emitTask(task);
 	// Worktrees no task claims (standalone creations) would otherwise be invisible.
 	for (const group of groups) {
-		if (group.worktreeId !== "root" && !taskWorktrees.has(group.worktreeId)) emitWorktreeGroup(group);
+		if (group.worktreeId === "root" || taskWorktrees.has(group.worktreeId)) continue;
+		// A group whose worktree the snapshot no longer lists is a stale reference: the worktree was
+		// removed, so there is nothing left to show or act on — a settled agent's assignment can
+		// still carry the id after the task that owned it is gone.
+		if (knownWorktrees.length > 0 && !knownWorktrees.some((known) => known.id === group.worktreeId)) continue;
+		emitWorktreeGroup(group);
 	}
 	return rows;
 }
