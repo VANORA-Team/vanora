@@ -18,6 +18,7 @@ import { t } from "../../../core/i18n/index.ts";
 import type { Assignment } from "../../../core/task-scheduler.ts";
 import { type TodoItem, todoMarker } from "../../../core/todo.ts";
 import type { WorktreeSnapshot } from "../../../core/worktree-manager.ts";
+import { worktreeKnownName } from "../orchestration-activity.ts";
 import { type ThemeColor, theme } from "../theme/theme.ts";
 import { keyHint, keyHints } from "./keybinding-hints.ts";
 
@@ -474,7 +475,8 @@ export function groupAgentsByWorktree(
 	});
 	return entries.map(({ worktreeId, agentIndices }) => ({
 		worktreeId,
-		label: worktreeGroupLabel(worktreeId, worktrees),
+		// A removed worktree still labels its group by the name the host remembers.
+		label: worktreeGroupLabel(worktreeId, worktrees, worktreeKnownName(worktreeId)),
 		agentIndices,
 	}));
 }

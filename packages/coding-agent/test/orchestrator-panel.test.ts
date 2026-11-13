@@ -31,6 +31,7 @@ import {
 	statusMarker,
 	wrapRowText,
 } from "../src/modes/interactive/components/orchestrator-panel.ts";
+import { setWorktreeNameResolver } from "../src/modes/interactive/orchestration-activity.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 function agent(partial: Partial<OrchestratorPanelAgent> & { taskId: string }): OrchestratorPanelAgent {
@@ -1453,6 +1454,19 @@ describe("orchestrator panel", () => {
 		// The beta group disappears with its last agent, so its expansion is dropped.
 		panel.setAgents([agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })]);
 		expect(panel.getExpandedWorktreeIds()).toEqual(["wt-a"]);
+	});
+
+	test("labels a removed worktree's group by the name the host remembers", async () => {
+		// No worktree snapshots: the group exists only while an agent references the removed id.
+		const panel = await groupedPanel([], [agent({ taskId: "a1", task: "alpha work", worktreeId: "wt-a" })]);
+		setWorktreeNameResolver((id) => (id === "wt-a" ? "alpha" : undefined));
+		try {
+			const lines = () => renderPanel(panel, 40, 20).map(stripTerminalSequences);
+			expect(lines().some((line) => line.includes("alpha") && line.includes(GROUP_GLYPH_COLLAPSED))).toBe(true);
+			expect(lines().some((line) => line.includes(t("orchestrator.worktree.unnamed")))).toBe(false);
+		} finally {
+			setWorktreeNameResolver(undefined);
+		}
 	});
 
 	test("clears expansion when grouping is disabled", async () => {

@@ -27,6 +27,11 @@ export function worktreeDisplayName(id: string): string {
 	return name && !/\bwt-[\da-f]{8}\b/i.test(name) ? name : t("orchestrator.worktree.unnamed");
 }
 
+/** The raw known name of a worktree id, for callers that render their own fallback. */
+export function worktreeKnownName(id: string): string | undefined {
+	return worktreeNameResolver?.(id)?.trim() || undefined;
+}
+
 function cleanLine(value: string, maxLength = 100): string {
 	const line = value
 		.replace(WORKTREE_ID, (id) => worktreeDisplayName(id.toLowerCase()))
