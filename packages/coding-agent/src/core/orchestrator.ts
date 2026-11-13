@@ -1418,6 +1418,18 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				const sent = await getScheduler().sendAssignment(assignment.id);
 				return { assignmentId: sent.id, state: sent.status };
 			},
+			// Root-only: a standalone mainline worker works directly in the primary worktree — the
+			// user's own checkout — under no task, no slot and no git guard.
+			dispatchMainline: async (input) => {
+				const assignment = await getScheduler().createAssignment({
+					role: input.role,
+					task: input.task,
+					skipPlanningReason: "Direct mainline work the user asked for",
+					assignmentPacket: input.packet as TaskRequest["assignmentPacket"],
+				});
+				const sent = await getScheduler().sendAssignment(assignment.id);
+				return { assignmentId: sent.id, state: sent.status };
+			},
 		});
 		for (const tool of rootTools) root.registerCustomTool(tool);
 

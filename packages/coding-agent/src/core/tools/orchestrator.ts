@@ -60,6 +60,12 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 	stepFiles?: (plannerPath: string, stepId: string) => Promise<string[] | undefined>;
 	/** Start a standalone scout for the root: no task, no slot, findings archived on completion. */
 	scout?: (input: { task: string; packet?: unknown }) => Promise<{ assignmentId: string; state: string }>;
+	/** Start a standalone worker on the primary worktree: no task, no slot, no git guard. */
+	dispatchMainline?: (input: {
+		role: "worker";
+		task: string;
+		packet: unknown;
+	}) => Promise<{ assignmentId: string; state: string }>;
 	stopSubtask?: (subtaskId: string) => Promise<void>;
 	/** Send a note to the agent running an assignment, between its tool calls. */
 	steer?: (assignmentId: string, text: string) => Promise<void>;
@@ -724,6 +730,46 @@ export function createOrchestratorScoutTool(host: OrchestratorToolHost) {
 	});
 }
 
+export function createOrchestratorDispatchTool(host: OrchestratorToolHost) {
+	return defineTool({
+		name: "orchestrator_dispatch",
+		label: "Dispatch mainline worker",
+		description:
+			"Start a standalone worker that works directly on the mainline in the primary worktree — the user's own checkout, under no git guard. Use it for mainline work the user asked for directly (small fixes, version bumps, cleanup); confirm in conversation what will change there before dispatching. It belongs to no task and takes no slot.",
+		exposure: "model-only",
+		parameters: Type.Object(
+			{
+				task: text(16000),
+				files: Type.Optional(list(1000, 100)),
+				scope: list(1000, 100),
+				symbols: Type.Optional(list(500, 100)),
+				instructions: text(8000),
+				constraints: Type.Optional(list(1000)),
+				acceptance: list(1000),
+				verification: VERIFICATION,
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params): Promise<AgentToolResult<unknown>> {
+			if (!host.dispatchMainline) throw new Error("This session cannot dispatch mainline workers");
+			const task = params.task.trim();
+			const packet = buildPacket({
+				role: "worker",
+				objective: task,
+				...(params.files ? { files: params.files } : {}),
+				scope: params.scope,
+				...(params.symbols ? { symbols: params.symbols } : {}),
+				instructions: params.instructions,
+				...(params.constraints ? { constraints: params.constraints } : {}),
+				acceptance: params.acceptance,
+				verification: params.verification,
+			});
+			if (!packet) throw new Error("worker packet could not be built");
+			return result(await host.dispatchMainline({ role: "worker", task, packet }));
+		},
+	});
+}
+
 export function createOrchestratorApproveTool(host: OrchestratorToolHost) {
 	return defineTool({
 		name: "orchestrator_approve",
@@ -1378,6 +1424,7 @@ export function createRootOrchestratorTools(host: OrchestratorToolHost): ToolDef
 		createOrchestratorTaskCancelTool(host),
 		createOrchestratorTaskResumeTool(host),
 		createOrchestratorScoutTool(host),
+		createOrchestratorDispatchTool(host),
 		createOrchestratorApproveTool(host),
 		createOrchestratorDeleteTool(host),
 		createOrchestratorSubtaskStopTool(host),

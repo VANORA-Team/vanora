@@ -26,6 +26,7 @@
 
 ### Added
 
+- Added `orchestrator_dispatch`: the orchestrator starts a standalone worker directly on the primary worktree — the user's own checkout, under no task, no slot and no git guard — for mainline work the user asked for directly.
 - The orchestration store is now one persistent store per session: every committed change is a session entry, a restart replays it, leads rebind through their assignments instead of being re-created, and a store write failure rolls back and refuses further changes.
 - With five tasks in flight, a new one queues instead of being refused; when a task is done or abandoned the queue's head starts automatically, and a restart drains the queue the same way.
 - A lead's `stop` now stops the agent that runs the subtask, and `cancel` stops every live subtask and the lead before abandoning the task and starting the queue's next head.

@@ -413,6 +413,27 @@ describe("interactive orchestration bindings", () => {
 		).toBeDefined();
 	});
 
+	it("dispatches a standalone mainline worker on the primary worktree", async () => {
+		const root = await createHarness();
+		harnesses.push(root);
+		const orchestrator = await attach(root);
+		const result = await runTool<{ assignmentId: string; state: string }>(root.session, "orchestrator_dispatch", {
+			task: "bump the changelog version",
+			scope: ["CHANGELOG.md"],
+			instructions: "Bump the unreleased version.",
+			acceptance: ["the version line moved"],
+			verification: [{ command: "node --version", expected: "exit code 0" }],
+		});
+		// A mainline worker belongs to no task and takes no slot; it works in the primary worktree.
+		expect(orchestrator.taskTrees?.() ?? []).toHaveLength(0);
+		expect(orchestrator.scheduler.inspect(result.assignmentId).request.role).toBe("worker");
+		expect(orchestrator.scheduler.inspect(result.assignmentId).worktreeId).toBeUndefined();
+		expect(orchestrator.scheduler.inspect(result.assignmentId).skipPlanningReason).toBe(
+			"Direct mainline work the user asked for",
+		);
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(result.assignmentId).status).toBe("completed"));
+	});
+
 	it("starts a standalone root scout and archives its findings without a task", async () => {
 		const root = await createHarness();
 		harnesses.push(root);
