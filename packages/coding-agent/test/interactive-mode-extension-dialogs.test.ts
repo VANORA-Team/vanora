@@ -25,6 +25,11 @@ type DialogContext = {
 	extensionDialogs: ExtensionDialogEntry[];
 	editorContainer: Container;
 	editor: Component & { getText(): string; setText(text: string): void };
+	defaultEditor: Component & {
+		getText(): string;
+		setText(text: string): void;
+		getPaddingX(): number;
+	};
 	focused: Component | undefined;
 	keybindings: KeybindingsManager;
 	chatContainer: Container;
@@ -50,6 +55,7 @@ type DialogContext = {
 
 type DialogMethods = {
 	showExtensionConfirm(title: string, message: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
+	showExtensionSelector(title: string, options: string[]): Promise<string | undefined>;
 	showExtensionCustom<T>(
 		factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: T) => void) => Component,
 		options?: { blocked?: { kind: "permission" | "question" | "auth"; message: string } },
@@ -71,10 +77,16 @@ function createContext(): DialogContext & DialogMethods {
 			editorText = text;
 		},
 	});
+	const defaultEditor = Object.assign(new Text("default editor"), {
+		getText: () => "",
+		setText: () => {},
+		getPaddingX: () => 0,
+	});
 	const context: DialogContext = {
 		extensionDialogs: [],
 		editorContainer: new Container(),
 		editor,
+		defaultEditor,
 		focused: undefined,
 		keybindings: new KeybindingsManager(),
 		chatContainer: new Container(),
@@ -119,6 +131,16 @@ function visible(context: DialogContext): string {
 		expect(children).toEqual([context.focused]);
 	}
 	return (context.focused?.render(80) ?? []).join("\n");
+}
+
+function replacementEditor(label: string): Component & { getText(): string; setText(text: string): void } {
+	let text = "";
+	return Object.assign(new Text(label), {
+		getText: () => text,
+		setText: (value: string) => {
+			text = value;
+		},
+	});
 }
 
 // xterm encodings for the default app.focus.next / app.focus.previous shortcuts.
@@ -365,5 +387,46 @@ describe("InteractiveMode extension dialogs", () => {
 		expect(context.extensionDialogs).toHaveLength(0);
 		expect(context.focused).toBe(context.editor);
 		expect(context.editorContainer.children).toEqual([context.editor]);
+	});
+
+	it("remounts the slot with the replacement editor while a confirmation is open", async () => {
+		const context = createContext();
+		const confirmed = context.showExtensionConfirm("Title", "Continue?");
+		const confirm = context.extensionDialogs[0]!.component;
+		context.ui.setFocus(context.editor);
+
+		const newEditor = replacementEditor("replacement editor");
+		context.setCustomEditorComponent(() => newEditor);
+
+		expect(context.editor).toBe(newEditor);
+		expect(context.editorContainer.children).toEqual([newEditor, confirm]);
+		expect(context.editorContainer.children[0]).toBe(context.editor);
+		expect(context.focused).toBe(newEditor);
+
+		context.ui.setFocus(confirm);
+		confirm.handleInput?.("\x1b");
+		await expect(confirmed).resolves.toBe(false);
+		expect(context.extensionDialogs).toHaveLength(0);
+		expect(context.editorContainer.children).toEqual([newEditor]);
+		expect(context.focused).toBe(newEditor);
+	});
+
+	it("keeps a non-confirm dialog slot unchanged when the editor is swapped", async () => {
+		const context = createContext();
+		const picking = context.showExtensionSelector("Pick", ["a", "b"]);
+		const selector = context.extensionDialogs[0]!.component;
+		expect(context.editorContainer.children).toEqual([selector]);
+
+		const newEditor = replacementEditor("replacement editor two");
+		context.setCustomEditorComponent(() => newEditor);
+
+		expect(context.editorContainer.children).toEqual([selector]);
+		expect(context.editor).toBe(newEditor);
+
+		context.focused?.handleInput?.("\x1b");
+		await expect(picking).resolves.toBeUndefined();
+		expect(context.extensionDialogs).toHaveLength(0);
+		expect(context.editorContainer.children).toEqual([newEditor]);
+		expect(context.focused).toBe(newEditor);
 	});
 });

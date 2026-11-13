@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import {
 	type Component,
 	Container,
+	type Focusable,
 	getKeybindings,
 	isFocusable,
 	setKeybindings,
@@ -10,7 +11,7 @@ import {
 	type TuiMouseEvent,
 	type VirtualDocument,
 } from "@vanora/tui";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { renderLayoutFrame } from "../../tui/src/layout.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { renderConfigSchemas } from "../scripts/generate-schemas.ts";
@@ -42,6 +43,46 @@ class VirtualLines implements Component, VirtualDocument {
 
 	renderLines(_width: number, start: number, end: number): string[] {
 		return this.lines.slice(Math.max(0, start), Math.max(0, end));
+	}
+}
+
+/** Minimal typed editor: printable input appends, Enter submits and clears, escape sequences are ignored. */
+class TypeableEditor implements Component, Focusable {
+	focusable = true;
+	focused = false;
+	readonly onSubmit = vi.fn();
+	private text = "";
+
+	focus(): void {
+		this.focused = true;
+	}
+
+	render(): string[] {
+		return [this.text];
+	}
+
+	invalidate(): void {}
+
+	handleMouse() {
+		return { handled: true, focus: true };
+	}
+
+	getText(): string {
+		return this.text;
+	}
+
+	setText(text: string): void {
+		this.text = text;
+	}
+
+	handleInput(data: string): void {
+		if (data === "\r" || data === "\n") {
+			this.onSubmit(this.text);
+			this.text = "";
+			return;
+		}
+		if (data.startsWith("\x1b")) return;
+		this.text += data;
 	}
 }
 
@@ -551,7 +592,7 @@ test("new focus bindings are part of the generated keybindings schema", () => {
 });
 
 describe("input pane clicks", () => {
-	test("does not focus the editor on input-pane clicks while an extension dialog is open", async () => {
+	test("does not focus the editor on input-pane clicks while a non-confirm extension dialog is open", async () => {
 		initTheme("dark");
 		const terminal = new VirtualTerminal(80, 14);
 		const ui = new TuiAltScreen(terminal);
@@ -627,6 +668,313 @@ describe("input pane clicks", () => {
 			await clickRow(statusRow);
 			expect(ui.getFocusedComponent()).toBe(editor);
 		} finally {
+			ui.stop();
+		}
+	});
+});
+
+describe("coexisting confirmation focus", () => {
+	interface ConfirmDialogEntry {
+		component: Component;
+		coexist?: boolean;
+	}
+
+	interface ConfirmCoexistContext {
+		ui: TuiAltScreen;
+		terminal: VirtualTerminal;
+		editor: TypeableEditor;
+		editorContainer: Container;
+		inputPane: ReturnType<typeof createChatViewport>["inputPane"];
+		keybindings: KeybindingsManager;
+		extensionDialogs: ConfirmDialogEntry[];
+		activeSelectorToken: string | undefined;
+		activeSelectorDispose: (() => void) | undefined;
+		agentView: undefined;
+		pendingView: undefined;
+		terminalFocused: boolean;
+		programStatus: { setBlocked: ReturnType<typeof vi.fn> };
+		toggleToolOutputExpansion(): void;
+		disposeActiveSelector(): void;
+		handleFocusInput(data: string): { consume?: boolean; data?: string } | undefined;
+		setEditorSlot(component: Component, focus?: Component, options?: { keepEditor?: boolean }): void;
+		coexistingConfirmDialog(): ConfirmDialogEntry | undefined;
+		canFocusEditor(): boolean;
+		showExtensionConfirm(title: string, message: string): Promise<boolean>;
+		showExtensionSelector(title: string, options: string[]): Promise<string | undefined>;
+	}
+
+	const FOCUS_NEXT = "\x1b[1;7C";
+	const FOCUS_PREVIOUS = "\x1b[1;7D";
+
+	function confirmCoexistHarness() {
+		initTheme("dark");
+		const terminal = new VirtualTerminal(120, 24);
+		const ui = new TuiAltScreen(terminal);
+		const editor = new TypeableEditor();
+		const editorContainer = new Container();
+		editorContainer.addChild(editor);
+		const keybindings = new KeybindingsManager();
+		setKeybindings(keybindings);
+		const mode = Object.create(InteractiveMode.prototype) as unknown as ConfirmCoexistContext;
+		const viewport = createChatViewport({
+			document: new Text("conversation", 0, 0),
+			pendingMessages: new Container(),
+			status: new Container(),
+			editor: editorContainer,
+			footer: new Text("model", 0, 0),
+			sidebar: new OrchestratorPanelComponent(),
+			sidebarTitle: "Panel",
+			borderStyle: (text) => `\x1b[90m${text}\x1b[39m`,
+			focusedBorderStyle: (text) => `\x1b[36m${text}\x1b[39m`,
+			onFocusEditor: () => ui.setFocus(editor),
+			canFocusEditor: () => mode.canFocusEditor(),
+			isEditorFocused: () => isFocusable(editor) && editor.focused,
+		});
+		mode.ui = ui;
+		mode.terminal = terminal;
+		mode.editor = editor;
+		mode.editorContainer = editorContainer;
+		mode.inputPane = viewport.inputPane;
+		mode.keybindings = keybindings;
+		mode.extensionDialogs = [];
+		mode.activeSelectorToken = undefined;
+		mode.activeSelectorDispose = undefined;
+		mode.agentView = undefined;
+		mode.pendingView = undefined;
+		mode.terminalFocused = true;
+		mode.programStatus = { setBlocked: vi.fn() };
+		mode.toggleToolOutputExpansion = vi.fn();
+		ui.setLayoutRoot(viewport.root);
+		ui.addInputListener((data) => (mode.handleFocusInput(data) ? { consume: true } : undefined));
+		return { terminal, ui, editor, mode };
+	}
+
+	async function clickInputArea(terminal: VirtualTerminal): Promise<void> {
+		const row = terminal.getViewport().findIndex((line) => line.includes(" Input "));
+		expect(row).toBeGreaterThanOrEqual(0);
+		terminal.sendInput(`\x1b[<0;3;${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;3;${row + 1}m`);
+		await terminal.waitForRender();
+	}
+
+	async function settleDialog(mode: ConfirmCoexistContext, pending: Promise<unknown> | undefined): Promise<void> {
+		if (!pending) return;
+		if (mode.extensionDialogs.length > 0) {
+			const top = mode.extensionDialogs.at(-1)!;
+			mode.setEditorSlot(top.component, top.component, { keepEditor: top.coexist === true });
+			top.component.handleInput?.("\x1b");
+		}
+		await pending.catch(() => undefined);
+	}
+
+	test("keeps the editor focusable and typeable while a confirmation is open", async () => {
+		const { terminal, ui, editor, mode } = confirmCoexistHarness();
+		const title = "Proceed with the change";
+		let pending: Promise<boolean> | undefined;
+		ui.start();
+		try {
+			pending = mode.showExtensionConfirm(title, "the editor stays usable");
+			await terminal.waitForRender();
+			const confirm = mode.extensionDialogs[0]!.component;
+			expect(mode.extensionDialogs).toHaveLength(1);
+			expect(mode.extensionDialogs[0]!.coexist).toBe(true);
+			expect(mode.editorContainer.children).toHaveLength(2);
+			expect(mode.editorContainer.children[0]).toBe(editor);
+			expect(ui.getFocusedComponent()).toBe(confirm);
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(editor);
+			expect(editor.focused).toBe(true);
+
+			terminal.sendInput("!");
+			await terminal.waitForRender();
+			expect(editor.getText()).toContain("!");
+			expect(terminal.getViewport().join("\n")).toContain(title);
+			expect(mode.extensionDialogs).toHaveLength(1);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(confirm);
+
+			terminal.sendInput("\x1b");
+			await expect(pending).resolves.toBe(false);
+			await terminal.waitForRender();
+			expect(mode.extensionDialogs).toHaveLength(0);
+			expect(mode.editorContainer.children).toEqual([editor]);
+			expect(ui.getFocusedComponent()).toBe(editor);
+			expect(editor.onSubmit).not.toHaveBeenCalled();
+		} finally {
+			await settleDialog(mode, pending);
+			ui.stop();
+		}
+	});
+
+	test("returns to the open confirmation after traversing away", async () => {
+		const { terminal, ui, editor, mode } = confirmCoexistHarness();
+		const title = "Answer the question";
+		let pending: Promise<boolean> | undefined;
+		ui.start();
+		try {
+			pending = mode.showExtensionConfirm(title, "traversal keeps it open");
+			await terminal.waitForRender();
+			const confirm = mode.extensionDialogs[0]!.component;
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(editor);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(confirm);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).not.toBe(confirm);
+			expect(mode.extensionDialogs).toHaveLength(1);
+			expect(terminal.getViewport().join("\n")).toContain(title);
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(editor);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(confirm);
+
+			terminal.sendInput("\r");
+			await expect(pending).resolves.toBe(true);
+			await terminal.waitForRender();
+			expect(mode.extensionDialogs).toHaveLength(0);
+			expect(mode.editorContainer.children).toEqual([editor]);
+			expect(ui.getFocusedComponent()).toBe(editor);
+		} finally {
+			await settleDialog(mode, pending);
+			ui.stop();
+		}
+	});
+
+	test("lets the editor submit while the confirmation stays open", async () => {
+		const { terminal, ui, editor, mode } = confirmCoexistHarness();
+		let pending: Promise<boolean> | undefined;
+		ui.start();
+		try {
+			pending = mode.showExtensionConfirm("Submit while open", "the editor submits");
+			await terminal.waitForRender();
+			const confirm = mode.extensionDialogs[0]!.component;
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(editor);
+			terminal.sendInput("h");
+			terminal.sendInput("i");
+			terminal.sendInput("\r");
+			await terminal.waitForRender();
+
+			expect(editor.onSubmit).toHaveBeenCalledTimes(1);
+			expect(editor.onSubmit).toHaveBeenCalledWith("hi");
+			expect(editor.getText()).toBe("");
+			expect(mode.extensionDialogs).toHaveLength(1);
+			expect(mode.editorContainer.children).toEqual([editor, confirm]);
+			expect(ui.getFocusedComponent()).toBe(editor);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(confirm);
+			terminal.sendInput("\x1b");
+			await expect(pending).resolves.toBe(false);
+			await terminal.waitForRender();
+			expect(mode.extensionDialogs).toHaveLength(0);
+			expect(mode.editorContainer.children).toEqual([editor]);
+		} finally {
+			await settleDialog(mode, pending);
+			ui.stop();
+		}
+	});
+
+	test("does not focus a confirmation that is no longer in the editor slot", async () => {
+		const { terminal, ui, editor, mode } = confirmCoexistHarness();
+		let pending: Promise<boolean> | undefined;
+		ui.start();
+		try {
+			pending = mode.showExtensionConfirm("Parked", "the slot was replaced");
+			await terminal.waitForRender();
+			const confirm = mode.extensionDialogs[0]!.component;
+			expect(mode.editorContainer.children).toEqual([editor, confirm]);
+
+			mode.setEditorSlot(mode.editor);
+			await terminal.waitForRender();
+			expect(mode.editorContainer.children).toEqual([editor]);
+			expect(mode.coexistingConfirmDialog()).toBeUndefined();
+			expect(mode.canFocusEditor()).toBe(true);
+			expect(ui.getFocusedComponent()).toBe(editor);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(editor);
+			expect(mode.extensionDialogs).toHaveLength(1);
+
+			mode.setEditorSlot(confirm, confirm, { keepEditor: true });
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b");
+			await expect(pending).resolves.toBe(false);
+			await terminal.waitForRender();
+			expect(mode.extensionDialogs).toHaveLength(0);
+			expect(mode.editorContainer.children).toEqual([editor]);
+			expect(ui.getFocusedComponent()).toBe(editor);
+		} finally {
+			await settleDialog(mode, pending);
+			ui.stop();
+		}
+	});
+
+	test("keeps a non-confirm dialog focused on input clicks and traversal", async () => {
+		const { terminal, ui, editor, mode } = confirmCoexistHarness();
+		let pending: Promise<string | undefined> | undefined;
+		ui.start();
+		try {
+			pending = mode.showExtensionSelector("Pick one", ["alpha", "beta"]);
+			await terminal.waitForRender();
+			const selector = mode.extensionDialogs[0]!.component;
+			expect(mode.extensionDialogs[0]!.coexist).toBeUndefined();
+			expect(mode.editorContainer.children).toEqual([selector]);
+			expect(ui.getFocusedComponent()).toBe(selector);
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(selector);
+
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(selector);
+			terminal.sendInput(FOCUS_PREVIOUS);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(selector);
+
+			terminal.sendInput("\x1b");
+			await expect(pending).resolves.toBeUndefined();
+			await terminal.waitForRender();
+			expect(mode.extensionDialogs).toHaveLength(0);
+			expect(mode.editorContainer.children).toEqual([editor]);
+			expect(ui.getFocusedComponent()).toBe(editor);
+		} finally {
+			await settleDialog(mode, pending);
+			ui.stop();
+		}
+	});
+
+	test("does not traverse or click into the editor while an active selector token owns input", async () => {
+		const { terminal, ui, mode } = confirmCoexistHarness();
+		const stray = new Text("stray", 0, 0);
+		ui.setFocus(stray);
+		ui.start();
+		try {
+			await terminal.waitForRender();
+			mode.activeSelectorToken = "test-token";
+			expect(mode.handleFocusInput(FOCUS_NEXT)).toBeUndefined();
+			terminal.sendInput(FOCUS_NEXT);
+			await terminal.waitForRender();
+			expect(ui.getFocusedComponent()).toBe(stray);
+
+			await clickInputArea(terminal);
+			expect(ui.getFocusedComponent()).toBe(stray);
+		} finally {
+			mode.activeSelectorToken = undefined;
 			ui.stop();
 		}
 	});
