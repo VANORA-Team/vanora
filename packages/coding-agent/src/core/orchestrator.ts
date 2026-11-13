@@ -803,6 +803,14 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				return;
 			}
 		});
+		/** Remember the branch head a finished check described, so an unchanged re-delivery reuses it. */
+		const stampLandingHead = async (landingId: string): Promise<void> => {
+			if (!worktreeManager) return;
+			const landing = taskStore.requireLanding(landingId);
+			const head = await worktreeManager.headCommit(landing.worktreeId);
+			if (taskStore.requireLanding(landingId).checkedAt > 0) taskStore.updateLanding(landingId, { headSha: head });
+		};
+
 		/** Applied once a review attempt ends; the verdict recorded at its start moves the landing. */
 		const applyPendingVerdict = (event: TaskSchedulerEvent) => {
 			if (event.type !== "task") return;
@@ -873,12 +881,60 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				// A passing review of a rebased branch is exactly what the landing gate waits for.
 				if (pending.verdict === "passed") {
 					const reviewed = taskStore.requireSubtask(pending.subtaskId);
+					let advanced = false;
 					for (const landing of taskStore.listLandings()) {
-						if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
+						if (landing.taskId !== reviewed.taskId || landing.state === "merged" || landing.state === "merging")
+							continue;
+						if (landing.state !== "rebased") {
+							// The landing moved on while the review ran: the pass describes a tree this
+							// landing no longer has, so it must not endorse it silently.
+							taskStore.updateLanding(landing.id, { state: "checked", checkedAt: 0, requestedAt: 0 });
+							continue;
+						}
 						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: Date.now() });
+						advanced = true;
 						heldLandGates.add(landing.id);
 						raiseHeldLandGates(reviewed.taskId, true);
+						// Stamp the head the check just described: a later unchanged re-delivery reuses it.
+						void stampLandingHead(landing.id).catch(() => undefined);
 					}
+					if (
+						!advanced &&
+						taskStore
+							.listLandings()
+							.some((landing) => landing.taskId === reviewed.taskId && landing.state !== "merged")
+					) {
+						const task = taskStore.requireTask(reviewed.taskId);
+						if (task.leadAssignmentId)
+							void getScheduler()
+								.sendAssignment(
+									task.leadAssignmentId,
+									"复查已通过，但任务的 landing 已不在变基后的状态，通过结论无法应用。请重新安排复查，或重新请求交付。",
+									{ kind: "feedback", continueIdle: true },
+								)
+								.catch(() => undefined);
+					}
+				} else {
+					// An issues or incomplete verdict must not leave the landing stuck in "rebased" with no
+					// way forward: it retreats so a fixed re-delivery can restart the flow, and the lead
+					// learns what the review found.
+					const reviewed = taskStore.requireSubtask(pending.subtaskId);
+					const task = taskStore.requireTask(reviewed.taskId);
+					const claims = pending.evidence.map((item) => `- ${item.claim}`).join("\n");
+					const notRun = pending.notRun.length ? `\n未核验项：${pending.notRun.join("、")}` : "";
+					for (const landing of taskStore.listLandings()) {
+						if (landing.taskId !== reviewed.taskId || landing.state !== "rebased") continue;
+						taskStore.updateLanding(landing.id, { state: "checked", checkedAt: 0, requestedAt: 0 });
+					}
+					if (task.phase === "integrating") taskStore.moveTask(reviewed.taskId, "active");
+					if (task.leadAssignmentId)
+						void getScheduler()
+							.sendAssignment(
+								task.leadAssignmentId,
+								`复查结论「${pending.verdict === "issues_found" ? "发现问题" : "复查不完整"}」：landing 已退回，分支回到待改状态。请修复后重新请求交付。${claims ? `\n复查提出的问题：\n${claims}` : ""}${notRun}`,
+								{ kind: "feedback", continueIdle: true },
+							)
+							.catch(() => undefined);
 				}
 			} catch (error) {
 				// A verdict that cannot be recorded is not a decision for the user: the recording rules were
@@ -1085,12 +1141,15 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 		};
 
 		/** The anchor a re-check reviews: the task's latest reviewable (worker or planner) subtask gives the packet. */
-		const dispatchLandingRecheck = async (landing: Landing) => {
-			const task = taskStore.requireTask(landing.taskId);
-			const anchor = taskStore
-				.subtasksOf(landing.taskId)
+		const recheckAnchor = (taskId: string) =>
+			taskStore
+				.subtasksOf(taskId)
 				.reverse()
 				.find((subtask) => subtask.assignmentId && (subtask.role === "worker" || subtask.role === "planner"));
+
+		const dispatchLandingRecheck = async (landing: Landing) => {
+			const task = taskStore.requireTask(landing.taskId);
+			const anchor = recheckAnchor(landing.taskId);
 			if (!anchor?.assignmentId)
 				throw new Error(`Landing ${landing.id} has no dispatched worker or planner subtask to review against`);
 			return dispatcher.dispatch({
@@ -1112,6 +1171,31 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			if (!mergeQueue) throw new Error("Admitting a branch needs worktrees");
 			const landing = taskStore.requireLanding(landingId);
 			const task = taskStore.requireTask(landing.taskId);
+			// No reviewable subtask means no re-check can ever run: without this check, approving the
+			// first gate would loop forever — the dispatch fails, the landing retreats, the lead
+			// re-delivers, and the user approves the same gate again. It fails fast here instead, with
+			// one question the user answers once.
+			if (!recheckAnchor(landing.taskId)?.assignmentId) {
+				if (task.phase === "integrating") taskStore.moveTask(landing.taskId, "active");
+				if (task.leadAssignmentId)
+					void getScheduler()
+						.sendAssignment(
+							task.leadAssignmentId,
+							`landing ${landingId} 无法复查：任务没有任何已派发的 worker/planner 子任务可供 reviewer 锚定。请补派能覆盖交付内容的子任务，然后重新请求交付。`,
+							{ kind: "feedback", continueIdle: true },
+						)
+						.catch(() => undefined);
+				taskStore.addPending({
+					taskId: landing.taskId,
+					category: "acceptance",
+					kind: "question",
+					question: `任务「${task.title}」交付了，但没有任何已派发的 worker/planner 子任务，reviewer 无从复查，合并流程无法继续。让编排者补派后重新交付，或取消该任务。`,
+					options: [{ id: "o1", label: "继续", effect: "编排者补派可复查的子任务后重新请求交付" }],
+					blocking: "task",
+					blocksWhat: ["合入主线"],
+				});
+				return;
+			}
 			await mergeQueue.request(landingId);
 			const sendBack = async (text: string) => {
 				// The landing retreats past the first gate, so the next cycle re-raises "landing_request"
@@ -1451,15 +1535,51 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 						taskStore.addLanding({ taskId: item.taskId, worktreeId, ...(baseSha ? { baseSha } : {}) });
 					// A re-delivery is new content on the branch: whatever gates its old content already
 					// passed restart, so a mid-flow landing cannot land without a fresh rebase and re-check.
-					if (landing.state !== "merging")
-						taskStore.updateLanding(landing.id, {
-							state: "checked",
-							checkedAt: Date.now(),
-							...(landing.requestedAt !== undefined ? { requestedAt: undefined } : {}),
-						});
+					// Unchanged content is the exception: the recorded check still describes this exact
+					// tree, so it is reused and only the second gate is asked.
+					let unchanged = false;
+					if (
+						existing &&
+						existing.state === "checked" &&
+						existing.checkedAt > 0 &&
+						existing.headSha &&
+						worktreeManager
+					) {
+						const head = await worktreeManager.headCommit(worktreeId).catch(() => undefined);
+						const mainline = await worktreeManager.headCommit("root").catch(() => undefined);
+						unchanged =
+							head !== undefined &&
+							head === existing.headSha &&
+							(!existing.baseSha || mainline === existing.baseSha);
+					}
+					if (landing.state !== "merging") {
+						if (unchanged) {
+							taskStore.updateLanding(landing.id, { requestedAt: Date.now() });
+							heldLandGates.add(landing.id);
+							raiseHeldLandGates(item.taskId, true);
+						} else {
+							taskStore.updateLanding(landing.id, {
+								state: "checked",
+								checkedAt: Date.now(),
+								...(landing.requestedAt !== undefined ? { requestedAt: undefined } : {}),
+							});
+							// The check now describes this content: stamp the branch head so the next
+							// unchanged re-delivery can recognize it.
+							if (worktreeManager)
+								void worktreeManager
+									.headCommit(worktreeId)
+									.then((head) => {
+										if (taskStore.requireLanding(landing.id).checkedAt > 0)
+											taskStore.updateLanding(landing.id, { headSha: head });
+									})
+									.catch(() => undefined);
+						}
+					}
 					await getScheduler().sendAssignment(
 						task.leadAssignmentId,
-						`用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,
+						unchanged
+							? `用户批准了交付${chosenText}：分支与主线都没变，上一次复查的结论仍然有效，已直接提出第二道合并闸门，无需重新复查。`
+							: `用户批准了交付${chosenText}：验收结论已记录，分支已作为 landing 登记（checked）。${chosen?.branch ? "请把所选方案的分支内容落到任务分支后再走合入。" : ""}合并走两道人工闸门。`,
 						{ kind: "answer", continueIdle: true },
 					);
 					return;

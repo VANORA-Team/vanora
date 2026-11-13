@@ -147,6 +147,8 @@ export interface Landing {
 	requestedAt?: number;
 	/** The mainline commit the branch sits on: its fork point, then the mainline it was rebased onto. */
 	baseSha?: string;
+	/** The branch head the last check described; an unchanged head and mainline keep the check valid. */
+	headSha?: string;
 }
 
 /** One execution of a task's work by a single agent session. */

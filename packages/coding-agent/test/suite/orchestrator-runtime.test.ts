@@ -842,7 +842,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("cancelled"));
 	});
 
-	it("restarts the landing gates when a mid-flow re-delivery is approved", async () => {
+	it("an unchanged re-delivery reuses the check; a changed one restarts the flow", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-redelivery-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -993,7 +993,9 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(gateTwo.id, "修改");
 		leadHarness.appendResponses([fauxAssistantMessage("amending")]);
 
-		// The re-delivery is approved: whatever the old content already passed must restart.
+		// An unchanged re-delivery reuses the recorded check: the branch and the mainline are the
+		// exact tree the reviewer passed, so the next approval asks for the second gate directly
+		// instead of restarting the whole flow with a fresh rebase and re-check.
 		leadHarness.appendResponses([fauxAssistantMessage("re-delivering")]);
 		await deliver();
 		const reDelivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
@@ -1001,11 +1003,175 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(reDelivery.id, "批准");
 		await vi.waitFor(async () => expect((await readMerges())[0]?.state).toBe("checked"));
 
-		// The next approve asks for gate one again — the stale second gate is gone, so the
-		// re-delivered branch cannot land without a fresh rebase and re-check.
-		const restart = await approve();
-		expect(restart.gate).toBe("landing_request");
-		await orchestrator.answerPending!(restart.pendingId!, "先不");
+		// The second gate is raised by the approval itself; the lead is only told about it.
+		const resumed = await vi.waitFor(() => {
+			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "landing_land")?.item;
+			if (!pending) throw new Error("No landing_land decision was raised");
+			return pending;
+		});
+		await orchestrator.answerPending!(resumed.id, "先不");
+
+		// Content that actually changed restarts the flow: the branch head moved, so the recorded
+		// check no longer describes the tree and the first gate is asked again.
+		leadHarness.appendResponses([fauxAssistantMessage("ruling"), fauxAssistantMessage("delivering again")]);
+		writeFileSync(join(repo, "notes.md"), "changed\n");
+		runGit(repo, ["add", "notes.md"]);
+		runGit(repo, ["commit", "-m", "more"]);
+		await deliver();
+		const changedDelivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		if (!changedDelivery) throw new Error("No changed re-delivery decision was raised");
+		await orchestrator.answerPending!(changedDelivery.id, "批准");
+		await vi.waitFor(async () => expect((await readMerges())[0]?.state).toBe("checked"));
+
+		const restarted = await approve();
+		expect(restarted.gate).toBe("landing_request");
+		await orchestrator.answerPending!(restarted.pendingId!, "先不");
+	});
+
+	it("an issues verdict retreats the landing and tells the lead what the review found", async () => {
+		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-verdict-retreat-"));
+		projectDirs.push(testRoot);
+		const repo = join(testRoot, "repo");
+		const root = await createHarness({
+			cwd: testRoot,
+			sessionManager: SessionManager.inMemory(repo),
+		});
+		harnesses.push(root);
+		runGit(testRoot, ["init", "-b", "main", repo]);
+		runGit(repo, ["config", "user.name", "Orchestrator Test"]);
+		runGit(repo, ["config", "user.email", "orchestrator-test@example.invalid"]);
+		runGit(repo, ["config", "commit.gpgsign", "false"]);
+		writeFileSync(join(repo, "README.md"), "root\n");
+		runGit(repo, ["add", "README.md"]);
+		runGit(repo, ["commit", "-m", "initial"]);
+		const reviewerVerdict: FauxResponseFactory = (context: TranscriptContext) => {
+			const ids: string[] = [];
+			for (const message of context.messages) {
+				if (message.role !== "assistant") continue;
+				for (const block of message.content) {
+					if (block.type === "toolCall" && block.name === "validation") ids.push((block as ToolCall).id);
+				}
+			}
+			const validationCallId = ids.at(-1);
+			if (!validationCallId) throw new Error("Reviewer script ran before its validation call");
+			return fauxAssistantMessage(
+				[
+					fauxToolCall("orchestrator_report", {
+						state: "ready",
+						summary: "复查发现问题",
+						verdict: "issues_found",
+						scope: ["rebased branch"],
+						evidence: [{ claim: "分号缺失导致解析失败", validationCallId }],
+						notRun: ["性能基线"],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			);
+		};
+		const orchestrator = await createOrchestrator({
+			session: root.session,
+			createChildSession: async ({ sessionManager, role }) => {
+				const child = await createHarness({ sessionManager });
+				harnesses.push(child);
+				child.setResponses(
+					role === "reviewer"
+						? [
+								fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
+									stopReason: "toolUse",
+								}),
+								reviewerVerdict,
+								fauxAssistantMessage("reviewed"),
+							]
+						: [fauxAssistantMessage("evidence ready")],
+				);
+				return child.session;
+			},
+		});
+		orchestrators.push(orchestrator);
+		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
+			title: "wire the exporter",
+			request: "wire the exporter",
+		});
+		if (!taskId) throw new Error("Task was not created");
+		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
+		const leadAssignment = orchestrator.scheduler
+			.list()
+			.find((item) => item.request.role === "lead" && item.request.task === "wire the exporter");
+		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
+		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
+		if (!leadHarness) throw new Error("Lead harness was not recorded");
+		leadHarness.appendResponses([
+			fauxAssistantMessage("steered"),
+			fauxAssistantMessage("steered again"),
+			fauxAssistantMessage("closing"),
+			...Array.from({ length: 6 }, () => fauxAssistantMessage("steered")),
+		]);
+		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
+		leadHarness.appendResponses([fauxAssistantMessage("drafting"), fauxAssistantMessage("steered")]);
+		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
+		if (!expectationTool) throw new Error("Lead expectation tool is missing");
+		await expectationTool.execute(
+			"draft",
+			{
+				taskId,
+				outcome: "导出可用",
+				done: [{ claim: "导出 CSV", check: "manual" }],
+				assumptions: ["CSV 来自 stdin"],
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
+		if (!expectation) throw new Error("No expectation decision was raised");
+		await orchestrator.answerPending!(expectation.id, "确认");
+		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+		await runTool(lead, "orchestrator_subtask_create", { taskId, role: "planner", objective: "实现导出" });
+		const plannerAssignment = () => orchestrator.scheduler.list().find((item) => item.request.task === "实现导出");
+		await vi.waitFor(() => expect(plannerAssignment()?.status).toBe("completed"));
+		await runTool(lead, "orchestrator_deliver", {
+			taskId,
+			summary: "导出可用",
+			done: [{ index: 0, detail: "手工核对过导出" }],
+		});
+		const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
+		if (!delivery) throw new Error("No delivery decision was raised");
+		await orchestrator.answerPending!(delivery.id, "批准");
+
+		const steerTexts: string[] = [];
+		const origSend = orchestrator.scheduler.sendAssignment.bind(orchestrator.scheduler);
+		orchestrator.scheduler.sendAssignment = ((id: string, text?: string, options?: never) => {
+			if (text) steerTexts.push(text);
+			return origSend(id, text, options);
+		}) as typeof orchestrator.scheduler.sendAssignment;
+
+		const readMerges = async () => {
+			const { items } = await runTool<{
+				items: Array<{ landingId: string; state: string }>;
+			}>(root.session, "orchestrator_read", { resource: "merges" });
+			return items;
+		};
+		const landingId = (await readMerges())[0]?.landingId;
+		if (!landingId) throw new Error("No landing was registered");
+		const gateOne = await runTool<{ gate?: string; pendingId?: string }>(root.session, "orchestrator_approve", {
+			landingId,
+		});
+		expect(gateOne.gate).toBe("landing_request");
+		await orchestrator.answerPending!(gateOne.pendingId!, "批准");
+
+		// The reviewer finds issues: the landing retreats out of "rebased" instead of sitting there
+		// with no way forward, and the lead is told exactly what to fix.
+		await vi.waitFor(() =>
+			expect(steerTexts.some((text) => text.includes("发现问题") && text.includes("分号缺失"))).toBe(true),
+		);
+		await vi.waitFor(() => expect(tree()?.phase).toBe("active"));
+		expect(steerTexts.some((text) => text.includes("性能基线"))).toBe(true);
+		expect(
+			orchestrator.pendingItems!().some(
+				(entry) => entry.item.kind === "landing_land" || entry.item.kind === "landing_request",
+			),
+		).toBe(false);
 	});
 
 	it("sends the landing back when the re-check dispatch fails after gate one", async () => {

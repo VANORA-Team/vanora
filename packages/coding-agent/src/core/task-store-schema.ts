@@ -165,6 +165,8 @@ export const LandingSchema = Type.Object({
 	requestedAt: Type.Optional(Type.Integer()),
 	/** The mainline commit the branch sits on. */
 	baseSha: Type.Optional(Type.String()),
+	/** The branch head the last check described. */
+	headSha: Type.Optional(Type.String()),
 });
 
 export const PendingItemSchema = Type.Object({

@@ -181,6 +181,9 @@
 
 ### Fixed
 
+- A review that finds issues no longer strands its landing in the rebased state: the landing retreats, the task leaves integrating, and the lead is told what the review found and what was not checked, so a fixed re-delivery can restart the flow instead of the landing waiting forever. A passing review whose landing moved on while the review ran no longer applies silently either — the landing retreats and the lead is told.
+- Approving a re-delivery whose branch head and mainline are unchanged reuses the recorded re-check: only the second merge gate is asked, instead of re-raising the first gate and dispatching a fresh reviewer for the same tree.
+- A landing whose task has no dispatched worker or planner subtask is refused before the user is asked to approve it, with one question to the user and a steer to the lead instead of an approve-retreat-re-ask loop.
 - Branch integration no longer refuses a worktree that holds untracked non-code files (scratch notes, reports): only the tracked tree must be clean, matching git's own rebase rules. A conflicted rebase is now recovered in place — the half-done rebase is aborted and the branch's changes are reapplied onto the source as plain edits, committed when they apply cleanly, with conflict markers left for a worker otherwise — instead of being left half-done with an instruction to run `git rebase --continue`, which no agent may run.
 - A removed worktree keeps its last-known name: the orchestration sidebar's worktree group, labels and activity lines name it instead of reading 未命名工作区 after the registry refresh drops it.
 - Clicking an already-selected expanded task row in the orchestration panel collapses its subtask list instead of doing nothing; the next click expands and opens the lead again.
