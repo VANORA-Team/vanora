@@ -279,16 +279,9 @@ export function queueOrder(tasks: readonly Task[]): Task[] {
 export type PendingCategory = "acceptance" | "plan";
 
 /** What the answer decides; the orchestrator routes a answered item by this. */
-export type PendingKind =
-	| "expectation"
-	| "question"
-	| "plan"
-	| "delivery"
-	| "landing_request"
-	| "landing_land"
-	| "blocked";
+export type PendingKind = "expectation" | "question" | "plan" | "delivery" | "blocked";
 
-/** Answers that mean “the user confirmed”: they freeze an expectation and pass a delivery or merge gate. */
+/** Answers that mean “the user confirmed”: they freeze an expectation and approve a delivery. */
 export const CONFIRM_ANSWERS: ReadonlySet<string> = new Set([
 	"确认",
 	"confirm",
@@ -320,8 +313,6 @@ export interface PendingItem {
 	blocking: "global" | "task" | "none";
 	/** What this answer gates, in the user's words, e.g. ["开工"] or ["合入主线"]. */
 	blocksWhat?: string[];
-	/** The landing whose gate this asks the user to approve, for landing kinds. */
-	landingId?: string;
 	createdAt: number;
 	answer?: string;
 	answeredAt?: number;

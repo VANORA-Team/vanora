@@ -259,9 +259,9 @@ describe("pending window", () => {
 				createdAt: 2,
 				options: [{ label: "CSV" }, { label: "JSON" }],
 			}),
-			item({ id: "p-3", taskId: undefined, kind: "landing_request", createdAt: 3 }),
+			item({ id: "p-3", taskId: undefined, kind: "question", createdAt: 3 }),
 		]);
-		// The cross-task landing question is pinned first; answer the two task questions after it.
+		// The cross-task question is pinned first; answer the two task questions after it.
 		await p.input(right, enter, "y", "e", "s", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("yes");
 		expect(p.text()).toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
@@ -270,7 +270,7 @@ describe("pending window", () => {
 		expect(p.answer.mock.calls[1]?.[0].id).toBe("p-2");
 		expect(p.answer.mock.calls[1]?.[1]).toBe("yes");
 
-		// The landing question is another kind, so no "same as previous" row is offered.
+		// The cross-task question is another task, so no "same as previous" row is offered.
 		p.state.selectedKey = CROSS_TASK_KEY;
 		p.reopen();
 		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));
@@ -292,7 +292,6 @@ describe("pending window", () => {
 		expect(p.text()).not.toContain(t("orchestrator.pending.sameAsPrevious", { answer: "批准：方案X" }));
 		expect(reusableAnswer({ kind: "delivery", options: [{ label: "批准：方案Y" }] }, "批准：方案X")).toBeUndefined();
 		expect(reusableAnswer({ kind: "delivery", options: [{ label: "批准：方案Y" }] }, "批准")).toBe("批准");
-		expect(reusableAnswer({ kind: "landing_land", options: [{ label: "修改" }] }, "修改")).toBe("修改");
 		expect(reusableAnswer({ kind: "question", options: [] }, "随便")).toBe("随便");
 	});
 

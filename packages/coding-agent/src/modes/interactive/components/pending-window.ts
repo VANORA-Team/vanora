@@ -91,11 +91,9 @@ export function previousAnswerKey(question: Pick<PendingWindowQuestion, "kind" |
 	return question.kind ?? question.category;
 }
 
-/** Kinds whose answer only means something against this item's own options: a delivery or merge gate. */
+/** Kinds whose answer only means something against this item's own options: the delivery gate. */
 const OPTION_BOUND_KINDS: Readonly<Record<string, true>> = {
 	delivery: true,
-	landing_request: true,
-	landing_land: true,
 };
 
 /**

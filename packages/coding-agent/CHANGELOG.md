@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Removed the `orchestrator_approve` tool and the `landing_request`/`landing_land` pending kinds. A delivery approval now runs the whole merge itself; persisted sessions holding either kind of pending item no longer restore.
 - Removed the orchestration dispatch/message count fuses and the `limits` option (`maxDispatches`, `maxMessages`) from `createOrchestrator`. The counters capped lifetime volume, not the loops they were meant to stop — a long-lived session legitimately reached 256 dispatches and was then permanently refused everything, restart included, with no mechanism for the user to proceed. Loop-shaped runaways stay covered by per-task mechanisms: one active attempt per child, one rerun per death, capped rate-limit reruns, supervisor escalation.
 - Removed Bun runtime and package-manager support, including Bun standalone executable releases. Use Node.js with npm, pnpm, or Yarn.
 - Removed goal token and elapsed-time accounting. `/goal` and `AgentSession.setGoal()` no longer accept goal budgets.
@@ -119,6 +120,7 @@
 
 ### Changed
 
+- A delivery approval lands the branch by itself: approving the delivery runs the whole merge — admit, rebase onto the mainline, land — with no further gates. The two pending kinds `landing_request` and `landing_land`, the `orchestrator_approve` tool, the post-rebase reviewer re-check, and the head-stamp "unchanged re-delivery" shortcut are all gone; a rebase that conflicts still sends the branch back to the lead for a worker to resolve, and a failed land or rebase retreats the landing so a re-delivery restarts the flow.
 - A task can be born with a frozen expectation: `orchestrator_task_create` takes the user-confirmed `expectation` (outcome, done items, assumptions) and optional `lease`, and the task lands directly in `ready` (or the queue past five slots) — its lead is told the expectation is final and starts executing without a drafting round. `orchestrator_expectation` batches every open question into one `questions` call instead of asking one at a time.
 - Base sync is plain git: a subagent may run the git state changes that are its work — commit, rebase, merge, checkout, stash, restore — inside its own task worktree; `push` and `update-ref` stay refused everywhere, a path redirect (`-C`, `--git-dir`, `--work-tree`, `--super-prefix`) drops the allowance, and read-only roles keep the full refusal. The lead-only `orchestrator_task_integrate` tool is gone: rebasing the task branch is `git rebase` from inside the task's worktree, and a subtask's `blocked` report stays reserved for what only the user can decide.
 - The orchestrator addresses the user in prose, not codes: the communication rule now opens the orchestration section, sits in the re-set task_state block the model reads every turn, and governs the lead's questions, proposals and delivery summaries; the old trailing clause is gone.

@@ -4,7 +4,6 @@ import { deleteNode } from "../src/core/delete-node.ts";
 import { TaskStore } from "../src/core/task-store.ts";
 import {
 	createLeadOrchestratorTools,
-	createOrchestratorApproveTool,
 	createOrchestratorDeleteTool,
 	createOrchestratorDeliverTool,
 	createOrchestratorExpectationTool,
@@ -145,7 +144,6 @@ describe("tool surface", () => {
 			"orchestrator_task_cancel",
 			"orchestrator_task_amend",
 			"orchestrator_delete",
-			"orchestrator_approve",
 		])
 			expect(lead).not.toContain(name);
 		expect(lead).toEqual(expect.arrayContaining(["orchestrator_subtask_create", "orchestrator_deliver"]));
@@ -932,68 +930,27 @@ describe("orchestrator_read", () => {
 		expect(details.subtasks[0]).toMatchObject({ id: subtask.id, objective: "把按钮文案改成 Save" });
 	});
 
-	it("lists landings in landing order with their next gate, and health facts", async () => {
+	it("lists landings in landing order with their next step, and health facts", async () => {
 		const { store, task, host } = setup();
 		const early = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
 		store.updateLanding(early.id, { checkedAt: 5 });
-		const late = store.addLanding({ taskId: task.id, worktreeId: "wt-2" });
-		store.updateLanding(late.id, { checkedAt: 9, requestedAt: 7 });
+		const rebased = store.addLanding({ taskId: task.id, worktreeId: "wt-2" });
+		store.updateLanding(rebased.id, { state: "rebased" });
 		const unchecked = store.addLanding({ taskId: task.id, worktreeId: "wt-3" });
 		const read = createOrchestratorReadTool({ ...host, healthFacts: () => [{ kind: "silent" }] });
 		const merges = (await run(read, { resource: "merges" })) as {
 			items: { landingId: string; nextGate: string }[];
 		};
 		expect(merges.items.map((item) => [item.landingId, item.nextGate])).toEqual([
-			[early.id, "landing_request"],
-			[late.id, "landing_land"],
-			[unchecked.id, "recheck"],
+			[early.id, "merge"],
+			[rebased.id, "merge"],
+			[unchecked.id, "delivery"],
 		]);
 		expect(((await run(read, { resource: "health" })) as { items: unknown[] }).items).toEqual([{ kind: "silent" }]);
 	});
 });
 
-describe("orchestrator_approve and orchestrator_delete", () => {
-	it("asks the user to approve a landing's next gate instead of executing", async () => {
-		const { store, task, host } = setup();
-		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
-		store.updateLanding(landing.id, { checkedAt: 5 });
-		// A checked landing needs a dispatched worker or planner as the re-check anchor.
-		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
-		store.setSubtaskAssignment(worker.id, "as-w");
-		const approve = createOrchestratorApproveTool(host);
-		const outcome = (await run(approve, { landingId: landing.id })) as { gate: string; pendingId: string };
-		expect(outcome.gate).toBe("landing_request");
-		const pending = store.openPending().find((item) => item.id === outcome.pendingId);
-		expect(pending).toMatchObject({ kind: "landing_request", landingId: landing.id, blocksWhat: ["合入主线"] });
-		await expect(run(approve, { landingId: landing.id })).rejects.toThrow(/already waiting/);
-		store.answerPending(pending!.id, "批准");
-		store.updateLanding(landing.id, { requestedAt: 5 });
-		expect(((await run(approve, { landingId: landing.id })) as { gate: string }).gate).toBe("landing_land");
-	});
-
-	it("refuses a checked landing's first gate without a dispatched worker or planner anchor", async () => {
-		const { store, task, host } = setup();
-		const landing = store.addLanding({ taskId: task.id, worktreeId: "wt-1" });
-		store.updateLanding(landing.id, { checkedAt: 5 });
-		const approve = createOrchestratorApproveTool(host);
-		await expect(run(approve, { landingId: landing.id })).rejects.toThrow(
-			/has no dispatched worker or planner subtask to re-check against/,
-		);
-		// Refusing must not have raised anything.
-		expect(store.openPending()).toHaveLength(0);
-		// A reviewer-only dispatch is not an anchor either.
-		const reviewer = store.addSubtask({ taskId: task.id, role: "reviewer" });
-		store.setSubtaskAssignment(reviewer.id, "as-r");
-		await expect(run(approve, { landingId: landing.id })).rejects.toThrow(
-			/has no dispatched worker or planner subtask to re-check against/,
-		);
-		// Once a worker is dispatched the raise goes through.
-		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
-		store.setSubtaskAssignment(worker.id, "as-w");
-		const outcome = (await run(approve, { landingId: landing.id })) as { gate: string };
-		expect(outcome.gate).toBe("landing_request");
-	});
-
+describe("orchestrator_delete", () => {
 	it("deletes an abandoned task with its worktree and sub agents, and refuses a live one", async () => {
 		const { store, task, host } = setup();
 		const deleteTool = createOrchestratorDeleteTool({

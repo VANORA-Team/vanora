@@ -235,7 +235,7 @@ describe("TaskStore", () => {
 
 	it("never drops an unanswered question, blocked report or plan for a newer one of its kind", () => {
 		const { store, task } = storeWithTask();
-		for (const kind of ["question", "blocked", "plan", "landing_land"] as const) {
+		for (const kind of ["question", "blocked", "plan"] as const) {
 			const open = store.addPending({
 				taskId: task.id,
 				category: "acceptance",

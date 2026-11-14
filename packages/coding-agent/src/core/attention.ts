@@ -17,8 +17,6 @@ export const ATTENTION_KINDS: Readonly<Record<PendingKind, true>> = {
 	plan: true,
 	blocked: true,
 	delivery: true,
-	landing_request: true,
-	landing_land: true,
 };
 
 /** The fields of an open pending item the attention rule reads. */

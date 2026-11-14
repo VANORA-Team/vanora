@@ -1,8 +1,7 @@
 /** Lands checked branchs on the mainline, one rebase at a time. */
 
-import { canLand, canRequest, type MergeCandidate } from "./merges.ts";
+import { canLand, type MergeCandidate } from "./merges.ts";
 import type { TaskStore } from "./task-store.ts";
-import type { PendingItem } from "./task-tree.ts";
 
 /** What rebasing an admitted branch onto the mainline did. */
 export type RebaseOutcome =
@@ -11,21 +10,21 @@ export type RebaseOutcome =
 
 export interface MergeQueue {
 	candidates(): MergeCandidate[];
-	/** First gate: admit the branch to the landing flow. */
+	/** Admit the branch to the landing flow; the delivery approval is what brings it here. */
 	request(landingId: string): Promise<void>;
 	/**
-	 * Rebase the admitted branch onto the current mainline; it then needs its own review. A rebase
-	 * that conflicts never stays half-done: it is aborted and the branch's changes are laid onto the
-	 * mainline as plain edits. When they apply cleanly the harness commits them and the branch counts
-	 * as rebased; otherwise the conflicted files keep their markers, uncommitted, and the landing
-	 * retreats past the first gate.
+	 * Rebase the admitted branch onto the current mainline; the caller then stamps it checked and
+	 * lands it. A rebase that conflicts never stays half-done: it is aborted and the branch's
+	 * changes are laid onto the mainline as plain edits. When they apply cleanly the harness
+	 * commits them and the branch counts as rebased; otherwise the conflicted files keep their
+	 * markers, uncommitted, and the landing retreats to its pre-merge state.
 	 */
 	rebase(landingId: string): Promise<RebaseOutcome>;
-	/** Second gate: land a branch reviewed on the current mainline; returns the new commit. */
+	/** Land a branch checked on the current mainline; returns the new commit. */
 	land(landingId: string): Promise<{ commit: string }>;
 }
 
-/** The candidate view of one landing, as the ordering and gate rules read it. */
+/** The candidate view of one landing, as the ordering and admission rules read it. */
 export function landingCandidate(store: TaskStore, landingId: string): MergeCandidate {
 	const landing = store.requireLanding(landingId);
 	return {
@@ -35,45 +34,6 @@ export function landingCandidate(store: TaskStore, landingId: string): MergeCand
 		checkedAt: landing.checkedAt,
 		state: landing.state,
 	};
-}
-
-/**
- * Ask the user to approve a landing's next gate; nothing executes until they answer. Which gate
- * follows is decided by the landing, not the caller: a branch the user never admitted asks for
- * `landing_request`, a branch that re-checked after its rebase asks for `landing_land`.
- */
-export function raiseLandingApproval(store: TaskStore, landingId: string): PendingItem {
-	const landing = store.requireLanding(landingId);
-	for (const open of store.openPending()) {
-		if (open.landingId === landingId && (open.kind === "landing_request" || open.kind === "landing_land"))
-			throw new Error(`Landing ${landingId} is already waiting for the user's approval`);
-	}
-	const kind = landing.requestedAt ? "landing_land" : "landing_request";
-	const candidate = landingCandidate(store, landingId);
-	const admission = kind === "landing_request" ? canRequest(candidate) : canLand(candidate);
-	if (!admission.admitted) throw new Error(admission.reason);
-	const task = store.requireTask(landing.taskId);
-	return store.addPending({
-		taskId: landing.taskId,
-		category: "acceptance",
-		kind,
-		landingId: landing.id,
-		question:
-			kind === "landing_request"
-				? `第一道合并闸门：批准把任务「${task.title}」的分支（landing ${landing.id}）纳入合并流程？批准后会自动 rebase 并派 reviewer 复查。`
-				: `第二道合并闸门：任务「${task.title}」的分支（landing ${landing.id}）复查已通过，批准合并进主线？`,
-		options: [
-			{
-				id: "o1",
-				label: "批准",
-				effect:
-					kind === "landing_request" ? "rebase 主线到分支并派 reviewer 复查改动部分" : "快进合入主线，任务完成",
-			},
-			{ id: "o2", label: "修改", effect: "退回 lead，按你的回答修改后重新请求" },
-		],
-		blocking: "task",
-		blocksWhat: ["合入主线"],
-	});
 }
 
 /**
@@ -165,7 +125,7 @@ export function createMergeQueue(options: {
 					return { state: "rebased", message: outcome.message };
 				}
 				// The branch now sits on the mainline with its conflicts uncommitted; the approval was for
-				// a tree that no longer exists, so the landing retreats past the first gate.
+				// a tree that no longer exists, so the landing retreats to its pre-merge state.
 				store.updateLanding(landingId, {
 					state: "checked",
 					checkedAt: 0,
@@ -196,7 +156,7 @@ export function createMergeQueue(options: {
 				const integrated = await worktrees.integrate(landing.worktreeId, mainlineId);
 				if (integrated.state === "conflict") {
 					// The mainline moved past the branch since admission. Drop the half-done rebase,
-					// retreat past both gates, and let the next cycle redo the whole admit flow.
+					// retreat, and let the next delivery approval redo the whole flow.
 					await worktrees.abortRebase(mainlineId);
 					store.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
 					throw new Error(integrated.message);
@@ -207,7 +167,7 @@ export function createMergeQueue(options: {
 						const result = await options.run(argv, cwd);
 						if (result.exitCode === 0) continue;
 						// The tree has to be checked again after the fix, so this check does not count;
-						// the stale approval does not survive either — the next answer re-raises gate one.
+						// the stale approval does not survive either — the next delivery approval redoes the flow.
 						store.updateLanding(landingId, { state: "checked", checkedAt: 0, requestedAt: 0 });
 						const detail = result.output.trim().slice(-2000);
 						throw new Error(`Full check failed: ${argv.join(" ")}${detail ? `\n${detail}` : ""}`);

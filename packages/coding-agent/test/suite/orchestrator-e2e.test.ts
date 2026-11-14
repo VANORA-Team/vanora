@@ -406,8 +406,7 @@ describe("orchestrator e2e", () => {
 				state: "succeeded",
 			});
 
-			// The automatic re-check anchors on the task's latest reviewable (worker/planner) subtask,
-			// even though a reviewer subtask ran after it.
+			// The reviewer reviews the worker attempt it cites.
 			// Deliver cites the reviewer's validation call; only the user records the exit.
 			const validationCallId = lastValidationCallId(childOf(orchestrator, reviewerAssignmentId));
 			const delivered = await call(lead, "orchestrator_deliver", "deliver", {
@@ -421,7 +420,8 @@ describe("orchestrator e2e", () => {
 			expect(deliveryDecision).toMatchObject({ kind: "delivery", blocking: "task" });
 			expect(deliveryDecision.question).toContain("保存按钮显示 Save");
 			await orchestrator.answerPending!(delivered.deliveryPendingId!, "批准");
-			await vi.waitFor(() => expect(taskTree(orchestrator, taskId).phase).toBe("integrating"));
+			// The approval merges by itself: admit, rebase onto the mainline, land — no further gates.
+			await vi.waitFor(() => expect(taskTree(orchestrator, taskId).phase).toBe("done"));
 			const approvedPage = await runCommand(leadRead, "page-approved", { resource: `task/${taskId}` });
 			const approvedTask = (
 				approvedPage.details as {
@@ -430,46 +430,13 @@ describe("orchestrator e2e", () => {
 			).task;
 			expect(approvedTask.landings).toHaveLength(1);
 			expect(approvedTask.doneResults).toEqual([expect.objectContaining({ index: 0, passed: true })]);
-
-			// Landing is root-only and decision-only.
-			expect(lead.getToolDefinition("orchestrator_approve")).toBeUndefined();
 			const landingId = approvedTask.landings[0]!;
 			const listState = async () => {
 				const listed = await runCommand(expectTool(root, "orchestrator_read"), "list", { resource: "merges" });
 				const items = (listed.details as { items: Array<{ landingId: string; state: string }> }).items;
 				return items.find((item) => item.landingId === landingId)?.state;
 			};
-			expect(await listState()).toBe("checked");
-
-			// The first gate is the user's decision: 先不 steers the lead, 批准 admits the branch.
-			const firstGate = await call(root, "orchestrator_approve", "gate-one", { landingId });
-			expect(firstGate.gate).toBe("landing_request");
-			const attemptBefore = orchestrator.scheduler.inspect(leadAssignmentId).attempt;
-			await orchestrator.answerPending!(firstGate.pendingId!, "先不");
-			await vi.waitFor(
-				() => {
-					const steered = orchestrator.scheduler.inspect(leadAssignmentId);
-					const steerNote = (steered.inbox ?? []).some((note) => note.text.includes("用户没有批准合并"));
-					expect(steerNote || steered.attempt > attemptBefore).toBe(true);
-				},
-				{ timeout: 20_000 },
-			);
-			expect(taskTree(orchestrator, taskId).phase).toBe("integrating");
-			expect(await listState()).toBe("checked");
-
-			const secondAsk = await call(root, "orchestrator_approve", "gate-one-again", { landingId });
-			expect(secondAsk.gate).toBe("landing_request");
-			await orchestrator.answerPending!(secondAsk.pendingId!, "批准");
-
-			// A passing re-check raises the second gate on its own.
-			const gateTwo = await vi.waitFor(() => {
-				const decision = pendingOf(orchestrator, "landing_land");
-				expect(decision.landingId).toBe(landingId);
-				return decision;
-			});
-			await vi.waitFor(async () => expect(await listState()).toBe("checked"));
-			await orchestrator.answerPending!(gateTwo.id, "批准");
-			await vi.waitFor(() => expect(taskTree(orchestrator, taskId).phase).toBe("done"));
+			// The merged landing left the merge queue.
 			await vi.waitFor(async () => expect(await listState()).toBeUndefined());
 
 			// Task done: the lead stopped, the queued task started, and the finished task left the states.
@@ -517,12 +484,6 @@ describe("orchestrator e2e", () => {
 				done: [{ index: 0, validationCallId: "test-validation-bogus" }],
 			}),
 		).rejects.toThrow("is not on this task's subtasks");
-
-		// Merging is root-only and decision-only: approval only raises the user's gate.
-		expect(lead.getToolDefinition("orchestrator_approve")).toBeUndefined();
-		await expect(
-			call(root, "orchestrator_approve", "approve-unknown", { landingId: "pr-does-not-exist" }),
-		).rejects.toThrow(/Unknown branch/);
 	});
 
 	it(

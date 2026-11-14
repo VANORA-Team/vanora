@@ -16,15 +16,7 @@ describe("attention notices", () => {
 	test("a kind outside the whitelist never notifies", () => {
 		expect(attentionNotices([item({ id: "p-1", kind: "progress" })], [])).toEqual([]);
 		expect(attentionNotices([item({ id: "p-2", kind: undefined })], [])).toEqual([]);
-		for (const kind of [
-			"expectation",
-			"question",
-			"plan",
-			"blocked",
-			"delivery",
-			"landing_request",
-			"landing_land",
-		]) {
+		for (const kind of ["expectation", "question", "plan", "blocked", "delivery"]) {
 			expect(attentionNotices([item({ id: kind, kind })], [])).toHaveLength(1);
 		}
 	});
@@ -54,7 +46,7 @@ describe("attention notices", () => {
 		const notices = attentionNotices(
 			[
 				item({ id: "p-1", createdAt: 5, blocksWhat: ["开工"] }),
-				item({ id: "p-2", createdAt: 3, kind: "landing_request", blocksWhat: ["合入主线", "开工"] }),
+				item({ id: "p-2", createdAt: 3, kind: "delivery", blocksWhat: ["合入主线", "开工"] }),
 				item({ id: "p-3", taskId: "t-2", createdAt: 9 }),
 			],
 			[],

@@ -15,7 +15,7 @@ import {
 } from "../delivery.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
 import { defineTool } from "../extensions/types.ts";
-import { landingCandidate, raiseLandingApproval } from "../merge-queue.ts";
+import { landingCandidate } from "../merge-queue.ts";
 import { type MergeState, mergeOrder } from "../merges.ts";
 import type { TaskStore } from "../task-store.ts";
 import type {
@@ -242,16 +242,16 @@ function resourceTaskId(resource: string): string | undefined {
 	return resource.startsWith("task/") ? resource.slice("task/".length) || undefined : undefined;
 }
 
-/** What a landing waits for next, in the order the flow runs. */
-function nextGate(state: MergeState, requestedAt: number | undefined, checkedAt: number): string {
+/** What a landing waits for next, in the order the flow runs; the merge runs on its own. */
+function nextGate(state: MergeState, checkedAt: number): string {
 	switch (state) {
 		case "checked":
-			if (checkedAt === 0) return "recheck";
-			return requestedAt ? "landing_land" : "landing_request";
+			if (checkedAt === 0) return "delivery";
+			return "merge";
 		case "requested":
 			return "rebase";
 		case "rebased":
-			return "review";
+			return "merge";
 		case "merging":
 			return "landing";
 		case "merged":
@@ -408,7 +408,7 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 		name: "orchestrator_read",
 		label: "Orchestrator read",
 		description:
-			"Read orchestration state. `resource` is `tasks`, `subtasks`, `pending`, `merges` (branches waiting to land, in landing order, each with its state and next gate), `health` (supervisor facts: what is stuck and where), or a `task/<id>` page with its expectation, subtasks and open decision. Lists page by `offset` and `limit`. A lead sees only its own task.",
+			"Read orchestration state. `resource` is `tasks`, `subtasks`, `pending`, `merges` (branches landing on the mainline, in landing order, each with its state and the step it is on), `health` (supervisor facts: what is stuck and where), or a `task/<id>` page with its expectation, subtasks and open decision. Lists page by `offset` and `limit`. A lead sees only its own task.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -462,7 +462,7 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 							state: landing.state,
 							checkedAt: landing.checkedAt,
 							position: rank.get(landing.id),
-							nextGate: nextGate(landing.state, landing.requestedAt, landing.checkedAt),
+							nextGate: nextGate(landing.state, landing.checkedAt),
 						}));
 					break;
 				}
@@ -796,35 +796,6 @@ export function createOrchestratorDispatchTool(host: OrchestratorToolHost) {
 			});
 			if (!packet) throw new Error("worker packet could not be built");
 			return result(await host.dispatchMainline({ role: "worker", task, packet }));
-		},
-	});
-}
-
-export function createOrchestratorApproveTool(host: OrchestratorToolHost) {
-	return defineTool({
-		name: "orchestrator_approve",
-		label: "Approve landing",
-		description:
-			"Ask the user to approve a landing's next merge gate. Approval is the user's decision, not something this executes: it raises the pending decision, and once answered the flow runs on its own — rebase, a reviewer re-check, then the second gate that lands the branch. `orchestrator_read merges` lists what waits.",
-		exposure: "model-only",
-		parameters: Type.Object({ landingId: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-		async execute(_id, params): Promise<AgentToolResult<unknown>> {
-			// A first-gate raise on a checked landing with no pending rebase requests a reviewer
-			// re-check after approval; without a dispatched worker or planner to anchor that re-check,
-			// the approval would be consumed and the landing could never move. Refuse before asking.
-			const landing = host.store.listLandings().find((candidate) => candidate.id === params.landingId);
-			if (landing && landing.state === "checked" && !landing.requestedAt) {
-				const anchor = host.store
-					.subtasksOf(landing.taskId)
-					.reverse()
-					.find((subtask) => subtask.assignmentId && (subtask.role === "worker" || subtask.role === "planner"));
-				if (!anchor)
-					throw new Error(
-						`Landing ${landing.id} has no dispatched worker or planner subtask to re-check against; dispatch a worker or planner for its task first, then raise the approval again`,
-					);
-			}
-			const pending = raiseLandingApproval(host.store, params.landingId);
-			return result({ landingId: params.landingId, gate: pending.kind, pendingId: pending.id });
 		},
 	});
 }
@@ -1479,7 +1450,6 @@ export function createRootOrchestratorTools(host: OrchestratorToolHost): ToolDef
 		createOrchestratorTaskResumeTool(host),
 		createOrchestratorScoutTool(host),
 		createOrchestratorDispatchTool(host),
-		createOrchestratorApproveTool(host),
 		createOrchestratorDeleteTool(host),
 		createOrchestratorSubtaskStopTool(host),
 		createOrchestratorSubtaskResumeTool(host),

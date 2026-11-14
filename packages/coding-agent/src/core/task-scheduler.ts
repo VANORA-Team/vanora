@@ -401,7 +401,6 @@ const ROOT_TOOLS = new Set([
 	"orchestrator_task_cancel",
 	"orchestrator_task_resume",
 	"orchestrator_scout",
-	"orchestrator_approve",
 	"orchestrator_delete",
 	"orchestrator_subtask_stop",
 	"orchestrator_subtask_resume",
