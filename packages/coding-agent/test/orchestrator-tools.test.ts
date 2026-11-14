@@ -34,7 +34,13 @@ function setup() {
 	const steered: Array<{ assignmentId: string; text: string }> = [];
 	const scouts: Array<{ task: string; packet?: unknown }> = [];
 	const resumed: Array<{ subtaskId?: string; taskId?: string; message: string }> = [];
-	const created: Array<{ title: string; request: string; parentTaskId?: string }> = [];
+	const created: Array<{
+		title: string;
+		request: string;
+		context?: string[];
+		scoutFindings?: string[];
+		parentTaskId?: string;
+	}> = [];
 	const closed: string[] = [];
 	let released = 0;
 	const host: OrchestratorToolHost = {
@@ -326,6 +332,20 @@ describe("subtask and task control", () => {
 			parentTaskId: task.id,
 		});
 		expect(created[0]).toMatchObject({ title: "导出 CSV", request: "顺便做个导出", parentTaskId: task.id });
+	});
+
+	it("passes user context and completed root scout findings to the task", async () => {
+		const { host, created } = setup();
+		await run(createOrchestratorTaskCreateTool(host), {
+			title: "导出 CSV",
+			request: "做个导出",
+			context: ["用户确认沿用当前列顺序"],
+			scoutFindings: ["src/export.ts:12 是现有导出入口"],
+		});
+		expect(created[0]).toMatchObject({
+			context: ["用户确认沿用当前列顺序"],
+			scoutFindings: ["src/export.ts:12 是现有导出入口"],
+		});
 	});
 
 	it("passes a confirmed expectation and lease through, so the task is born frozen", async () => {

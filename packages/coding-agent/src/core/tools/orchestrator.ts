@@ -532,7 +532,7 @@ export function createOrchestratorTaskCreateTool(host: OrchestratorToolHost) {
 		name: "orchestrator_task_create",
 		label: "Create task",
 		description:
-			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` what a scout already established. Use `parentTaskId` when this is a related but different request that continues another task's lineage. `prohibitions` carries only what the user explicitly forbade: each `quote` must be copied verbatim from `request`, and `paths` lists the files, directories (`dir/`) or globs it forbids touching; never add what you merely infer should stay untouched. When the user's request is already concrete, attach the full `expectation` they confirmed (outcome, done items, assumptions, optional lease): the task is born with a frozen expectation and its lead executes without another alignment round. Without it, the lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
+			"Create one task and the lead that runs it in its own worktree. `request` is the user's own words for this task; `context` is what the user confirmed, `scoutFindings` the completed root scout already established and the lead must not rediscover. When one root evidence pass produced several tasks, reuse its relevant conclusions in each task. Use `parentTaskId` when this is a related but different request that continues another task's lineage. `prohibitions` carries only what the user explicitly forbade: each `quote` must be copied verbatim from `request`, and `paths` lists the files, directories (`dir/`) or globs it forbids touching; never add what you merely infer should stay untouched. When the user's request is already concrete, attach the full `expectation` they confirmed (outcome, done items, assumptions, optional lease): the task is born with a frozen expectation and its lead executes without another alignment round. Without it, the lead aligns the expectation with the user; past the five-task limit the task waits in the queue.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -731,7 +731,7 @@ export function createOrchestratorScoutTool(host: OrchestratorToolHost) {
 		name: "orchestrator_scout",
 		label: "Scout",
 		description:
-			"Start a standalone scout for the root before tasks exist: it investigates `question` read-only and archives its findings. It belongs to no task and takes no slot.",
+			"Start the one standalone root scout for a repository-evidence pass before its tasks exist. It investigates `question` read-only, archives its findings and belongs to no task or slot. Wait for its completed report, inspect the findings artifact if needed, then pass its conclusions as `scoutFindings` when creating every relevant task; do not start one scout per task.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{

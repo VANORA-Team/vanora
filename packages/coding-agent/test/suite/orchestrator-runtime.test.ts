@@ -467,7 +467,7 @@ describe("interactive orchestration bindings", () => {
 		expect(items.some((item) => item.title.includes("Scout report: inspect the parser"))).toBe(true);
 	});
 
-	it("seeds a new task's lead with context and scout findings", async () => {
+	it("hands one standalone root scout's completed conclusion to the task lead", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-seed-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -483,15 +483,55 @@ describe("interactive orchestration bindings", () => {
 		writeFileSync(join(repo, "README.md"), "root\n");
 		runGit(repo, ["add", "README.md"]);
 		runGit(repo, ["commit", "-m", "initial"]);
-		const orchestrator = await attach(root);
-		const { assignmentId } = await runTool<{ assignmentId?: string }>(root.session, "orchestrator_task_create", {
-			title: "wire the parser",
-			request: "wire the parser",
+		const orchestrator = await attach(root, "parser.ts:12 holds the entry point");
+		const scout = await runTool<{ assignmentId: string }>(root.session, "orchestrator_scout", {
+			question: "inspect the parser",
+		});
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(scout.assignmentId).status).toBe("completed"));
+		const conclusion = orchestrator.scheduler.inspect(scout.assignmentId).result;
+		expect(conclusion).toBe("parser.ts:12 holds the entry point");
+
+		const { taskId, assignmentId } = await runTool<{ taskId: string; assignmentId?: string }>(
+			root.session,
+			"orchestrator_task_create",
+			{
+				title: "wire the parser",
+				request: "wire the parser",
+				context: ["the user wants CSV input"],
+				scoutFindings: [conclusion],
+			},
+		);
+		if (!assignmentId) throw new Error("Task did not start a lead");
+		const standaloneScouts = orchestrator.scheduler
+			.list()
+			.filter((assignment) => assignment.request.role === "scout");
+		expect(standaloneScouts).toHaveLength(1);
+		expect(
+			orchestrator
+				.taskTrees?.()
+				.find((tree) => tree.taskId === taskId)
+				?.worktrees.flatMap((worktree) => worktree.subtasks)
+				.filter((subtask) => subtask.role === "scout"),
+		).toEqual([]);
+		const taskPage = await runTool<{ task: { context?: string[]; scoutFindings?: string[] } }>(
+			root.session,
+			"orchestrator_read",
+			{ resource: `task/${taskId}` },
+		);
+		expect(taskPage.task).toMatchObject({
 			context: ["the user wants CSV input"],
 			scoutFindings: ["parser.ts:12 holds the entry point"],
 		});
-		if (!assignmentId) throw new Error("Task did not start a lead");
 		const lead = orchestrator.scheduler.inspect(assignmentId);
+		expect(lead.request).toMatchObject({
+			context: ["the user wants CSV input"],
+			scoutFindings: ["parser.ts:12 holds the entry point"],
+		});
+		expect(lead.assignmentPacket).toMatchObject({
+			role: "lead",
+			context: ["the user wants CSV input"],
+			scoutFindings: ["parser.ts:12 holds the entry point"],
+		});
 		expect(JSON.parse(lead.message)).toMatchObject({
 			context: ["the user wants CSV input"],
 			scoutFindings: ["parser.ts:12 holds the entry point"],
@@ -1255,9 +1295,13 @@ describe("interactive orchestration bindings", () => {
 			.join("\n");
 		expect(sections).toContain("user-facing orchestrator");
 		expect(sections).toContain("Use ask to clarify the request with the user");
-		expect(sections).toContain("start a standalone scout with orchestrator_scout first");
+		expect(sections).toContain("start ONE standalone root scout with orchestrator_scout");
+		expect(sections).toContain("wait for its completed report");
+		expect(sections).toContain("inspect its findings artifact if the notification is truncated");
+		expect(sections).toContain("completed scout conclusions as scoutFindings");
+		expect(sections).toContain("reuse its conclusions across the resulting tasks");
 		expect(sections).toContain("Create each task with orchestrator_task_create");
-		expect(sections).toContain("an explicit title, the user's own words as request, the context they confirmed");
+		expect(sections).toContain("an explicit title, the user's own words as request, user-confirmed facts as context");
 		expect(sections).toContain("Arbitrate across tasks yourself");
 		expect(sections).toContain("A delivery approval merges the branch by itself");
 		expect(sections).toContain("orchestrator_task_resume or orchestrator_subtask_resume");

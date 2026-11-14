@@ -265,7 +265,12 @@ describe("TaskStore persistence", () => {
 		const saved = persisting("root-session");
 		const store = new TaskStore(saved.persist);
 		const request = store.addRequest("把按钮文案改成 Save");
-		const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
+		const task = store.addTask({
+			requestId: request.id,
+			title: "保存按钮文案",
+			context: ["用户确认按钮仍在页脚"],
+			scoutFindings: ["src/ui/footer.ts:12 定义按钮"],
+		});
 		store.setExpectation(task.id, expectation(), ["src/ui/footer.ts"]);
 		store.freezeExpectation(task.id);
 		store.addSubtask({ taskId: task.id, role: "scout" });
@@ -274,6 +279,8 @@ describe("TaskStore persistence", () => {
 		const restored = TaskStore.restore(saved.entries, "root-session");
 		const restoredTask = restored.requireTask(task.id);
 		expect(restoredTask.frozenAt).toBeGreaterThan(0);
+		expect(restoredTask.context).toEqual(["用户确认按钮仍在页脚"]);
+		expect(restoredTask.scoutFindings).toEqual(["src/ui/footer.ts:12 定义按钮"]);
 		expect(restored.subtasksOf(task.id)).toHaveLength(1);
 		expect(restored.openPending()[0]?.question).toBe("拆分吗");
 		expect(restored.requestByText("把按钮文案改成 Save").id).toBe(request.id);

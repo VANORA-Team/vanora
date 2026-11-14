@@ -92,6 +92,10 @@ export const TaskSchema = Type.Object({
 	leadAssignmentId: Type.Optional(Type.String()),
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
 	plannerPath: Type.Optional(Type.String()),
+	/** User-confirmed context that seeds the lead. */
+	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
+	/** Findings the root established before task creation, so the lead does not repeat the scout. */
+	scoutFindings: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	/** When the task entered the queue waiting for a slot; absent once it starts. */
 	queuedAt: Type.Optional(Type.Integer()),
 	/** When the task reached done or abandoned; an abandoned task that returns to drafting clears it. */

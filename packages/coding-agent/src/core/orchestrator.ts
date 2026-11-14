@@ -983,7 +983,12 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 				worktreeId,
 				...(task.context ? { context: task.context } : {}),
 				...(task.scoutFindings ? { scoutFindings: task.scoutFindings } : {}),
-				assignmentPacket: { role: "lead", objective: task.title },
+				assignmentPacket: {
+					role: "lead",
+					objective: task.title,
+					...(task.context ? { context: task.context } : {}),
+					...(task.scoutFindings ? { scoutFindings: task.scoutFindings } : {}),
+				},
 			});
 			taskStore.setTaskLeadAssignment(task.id, assignment.id);
 			if (!assignment.agentId) throw new Error(`Lead assignment ${assignment.id} has no child agent`);

@@ -1431,6 +1431,34 @@ describe("orchestrator task scheduling", () => {
 		},
 	);
 
+	it("persists established context and root scout findings in a lead request, packet and message", async () => {
+		const { scheduler, childPrompts } = await setup();
+		const task = await scheduler.delegate({
+			role: "lead",
+			task: "implement parser",
+			context: ["the user confirmed CSV input"],
+			scoutFindings: ["src/parser.ts:12 is the existing entry point"],
+			assignmentPacket: {
+				role: "lead",
+				objective: "implement parser",
+				context: ["the user confirmed CSV input"],
+				scoutFindings: ["src/parser.ts:12 is the existing entry point"],
+			},
+		});
+		expect(task.request.context).toEqual(["the user confirmed CSV input"]);
+		expect(task.request.scoutFindings).toEqual(["src/parser.ts:12 is the existing entry point"]);
+		expect(task.assignmentPacket).toMatchObject({
+			context: ["the user confirmed CSV input"],
+			scoutFindings: ["src/parser.ts:12 is the existing entry point"],
+		});
+		expect(JSON.parse(task.message)).toMatchObject({
+			context: ["the user confirmed CSV input"],
+			scoutFindings: ["src/parser.ts:12 is the existing entry point"],
+		});
+		expect(childPrompts[0]).toContain("established starting facts");
+		expect(childPrompts[0]).toContain("do not dispatch a scout merely to reconstruct ordinary code evidence");
+	});
+
 	it("continues the same agent after review and transfers only the explicit task context", async () => {
 		const { root, scheduler, children } = await setup();
 		root.sessionManager.appendMessage({ role: "user", content: "private user context", timestamp: Date.now() });
