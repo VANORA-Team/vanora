@@ -106,7 +106,7 @@ export interface OrchestratorToolHost extends DeleteNodeHost {
 		subtaskId: string;
 		verdict: "passed" | "issues_found" | "incomplete";
 		scope: string[];
-		evidence: { claim: string; validationCallId?: string }[];
+		evidence: string[];
 		notRun: string[];
 	}) => void;
 	/** Validation facts recorded on one assignment. */
@@ -308,16 +308,11 @@ export function buildPacket(input: SubtaskInput): unknown {
 				requiredOutputs: input.requiredOutputs?.length ? input.requiredOutputs : ["decision-closed plan steps"],
 			};
 		case "reviewer":
-			if (!input.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
 			return {
 				role: "reviewer",
-				reviewedAssignmentId: input.ref,
 				target: objective,
 				scope: input.scope?.length ? input.scope : [objective],
-				acceptance: input.acceptance?.length ? input.acceptance : ["the attempt matches its packet"],
-				evidenceRequirements: input.evidenceRequirements?.length
-					? input.evidenceRequirements
-					: ["cite the concrete result or validation evidence"],
+				acceptance: input.acceptance?.length ? input.acceptance : ["the behavior matches the frozen expectation"],
 				deliverable: "passed_issues_found_or_incomplete_with_evidence",
 			};
 		case "worker": {
@@ -634,8 +629,11 @@ export function createOrchestratorTaskAmendTool(host: OrchestratorToolHost) {
 			for (const open of store.openPending()) {
 				if (open.taskId === task.id) store.answerPending(open.id, "superseded");
 			}
-			// A started task may carry graded conclusions from the old expectation round.
+			// A started task may carry graded conclusions from the old expectation round; the
+			// amendment is new content for the reviewer too, so the task review is void until
+			// a reviewer has read the new draft's implementation again.
 			store.clearDoneResults(task.id);
+			store.clearTaskReview(task.id);
 			if (heldSlot) await host.onSlotReleased?.();
 			const answered = store.answeredPending(task.id).filter((item) => item.kind === "question");
 			const lead = store.requireTask(task.id).leadAssignmentId;
@@ -834,7 +832,7 @@ export function createOrchestratorSubtaskCreateTool(host: OrchestratorToolHost) 
 		name: "orchestrator_subtask_create",
 		label: "Create subtask",
 		description:
-			"Start one subtask inside this task's worktree. `objective` says what it is for. scout: `question`, `targets`, `findingsTopic`, `evidenceRequirements`. planner: `goal`, `scope`, `inputs`, `requiredOutputs`. worker: either `ref` naming a ready plan step, or a direct implementation with `instructions`, `scope` (the files it writes), `acceptance`, `verification` (and optionally `files`, `symbols`, `constraints`); workers start only after the user froze the expectation, and an open plan proposal waits for the user's decision on the plan. reviewer: `ref` naming the reviewed subtask, `scope`, `acceptance`. The files a worker writes are leased: one writer per file across tasks.",
+			"Start one subtask inside this task's worktree. `objective` says what it is for. scout: `question`, `targets`, `findingsTopic`, `evidenceRequirements`. planner: `goal`, `scope`, `inputs`, `requiredOutputs`. worker: either `ref` naming a ready plan step, or a direct implementation with `instructions`, `scope` (the files it writes), `acceptance`, `verification` (and optionally `files`, `symbols`, `constraints`); workers start only after the user froze the expectation, and an open plan proposal waits for the user's decision on the plan. reviewer: reviews this task's whole cumulative diff against its frozen expectation; `scope` and `acceptance` are optional refinements. The files a worker writes are leased: one writer per file across tasks.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -871,17 +869,12 @@ export function createOrchestratorSubtaskCreateTool(host: OrchestratorToolHost) 
 					);
 			}
 			const { taskId: _taskId, plannerPath: _plannerPath, ...input } = params;
-			let packet: unknown;
 			let claims: string[] | undefined;
 			if (params.role === "reviewer") {
-				if (!params.ref) throw new Error("reviewer needs ref naming the reviewed subtask");
-				// The reviewer names a subtask; the scheduler only knows assignment ids.
-				const reviewed = requireSubtaskInScope(host, params.ref);
-				if (!reviewed.assignmentId) throw new Error(`reviewer ref ${params.ref} names no dispatched subtask`);
-				packet = buildPacket({ ...input, ref: reviewed.assignmentId });
-			} else {
-				packet = buildPacket(input);
+				// A task review: the reviewer reads the task's whole cumulative diff, no ref needed.
+				if (params.ref) throw new Error("reviewer reviews the task, not a subtask: drop `ref`");
 			}
+			const packet = buildPacket(input);
 			if (params.role === "worker") {
 				if (params.ref) {
 					const plannerPath = params.plannerPath ?? task.plannerPath;
@@ -917,7 +910,7 @@ export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
 		name: "orchestrator_deliver",
 		label: "Deliver",
 		description:
-			"Ask the user to accept this task's work. `done` gives a conclusion for every done item: automatic items cite a passing validationCallId from this task's subtasks, manual items need none. `candidates` (at most 3) lists the variants you built for an ambiguity, each graded on every done item the same way; the user picks one, and a candidate's `render` is shown beside the confirmed draft of visual `visualIndex` (default 0). `visuals` speaks to the expectation's visuals by index: `render` is the actual render shown beside the confirmed draft (no verdict), and every `capture: none` visual requires `verification` — facts with file and line, a non-empty unverified list, a suggestion (achieved/doubtful/not_achieved) and the rationale. The summary the user sees has three parts: the checks, the candidate choice, and changes outside the expectation; out-of-bounds changes the harness recorded are listed separately.",
+			"Ask the user to accept this task's work. `done` gives a conclusion for every done item: automatic items cite a passing validationCallId from this task's subtasks, manual items need none. `candidates` (at most 3) lists the variants you built for an ambiguity, each graded on every done item the same way; the user picks one, and a candidate's `render` is shown beside the confirmed draft of visual `visualIndex` (default 0). `visuals` speaks to the expectation's visuals by index: `render` is the actual render shown beside the confirmed draft (no verdict), and every `capture: none` visual requires `verification` — facts with file and line, a non-empty unverified list, a suggestion (achieved/doubtful/not_achieved) and the rationale. The summary the user sees has three parts: the checks, the candidate choice, and changes outside the expectation; out-of-bounds changes the harness recorded are listed separately. Deliver only after the task's review passed: one reviewer subtask read the whole cumulative diff against the frozen expectation, and any worker or planner run since voids it.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -961,6 +954,10 @@ export function createOrchestratorDeliverTool(host: OrchestratorToolHost) {
 			const store = host.store;
 			const task = requireTaskInScope(host, params.taskId);
 			if (task.frozenAt === 0) throw new Error("deliver needs an expectation frozen by the user");
+			if (task.review?.verdict !== "passed")
+				throw new Error(
+					"deliver needs a passed task review first: dispatch one reviewer subtask that reads the task's whole cumulative diff against the frozen expectation, and deliver only on its `passed` verdict",
+				);
 			const checks = gradeDone(host, task, params.done, "deliver");
 			const visuals = task.expectation?.visuals ?? [];
 			const declared = host.captureDeclaration?.()?.mode;
@@ -1308,7 +1305,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 		name: "orchestrator_report",
 		label: "Orchestrator report",
 		description:
-			"Report your subtask's state: `progress` while working, `ready` when done, `blocked` when something concrete is missing — name `missing` (human, permission, dependency or decision) and the `question` that would unblock you — and `dropped` when nothing needs doing. A `blocked` report reaches the user: ask only what only the user can decide; coordination questions go to your lead as a message instead. A reviewer's `ready` carries its `verdict`; every evidence item cites a validationCallId from your own validation runs, and `passed` needs at least one that exited 0 on a stable snapshot.",
+			"Report your subtask's state: `progress` while working, `ready` when done, `blocked` when something concrete is missing — name `missing` (human, permission, dependency or decision) and the `question` that would unblock you — and `dropped` when nothing needs doing. A `blocked` report reaches the user: ask only what only the user can decide; coordination questions go to your lead as a message instead. A reviewer's `ready` carries its `verdict` with evidence claims: what you read, what breaks and how.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -1333,15 +1330,7 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 					Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
 				),
 				scope: Type.Optional(list(4000, 100)),
-				evidence: Type.Optional(
-					Type.Array(
-						Type.Object(
-							{ claim: text(4000), validationCallId: Type.Optional(Type.String({ minLength: 1 })) },
-							{ additionalProperties: false },
-						),
-						{ maxItems: 100 },
-					),
-				),
+				evidence: Type.Optional(list(4000, 100)),
 				notRun: Type.Optional(list(2000, 100)),
 			},
 			{ additionalProperties: false },
@@ -1362,27 +1351,10 @@ export function createOrchestratorReportTool(host: OrchestratorToolHost) {
 				if (current.role !== "reviewer") throw new Error("Only a reviewer reports a verdict");
 				if (params.state !== "ready") throw new Error("A verdict travels with a ready report");
 				if (!host.recordVerdict) throw new Error("This session cannot record a verdict");
-				// Each claim points at a real call of this review attempt; a pass needs a passing one.
-				const facts = current.assignmentId ? (host.assignmentValidations?.(current.assignmentId) ?? []) : [];
 				const evidence = params.evidence ?? [];
 				if (params.verdict !== "incomplete" && evidence.length === 0)
 					throw new Error(
 						"A conclusive verdict needs at least one evidence claim — an issue report or a passing run",
-					);
-				const cited: ValidationFact[] = [];
-				for (const item of evidence) {
-					if (!item.validationCallId)
-						throw new Error(
-							`Evidence「${item.claim}」must cite the validationCallId of one of your validation runs`,
-						);
-					const fact = facts.find((candidate) => candidate.callId === item.validationCallId);
-					if (!fact)
-						throw new Error(`validation call ${item.validationCallId} is not recorded on this review attempt`);
-					cited.push(fact);
-				}
-				if (params.verdict === "passed" && !cited.some(passed))
-					throw new Error(
-						"A passed verdict needs at least one cited validation that exited 0 on a stable snapshot",
 					);
 				host.recordVerdict({
 					subtaskId,

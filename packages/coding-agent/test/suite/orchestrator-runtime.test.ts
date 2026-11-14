@@ -79,7 +79,7 @@ function runFindingsTool(root: Harness, params: Record<string, unknown>) {
 	return getFindingsTool(root).execute("test", params as never, undefined, undefined);
 }
 
-function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentId?: string): AssignmentPacket {
+function testAssignmentPacket(role: AgentRole, task: string, _reviewedAssignmentId?: string): AssignmentPacket {
 	switch (role) {
 		case "lead":
 			return { role: "lead", objective: task };
@@ -115,11 +115,9 @@ function testAssignmentPacket(role: AgentRole, task: string, reviewedAssignmentI
 		case "reviewer":
 			return {
 				role,
-				reviewedAssignmentId: reviewedAssignmentId ?? "",
 				target: task,
 				scope: [task],
 				acceptance: [task],
-				evidenceRequirements: ["cite concrete code or validation evidence"],
 				deliverable: "passed_issues_found_or_incomplete_with_evidence",
 			};
 	}
@@ -158,10 +156,29 @@ function withTestPacket(request: TaskRequest): TaskRequest {
 async function attach(root: Harness, childOutput = "evidence ready") {
 	const orchestrator = await createOrchestrator({
 		session: root.session,
-		createChildSession: async ({ sessionManager }) => {
+		createChildSession: async ({ sessionManager, role }) => {
 			const child = await createHarness({ sessionManager });
 			harnesses.push(child);
-			child.setResponses([fauxAssistantMessage(childOutput)]);
+			if (role === "reviewer") {
+				// The task reviewer reads the whole cumulative diff and reports a plain-claim verdict.
+				child.setResponses([
+					fauxAssistantMessage(
+						[
+							fauxToolCall("orchestrator_report", {
+								state: "ready",
+								summary: "读完全量 diff，实现与冻结预期一致",
+								verdict: "passed",
+								scope: ["the whole task"],
+								evidence: ["对照冻结预期逐条核对全部通过"],
+							}),
+						],
+						{ stopReason: "toolUse" },
+					),
+					fauxAssistantMessage("review finished"),
+				]);
+			} else {
+				child.setResponses([fauxAssistantMessage(childOutput)]);
+			}
 			return child.session;
 		},
 	});
@@ -668,6 +685,22 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.answerPending!(expectation.id, "确认");
 		expect(tree()?.phase).toBe("ready");
 
+		// One reviewer reads the task's whole cumulative diff; its passed verdict is the review of
+		// record that deliver requires.
+		const reviewed = await runTool<{ assignmentId?: string }>(lead, "orchestrator_subtask_create", {
+			role: "reviewer",
+			objective: "复查整个任务",
+		});
+		if (!reviewed.assignmentId) throw new Error("Reviewer dispatch failed");
+		// The verdict registers on the reviewer's completion: the subtask settles succeeded only
+		// when the review of record landed on the task (a verdict-carrying report holds it running).
+		const reviewerSubtaskId = (reviewed as { subtaskId?: string }).subtaskId;
+		await vi.waitFor(() => {
+			const subtasks = tree()?.worktrees.flatMap((worktree) => worktree.subtasks) ?? [];
+			const reviewer = subtasks.find((subtask) => subtask.id === reviewerSubtaskId);
+			expect(reviewer, JSON.stringify(subtasks)).toMatchObject({ role: "reviewer", state: "succeeded" });
+		});
+
 		// The lead delivers with a conclusion for every expectation item; the tool only raises
 		// the decision and never records the exit.
 		const deliver = () =>
@@ -775,6 +808,21 @@ describe("interactive orchestration bindings", () => {
 		if (!expectation) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(expectation.id, "确认");
 		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+
+		// The task review comes first: one reviewer, whole cumulative diff, passed verdict.
+		const reviewed = await runTool<{ assignmentId?: string }>(lead, "orchestrator_subtask_create", {
+			role: "reviewer",
+			objective: "复查整个任务",
+		});
+		if (!reviewed.assignmentId) throw new Error("Reviewer dispatch failed");
+		// The verdict registers on the reviewer's completion: the subtask settles succeeded only
+		// when the review of record landed on the task (a verdict-carrying report holds it running).
+		const reviewerSubtaskId = (reviewed as { subtaskId?: string }).subtaskId;
+		await vi.waitFor(() => {
+			const subtasks = tree()?.worktrees.flatMap((worktree) => worktree.subtasks) ?? [];
+			const reviewer = subtasks.find((subtask) => subtask.id === reviewerSubtaskId);
+			expect(reviewer, JSON.stringify(subtasks)).toMatchObject({ role: "reviewer", state: "succeeded" });
+		});
 
 		const deliver = () =>
 			runTool(lead, "orchestrator_deliver", {
@@ -1492,11 +1540,10 @@ describe("interactive orchestration bindings", () => {
 				await promptGate;
 			});
 		});
-		const reviewTarget = persistedReviewTarget(root);
 		const task = await orchestrator.scheduler.delegate({
 			role: "reviewer",
 			task: "inspect default SDK tool identities",
-			assignmentPacket: testAssignmentPacket("reviewer", "inspect default SDK tool identities", reviewTarget.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "inspect default SDK tool identities"),
 		});
 		await promptStarted;
 		const child = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(task.id).agentId!);

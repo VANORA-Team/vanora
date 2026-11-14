@@ -165,6 +165,29 @@ describe("TaskDispatcher", () => {
 		expect(created[0]?.role).toBe("worker");
 	});
 
+	it("clears an existing task review before worker work starts", async () => {
+		const { store, task, dispatcher } = setup();
+		store.setExpectation(
+			task.id,
+			{
+				outcome: "按钮显示 Save",
+				done: [{ claim: "按钮显示 Save", check: "manual" }],
+				assumptions: ["文案就是按钮文字"],
+			},
+			["src/button.ts"],
+		);
+		store.freezeExpectation(task.id);
+		store.setTaskReview(task.id, {
+			verdict: "passed",
+			subtaskId: "reviewer",
+			assignmentId: "review-assignment",
+		});
+
+		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案" });
+
+		expect(store.requireTask(task.id).review).toBeUndefined();
+	});
+
 	it("turns a ready task active when its first worker starts", async () => {
 		const { store, task, dispatcher } = setup();
 		store.setExpectation(

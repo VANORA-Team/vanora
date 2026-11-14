@@ -101,6 +101,7 @@ export class TaskDispatcher {
 				...(plannerPath ? { plannerPath } : {}),
 			});
 			this.store.setSubtaskAssignment(subtask.id, assignment.id);
+			if (input.role === "worker" || input.role === "planner") this.store.clearTaskReview(input.taskId);
 			await this.gateway.sendAssignment(assignment.id);
 			if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
 			assignmentId = assignment.id;

@@ -259,9 +259,9 @@ describe("pending window", () => {
 				createdAt: 2,
 				options: [{ label: "CSV" }, { label: "JSON" }],
 			}),
-			item({ id: "p-3", taskId: undefined, kind: "question", createdAt: 3 }),
+			item({ id: "p-3", taskId: undefined, kind: "plan", createdAt: 3 }),
 		]);
-		// The cross-task question is pinned first; answer the two task questions after it.
+		// The cross-task plan decision is pinned first; answer the two task questions after it.
 		await p.input(right, enter, "y", "e", "s", enter);
 		expect(p.answer.mock.calls[0]?.[1]).toBe("yes");
 		expect(p.text()).toContain(t("orchestrator.pending.sameAsPrevious", { answer: "yes" }));

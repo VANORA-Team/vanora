@@ -84,14 +84,9 @@ export const WorkerExecutionPacketSchema = Type.Object(
 export const ReviewerAssignmentPacketSchema = Type.Object(
 	{
 		role: AGENT_ROLE_SCHEMAS.reviewer,
-		reviewedAssignmentId: Type.String({ minLength: 1 }),
 		target: Type.String({ minLength: 1, maxLength: 2000 }),
 		scope: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
 		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
-		evidenceRequirements: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), {
-			minItems: 1,
-			maxItems: 50,
-		}),
 		deliverable: Type.Literal("passed_issues_found_or_incomplete_with_evidence"),
 	},
 	{ additionalProperties: false },
@@ -144,57 +139,6 @@ export const TaskRequestSchema = Type.Object({
 	assignmentPacket: Type.Optional(AssignmentPacketSchema),
 });
 export type TaskRequest = Static<typeof TaskRequestSchema>;
-
-export const ReviewEvidenceSchema = Type.Object(
-	{
-		claim: Type.String({ minLength: 1, maxLength: 4000 }),
-		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-	},
-	{ additionalProperties: false },
-);
-
-export const ReviewRecordSchema = Type.Object(
-	{
-		reviewerAssignmentId: Type.String({ minLength: 1 }),
-		reviewedAttempt: Type.Integer({ minimum: 1 }),
-		outcome: StringEnum(["passed", "issues_found", "incomplete"] as const),
-		scope: Type.Array(Type.String()),
-		evidence: Type.Array(ReviewEvidenceSchema),
-		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
-		recordedAt: Type.String({ minLength: 1 }),
-	},
-	{ additionalProperties: false },
-);
-export type ReviewRecord = Static<typeof ReviewRecordSchema>;
-
-/** Roles whose completion is gated on a passing review of their current attempt. */
-export const REVIEW_REQUIRED_ROLES = ["worker", "planner"] as const satisfies readonly AgentRole[];
-export type ReviewGateState = "not_required" | "pending" | "stale" | "failed" | "passed";
-
-export function requiresReview(assignment: Assignment): boolean {
-	return (REVIEW_REQUIRED_ROLES as readonly AgentRole[]).includes(assignment.request.role);
-}
-
-/**
- * A review only counts for the attempt it was recorded against. Any new attempt makes the previous
- * review stale, so a reworked assignment can never be released by an old passing verdict.
- */
-export function reviewGateState(assignment: Assignment): ReviewGateState {
-	if (!requiresReview(assignment)) return "not_required";
-	if (!assignment.review) return "pending";
-	if (assignment.review.reviewedAttempt !== assignment.attempt) return "stale";
-	return assignment.review.outcome === "passed" ? "passed" : "failed";
-}
-
-export function isReviewSatisfied(assignment: Assignment): boolean {
-	const state = reviewGateState(assignment);
-	return state === "not_required" || state === "passed";
-}
-
-/** A dependency only releases work once it is completed and its review gate is satisfied. */
-export function isDependencyReleased(assignment: Assignment): boolean {
-	return assignment.status === "completed" && isReviewSatisfied(assignment);
-}
 
 /** What a message delivered into an assignment's session is; the kind alone decides how it is injected. */
 export const MESSAGE_KINDS = ["answer", "feedback", "report", "question", "ruling", "peer", "job"] as const;
@@ -311,16 +255,8 @@ export const AssignmentSchema = Type.Object({
 	error: Type.Optional(Type.String()),
 	reviewOutcome: Type.Optional(StringEnum(["passed", "issues_found", "incomplete"] as const)),
 	reviewScope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-	reviewEvidence: Type.Optional(
-		Type.Array(Type.Union([ReviewEvidenceSchema, Type.String({ minLength: 1, maxLength: 4000 })]), {
-			maxItems: 100,
-		}),
-	),
+	reviewEvidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	reviewNotRun: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
-	review: Type.Optional(ReviewRecordSchema),
-	reviewTargetAssignmentId: Type.Optional(Type.String({ minLength: 1 })),
-	reviewTargetAttempt: Type.Optional(Type.Integer({ minimum: 1 })),
-	validationCallId: Type.Optional(Type.String({ minLength: 1 })),
 	/** Messages delivered into this assignment's session, in delivery order; unread ones are never trimmed. */
 	inbox: Type.Optional(Type.Array(InboxEntrySchema)),
 	validations: Type.Optional(
@@ -495,15 +431,11 @@ function requireAssignmentPacket(role: AgentRole, packet: unknown): AssignmentPa
 	}
 	if (checked.role === "reviewer") {
 		if (
-			!checked.reviewedAssignmentId.trim() ||
 			!checked.target.trim() ||
 			!checked.scope.some((item) => item.trim()) ||
-			!checked.acceptance.some((item) => item.trim()) ||
-			!checked.evidenceRequirements.some((item) => item.trim())
+			!checked.acceptance.some((item) => item.trim())
 		)
-			throw new Error(
-				"Reviewer packet requires reviewedAssignmentId, target, review scope, acceptance items, and evidence requirements",
-			);
+			throw new Error("Reviewer packet requires a target, review scope, and acceptance items");
 	}
 	return structuredClone(checked);
 }
@@ -943,8 +875,6 @@ export class TaskScheduler {
 		if (request.assignmentPacket && request.role === "worker" && request.plannerPath)
 			throw new Error("A planner-linked assignment must use its resolved planner step packet");
 		let assignmentPacket: AssignmentPacket;
-		let reviewTargetAssignmentId: string | undefined;
-		let reviewTargetAttempt: number | undefined;
 		if (request.role === "worker" && request.plannerPath) {
 			if (!request.planStepId) throw new Error("A planner-linked worker assignment requires planStepId");
 			if (!this.options.resolvePlannerStep)
@@ -972,14 +902,9 @@ export class TaskScheduler {
 				);
 				if (dependencyAssignments.length === 0)
 					throw new Error(`Planner step ${request.planStepId} depends on incomplete step ${dependencyId}`);
-				const failedReview = dependencyAssignments.find((assignment) => reviewGateState(assignment) === "failed");
-				if (failedReview)
+				if (dependencyAssignments.some((assignment) => assignment.status !== "completed"))
 					throw new Error(
-						`Planner step ${request.planStepId} depends on step ${dependencyId}, whose review outcome was ${failedReview.review?.outcome}`,
-					);
-				if (dependencyAssignments.some((assignment) => !isDependencyReleased(assignment)))
-					throw new Error(
-						`Planner step ${request.planStepId} depends on step ${dependencyId}, which has not passed review`,
+						`Planner step ${request.planStepId} depends on step ${dependencyId}, which is not completed`,
 					);
 			}
 			assignmentPacket = { ...assignmentPacket, dependencies: [...resolved.step.dependencies] };
@@ -990,24 +915,6 @@ export class TaskScheduler {
 			// session mid-run never re-gates work that was already accepted. The gate only checks that a
 			// declaration exists; it never judges whether the declaration is correct.
 			if (assignmentPacket.role === "worker" && !request.skipPlanningReason) throw new Error(planningGateError());
-			if (assignmentPacket.role === "reviewer") {
-				const targetId = assignmentPacket.reviewedAssignmentId;
-				const target = this.list().find((assignment) => assignment.id === targetId);
-				if (!target) throw new Error("Reviewer packet reviewedAssignmentId must match a persisted assignment");
-				if (!(REVIEW_REQUIRED_ROLES as readonly AgentRole[]).includes(target.request.role))
-					throw new Error(
-						`Only worker and planner assignments are reviewable; ${target.request.role} assignments are not`,
-					);
-				if (target.status !== "completed")
-					throw new Error(
-						`Reviewer target ${targetId} is ${target.status}; only a completed attempt can be reviewed`,
-					);
-				const targetWorktree = target.worktreeId;
-				if (targetWorktree && targetWorktree !== request.worktreeId)
-					throw new Error(`Reviewer assignment must use the reviewed assignment's worktree ${targetWorktree}`);
-				reviewTargetAssignmentId = target.id;
-				reviewTargetAttempt = target.attempt;
-			}
 		}
 		const claimedFiles = claimsOf(assignmentPacket);
 		if (claimedFiles.length)
@@ -1032,8 +939,6 @@ export class TaskScheduler {
 			...(request.planStepId ? { planStepId: request.planStepId } : {}),
 			assignmentPacket,
 			...(request.scope?.trim() ? { scope: request.scope.trim() } : {}),
-			...(reviewTargetAssignmentId ? { reviewTargetAssignmentId } : {}),
-			...(reviewTargetAttempt ? { reviewTargetAttempt } : {}),
 			request: {
 				role: normalized.role,
 				task: normalized.task,
@@ -1325,14 +1230,10 @@ export class TaskScheduler {
 			message,
 			result: undefined,
 			error: undefined,
-			review: undefined,
-			reviewTargetAssignmentId: undefined,
-			reviewTargetAttempt: undefined,
 			reviewOutcome: undefined,
 			reviewScope: undefined,
 			reviewEvidence: undefined,
 			reviewNotRun: undefined,
-			validationCallId: undefined,
 			// Old attempts' runs must not endorse the new attempt's code: validations are per attempt.
 			validations: undefined,
 			scoutArchiveStatus: task.request.role === "scout" ? "pending" : undefined,
@@ -1381,56 +1282,23 @@ export class TaskScheduler {
 		id: string,
 		outcome: "passed" | "issues_found" | "incomplete",
 		scope: string[],
-		evidence: readonly (string | { claim: string; validationCallId?: string })[],
+		evidence: readonly string[],
 		notRun: string[] = [],
-		validationCallId?: string,
 	): Assignment {
 		const task = this.inspect(id);
 		if (task.request.role !== "reviewer" || task.status !== "completed")
 			throw new Error("Review outcomes require a completed reviewer task");
-		if (!task.reviewTargetAssignmentId)
-			throw new Error("Review outcomes require a reviewer assignment with a reviewedAssignmentId");
-		const target = this.list().find((assignment) => assignment.id === task.reviewTargetAssignmentId);
-		if (!target) throw new Error(`Reviewer packet reviewedAssignmentId must match a persisted assignment`);
-		if (target.status !== "completed")
-			throw new Error(`Review requires the reviewed assignment to be completed; ${target.id} is ${target.status}`);
-		if (target.attempt !== task.reviewTargetAttempt)
-			throw new Error(
-				`Review applies to attempt ${task.reviewTargetAttempt}, but assignment ${target.id} is at attempt ${target.attempt}; create a new reviewer assignment`,
-			);
 		const normalize = (items: string[], label: string) => {
 			const values = items.map((item) => item.trim()).filter(Boolean);
 			if (values.length > 100 || values.some((item) => item.length > 4000))
 				throw new Error(`${label} must contain at most 100 items of at most 4000 characters`);
 			return values;
 		};
-
-		// A bare claim cites the validation call passed alongside it, else the latest successful
-		// run recorded on this attempt; an item may also name its own call explicitly.
-		const successful = [...(task.validations ?? [])]
-			.reverse()
-			.find((fact) => fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable);
 		const normalizedEvidence = evidence.map((item) => {
-			const claim = (typeof item === "string" ? item : item.claim).trim();
-			const callId = (
-				typeof item === "string" ? (validationCallId ?? successful?.callId) : item.validationCallId
-			)?.trim();
+			const claim = item.trim();
 			if (!claim || claim.length > 4000)
 				throw new Error("Review evidence requires a claim of at most 4000 characters");
-			// A passed review must cite a run for every claim; other outcomes may describe a
-			// failure that has no successful run to point at.
-			if (!callId) {
-				if (outcome === "passed")
-					throw new Error(
-						`Review evidence ${JSON.stringify(claim)} must cite a validation call recorded on this attempt`,
-					);
-				return { claim };
-			}
-			if (!(task.validations ?? []).some((fact) => fact.callId === callId))
-				throw new Error(
-					`Review evidence ${JSON.stringify(claim)} must cite a validation call recorded on this attempt`,
-				);
-			return { claim, validationCallId: callId };
+			return claim;
 		});
 		if (normalizedEvidence.length > 100) throw new Error("Review evidence must contain at most 100 items");
 		const normalizedScope = normalize(scope, "Review scope");
@@ -1438,57 +1306,12 @@ export class TaskScheduler {
 		if (normalizedScope.length === 0) throw new Error("A review outcome requires its scope");
 		if (outcome !== "incomplete" && normalizedEvidence.length === 0)
 			throw new Error("A conclusive review outcome requires evidence");
-		const recorded = validationCallId
-			? task.validations?.find((item) => item.callId === validationCallId)
-			: undefined;
-		if (validationCallId && !recorded && !this.findValidationResult(task, validationCallId))
-			throw new Error("validationCallId must identify an actual validation call in this task attempt");
-		if (outcome === "passed") {
-			// The caller's top-level id stands only if its run actually passed; an issue report
-			// citing a failed run must not shadow an earlier passing citation, so the last
-			// passing citation is what gets recorded.
-			const passed = (fact?: { termination: string; exitCode: number | null; snapshotStable: boolean }) =>
-				fact !== undefined && fact.termination === "exited" && fact.exitCode === 0 && fact.snapshotStable;
-			let passing: { callId: string } | undefined;
-			if (passed(recorded)) passing = recorded;
-			else {
-				for (let i = normalizedEvidence.length - 1; i >= 0; i -= 1) {
-					const callId = normalizedEvidence[i].validationCallId;
-					const fact = callId ? task.validations?.find((item) => item.callId === callId) : undefined;
-					if (passed(fact)) {
-						passing = fact;
-						break;
-					}
-				}
-			}
-			if (!passing)
-				throw new Error(
-					recorded
-						? `Validation ${recorded.callId} did not pass: ${recorded.termination}, exit ${recorded.exitCode ?? "unknown"}`
-						: "A passed review requires a validation call recorded on the reviewer attempt",
-				);
-			validationCallId = passing.callId;
-		}
-		// Save the reviewed assignment first so a partially applied write can only leave the stricter state.
-		this.save({
-			...target,
-			review: {
-				reviewerAssignmentId: task.id,
-				reviewedAttempt: target.attempt,
-				outcome,
-				scope: normalizedScope,
-				evidence: normalizedEvidence,
-				...(validationCallId ? { validationCallId } : {}),
-				recordedAt: new Date().toISOString(),
-			},
-		});
 		const updated = {
 			...task,
 			reviewOutcome: outcome,
 			reviewScope: normalizedScope,
 			reviewEvidence: normalizedEvidence,
 			reviewNotRun: normalizedNotRun,
-			...(validationCallId ? { validationCallId } : { validationCallId: undefined }),
 		};
 		this.save(updated);
 		return this.inspect(id);
@@ -1634,137 +1457,6 @@ export class TaskScheduler {
 		return this.disposal;
 	}
 
-	private findValidationResult(task: Assignment, callId: string): { isError: boolean; exitCode?: number } | undefined {
-		if (!task.agentId) return undefined;
-		const branch = this.host.session(task.agentId).sessionManager.getBranch();
-		const attemptStart = branch.findLastIndex(
-			(entry) =>
-				entry.type === "custom" &&
-				entry.customType === TASK_ATTEMPT_ENTRY &&
-				typeof entry.data === "object" &&
-				entry.data !== null &&
-				"taskId" in entry.data &&
-				entry.data.taskId === task.id &&
-				"attempt" in entry.data &&
-				entry.data.attempt === task.attempt &&
-				"ownerId" in entry.data &&
-				entry.data.ownerId === task.ownerId &&
-				"agentId" in entry.data &&
-				entry.data.agentId === task.agentId &&
-				"anchorId" in entry.data &&
-				entry.data.anchorId === task.anchorId,
-		);
-		if (attemptStart < 0) return undefined;
-		const attemptMarker = branch[attemptStart];
-		if (attemptMarker?.type !== "custom" || typeof attemptMarker.data !== "object" || attemptMarker.data === null)
-			return undefined;
-		const markerGeneration =
-			"navigationGeneration" in attemptMarker.data ? attemptMarker.data.navigationGeneration : undefined;
-		const called = branch
-			.slice(attemptStart + 1)
-			.some(
-				(entry) =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					entry.message.content.some(
-						(part) => part.type === "toolCall" && part.name === "validation" && part.id === callId,
-					),
-			);
-		if (!called) return undefined;
-		const result = branch
-			.slice(attemptStart + 1)
-			.find(
-				(entry) =>
-					entry.type === "message" &&
-					entry.message.role === "toolResult" &&
-					entry.message.toolName === "validation" &&
-					entry.message.toolCallId === callId,
-			);
-		if (!result || result.type !== "message" || result.message.role !== "toolResult") return undefined;
-		const output = result.message.content
-			.filter((part) => part.type === "text")
-			.map((part) => part.text)
-			.join("\\n");
-		let facts: Record<string, unknown> | undefined;
-		if (typeof result.message.details === "object" && result.message.details !== null) {
-			facts = result.message.details as unknown as Record<string, unknown>;
-		} else {
-			try {
-				const parsed: unknown = JSON.parse(output);
-				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
-					facts = parsed as Record<string, unknown>;
-			} catch {
-				return undefined;
-			}
-		}
-		const argv = facts?.argv;
-		const expectedArgv =
-			facts?.profile === "check"
-				? ["npm", "run", "check:readonly"]
-				: facts?.profile === "diff-check"
-					? ["git", "diff", "--check"]
-					: undefined;
-		const testArgvValid =
-			Array.isArray(argv) &&
-			((argv.length === 3 &&
-				argv[0] === process.execPath &&
-				argv[1] === "--test" &&
-				typeof argv[2] === "string" &&
-				argv[2].endsWith(".test.ts") &&
-				argv[2].includes("/packages/")) ||
-				(argv.length === 4 &&
-					argv[0] === process.execPath &&
-					typeof argv[1] === "string" &&
-					argv[1].endsWith("/node_modules/vitest/dist/cli.js") &&
-					argv[2] === "--run" &&
-					typeof argv[3] === "string" &&
-					argv[3].endsWith(".test.ts") &&
-					argv[3].includes("/packages/")));
-		const startedAt = typeof facts?.startedAt === "string" ? Date.parse(facts.startedAt) : Number.NaN;
-		const finishedAt = typeof facts?.finishedAt === "string" ? Date.parse(facts.finishedAt) : Number.NaN;
-		if (
-			facts?.executionId !== callId ||
-			facts.ownerId !== task.ownerId ||
-			facts.assignmentId !== task.id ||
-			facts.agentId !== task.agentId ||
-			facts.attempt !== task.attempt ||
-			facts.worktreeId !== task.worktreeId ||
-			facts.anchorId !== task.anchorId ||
-			!Number.isInteger(facts.navigationGeneration) ||
-			facts.navigationGeneration !== markerGeneration ||
-			!(facts.profile === "check" || facts.profile === "diff-check" || facts.profile === "test") ||
-			typeof facts.cwd !== "string" ||
-			!facts.cwd.startsWith("/") ||
-			!Array.isArray(argv) ||
-			!argv.every((argument: unknown) => typeof argument === "string") ||
-			(expectedArgv !== undefined && JSON.stringify(argv) !== JSON.stringify(expectedArgv)) ||
-			(facts.profile === "test" && !testArgvValid) ||
-			!Number.isFinite(startedAt) ||
-			!Number.isFinite(finishedAt) ||
-			finishedAt < startedAt ||
-			!(
-				facts.termination === "exited" ||
-				facts.termination === "signaled" ||
-				facts.termination === "timed_out" ||
-				facts.termination === "aborted" ||
-				facts.termination === "spawn_error" ||
-				facts.termination === "termination_failed"
-			) ||
-			!(
-				facts.cleanupStatus === "not_needed" ||
-				facts.cleanupStatus === "tree_kill_requested" ||
-				facts.cleanupStatus === "direct_child_kill_requested" ||
-				facts.cleanupStatus === "child_closed" ||
-				facts.cleanupStatus === "unconfirmed"
-			) ||
-			typeof facts.truncated !== "boolean"
-		)
-			return undefined;
-		const exitCode =
-			typeof facts.exitCode === "number" && Number.isInteger(facts.exitCode) ? facts.exitCode : undefined;
-		return { isError: result.message.isError, ...(exitCode === undefined ? {} : { exitCode }) };
-	}
-
 	private inspectDependency(id: string): {
 		taskId: string;
 		status: string;
@@ -1783,12 +1475,12 @@ export class TaskScheduler {
 
 	private childSystemPrompt(role: AgentRole): string {
 		const roleInstructions: Record<AgentRole, string> = {
-			lead: "You run one task end to end inside its own worktree; you absorb its noise so the root and the user do not see it. (1) Expectation, one round: if the task arrived with its expectation already frozen (task_state shows it frozen), skip drafting and go straight to subtasks. Otherwise draft it with orchestrator_expectation from the user's own words; the draft is stored before it is shown, so gather everything first. Ask what only the user can settle in ONE call, through that tool's `questions` batch: every open question at once, each entry with `context` saying what it resolves and `doneIndex` naming the done item it touches; the window holds one open item per task, so ask again only when the answer changes the draft. Without `questions` the draft goes to the user for confirmation; only the user freezes it, and nothing is written before the freeze. (2) A frozen expectation is final: orchestrator_expectation refuses it, and you never change the user's items — changes reach you from the root as an amendment. (3) After the freeze, start planner, worker and reviewer subtasks with orchestrator_subtask_create. Order matters: a planner first produces the plan snapshot, then you show it to the user with orchestrator_propose and wait for their decision in the pending window — worker dispatch refuses while that proposal is unanswered, so propose before any worker and treat the refusal as the reminder to propose. After the decision, a worker runs a ready plan step (`ref`) or a direct implementation with instructions, scope (the files it writes), acceptance and verification. Below the contract, rework silently: same branch, same lease, no report upward. (4) An ambiguity is yours to settle: build at most 3 candidates, check every done item on each, and let the user choose at delivery. (5) Deliver with orchestrator_deliver: a conclusion for every done item, each automatic one citing a passing validationCallId from this task's subtasks; the summary has three parts — the checks, the candidate choice, and changes outside the expectation. The user's approval records the outcome, not your report. (6) Use orchestrator_subtask_resume for an interrupted subtask instead of creating it again, orchestrator_note to hand a running subtask a fact, orchestrator_read for state and history. You never create, cancel, amend or delete tasks, never talk to the user directly, and never arbitrate across tasks; do not edit files yourself. Base sync is plain git: when your task's branch falls behind its base, stop the live subtasks, then run `git rebase` on the task's branch against the primary worktree's branch from inside the task's worktree, and re-dispatch. A subtask's blocked report is for what only the user can decide. Ids like t-2 or s-35 are keys for tool calls only, never names the user reads: every question, proposal and delivery summary is user-facing prose — speak of work by the task's title and the subtask's objective, in the user's language, building on what the user already knows.",
+			lead: "You run one task end to end inside its own worktree; you absorb its noise so the root and the user do not see it. (1) Expectation, one round: if the task arrived with its expectation already frozen (task_state shows it frozen), skip drafting and go straight to subtasks. Otherwise draft it with orchestrator_expectation from the user's own words; the draft is stored before it is shown, so gather everything first. Ask what only the user can settle in ONE call, through that tool's `questions` batch: every open question at once, each entry with `context` saying what it resolves and `doneIndex` naming the done item it touches; the window holds one open item per task, so ask again only when the answer changes the draft. Without `questions` the draft goes to the user for confirmation; only the user freezes it, and nothing is written before the freeze. (2) A frozen expectation is final: orchestrator_expectation refuses it, and you never change the user's items — changes reach you from the root as an amendment. (3) After the freeze, start planner and worker subtasks with orchestrator_subtask_create; review once per task: before delivering, dispatch ONE reviewer subtask that reads the task's whole cumulative diff against the frozen expectation, then deliver on its verdict — `passed` is required to deliver, and any later worker or planner run, or an amendment, voids the review until a reviewer has read the new content again. Order matters: a planner first produces the plan snapshot, then you show it to the user with orchestrator_propose and wait for their decision in the pending window — worker dispatch refuses while that proposal is unanswered, so propose before any worker and treat the refusal as the reminder to propose. After the decision, a worker runs a ready plan step (`ref`) or a direct implementation with instructions, scope (the files it writes), acceptance and verification. Below the contract, rework silently: same branch, same lease, no report upward. (4) An ambiguity is yours to settle: build at most 3 candidates, check every done item on each, and let the user choose at delivery. (5) Deliver with orchestrator_deliver after the task review passed: a conclusion for every done item, each automatic one citing a passing validationCallId from this task's subtasks; the summary has three parts — the checks, the candidate choice, and changes outside the expectation. The user's approval records the outcome, not your report. (6) Use orchestrator_subtask_resume for an interrupted subtask instead of creating it again, orchestrator_note to hand a running subtask a fact, orchestrator_read for state and history. You never create, cancel, amend or delete tasks, never talk to the user directly, and never arbitrate across tasks; do not edit files yourself. Base sync is plain git: when your task's branch falls behind its base, stop the live subtasks, then run `git rebase` on the task's branch against the primary worktree's branch from inside the task's worktree, and re-dispatch. A subtask's blocked report is for what only the user can decide. Ids like t-2 or s-35 are keys for tool calls only, never names the user reads: every question, proposal and delivery summary is user-facing prose — speak of work by the task's title and the subtask's objective, in the user's language, building on what the user already knows.",
 			scout: "Investigate the packet's question and named targets read-only. Do not edit files. Record concrete paths, symbols, and evidence, then persist findings with findings under the requested topic. Report missing evidence or unresolved questions to the orchestrator.",
 			planner:
 				"You have no file-reading tools. Work from the root request, the assignment packet, and findings. Do not edit code. Produce a decision-closed plan with concrete targets, outputs, allowed files or symbols, behavior, scope boundaries, dependencies, acceptance, and verification. Plan steps must be executable without worker design choices: each step records its goal, exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification commands. Record every unresolved choice as a root decision with why blocked, the action required from root, required input, and evidence; mark the step needs_root_decision and keep it and dependent steps unassigned until the root resolves the decision and a revised snapshot is saved. Do not present blocked steps as executable.",
 			reviewer:
-				"Independently inspect the specified diff or target against the stated scope and acceptance. Do not edit files. Use the validation command whitelist when useful; do not use or request arbitrary shell access. Return passed, issues_found, or incomplete with concrete evidence and any checks not run.",
+				"Review the task's whole cumulative diff — the task branch against its base on the mainline — against the task's frozen expectation and the packet's scope and acceptance. Judge code correctness and whether the behavior matches the expectation; the expectation's done items are the acceptance. Do not edit files. Return passed, issues_found, or incomplete with concrete claims (what you read, what breaks and how) and any checks not run; a verdict is your own reading, not a list of re-runs of the workers' commands.",
 			worker:
 				"Treat assignmentPacket as the authoritative implementation contract: follow its instructions, allowed files/symbols, scope, constraints, acceptance, and verification. Implement only this concrete confirmed packet. Do not choose among unresolved designs, change the agreed scope, or split the task into new tasks. If required details or decisions are missing, stop before making the affected change and send the exact blocker and needed decision to the orchestrator. State incomplete acceptance items explicitly and distinguish implementation from validation. For planner-backed work, execute only the exact ready step resolved by path and ID; blocked steps and steps with incomplete or blocked dependencies cannot be assigned. A missing or conflicting packet detail is a blocker for the orchestrator, not permission to choose a replacement.",
 		};
@@ -1847,27 +1539,6 @@ export class TaskScheduler {
 				continue;
 			}
 			if (dependencies.some((dependency) => dependency.status !== "completed")) continue;
-			// A completed dependency only releases work once its own attempt has a passing review.
-			let reviewWaiting = false;
-			let reviewFailure: { id: string; outcome?: string } | undefined;
-			for (const dependency of dependencies) {
-				const assignment = this.list().find((item) => item.id === dependency.taskId);
-				if (!assignment) continue;
-				const gate = reviewGateState(assignment);
-				if (gate === "failed") reviewFailure = { id: assignment.id, outcome: assignment.review?.outcome };
-				else if (gate === "pending" || gate === "stale") reviewWaiting = true;
-			}
-			if (reviewFailure) {
-				const stalled: Assignment = {
-					...task,
-					status: "stalled",
-					error: `Depends on assignment ${reviewFailure.id}, whose review outcome was ${reviewFailure.outcome}`,
-				};
-				this.save(stalled);
-				this.notify(stalled);
-				continue;
-			}
-			if (reviewWaiting) continue;
 			let persisted = false;
 			const run = Promise.resolve()
 				.then(() => {
@@ -2102,14 +1773,8 @@ export class TaskScheduler {
 			status: task.status,
 			...(output ? { outputPreview, outputTruncated: output.length > outputPreview.length } : {}),
 			...(task.error ? { error: task.error.slice(0, 1000) } : {}),
-			...(requiresReview(task) ? { reviewGate: reviewGateState(task) } : {}),
 		};
-		const reviewGate = reviewGateState(task);
-		const reviewNotice =
-			reviewGate === "pending" || reviewGate === "stale"
-				? " This assignment requires a passing review before dependents release or the main task can be submitted."
-				: "";
-		const content = `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.${reviewNotice}\n${JSON.stringify(summary)}`;
+		const content = `Task assignment state: ${task.status}. This is an execution outcome, not user acceptance or authorization.\n${JSON.stringify(summary)}`;
 		// Route subtask reports to their owning lead when one exists; do not await the recipient's run.
 		// A report steers: a running recipient takes it between tool calls, an idle one wakes for it.
 		const recipient = this.options.resolveNotificationRecipient?.(task) ?? this.root;

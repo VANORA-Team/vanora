@@ -44,7 +44,7 @@ const temporaryDirs: string[] = [];
 function testAssignmentPacket(
 	role: AgentRole,
 	task: string,
-	reviewedAssignmentId?: string,
+	_reviewedAssignmentId?: string,
 	files?: string[],
 ): AssignmentPacket {
 	switch (role) {
@@ -82,11 +82,9 @@ function testAssignmentPacket(
 		case "reviewer":
 			return {
 				role,
-				reviewedAssignmentId: reviewedAssignmentId ?? "",
 				target: task,
 				scope: [task],
 				acceptance: [task],
-				evidenceRequirements: ["cite concrete code or validation evidence"],
 				deliverable: "passed_issues_found_or_incomplete_with_evidence",
 			};
 	}
@@ -560,7 +558,7 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({
 			role: "reviewer",
 			task: "verify patch",
-			assignmentPacket: testAssignmentPacket("reviewer", "verify patch", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "verify patch"),
 		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
@@ -569,19 +567,13 @@ describe("orchestrator task scheduling", () => {
 		expect(latestTodos(child.sessionManager.getBranch())).toEqual([{ content: "run checks", status: "completed" }]);
 	});
 
-	it("allows a source-only review without forcing a validation command", async () => {
+	it("records a review outcome with plain claims, without forcing a validation command", async () => {
 		const { scheduler, children } = await setup({
 			response: () => [fauxAssistantMessage("Source review completed.")],
 		});
-		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
-		await finished(scheduler, target.id);
-		const task = await scheduler.delegate({
-			role: "reviewer",
-			task: "inspect the patch and source",
-			assignmentPacket: testAssignmentPacket("reviewer", "inspect the patch and source", target.id),
-		});
+		const task = await scheduler.delegate({ role: "reviewer", task: "inspect the patch and source" });
 		await finished(scheduler, task.id);
-		const child = children[1];
+		const child = children[0];
 		expect(
 			child.sessionManager
 				.getBranch()
@@ -592,228 +584,12 @@ describe("orchestrator task scheduling", () => {
 						entry.message.content.some((part) => part.type === "toolCall" && part.name === "validation"),
 				),
 		).toBe(false);
-		// A passed review needs a recorded successful validation run, so the source-only
-		// review cannot be recorded as passed on its own.
-		expect(() =>
-			scheduler.recordReviewOutcome(task.id, "passed", ["patch scope"], ["Reviewed the parser path."]),
-		).toThrow("must cite a validation call recorded on this attempt");
-		const at = new Date().toISOString();
-		scheduler.recordValidation(task.id, {
-			callId: "review-check",
-			profile: "check",
-			termination: "exited",
-			exitCode: 0,
-			snapshotStable: true,
-			startedAt: at,
-			finishedAt: at,
-		});
-		scheduler.recordReviewOutcome(
-			task.id,
-			"passed",
-			["patch scope"],
-			["Reviewed the parser path."],
-			[],
-			"review-check",
-		);
+		// The verdict is the reviewer's own reading of the code; no run of any command is required.
+		scheduler.recordReviewOutcome(task.id, "passed", ["patch scope"], ["Reviewed the parser path."]);
 		expect(scheduler.inspect(task.id)).toMatchObject({
 			status: "completed",
 			reviewOutcome: "passed",
 		});
-	});
-
-	it("refuses a reviewer whose reviewed attempt is not completed", async () => {
-		const { scheduler } = await setup({
-			configureChild: initializeValidationRepo,
-			response: () => [fauxAssistantMessage("worker finished")],
-		});
-		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
-		expect(["running", "queued"]).toContain(scheduler.inspect(target.id).status);
-		await expect(
-			scheduler.delegate({
-				role: "reviewer",
-				task: "review the running patch",
-				assignmentPacket: testAssignmentPacket("reviewer", "review the running patch", target.id),
-			}),
-		).rejects.toThrow("only a completed attempt can be reviewed");
-	});
-
-	it("records the last passing citation for a passed verdict even when a later one failed", async () => {
-		const { scheduler } = await setup({
-			configureChild: initializeValidationRepo,
-			response: (index) =>
-				index === 0
-					? [fauxAssistantMessage("worker finished")]
-					: [
-							fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
-								stopReason: "toolUse",
-							}),
-							fauxAssistantMessage("Review complete; diff-check passed."),
-						],
-		});
-		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
-		await finished(scheduler, target.id);
-		const task = await scheduler.delegate({
-			role: "reviewer",
-			task: "review the patch",
-			assignmentPacket: testAssignmentPacket("reviewer", "review the patch", target.id),
-		});
-		await finished(scheduler, task.id);
-		const completed = scheduler.inspect(task.id);
-		const child = scheduler.host.session(completed.agentId!);
-		const branch = child.sessionManager.getBranch();
-		const call = branch
-			.flatMap((entry) =>
-				entry.type === "message" && entry.message.role === "assistant"
-					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
-					: [],
-			)
-			.at(-1);
-		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
-		// A later run that reported an issue cites the failed call after the passing one.
-		scheduler.recordValidation(task.id, {
-			callId: "v-issue",
-			profile: "diff-check",
-			termination: "exited",
-			exitCode: 1,
-			snapshotStable: true,
-			startedAt: new Date().toISOString(),
-			finishedAt: new Date().toISOString(),
-		});
-		expect(() =>
-			scheduler.recordReviewOutcome(
-				task.id,
-				"passed",
-				["diff-check"],
-				[{ claim: "the last run found a whitespace issue", validationCallId: "v-issue" }],
-				[],
-				"v-issue",
-			),
-		).toThrow(/did not pass/);
-		scheduler.recordReviewOutcome(
-			task.id,
-			"passed",
-			["diff-check"],
-			[
-				{ claim: "diff-check passed", validationCallId: call.id },
-				{ claim: "the last run found a whitespace issue", validationCallId: "v-issue" },
-			],
-		);
-		const reviewed = scheduler.inspect(task.id);
-		expect(reviewed.reviewOutcome).toBe("passed");
-		expect(reviewed.validationCallId).toBe(call.id);
-	});
-
-	it("requires a real persisted validation call/result when a reviewer cites one", async () => {
-		const { scheduler } = await setup({
-			configureChild: initializeValidationRepo,
-			response: (index) =>
-				index === 0
-					? [fauxAssistantMessage("worker finished")]
-					: index === 1
-						? [fauxAssistantMessage("Review complete without running validation.")]
-						: [
-								fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
-									stopReason: "toolUse",
-								}),
-								fauxAssistantMessage("Review complete; diff-check passed."),
-							],
-		});
-		const target = await scheduler.delegate({ role: "worker", task: "implement the reviewed patch" });
-		await finished(scheduler, target.id);
-		const noValidationTask = await scheduler.delegate({
-			role: "reviewer",
-			task: "review without validation",
-			assignmentPacket: testAssignmentPacket("reviewer", "review without validation", target.id),
-		});
-		await finished(scheduler, noValidationTask.id);
-		expect(() =>
-			scheduler.recordReviewOutcome(
-				noValidationTask.id,
-				"passed",
-				["source review"],
-				["validation call fabricated"],
-				[],
-				"fake-call",
-			),
-		).toThrow("validation call recorded on this attempt");
-		scheduler.recordReviewOutcome(
-			noValidationTask.id,
-			"incomplete",
-			["source review"],
-			[],
-			["runtime checks not run"],
-		);
-		expect(scheduler.inspect(noValidationTask.id)).toMatchObject({
-			status: "completed",
-			reviewOutcome: "incomplete",
-		});
-		const noExitChild = scheduler.host.session(scheduler.inspect(noValidationTask.id).agentId!);
-		const abortedCall = fauxAssistantMessage([fauxToolCall("validation", { profile: "diff-check" })], {
-			stopReason: "toolUse",
-		});
-		const abortedCallId = abortedCall.content.find((part) => part.type === "toolCall")?.id;
-		if (!abortedCallId) throw new Error("Could not construct aborted validation call");
-		noExitChild.sessionManager.appendMessage(abortedCall);
-		noExitChild.sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: abortedCallId,
-			toolName: "validation",
-			content: [{ type: "text", text: "Validation aborted before a command exited" }],
-			isError: true,
-			timestamp: Date.now(),
-		});
-		scheduler.recordReviewOutcome(
-			noValidationTask.id,
-			"issues_found",
-			["source review"],
-			["The validation process was aborted before exit."],
-			["validation did not finish"],
-		);
-		expect(scheduler.inspect(noValidationTask.id)).toMatchObject({
-			status: "completed",
-			reviewOutcome: "issues_found",
-		});
-
-		const task = await scheduler.delegate({
-			role: "reviewer",
-			task: "review the patch",
-			assignmentPacket: testAssignmentPacket("reviewer", "review the patch", target.id),
-		});
-		await finished(scheduler, task.id);
-		const completed = scheduler.inspect(task.id);
-		const child = scheduler.host.session(completed.agentId!);
-		const branch = child.sessionManager.getBranch();
-		const call = branch
-			.flatMap((entry) =>
-				entry.type === "message" && entry.message.role === "assistant"
-					? entry.message.content.filter((part) => part.type === "toolCall" && part.name === "validation")
-					: [],
-			)
-			.at(-1);
-		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
-		const result = branch.find(
-			(entry) =>
-				entry.type === "message" &&
-				entry.message.role === "toolResult" &&
-				entry.message.toolCallId === call.id &&
-				entry.message.toolName === "validation",
-		);
-		expect(result).toBeDefined();
-		expect(() =>
-			scheduler.recordReviewOutcome(task.id, "passed", ["diff-check"], ["fabricated"], [], "fake-call"),
-		).toThrow("validation call recorded on this attempt");
-		scheduler.recordReviewOutcome(
-			task.id,
-			"passed",
-			["diff-check"],
-			["diff-check completed successfully"],
-			[],
-			call.id,
-		);
-		const reviewed = scheduler.inspect(task.id);
-		expect(reviewed.status).toBe("completed");
-		expect(reviewed.reviewOutcome).toBe("passed");
-		expect(reviewed.validationCallId).toBe(call.id);
 	});
 
 	it("persists attempt validation provenance under the literal taskId key and resolves it", async () => {
@@ -837,7 +613,7 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({
 			role: "reviewer",
 			task: "review with persisted attempt",
-			assignmentPacket: testAssignmentPacket("reviewer", "review with persisted attempt", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "review with persisted attempt"),
 		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
@@ -869,16 +645,10 @@ describe("orchestrator task scheduling", () => {
 			)
 			.at(-1);
 		if (!call || call.type !== "toolCall") throw new Error("Faux reviewer did not call validation");
-		// A successful resolution proves findValidationResult matched the persisted taskId key.
-		scheduler.recordReviewOutcome(
-			task.id,
-			"passed",
-			["diff-check"],
-			["diff-check completed successfully"],
-			[],
-			call.id,
-		);
-		expect(scheduler.inspect(task.id).validationCallId).toBe(call.id);
+		// The recorded validations survive the attempt's persistence; the review verdict itself
+		// needs no validation call any more.
+		scheduler.recordReviewOutcome(task.id, "passed", ["diff-check"], ["diff-check completed successfully"]);
+		expect(scheduler.inspect(task.id).reviewOutcome).toBe("passed");
 	});
 
 	it("does not reuse validation output from a previous task attempt", async () => {
@@ -900,7 +670,7 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({
 			role: "reviewer",
 			task: "review across attempts",
-			assignmentPacket: testAssignmentPacket("reviewer", "review across attempts", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "review across attempts"),
 		});
 		await finished(scheduler, task.id);
 		const firstAttempt = scheduler.inspect(task.id);
@@ -914,14 +684,7 @@ describe("orchestrator task scheduling", () => {
 			)
 			.at(-1);
 		if (!firstCall || firstCall.type !== "toolCall") throw new Error("Attempt one validation call missing");
-		scheduler.recordReviewOutcome(
-			task.id,
-			"passed",
-			["attempt one scope"],
-			["attempt one evidence"],
-			[],
-			firstCall.id,
-		);
+		scheduler.recordReviewOutcome(task.id, "passed", ["attempt one scope"], ["attempt one evidence"]);
 		expect(scheduler.inspect(task.id).validations).toHaveLength(1);
 		await scheduler.continue(task.id, "Re-review after changes");
 		await vi.waitFor(() => expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, status: "completed" }));
@@ -930,22 +693,12 @@ describe("orchestrator task scheduling", () => {
 			reviewScope: undefined,
 			reviewEvidence: undefined,
 			reviewNotRun: undefined,
-			validationCallId: undefined,
 		});
 		// Old attempts' runs must not endorse the new attempt's code: continue() drops them.
 		expect(scheduler.inspect(task.id).validations ?? []).toHaveLength(0);
-		// A new attempt also drops the reviewer's target link, so a stale validation call cannot be reused
-		// through this reviewer row at all: a fresh reviewer assignment is required.
-		expect(() =>
-			scheduler.recordReviewOutcome(
-				task.id,
-				"passed",
-				["current patch"],
-				["stale attempt evidence"],
-				[],
-				firstCall.id,
-			),
-		).toThrow("reviewer assignment with a reviewedAssignmentId");
+		// The new attempt records its own verdict afresh.
+		scheduler.recordReviewOutcome(task.id, "incomplete", ["current patch"], [], ["re-checks"]);
+		expect(scheduler.inspect(task.id)).toMatchObject({ attempt: 2, reviewOutcome: "incomplete" });
 	});
 
 	it("allows a source-based issues_found judgment despite non-zero validation output", async () => {
@@ -998,7 +751,7 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({
 			role: "reviewer",
 			task: "check whitespace",
-			assignmentPacket: testAssignmentPacket("reviewer", "check whitespace", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "check whitespace"),
 		});
 		await finished(scheduler, task.id);
 		const completed = scheduler.inspect(task.id);
@@ -1033,8 +786,6 @@ describe("orchestrator task scheduling", () => {
 			"issues_found",
 			["whitespace validation"],
 			["diff-check reported trailing whitespace"],
-			[],
-			call.id,
 		);
 		expect(scheduler.inspect(task.id)).toMatchObject({
 			status: "completed",
@@ -1223,10 +974,10 @@ describe("orchestrator task scheduling", () => {
 		});
 		await scheduler.sendAssignment(first.id);
 		await finished(scheduler, first.id);
-		// A completed step no longer releases its dependents: the attempt needs a passing review.
+		// One completed sibling is not enough while another assignment for the step is still running.
 		await expect(
 			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "next" }),
-		).rejects.toThrow("which has not passed review");
+		).rejects.toThrow("depends on step base, which is not completed");
 		await scheduler.sendAssignment(second.id);
 		await finished(scheduler, second.id);
 		await completeAssignmentWithReview(scheduler, first.id);
@@ -1723,19 +1474,18 @@ describe("orchestrator task scheduling", () => {
 
 	it("waits for dependencies and stalls dependents when upstream work stalls", async () => {
 		const gate = barrier();
-		const { root, scheduler, children } = await setup({
+		const { scheduler, children } = await setup({
 			response: (index) =>
 				index === 0
 					? [gate.response]
 					: [fauxAssistantMessage("invalid input", { stopReason: "error", errorMessage: "invalid input" })],
 		});
-		const target = persistedTask(root, "review-target", "completed");
 		const first = await scheduler.delegate({ role: "scout", task: "find entry" });
 		const second = await scheduler.delegate({
 			role: "reviewer",
 			task: "review entry",
 			dependsOn: [first.id],
-			assignmentPacket: testAssignmentPacket("reviewer", "review entry", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "review entry"),
 		});
 		const third = await scheduler.delegate({ role: "scout", task: "follow review", dependsOn: [second.id] });
 		await vi.waitFor(() => expect(children).toHaveLength(3));
@@ -1826,12 +1576,11 @@ describe("orchestrator task scheduling", () => {
 	it("queues direct peer messages for the recipient's next turn, authenticated and within the current root", async () => {
 		const gate = barrier();
 		const { scheduler, root, children } = await setup({ response: () => [gate.response] });
-		const target = persistedTask(root, "review-target", "completed");
 		const first = await scheduler.delegate({ role: "scout", task: "inspect parser" });
 		const second = await scheduler.delegate({
 			role: "reviewer",
 			task: "review parser",
-			assignmentPacket: testAssignmentPacket("reviewer", "review parser", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "review parser"),
 		});
 		await vi.waitFor(() => expect(children).toHaveLength(2));
 		await vi.waitFor(() => expect(children.every((child) => child.faux.state.callCount === 1)).toBe(true));
@@ -2054,8 +1803,7 @@ describe("orchestrator task scheduling", () => {
 	});
 
 	it("passes completed dependency evidence to the next task", async () => {
-		const { root, scheduler } = await setup();
-		const target = persistedTask(root, "review-target", "completed");
+		const { scheduler } = await setup();
 		const upstream = await scheduler.delegate({ role: "scout", task: "locate parser" });
 		await finished(scheduler, upstream.id);
 		expect(scheduler.inspect(upstream.id).status).toBe("completed");
@@ -2063,7 +1811,7 @@ describe("orchestrator task scheduling", () => {
 			role: "reviewer",
 			task: "review located parser",
 			dependsOn: [upstream.id],
-			assignmentPacket: testAssignmentPacket("reviewer", "review located parser", target.id),
+			assignmentPacket: testAssignmentPacket("reviewer", "review located parser"),
 		});
 		await finished(scheduler, next.id);
 		const done = scheduler.inspect(next.id);

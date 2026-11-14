@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { FauxResponseFactory, FauxResponseStep, ToolCall, TranscriptContext } from "vanora/ai/compat";
+import type { FauxResponseFactory, FauxResponseStep, ToolCall } from "vanora/ai/compat";
 import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
@@ -104,30 +104,20 @@ const PLANNER_PLAN = {
 	evidence: ["src/button.ts 是保存按钮文案的唯一定义点"],
 };
 
-/** A reviewer verdict citing the validation call it actually ran during the same attempt. */
-const reviewerVerdictFactory: FauxResponseFactory = (context: TranscriptContext) => {
-	const calls: ToolCall[] = [];
-	for (const message of context.messages) {
-		if (message.role !== "assistant") continue;
-		for (const block of message.content) {
-			if (block.type === "toolCall" && block.name === "validation") calls.push(block as ToolCall);
-		}
-	}
-	const validationCallId = calls.at(-1)?.id;
-	if (!validationCallId) throw new Error("Reviewer script ran before its validation call");
-	return fauxAssistantMessage(
+/** A reviewer verdict over the task's whole cumulative diff, in the reviewer's own reading. */
+const reviewerVerdictFactory: FauxResponseFactory = () =>
+	fauxAssistantMessage(
 		[
 			fauxToolCall("orchestrator_report", {
 				state: "ready",
-				summary: "diff-check 通过，实现与计划一致",
+				summary: "diff-check 通过，实现与冻结预期一致",
 				verdict: "passed",
-				scope: ["step-1 的实现与验证"],
-				evidence: [{ claim: "diff-check 干净，实现完整", validationCallId }],
+				scope: ["保存按钮的整个任务改动"],
+				evidence: ["读完全量 diff 并跑过 diff-check，逐条核对冻结预期全部通过"],
 			}),
 		],
 		{ stopReason: "toolUse" },
 	);
-};
 
 /** The last validation tool call in a child harness's own transcript. */
 function lastValidationCallId(child: Harness): string {
@@ -376,6 +366,24 @@ describe("orchestrator e2e", () => {
 				state: "succeeded",
 			});
 
+			// The reviewer reviews the task's whole cumulative diff and becomes its review of record.
+			const reviewed = await call(lead, "orchestrator_subtask_create", "review", {
+				taskId,
+				role: "reviewer",
+				objective: "复查整个任务",
+				scope: ["src/button.ts"],
+				acceptance: ["保存按钮显示 Save"],
+			});
+			const reviewerSubtaskId = reviewed.subtaskId!;
+			const reviewerAssignmentId = reviewed.assignmentId!;
+			await settled(orchestrator, reviewerAssignmentId, "completed");
+			expect(orchestrator.scheduler.inspect(reviewerAssignmentId).validations).toHaveLength(1);
+			await vi.waitFor(() => expect(taskTree(orchestrator, taskId).review?.verdict).toBe("passed"));
+			expect(subtaskOf(orchestrator, taskId, reviewerSubtaskId)).toMatchObject({
+				role: "reviewer",
+				state: "succeeded",
+			});
+
 			// An automatic done item is graded: a forged validation call id is refused.
 			await expect(
 				call(lead, "orchestrator_deliver", "forged-deliver", {
@@ -385,28 +393,6 @@ describe("orchestrator e2e", () => {
 				}),
 			).rejects.toThrow("is not on this task's subtasks");
 
-			// The reviewer re-checks the worker and records its own validation.
-			const reviewed = await call(lead, "orchestrator_subtask_create", "review", {
-				taskId,
-				role: "reviewer",
-				objective: "复查 step-1",
-				ref: workerSubtaskId,
-				scope: ["src/button.ts"],
-				acceptance: ["保存按钮显示 Save"],
-			});
-			const reviewerSubtaskId = reviewed.subtaskId!;
-			const reviewerAssignmentId = reviewed.assignmentId!;
-			await settled(orchestrator, reviewerAssignmentId, "completed");
-			expect(orchestrator.scheduler.inspect(reviewerAssignmentId).validations).toHaveLength(1);
-			await vi.waitFor(() =>
-				expect(orchestrator.scheduler.inspect(workerAssignmentId).review?.outcome).toBe("passed"),
-			);
-			expect(subtaskOf(orchestrator, taskId, reviewerSubtaskId)).toMatchObject({
-				role: "reviewer",
-				state: "succeeded",
-			});
-
-			// The reviewer reviews the worker attempt it cites.
 			// Deliver cites the reviewer's validation call; only the user records the exit.
 			const validationCallId = lastValidationCallId(childOf(orchestrator, reviewerAssignmentId));
 			const delivered = await call(lead, "orchestrator_deliver", "deliver", {
@@ -475,6 +461,15 @@ describe("orchestrator e2e", () => {
 		});
 		await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
 		expect(orchestrator.pendingItems!().filter((entry) => entry.item.kind === "expectation")).toHaveLength(0);
+
+		// Deliver needs the task review first: one reviewer, whole cumulative diff.
+		const reviewed = await call(lead, "orchestrator_subtask_create", "review", {
+			taskId,
+			role: "reviewer",
+			objective: "复查整个任务",
+		});
+		await settled(orchestrator, reviewed.assignmentId!, "completed");
+		await vi.waitFor(() => expect(taskTree(orchestrator, taskId).review?.verdict).toBe("passed"));
 
 		// The automatic done item is graded against this task's subtasks; a forged id is refused.
 		await expect(

@@ -79,6 +79,15 @@ export const TaskSchema = Type.Object({
 			}),
 		),
 	),
+	/** The task-level review: one reviewer subtask's verdict over the whole task before delivery. */
+	review: Type.Optional(
+		Type.Object({
+			verdict: Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
+			subtaskId: Type.String(),
+			assignmentId: Type.String(),
+			at: Type.Integer(),
+		}),
+	),
 	/** The lead assignment that runs this task; a restored session rebinds the lead through it. */
 	leadAssignmentId: Type.Optional(Type.String()),
 	/** The plan artifact a planner produced for this task; workers execute its steps. */

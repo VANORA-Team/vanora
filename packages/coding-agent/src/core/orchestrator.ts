@@ -167,6 +167,8 @@ export interface TaskTreeSnapshot {
 	phase: string;
 	done: number;
 	total: number;
+	/** The task's review of record; deliver needs its `passed` verdict. */
+	review?: { verdict: "passed" | "issues_found" | "incomplete" };
 	/**
 	 * When the task started costing: the expectation freeze, or creation for a task still drafting.
 	 * `endedAt` is fixed once the phase settles, undefined while it can still run.
@@ -317,7 +319,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			subtaskId: string;
 			verdict: "passed" | "issues_found" | "incomplete";
 			scope: string[];
-			evidence: { claim: string; validationCallId?: string }[];
+			evidence: string[];
 			notRun: string[];
 			/** The attempt the reviewer reported on; a continued attempt invalidates the verdict. */
 			attempt: number;
@@ -851,24 +853,21 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			}
 			pendingVerdicts.delete(event.task.id);
 			try {
-				// A report carries its validation inside the evidence objects; the scheduler's
-				// recorded-call check reads the top-level id, so pass the last cited call.
-				let evidenceCallId: string | undefined;
-				for (let i = pending.evidence.length - 1; i >= 0; i -= 1) {
-					const item = pending.evidence[i];
-					if (item.validationCallId) {
-						evidenceCallId = item.validationCallId;
-						break;
-					}
-				}
 				scheduler!.recordReviewOutcome(
 					event.task.id,
 					pending.verdict,
 					pending.scope,
 					pending.evidence,
 					pending.notRun,
-					evidenceCallId,
 				);
+				const reviewed = taskStore.requireSubtask(pending.subtaskId);
+				// One review per task: the verdict is the task's review of record until the next
+				// worker or planner run, or an amendment, voids it.
+				taskStore.setTaskReview(reviewed.taskId, {
+					verdict: pending.verdict,
+					subtaskId: reviewed.id,
+					assignmentId: event.task.id,
+				});
 			} catch (error) {
 				// A verdict that cannot be recorded is not a decision for the user: the recording rules were
 				// already checked at report time, so a failure here means the review's situation changed —
@@ -909,6 +908,10 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 			if (event.type === "task") {
 				const before = taskStore.subtaskByAssignment(event.task.id)?.state;
 				const settled = dispatcher.finish(event.task);
+				// The task review describes the content its reviewer saw: a worker or planner that
+				// settled after it makes the review stale, so delivery needs a fresh pass.
+				if (settled && (settled.role === "worker" || settled.role === "planner") && before !== settled.state)
+					taskStore.clearTaskReview(settled.taskId);
 				// A worker that just succeeded is committed by the harness on the task branch.
 				if (
 					worktreeManager &&
@@ -1546,6 +1549,7 @@ export async function createOrchestrator(options: OrchestratorOptions): Promise<
 							phase: task.phase,
 							done: subtasks.filter((subtask) => subtask.state === "succeeded").length,
 							total: subtasks.length,
+							...(task.review ? { review: { verdict: task.review.verdict } } : {}),
 							startedAt: task.frozenAt > 0 ? task.frozenAt : task.createdAt,
 							// A settled task's end is its settle stamp unless a later delivery result says otherwise.
 							...(settled

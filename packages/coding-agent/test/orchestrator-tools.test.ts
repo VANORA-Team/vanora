@@ -122,6 +122,7 @@ function frozenTask(done: { claim: string; check: "test" | "manual" }[]) {
 	store.freezeExpectation(task.id);
 	const reviewer = store.addSubtask({ taskId: task.id, role: "reviewer", ref: task.id });
 	store.setSubtaskAssignment(reviewer.id, "as-r");
+	store.setTaskReview(task.id, { verdict: "passed", subtaskId: reviewer.id, assignmentId: "as-r" });
 	const facts: ValidationFact[] = [
 		{ callId: "v-pass", termination: "exited", exitCode: 0, snapshotStable: true },
 		{ callId: "v-fail", termination: "exited", exitCode: 1, snapshotStable: true },
@@ -214,14 +215,14 @@ describe("orchestrator_subtask_create", () => {
 		expect(dispatched[1]?.packet).toBeUndefined();
 	});
 
-	it("converts a reviewer's subtask ref into the reviewed assignment id", async () => {
+	it("refuses a reviewer subtask that names a ref instead of the task", async () => {
 		const { host, task, dispatched } = setup();
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
 		const worker = (await run(tool, { role: "scout", objective: "查" })) as { subtaskId: string };
-		await run(tool, { role: "reviewer", objective: "评审改动", ref: worker.subtaskId });
-		expect((dispatched[1]?.packet as { reviewedAssignmentId: string }).reviewedAssignmentId).toBe(
-			`as-${worker.subtaskId}`,
+		await expect(run(tool, { role: "reviewer", objective: "评审改动", ref: worker.subtaskId })).rejects.toThrow(
+			/reviewer reviews the task, not a subtask/,
 		);
+		expect(dispatched).toHaveLength(1);
 	});
 
 	it("refuses a subtask in another task", async () => {
@@ -704,6 +705,9 @@ describe("orchestrator_deliver", () => {
 			[],
 		);
 		store.freezeExpectation(task.id);
+		const reviewSubtask = store.addSubtask({ taskId: task.id, role: "reviewer", ref: task.id });
+		store.setSubtaskAssignment(reviewSubtask.id, "as-review");
+		store.setTaskReview(task.id, { verdict: "passed", subtaskId: reviewSubtask.id, assignmentId: "as-review" });
 		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
 		store.recordBoundViolations(worker.id, [{ at: 1, criterion: "lease", files: ["src/shared.ts"], taskId: "t-9" }]);
 		const tool = createOrchestratorDeliverTool({ store });
@@ -792,7 +796,7 @@ describe("orchestrator_report", () => {
 		expect(steered[1]?.text).toContain("未能登记");
 	});
 
-	it("refuses reviewer evidence that cites no validation of its own attempt", async () => {
+	it("records a reviewer's plain-claim evidence without any validation citation", async () => {
 		const { store, host, reviewer } = frozenTask([{ claim: "命令可跑", check: "test" }]);
 		const verdicts: string[] = [];
 		const report = createOrchestratorReportTool({
@@ -802,30 +806,12 @@ describe("orchestrator_report", () => {
 				verdicts.push(input.verdict);
 			},
 		});
-		await expect(
-			run(report, { state: "ready", summary: "ok", verdict: "passed", evidence: [{ claim: "看过了" }] }),
-		).rejects.toThrow(/must cite the validationCallId/);
-		await expect(
-			run(report, {
-				state: "ready",
-				summary: "ok",
-				verdict: "passed",
-				evidence: [{ claim: "跑过", validationCallId: "elsewhere" }],
-			}),
-		).rejects.toThrow(/not recorded on this review attempt/);
-		await expect(
-			run(report, {
-				state: "ready",
-				summary: "ok",
-				verdict: "passed",
-				evidence: [{ claim: "跑过", validationCallId: "v-fail" }],
-			}),
-		).rejects.toThrow(/passed verdict needs at least one cited validation/);
+		// The verdict is the reviewer's own reading; no validation run backs it.
 		await run(report, {
 			state: "ready",
 			summary: "ok",
 			verdict: "passed",
-			evidence: [{ claim: "测试通过", validationCallId: "v-pass" }],
+			evidence: ["读过 src/export.ts 的每条验收分支，导出流程完整；npm run check 在本地通过。"],
 		});
 		expect(verdicts).toEqual(["passed"]);
 		// A verdict-carrying report defers the settle: the subtask stays running until

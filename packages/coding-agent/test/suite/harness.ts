@@ -6,6 +6,10 @@ import { createInMemoryModelRegistry, createModelRegistry, getModelRuntime } fro
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Register through the same specifier src uses (`@vanora/ai/compat`): both must land
+// in one module instance or default child sessions stream via the provider composer
+// and cannot find the faux api.
+import { registerFauxProvider, streamSimple } from "@vanora/ai/compat";
 import type { AgentMessage, AgentTool } from "vanora/agent";
 import { Agent } from "vanora/agent";
 import type {
@@ -15,7 +19,6 @@ import type {
 	Model,
 	ToolResultMessage,
 } from "vanora/ai/compat";
-import { registerFauxProvider, streamSimple } from "vanora/ai/compat";
 import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import type { ExtensionRunner, ExtensionUIContext } from "../../src/core/extensions/index.ts";
@@ -78,9 +81,9 @@ async function waitForSettledAssignment(scheduler: TaskScheduler, id: string): P
 }
 
 /**
- * Produce a real review record for `assignmentId` by running a reviewer assignment whose packet names that
- * assignment as its target, then recording the verdict through the scheduler. Tests never write review fields
- * directly, so a passing review always proves the reviewer -> recordReviewOutcome path works.
+ * Run a reviewer assignment for `assignmentId` and record its verdict through the scheduler.
+ * Tests never write review fields directly, so a passing review always proves the
+ * reviewer -> recordReviewOutcome path works.
  */
 export async function completeAssignmentWithReview(
 	scheduler: TaskScheduler,
@@ -92,11 +95,9 @@ export async function completeAssignmentWithReview(
 	const reviewScope = [`assignment ${assignmentId}`];
 	const packet: AssignmentPacket = {
 		role: "reviewer",
-		reviewedAssignmentId: assignmentId,
 		target: target.request.task,
 		scope: reviewScope,
 		acceptance: target.request.acceptance?.length ? target.request.acceptance : ["the attempt matches its packet"],
-		evidenceRequirements: ["cite the concrete result or validation evidence"],
 		deliverable: "passed_issues_found_or_incomplete_with_evidence",
 	};
 	const reviewer = await scheduler.createAssignment({
@@ -107,20 +108,7 @@ export async function completeAssignmentWithReview(
 	});
 	await scheduler.sendAssignment(reviewer.id);
 	await waitForSettledAssignment(scheduler, reviewer.id);
-	// The review ledger must hold a real, successful validation run; tests inject the fact
-	// instead of fabricating a child-session transcript.
-	const at = new Date().toISOString();
-	const validationCallId = `test-validation-${reviewer.id}`;
-	scheduler.recordValidation(reviewer.id, {
-		callId: validationCallId,
-		profile: "check",
-		termination: "exited",
-		exitCode: 0,
-		snapshotStable: true,
-		startedAt: at,
-		finishedAt: at,
-	});
-	return scheduler.recordReviewOutcome(reviewer.id, outcome, reviewScope, evidence, [], validationCallId);
+	return scheduler.recordReviewOutcome(reviewer.id, outcome, reviewScope, evidence);
 }
 
 /** The latest result of `toolName` in the session transcript. */

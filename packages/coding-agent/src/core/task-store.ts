@@ -363,6 +363,33 @@ export class TaskStore {
 		return updated;
 	}
 
+	/** Record the task-level review verdict of one reviewer subtask. */
+	setTaskReview(
+		taskId: string,
+		review: {
+			verdict: "passed" | "issues_found" | "incomplete";
+			subtaskId: string;
+			assignmentId: string;
+		},
+		now = Date.now(),
+	): Task {
+		const task = this.requireTask(taskId);
+		const updated = { ...task, review: { ...review, at: now } };
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+		return updated;
+	}
+
+	/**
+	 * The task-level review describes the content reviewers saw when it was recorded: a worker or
+	 * planner that ran since, or an amendment, makes it stale, so delivery needs a fresh pass.
+	 */
+	clearTaskReview(taskId: string): void {
+		const task = this.requireTask(taskId);
+		if (task.review === undefined) return;
+		const { review: _review, ...updated } = task;
+		this.apply([{ op: "put", kind: "task", record: updated }]);
+	}
+
 	/** Complete means every expectation item passed and every branch landed. */
 	taskComplete(taskId: string): boolean {
 		const task = this.requireTask(taskId);

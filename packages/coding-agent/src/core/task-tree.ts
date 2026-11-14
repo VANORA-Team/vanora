@@ -109,6 +109,17 @@ export interface Task {
 	landings: string[];
 	/** Which `done[]` items are verified, by index; the delivery records them. */
 	doneResults?: { index: number; passed: boolean; at: number; detail?: string }[];
+	/**
+	 * The task-level review: one reviewer subtask's verdict over the whole task against its frozen
+	 * expectation. Delivery requires `passed`; any later worker or planner run, or an amendment,
+	 * clears it until a reviewer reviews the new content again.
+	 */
+	review?: {
+		verdict: "passed" | "issues_found" | "incomplete";
+		subtaskId: string;
+		assignmentId: string;
+		at: number;
+	};
 	/** The lead assignment that runs this task; a restored session rebinds the lead through it. */
 	leadAssignmentId?: string;
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
