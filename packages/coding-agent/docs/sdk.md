@@ -63,7 +63,7 @@ After a runtime replacement, subscriptions belong to the old `AgentSession` and 
 
 `createOrchestrator({ session })` adopts an existing root conversation, installs task delegation and peer messaging tools, and schedules independent child agents through `SessionHost`. Task continuations reuse their original child session. Runtime limits and queues are host-owned, not model-managed budgets.
 
-See [Orchestrator Scheduling](orchestration.md) for the API, context transfer, persistence, cancellation, and current scope. Planning is a delegation choice, not a mode or approval stage: the orchestrator sends design work to a `planner` role and implementation to a worker. Skipping planning is not implicit; a direct worker assignment requires either `plannerPath` plus `planStepId` or an explicit `skipPlanningReason` on its task group. Main-task start/acceptance confirmation is not implemented by the scheduler. Call `await orchestrator.dispose()` before disposing its root session.
+See [Orchestrator Scheduling](orchestration.md) for the API, expectation flow, context transfer, persistence, review, delivery, and cancellation contracts. Planning is a delegation choice rather than a mode: a worker either executes a ready plan step or receives a direct packet with its instructions, writable scope, acceptance criteria, and verification. Call `await orchestrator.dispose()` before disposing its root session.
 
 ## Prompting
 

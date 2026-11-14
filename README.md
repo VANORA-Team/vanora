@@ -14,7 +14,7 @@ Vanora is an extensible coding agent based on [Vanora](https://github.com/earend
 
 Adapt Vanora to your workflows, not the other way around. Customize Vanora with [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), and [themes](packages/coding-agent/docs/themes.md). Bundle them as [Vanora packages](packages/coding-agent/docs/packages.md) and share via npm or git.
 
-Vanora ships with powerful defaults. Interactive mode works through child conversations instead of a raw subagent tool: the root conversation delegates with `delegate`, and planning is a delegated planner role rather than a mode. Ask Vanora to build what you want, or install a package that does it your way. Tool flags apply to orchestration too: filtering out `delegate` with `--tools` or `--exclude-tools` leaves an ordinary interactive agent.
+Vanora ships with powerful defaults. Interactive mode uses an [orchestrator](packages/coding-agent/docs/orchestration.md) that splits requests into tasks and delegates planning and implementation to persistent child agents. Ask Vanora to build what you want, or install a package that does it your way. Tool flags apply to orchestration too: filtering out `orchestrator_task_create` with `--tools` or `--exclude-tools` leaves an ordinary interactive agent.
 
 Use Vanora [interactively](packages/coding-agent/docs/usage.md), automate it in [print or JSON mode](packages/coding-agent/docs/cli.md), control it over [RPC](packages/coding-agent/docs/rpc.md), or build apps with the [Vanora TypeScript SDK](packages/coding-agent/docs/sdk.md). See [OpenClaw](https://github.com/OpenClaw/OpenClaw) for a real-world integration.
 

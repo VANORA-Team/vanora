@@ -212,7 +212,7 @@ Interrupting the root turn does not stop child work. Explicit task/subtask stop,
 
 Task-store changes, assignment snapshots, inboxes, child references, findings, and plans are persisted. Restore validates the stored schemas and rebinds task leads through their assignments.
 
-A restart does not automatically repeat interrupted or queued execution. Resume the task or subtask explicitly. Unread inbox entries are delivered again when their assignment next runs. A storage failure rolls back the failed write and closes further dispatch until the runtime is recreated from working storage.
+A restart marks running or queued assignments as interrupted and never reruns them automatically; resume the task lead or subtask explicitly. The separate queue of confirmed tasks remains durable, and the runtime admits its heads automatically while execution slots are free. Unread inbox entries are delivered again when their assignment next runs. A storage failure rolls back the failed write and closes further dispatch until the runtime is recreated from working storage.
 
 Interactive tree navigation and runtime shutdown stop outstanding work, but child session history remains available.
 

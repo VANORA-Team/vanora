@@ -14,7 +14,7 @@ Vanora is an extensible coding agent based on [Vanora](https://github.com/earend
 
 Adapt Vanora to your workflows, not the other way around. Customize Vanora with [extensions](docs/extensions.md), [skills](docs/skills.md), [prompt templates](docs/prompt-templates.md), and [themes](docs/themes.md). Bundle them as [Vanora packages](docs/packages.md) and share via npm or git.
 
-Interactive Vanora uses an [orchestrator](docs/orchestration.md) to schedule work across persistent child agents, with planning delegated to a planner role. Orchestration follows the normal tool selection: filtering out `delegate` with `--tools` or `--exclude-tools` leaves an ordinary agent session. Main-task start/acceptance confirmation is not implemented yet.
+Interactive Vanora uses an [orchestrator](docs/orchestration.md) to split requests into tasks and schedule persistent child agents, with planning delegated to a planner role. Each task starts from a user-confirmed expectation and ends when the user approves its reviewed delivery. Orchestration follows normal tool selection: filtering out `orchestrator_task_create` with `--tools` or `--exclude-tools` leaves an ordinary agent session.
 
 Use Vanora [interactively](docs/usage.md), automate it in [print or JSON mode](docs/cli.md), control it over [RPC](docs/rpc.md), or build apps with the [Vanora TypeScript SDK](docs/sdk.md). See [OpenClaw](https://github.com/OpenClaw/OpenClaw) for a real-world integration.
 
