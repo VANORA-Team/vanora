@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "../src/auth/oauth/callback-server.ts";
 import type { AuthPrompt, ProviderAuthInteraction } from "../src/auth/types.ts";
+import { OAUTH_LOGO_DATA_URI } from "../src/utils/oauth-logo.ts";
 
 const nativeFetch = globalThis.fetch;
 
@@ -71,9 +72,7 @@ describe.sequential("OAuth callback server", () => {
 		expect(success).toMatchObject({ status: 200, contentType: "text/html; charset=utf-8" });
 		expect(success.body).toContain("Authentication successful");
 		expect(success.body).toContain("Signed in to Example.");
-		expect(success.body).toContain('fill="#F09082"');
-		expect(success.body).toContain('fill="#4D9ABF"');
-		expect(success.body).toContain('fill="#F1BE58"');
+		expect(success.body).toContain(OAUTH_LOGO_DATA_URI);
 		await expect(server.wait()).resolves.toBe("completed:the-code");
 	});
 
