@@ -2929,9 +2929,11 @@ async function generateModels() {
 		// Keep Kimi K3's canonical output limit when gateway metadata is missing or incorrect.
 		if (
 			(candidate.provider === "openrouter" && candidate.id === "~moonshotai/kimi-latest") ||
-			((candidate.provider === "openrouter" || candidate.provider === "vercel-ai-gateway") &&
+			((candidate.provider === "openrouter" ||
+				candidate.provider === "together" ||
+				candidate.provider === "vercel-ai-gateway") &&
 				candidate.id.startsWith("moonshotai/") &&
-				isKimiK3FamilyId(candidate.id.slice("moonshotai/".length)))
+				isKimiK3FamilyId(candidate.id.slice("moonshotai/".length).toLowerCase()))
 		) {
 			candidate.maxTokens = KIMI_K3_MAX_TOKENS;
 		}
