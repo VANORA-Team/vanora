@@ -1,6 +1,6 @@
 //! Anthropic Messages streaming adapter.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
@@ -46,7 +46,7 @@ impl AnthropicProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let is_oauth_token = self.api_key.starts_with("sk-ant-oat");
+        let is_oauth_token = self.api_key.contains("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
         let cache_control = prompt_cache_control(self.compat.as_ref());
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -136,13 +136,14 @@ impl AnthropicProvider {
             .context("send Anthropic request")?;
         let response = check_response(response).await?;
         let mut text = String::new();
-        let mut calls = BTreeMap::<usize, PartialToolCall>::new();
-        let mut open_tool_calls = BTreeSet::new();
+        let mut calls = Vec::<PartialToolCall>::new();
+        let mut open_blocks = BTreeMap::<usize, OpenBlock>::new();
         let mut usage: Option<ProviderUsage> = None;
         let mut stop_reason = None;
         let mut response_id = None;
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
+        let mut saw_output_content = false;
         stream_anthropic_sse(response, |sse_event, data| {
             if sse_event == "error" {
                 let message = serde_json::from_str::<Value>(data)
@@ -150,7 +151,7 @@ impl AnthropicProvider {
                     .unwrap_or_else(|_| data.to_owned());
                 bail!("Anthropic stream error: {message}");
             }
-            if !sse_event.is_empty() && !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
+            if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
             }
             let payload: Value = serde_json::from_str(data)
@@ -164,10 +165,8 @@ impl AnthropicProvider {
             }
             match event_type {
                 "message_start" => {
-                    if saw_message_start {
-                        bail!("Anthropic stream contains multiple message_start events");
-                    }
                     saw_message_start = true;
+                    usage = Some(ProviderUsage::default());
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
                         if let Some(raw_usage) = message.get("usage") {
@@ -198,6 +197,11 @@ impl AnthropicProvider {
                         as usize;
                     if let Some(block) = payload.get("content_block") {
                         match block.get("type").and_then(Value::as_str) {
+                            Some("fallback") => {
+                                if saw_output_content {
+                                    bail!("Anthropic performed an unsupported mid-output model fallback");
+                                }
+                            }
                             Some("tool_use") => {
                                 let id = block
                                     .get("id")
@@ -209,31 +213,26 @@ impl AnthropicProvider {
                                     .context("Anthropic tool use is missing its name")?;
                                 let initial = block
                                     .get("input")
-                                    .filter(|value| {
-                                        !value.as_object().is_some_and(|object| object.is_empty())
-                                    })
-                                    .map(Value::to_string)
-                                    .unwrap_or_default();
-                                if calls
-                                    .insert(
-                                        index,
-                                        PartialToolCall {
-                                            id: id.to_owned(),
-                                            name: if is_oauth_token {
-                                                local_tool_name(name, tools)
-                                            } else {
-                                                name.to_owned()
-                                            },
-                                            arguments: initial,
-                                        },
-                                    )
-                                    .is_some()
-                                {
-                                    bail!("Anthropic reused tool content block index {index}");
-                                }
-                                open_tool_calls.insert(index);
+                                    .filter(|value| value.is_object())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let call_index = calls.len();
+                                calls.push(PartialToolCall {
+                                    id: id.to_owned(),
+                                    name: if is_oauth_token {
+                                        local_tool_name(name, tools)
+                                    } else {
+                                        name.to_owned()
+                                    },
+                                    initial_input: initial,
+                                    arguments: String::new(),
+                                });
+                                open_blocks.insert(index, OpenBlock::Tool(call_index));
+                                saw_output_content = true;
                             }
                             Some("text") => {
+                                open_blocks.insert(index, OpenBlock::Text);
+                                saw_output_content = true;
                                 if let Some(initial_text) =
                                     block.get("text").and_then(Value::as_str)
                                     && !initial_text.is_empty()
@@ -241,6 +240,13 @@ impl AnthropicProvider {
                                     text.push_str(initial_text);
                                     on_text(initial_text)?;
                                 }
+                            }
+                            Some("thinking") | Some("redacted_thinking") => {
+                                // Pi retains these blocks, but Completion currently has no
+                                // representation for them. Track presence for fallback and
+                                // index-aware delta handling.
+                                open_blocks.insert(index, OpenBlock::Other);
+                                saw_output_content = true;
                             }
                             _ => {}
                         }
@@ -256,21 +262,21 @@ impl AnthropicProvider {
                         .get("delta")
                         .context("Anthropic content block delta is missing data")?;
                     match delta.get("type").and_then(Value::as_str) {
-                        Some("text_delta") => {
+                        Some("text_delta")
+                            if matches!(open_blocks.get(&index), Some(OpenBlock::Text)) =>
+                        {
                             if let Some(content) = delta.get("text").and_then(Value::as_str) {
                                 text.push_str(content);
                                 on_text(content)?;
                             }
                         }
                         Some("input_json_delta") => {
-                            if !open_tool_calls.contains(&index) {
-                                bail!(
-                                    "Anthropic sent tool JSON for unopened content block {index}"
-                                );
-                            }
+                            let Some(OpenBlock::Tool(call_index)) = open_blocks.get(&index) else {
+                                return Ok(());
+                            };
                             let partial = calls
-                                .get_mut(&index)
-                                .context("Anthropic sent tool JSON before its tool_use block")?;
+                                .get_mut(*call_index)
+                                .context("Anthropic tool content block index is invalid")?;
                             let fragment = delta
                                 .get("partial_json")
                                 .and_then(Value::as_str)
@@ -286,7 +292,7 @@ impl AnthropicProvider {
                         .and_then(Value::as_u64)
                         .context("Anthropic content block stop is missing its index")?
                         as usize;
-                    open_tool_calls.remove(&index);
+                    open_blocks.remove(&index);
                 }
                 "message_stop" => saw_message_stop = true,
                 _ => {}
@@ -294,18 +300,11 @@ impl AnthropicProvider {
             Ok(())
         })
         .await?;
-        if !saw_message_start {
-            bail!("Anthropic stream ended before message_start");
-        }
-        if !saw_message_stop {
+        if saw_message_start && !saw_message_stop {
             bail!("Anthropic stream ended before message_stop");
         }
-        if !open_tool_calls.is_empty() {
-            bail!("Anthropic stream ended with an unfinished tool_use content block");
-        }
-        let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
         let tool_calls = calls
-            .into_values()
+            .into_iter()
             .map(PartialToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
         if let Some(usage) = &mut usage {
@@ -315,7 +314,7 @@ impl AnthropicProvider {
             text,
             tool_calls,
             usage,
-            stop_reason: Some(stop_reason),
+            stop_reason,
             response_id,
         })
     }
@@ -540,18 +539,6 @@ fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
         .and_then(Value::as_u64)
     {
         current.cache_write_tokens = count;
-    } else if let Some(cache_creation) = raw.get("cache_creation") {
-        let five_minute = cache_creation
-            .get("ephemeral_5m_input_tokens")
-            .and_then(Value::as_u64);
-        let one_hour = cache_creation
-            .get("ephemeral_1h_input_tokens")
-            .and_then(Value::as_u64);
-        if five_minute.is_some() || one_hour.is_some() {
-            current.cache_write_tokens = five_minute
-                .unwrap_or_default()
-                .saturating_add(one_hour.unwrap_or_default());
-        }
     }
     update_total_tokens(current);
 }
@@ -564,20 +551,14 @@ fn update_total_tokens(usage: &mut ProviderUsage) {
         .saturating_add(usage.cache_write_tokens);
 }
 
-fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<String> {
+fn map_stop_reason(reason: &str, _details: Option<&Value>) -> Result<String> {
     match reason {
         "end_turn" | "pause_turn" | "stop_sequence" => Ok("stop".to_owned()),
         "max_tokens" => Ok("length".to_owned()),
         "tool_use" => Ok("toolUse".to_owned()),
-        "refusal" => {
-            let explanation = details
-                .and_then(|details| details.get("explanation"))
-                .and_then(Value::as_str)
-                .filter(|explanation| !explanation.is_empty())
-                .unwrap_or("The model refused to complete the request");
-            bail!("Anthropic refusal: {explanation}");
-        }
-        "sensitive" => bail!("Anthropic stopped with reason: sensitive"),
+        // Pi represents both cases as an error stop and carries any explanation in
+        // AssistantMessage.errorMessage, which Completion does not currently expose.
+        "refusal" | "sensitive" => Ok("error".to_owned()),
         other => bail!("Unhandled Anthropic stop reason: {other}"),
     }
 }
@@ -678,9 +659,16 @@ where
     Ok(())
 }
 
+enum OpenBlock {
+    Text,
+    Tool(usize),
+    Other,
+}
+
 struct PartialToolCall {
     id: String,
     name: String,
+    initial_input: Value,
     arguments: String,
 }
 
@@ -690,7 +678,7 @@ impl PartialToolCall {
             bail!("Anthropic returned a tool use without an ID or name");
         }
         let input = if self.arguments.is_empty() {
-            json!({})
+            self.initial_input
         } else {
             parse_tool_input(&self.arguments).context("parse Anthropic tool input")?
         };
