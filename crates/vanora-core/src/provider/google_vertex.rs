@@ -42,6 +42,7 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// project/location resource path.
 pub(crate) struct GoogleVertexProvider {
     pub client: Client,
+    pub model_headers: reqwest::header::HeaderMap,
     pub model: String,
     pub api_key: String,
     pub base_url: Option<String>,
@@ -53,6 +54,7 @@ pub(crate) struct GoogleVertexProvider {
 impl GoogleVertexProvider {
     pub(crate) fn new(
         client: Client,
+        model_headers: reqwest::header::HeaderMap,
         model: String,
         api_key: String,
         base_url: Option<String>,
@@ -75,6 +77,7 @@ impl GoogleVertexProvider {
 
         Ok(Self {
             client,
+            model_headers,
             model,
             api_key: api_key.unwrap_or_default(),
             base_url,
@@ -228,6 +231,7 @@ impl GoogleVertexProvider {
             self.base_url
                 .as_deref()
                 .unwrap_or("https://aiplatform.googleapis.com"),
+            &self.model_headers,
             "Google Vertex AI",
         )
         .await?;

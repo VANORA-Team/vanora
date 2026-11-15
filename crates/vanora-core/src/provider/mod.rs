@@ -287,20 +287,35 @@ impl ProviderClient {
                     compat: model_record.and_then(|record| record.compat),
                 })
             }
-            ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
-                client,
-                model: model.to_owned(),
-                base_url: base_url.expect("Google Generative AI has a default endpoint"),
-                api_key,
-            }),
-            ChatApi::GoogleVertex => Self::GoogleVertex(GoogleVertexProvider::new(
-                client,
-                model.to_owned(),
-                api_key,
-                base_url,
-                google_cloud_project,
-                google_cloud_location,
-            )?),
+            ChatApi::GoogleGenerativeAi => {
+                // Per-request headers can remove model defaults, so Google
+                // adapters merge model headers explicitly instead of relying on
+                // reqwest's immutable client defaults.
+                let client = Client::builder()
+                    .build()
+                    .context("create Google Generative AI client")?;
+                Self::GoogleGenAi(GoogleGenAiProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Google Generative AI has a default endpoint"),
+                    api_key,
+                    model_headers: model_headers.clone(),
+                })
+            }
+            ChatApi::GoogleVertex => {
+                let client = Client::builder()
+                    .build()
+                    .context("create Google Vertex client")?;
+                Self::GoogleVertex(GoogleVertexProvider::new(
+                    client,
+                    model_headers.clone(),
+                    model.to_owned(),
+                    api_key,
+                    base_url,
+                    google_cloud_project,
+                    google_cloud_location,
+                )?)
+            }
             ChatApi::MistralConversations => {
                 // The Mistral adapter merges model and request headers itself so a
                 // caller can explicitly remove a default header with `None`.

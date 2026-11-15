@@ -35,6 +35,7 @@ pub(crate) struct GoogleGenAiProvider {
     /// API root, usually `https://generativelanguage.googleapis.com/v1beta`.
     pub base_url: String,
     pub api_key: String,
+    pub model_headers: HeaderMap,
 }
 
 impl GoogleGenAiProvider {
@@ -136,6 +137,7 @@ impl GoogleGenAiProvider {
             &body,
             options,
             &self.base_url,
+            &self.model_headers,
             "Google Generative AI",
         )
         .await?;
@@ -297,6 +299,7 @@ pub(super) async fn send_google_request(
     body: &Value,
     options: &ProviderRequestOptions,
     base_url: &str,
+    model_headers: &HeaderMap,
     provider_label: &str,
 ) -> Result<Response> {
     let max_retries = options.max_retries.unwrap_or_default();
@@ -337,13 +340,21 @@ pub(super) async fn send_google_request(
                 HeaderValue::from_str(&value).context("invalid Google identity header value")?;
             headers.insert(name, value);
         }
+        for (name, value) in model_headers {
+            headers.insert(name.clone(), value.clone());
+        }
         if let Some(request_headers) = &options.headers {
             for (name, value) in request_headers {
                 let name = HeaderName::from_bytes(name.as_bytes())
                     .with_context(|| format!("invalid Google request header name {name:?}"))?;
-                let value = HeaderValue::from_str(value.as_deref().unwrap_or(""))
-                    .with_context(|| format!("invalid Google request header value for {name}"))?;
-                headers.insert(name, value);
+                if let Some(value) = value {
+                    let value = HeaderValue::from_str(value).with_context(|| {
+                        format!("invalid Google request header value for {name}")
+                    })?;
+                    headers.insert(name, value);
+                } else {
+                    headers.remove(name);
+                }
             }
         }
         let mut request = client.post(endpoint.clone()).json(body).headers(headers);
