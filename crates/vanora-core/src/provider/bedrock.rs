@@ -11,7 +11,6 @@ use aws_config::{BehaviorVersion, Region};
 use aws_sdk_bedrockruntime::{
     Client,
     config::{Credentials, SharedCredentialsProvider, Token},
-    operation::RequestId,
     types::{
         AnyToolChoice, AutoToolChoice, CachePointBlock, CachePointType, CacheTtl, ContentBlock,
         ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock,
@@ -48,6 +47,9 @@ use super::strict_tool_limits::{
 };
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
+const NON_VISION_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
+const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
 const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
     "The compiled grammar is too large",
     "Too many strict tools (",
@@ -116,6 +118,17 @@ impl BedrockProvider {
             self.client().await?.clone()
         };
         let model_record = find_model("amazon-bedrock", &self.model);
+        // Pi's transformMessages lowers images to a placeholder when the
+        // selected model's catalog entry does not advertise image input.
+        // Unknown model IDs keep the pass-through behavior because their
+        // supported modalities are not known locally.
+        let supports_images = model_record.as_ref().is_none_or(|model| {
+            model
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
         let cache_retention = resolve_cache_retention(options);
         let cache_prompt = cache_retention != CacheRetention::None
             && supports_prompt_caching(&self.model, model_record.as_ref(), options);
@@ -125,7 +138,8 @@ impl BedrockProvider {
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
         let request_metadata = bedrock_request_metadata(options)?;
-        let request_messages = bedrock_messages(messages, cache_prompt, long_cache_ttl)?;
+        let request_messages =
+            bedrock_messages(messages, cache_prompt, long_cache_ttl, supports_images)?;
         let mut request_system = Vec::new();
         if !system.is_empty() {
             request_system.push(SystemContentBlock::Text(system.to_owned()));
@@ -278,7 +292,6 @@ impl BedrockProvider {
                 .context("Bedrock SDK did not expose response metadata to the response hook")?;
             invoke_response_hook(hook, &response, &self.model).await?;
         }
-        let response_id = RequestId::request_id(&response).map(str::to_owned);
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
         let mut stop_reason: Option<StopReason> = None;
@@ -328,16 +341,14 @@ impl BedrockProvider {
                                 bail!("Bedrock reopened tool-use content block {index}");
                             }
                         }
-                        // The shared provider-independent message format currently has no
-                        // representation for image or reasoning content blocks. Failing here
-                        // avoids silently dropping content that may be needed on later turns.
-                        Some(ContentBlockStart::Image(_)) => bail!(
-                            "Bedrock image output blocks are unsupported by the shared message format"
-                        ),
-                        Some(ContentBlockStart::ToolResult(_)) => {
-                            bail!("Bedrock returned a tool-result block in an assistant response")
-                        }
-                        Some(_) => bail!("Bedrock returned an unsupported content-block start"),
+                        // Pi's Bedrock adapter ignores non-tool content-block starts.
+                        // The shared Completion type has no image/reasoning block slot.
+                        Some(
+                            ContentBlockStart::Image(_)
+                            | ContentBlockStart::ToolResult(_)
+                            | ContentBlockStart::Unknown,
+                        ) => {}
+                        Some(_) => {}
                         None => {}
                     }
                 }
@@ -349,21 +360,19 @@ impl BedrockProvider {
                             on_text(fragment)?;
                         }
                         Some(ContentBlockDelta::ToolUse(delta)) => {
-                            let partial = tool_calls.get_mut(&index).with_context(|| {
-                                format!("Bedrock sent tool input for unopened block {index}")
-                            })?;
-                            partial.arguments.push_str(delta.input());
+                            if let Some(partial) = tool_calls.get_mut(&index) {
+                                partial.arguments.push_str(delta.input());
+                            }
                         }
-                        // These content types cannot be represented by the current shared
-                        // Message/Completion API. Do not fabricate text/tool data for them.
+                        // Pi ignores image and unknown deltas. Keep the same behavior;
+                        // reasoning remains an explicit error because dropping it can
+                        // invalidate Bedrock's signed multi-turn thinking replay.
                         Some(ContentBlockDelta::ReasoningContent(_)) => bail!(
                             "Bedrock thinking blocks are unsupported by the shared message format"
                         ),
-                        Some(ContentBlockDelta::Image(_)) => bail!(
-                            "Bedrock image output blocks are unsupported by the shared message format"
-                        ),
-                        Some(_) => bail!("Bedrock returned an unsupported content-block delta"),
+                        Some(ContentBlockDelta::Image(_) | ContentBlockDelta::Unknown) => {}
                         None => bail!("Bedrock returned a content-block delta without content"),
+                        Some(_) => {}
                     }
                 }
                 ConverseStreamOutput::MessageStop(event) => {
@@ -383,26 +392,18 @@ impl BedrockProvider {
                             raw_usage.cache_write_input_tokens(),
                             "cache-write token count",
                         )?;
-                        let cached_tokens = cache_read_tokens
-                            .checked_add(cache_write_tokens)
-                            .context("Bedrock cache token count overflowed")?;
-                        let input_tokens =
-                            reported_input_tokens.checked_sub(cached_tokens).context(
-                                "Bedrock cache token counts exceed the reported input count",
-                            )?;
                         let reported_total_tokens =
                             token_count(raw_usage.total_tokens(), "total token count")?;
                         let total_tokens = if reported_total_tokens == 0 {
-                            input_tokens
-                                .saturating_add(cached_tokens)
-                                .saturating_add(output_tokens)
+                            reported_input_tokens.saturating_add(output_tokens)
                         } else {
                             reported_total_tokens
                         };
-                        // Bedrock reports cache read/write tokens as subsets of the
-                        // reported input count; keep them in their own shared fields.
+                        // Bedrock's inputTokens excludes cached tokens. Preserve it
+                        // directly, as Pi does, and keep cache counts in their own
+                        // shared fields.
                         usage = Some(ProviderUsage {
-                            input_tokens,
+                            input_tokens: reported_input_tokens,
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
@@ -411,7 +412,9 @@ impl BedrockProvider {
                     }
                 }
                 ConverseStreamOutput::ContentBlockStop(_) => {}
-                _ => bail!("Bedrock returned an unsupported ConverseStream event"),
+                // The TypeScript adapter only handles the event variants above and
+                // silently skips unknown future variants.
+                _ => {}
             }
         }
 
@@ -425,7 +428,9 @@ impl BedrockProvider {
             tool_calls,
             usage,
             stop_reason: Some(normalized_stop_reason.to_owned()),
-            response_id,
+            // Pi uses Bedrock's request ID only in failure diagnostics; the
+            // ConverseStream response does not expose a model response ID.
+            response_id: None,
         })
     }
 
@@ -609,6 +614,7 @@ fn bedrock_messages(
     messages: &[Message],
     cache_prompt: bool,
     long_cache_ttl: bool,
+    supports_images: bool,
 ) -> Result<Vec<BedrockMessage>> {
     let replay_messages = transform_bedrock_transcript(messages);
     let messages = replay_messages.as_slice();
@@ -632,25 +638,29 @@ fn bedrock_messages(
                 if !text.trim().is_empty() {
                     content.push(ContentBlock::Text(text.clone()));
                 }
-                for image in images {
-                    let bytes = STANDARD
-                        .decode(&image.data)
-                        .context("decode base64 image for Bedrock")?;
-                    let format = match image.mime_type.to_ascii_lowercase().as_str() {
-                        "image/gif" => ImageFormat::Gif,
-                        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-                        "image/png" => ImageFormat::Png,
-                        "image/webp" => ImageFormat::Webp,
-                        mime_type => {
-                            bail!("Bedrock does not support image MIME type {mime_type:?}")
-                        }
-                    };
-                    let block = ImageBlock::builder()
-                        .format(format)
-                        .source(ImageSource::Bytes(Blob::new(bytes)))
-                        .build()
-                        .context("build Bedrock image block")?;
-                    content.push(ContentBlock::Image(block));
+                if supports_images {
+                    for image in images {
+                        let bytes = STANDARD
+                            .decode(&image.data)
+                            .context("decode base64 image for Bedrock")?;
+                        let format = match image.mime_type.to_ascii_lowercase().as_str() {
+                            "image/gif" => ImageFormat::Gif,
+                            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+                            "image/png" => ImageFormat::Png,
+                            "image/webp" => ImageFormat::Webp,
+                            mime_type => {
+                                bail!("Bedrock does not support image MIME type {mime_type:?}")
+                            }
+                        };
+                        let block = ImageBlock::builder()
+                            .format(format)
+                            .source(ImageSource::Bytes(Blob::new(bytes)))
+                            .build()
+                            .context("build Bedrock image block")?;
+                        content.push(ContentBlock::Image(block));
+                    }
+                } else if !images.is_empty() {
+                    content.push(ContentBlock::Text(NON_VISION_IMAGE_PLACEHOLDER.to_owned()));
                 }
                 if content.is_empty() {
                     // Pi turns an empty multimodal user message into a required
@@ -1837,7 +1847,7 @@ fn format_bedrock_error(error: &(dyn std::error::Error + 'static)) -> anyhow::Er
     .into_iter()
     .find(|(code, _)| message.contains(code))
     .unwrap_or(("", ""));
-    match prefix {
+    let formatted = match prefix {
         "" => anyhow!(message),
         prefix if message.starts_with(prefix) => anyhow!(message),
         prefix if message.starts_with(code) => {
@@ -1850,6 +1860,17 @@ fn format_bedrock_error(error: &(dyn std::error::Error + 'static)) -> anyhow::Er
             )
         }
         prefix => anyhow!("{prefix}: {message}"),
+    };
+    let formatted = formatted.to_string();
+    if formatted
+        .to_ascii_lowercase()
+        .contains("data retention mode")
+    {
+        anyhow!(
+            "{formatted} See {BEDROCK_DATA_RETENTION_DOCS_URL} for supported data retention modes."
+        )
+    } else {
+        anyhow!(formatted)
     }
 }
 
