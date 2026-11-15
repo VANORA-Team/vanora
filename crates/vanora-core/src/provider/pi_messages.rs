@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
@@ -32,6 +32,10 @@ impl PiMessagesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if self.api_key.is_empty() {
+            bail!("No API key provided for provider \"{}\"", self.provider);
+        }
+
         let context = pi_context(messages, system, tools, &self.provider, &self.model);
         let endpoint = format!("{}/messages", self.base_url.trim_end_matches('/'));
         // Pi's request always contains an options object; without provider
@@ -60,10 +64,7 @@ impl PiMessagesProvider {
         let mut stop_reason = None;
         let mut response_id = None;
         let mut content_indices = ContentIndexTracker::default();
-        stream_sse(response, |raw| {
-            if terminal {
-                return Ok(());
-            }
+        let stream_result = stream_sse(response, |raw| {
             if raw == "[DONE]" {
                 return Ok(());
             }
@@ -186,9 +187,18 @@ impl PiMessagesProvider {
                 // this completion adapter ignores metadata it cannot represent.
                 _ => {}
             }
-            Ok(())
+            if terminal {
+                Err(Error::new(TerminalDone))
+            } else {
+                Ok(())
+            }
         })
-        .await?;
+        .await;
+        match stream_result {
+            Ok(()) => {}
+            Err(error) if error.downcast_ref::<TerminalDone>().is_some() => {}
+            Err(error) => return Err(error),
+        }
 
         if !terminal {
             bail!("Pi Messages stream ended without a done event");
@@ -206,6 +216,17 @@ impl PiMessagesProvider {
         })
     }
 }
+
+#[derive(Debug)]
+struct TerminalDone;
+
+impl std::fmt::Display for TerminalDone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Pi Messages stream reached a done event")
+    }
+}
+
+impl std::error::Error for TerminalDone {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContentKind {
