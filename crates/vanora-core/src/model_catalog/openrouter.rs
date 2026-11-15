@@ -147,7 +147,17 @@ fn openrouter_user_models_endpoint(base_url: Option<&str>) -> Result<Url> {
 }
 
 fn truthy_u64(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|value| *value != 0)
+    let value = value.as_u64().or_else(|| {
+        let value = value.as_f64()?;
+        // Pi's `||` keeps any truthy numeric limit. ModelRecord stores limits
+        // as integers, so also accept JSON numbers such as `4096.0` when the
+        // value is exactly representable as a positive u64.
+        if !value.is_finite() || value <= 0.0 || value.fract() != 0.0 || value >= u64::MAX as f64 {
+            return None;
+        }
+        Some(value as u64)
+    })?;
+    (value != 0).then_some(value)
 }
 
 fn is_truthy(value: &Value) -> bool {
