@@ -6,10 +6,11 @@
 //! resource path.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,7 +20,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ProviderResponse,
+    ThinkingLevel, ToolChoice,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
@@ -33,6 +35,7 @@ const API_VERSION: &str = "v1";
 const VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RETRY_JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Native Vertex AI REST adapter.
 ///
@@ -241,7 +244,7 @@ impl GoogleVertexProvider {
             (_, Some(token)) => GoogleRequestAuth::Bearer(token),
             _ => unreachable!("Vertex auth is either an API key or an ADC token"),
         };
-        let response = send_google_request(
+        let response = send_vertex_request(
             &self.client,
             endpoint,
             auth,
@@ -251,7 +254,6 @@ impl GoogleVertexProvider {
                 .as_deref()
                 .unwrap_or("https://aiplatform.googleapis.com"),
             &self.model_headers,
-            "Google Vertex AI",
         )
         .await?;
         if let Some(hook) = options.on_response.as_ref() {
@@ -737,6 +739,309 @@ async fn check_vertex_response(
             google_vertex_error_message(&error)
         ),
         Err(_) => bail!("Google Vertex AI returned HTTP {status}: {body}"),
+    }
+}
+
+async fn send_vertex_request(
+    client: &Client,
+    endpoint: Url,
+    auth: GoogleRequestAuth<'_>,
+    body: &Value,
+    options: &ProviderRequestOptions,
+    base_url: &str,
+    model_headers: &reqwest::header::HeaderMap,
+) -> Result<GoogleResponse> {
+    // The shared Google sender owns the transport details, but its default
+    // backoff is deterministic and its HTTP-date parser only accepts IMF-fixdate.
+    // Run one transport attempt at a time here so Vertex can match Pi's retry
+    // timing without changing Google GenAI's independently reviewed behavior.
+    let mut attempt_options = options.clone();
+    attempt_options.max_retries = Some(0);
+    let max_retries = options.max_retries.unwrap_or_default();
+    let mut retries = 0;
+
+    loop {
+        let response = send_google_request(
+            client,
+            endpoint.clone(),
+            auth,
+            body,
+            &attempt_options,
+            base_url,
+            model_headers,
+            "Google Vertex AI",
+        )
+        .await?;
+        let metadata = response.metadata();
+        if retries >= max_retries || !vertex_response_is_retryable(&metadata) {
+            return Ok(response);
+        }
+
+        let delay = vertex_retry_delay(&metadata, retries, options.max_retry_delay_ms)?;
+        retries += 1;
+        drop(response);
+        sleep_vertex_retry(delay, options.signal.as_ref()).await?;
+    }
+}
+
+fn vertex_response_is_retryable(response: &ProviderResponse) -> bool {
+    match vertex_response_header(response, "x-should-retry").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => matches!(response.status, 408 | 409 | 429) || response.status >= 500,
+    }
+}
+
+fn vertex_retry_delay(
+    response: &ProviderResponse,
+    retry_index: u32,
+    max_retry_delay_ms: Option<u64>,
+) -> Result<Duration> {
+    let retry_after_ms = vertex_response_header(response, "retry-after-ms")
+        .as_deref()
+        .and_then(parse_float_prefix)
+        .filter(|value| value.is_finite());
+    if let Some(delay_ms) = retry_after_ms {
+        return checked_vertex_server_delay(delay_ms, max_retry_delay_ms);
+    }
+
+    if let Some(value) = vertex_response_header(response, "retry-after") {
+        let seconds = parse_float_prefix(&value);
+        let delay_ms = match seconds {
+            Some(seconds) if seconds.is_finite() => Some(seconds * 1_000.0),
+            _ => http_date_retry_delay_ms(&value),
+        }
+        .filter(|delay_ms| delay_ms.is_finite());
+        if let Some(delay_ms) = delay_ms {
+            return checked_vertex_server_delay(delay_ms, max_retry_delay_ms);
+        }
+    }
+
+    Ok(vertex_default_retry_delay(retry_index))
+}
+
+fn checked_vertex_server_delay(delay_ms: f64, max_retry_delay_ms: Option<u64>) -> Result<Duration> {
+    let limit = max_retry_delay_ms.unwrap_or(60_000);
+    if limit > 0 && delay_ms > limit as f64 {
+        bail!("Google provider requested a retry delay of {delay_ms}ms (maximum: {limit}ms)");
+    }
+    Duration::try_from_secs_f64(delay_ms.max(0.0) / 1_000.0)
+        .context("Google provider requested an unrepresentable retry delay")
+}
+
+fn vertex_response_header(response: &ProviderResponse, name: &str) -> Option<String> {
+    response
+        .headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+/// Match JavaScript's `Number.parseFloat` prefix parsing used by Pi's provider retry helper.
+fn parse_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    if value.starts_with("Infinity") || value.starts_with("+Infinity") {
+        return Some(f64::INFINITY);
+    }
+    if value.starts_with("-Infinity") {
+        return Some(f64::NEG_INFINITY);
+    }
+
+    let bytes = value.as_bytes();
+    let mut end = usize::from(
+        bytes
+            .first()
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-'),
+    );
+    let mut has_digit = false;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        has_digit = true;
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            has_digit = true;
+            end += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|byte| *byte == b'e' || *byte == b'E')
+    {
+        let mut exponent_end = end + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-')
+        {
+            exponent_end += 1;
+        }
+        let first_exponent_digit = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > first_exponent_digit {
+            end = exponent_end;
+        }
+    }
+    value[..end].parse().ok()
+}
+
+/// Parse the three HTTP-date forms accepted by JavaScript `Date.parse` for
+/// Retry-After: IMF-fixdate, obsolete RFC 850, and ANSI C asctime.
+fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, fields)) = value.split_once(", ") {
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<u32>().ok()?;
+            let month = parse_english_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<u32>().ok()?,
+                parse_english_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        let fields = value.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<u32>().ok()?,
+            parse_english_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
+    };
+    let (hour, minute, second) = parse_http_time(time)?;
+    validated_http_date_delay_ms(year, month, day, hour, minute, second)
+}
+
+fn parse_english_month(month: &str) -> Option<u32> {
+    match month {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_http_time(time: &str) -> Option<(u32, u32, u32)> {
+    let mut fields = time.split(':');
+    let result = (
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+    );
+    fields.next().is_none().then_some(result)
+}
+
+fn validated_http_date_delay_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<f64> {
+    if year < 1
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let target_seconds = (days_from_civil(year, month, day) as f64 * 86_400.0)
+        + f64::from(hour * 3_600 + minute * 60 + second);
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some((target_seconds - now_seconds) * 1_000.0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn vertex_default_retry_delay(retry_index: u32) -> Duration {
+    let exponential_ms = 500_u64
+        .saturating_mul(1_u64 << retry_index.min(4))
+        .min(8_000);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    let sequence = RETRY_JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    nanos.hash(&mut hasher);
+    sequence.hash(&mut hasher);
+    let unit = (hasher.finish() >> 11) as f64 / (1_u64 << 53) as f64;
+    Duration::from_secs_f64(exponential_ms as f64 * (1.0 - unit * 0.25) / 1_000.0)
+}
+
+async fn sleep_vertex_retry(
+    delay: Duration,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<()> {
+    if let Some(signal) = signal {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("Google Vertex AI request was aborted"),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+        Ok(())
     }
 }
 
