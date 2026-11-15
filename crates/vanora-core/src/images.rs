@@ -112,6 +112,11 @@ pub struct ImagesOptions {
     pub api_key: Option<String>,
     /// User-Agent and provider attribution headers for this request.
     pub identity: Option<ImagesClientIdentity>,
+    /// Optional HTTP client used as the transport for this request.
+    ///
+    /// This is the Rust equivalent of Pi's custom `fetch` option. Request
+    /// headers, timeout, and cancellation are still applied by this adapter.
+    pub http_client: Option<Client>,
     /// Additional headers override model-level headers; `None` removes a model header.
     pub headers: BTreeMap<String, Option<String>>,
     pub timeout: Option<Duration>,
@@ -123,7 +128,7 @@ pub struct ImagesOptions {
     pub cancellation: Option<CancellationToken>,
     /// Request payload hook, called after the default body is built.
     pub on_payload: Option<ImagesPayloadHook>,
-    /// Response hook, called for a successful HTTP response before decoding it.
+    /// Response hook, called after a successful HTTP response body is decoded.
     pub on_response: Option<ImagesResponseHook>,
 }
 
@@ -159,6 +164,10 @@ impl std::fmt::Debug for ImagesOptions {
             .debug_struct("ImagesOptions")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("identity", &self.identity)
+            .field(
+                "http_client",
+                &self.http_client.as_ref().map(|_| "[client]"),
+            )
             .field("headers", &self.headers)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
@@ -175,6 +184,7 @@ impl Default for ImagesOptions {
         Self {
             api_key: None,
             identity: None,
+            http_client: None,
             headers: BTreeMap::new(),
             timeout: None,
             max_retries: None,
@@ -324,17 +334,19 @@ pub async fn generate_images(
             return result;
         }
     };
-    let mut client_builder = Client::builder();
-    client_builder = client_builder.timeout(options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
-    let client = match client_builder.build() {
-        Ok(client) => client,
-        Err(error) => {
-            fail_or_abort(
-                &mut result,
-                options,
-                format!("create OpenRouter HTTP client: {error}"),
-            );
-            return result;
+    let client = if let Some(client) = &options.http_client {
+        client.clone()
+    } else {
+        match Client::builder().build() {
+            Ok(client) => client,
+            Err(error) => {
+                fail_or_abort(
+                    &mut result,
+                    options,
+                    format!("create OpenRouter HTTP client: {error}"),
+                );
+                return result;
+            }
         }
     };
 
@@ -430,7 +442,10 @@ pub async fn generate_images(
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+    if let Some(usage) = response
+        .get("usage")
+        .filter(|usage| is_javascript_truthy(usage))
+    {
         result.usage = Some(parse_usage(usage, &model.cost));
     }
 
@@ -517,6 +532,7 @@ async fn send_with_retry(
 
         let request = client
             .post(endpoint)
+            .timeout(options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))
             .bearer_auth(api_key)
             .header(ACCEPT, "application/json")
             .headers(headers.clone())
@@ -648,27 +664,36 @@ fn retry_after_delay(
     let retry_after_ms = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0);
+        .and_then(parse_float_prefix)
+        .filter(|value| value.is_finite());
+    if let Some(delay_ms) = retry_after_ms {
+        let delay = duration_from_millis(delay_ms.max(0.0)).unwrap_or(Duration::MAX);
+        return validate_retry_delay(delay, max_retry_delay, provider_error).map(Some);
+    }
+
     let retry_after = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok());
-    let delay = retry_after_ms
-        .and_then(duration_from_millis)
-        .or_else(|| {
-            retry_after.and_then(|value| {
-                value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .and_then(duration_from_seconds)
-            })
-        })
-        .or_else(|| retry_after.and_then(parse_http_date_delay));
-
-    let Some(delay) = delay else {
+    let Some(retry_after) = retry_after else {
         return Ok(None);
     };
+    if let Some(delay_seconds) = parse_float_prefix(retry_after).filter(|value| value.is_finite()) {
+        let delay = duration_from_seconds(delay_seconds.max(0.0)).unwrap_or(Duration::MAX);
+        return validate_retry_delay(delay, max_retry_delay, provider_error).map(Some);
+    }
+
+    let Some(delay) = parse_http_date_delay(retry_after) else {
+        return Ok(None);
+    };
+
+    validate_retry_delay(delay, max_retry_delay, provider_error).map(Some)
+}
+
+fn validate_retry_delay(
+    delay: Duration,
+    max_retry_delay: Option<Duration>,
+    provider_error: &str,
+) -> Result<Duration, String> {
     let max_delay = max_retry_delay.unwrap_or(Duration::from_secs(60));
     if !max_delay.is_zero() && delay > max_delay {
         return Err(format!(
@@ -677,7 +702,62 @@ fn retry_after_delay(
             max_delay.as_secs_f64().ceil()
         ));
     }
-    Ok(Some(delay))
+    Ok(delay)
+}
+
+/// JavaScript's `Number.parseFloat` accepts a numeric prefix rather than
+/// requiring the entire HTTP header to be a Rust `f64` literal.
+fn parse_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start_matches(|character: char| character.is_ascii_whitespace());
+    let bytes = value.as_bytes();
+    let mut end = 0;
+    if bytes
+        .first()
+        .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+    {
+        end += 1;
+    }
+
+    let mut digits = 0;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        digits += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+
+    let mantissa_end = end;
+    if bytes
+        .get(end)
+        .is_some_and(|byte| matches!(*byte, b'e' | b'E'))
+    {
+        let mut exponent_end = end + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+        {
+            exponent_end += 1;
+        }
+        let exponent_start = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > exponent_start {
+            end = exponent_end;
+        } else {
+            end = mantissa_end;
+        }
+    }
+
+    value[..end].parse().ok()
 }
 
 fn duration_from_millis(value: f64) -> Option<Duration> {
