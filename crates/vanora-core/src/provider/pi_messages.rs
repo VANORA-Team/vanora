@@ -77,6 +77,9 @@ impl PiMessagesProvider {
                 "text_start" => {
                     let index = event_index(&event)?;
                     content_indices.start(index, ContentKind::Text)?;
+                    text_blocks.remove(&index);
+                    tool_calls.remove(&index);
+                    partial_tools.remove(&index);
                     text_blocks.insert(index, String::new());
                 }
                 "text_delta" => {
@@ -109,6 +112,9 @@ impl PiMessagesProvider {
                 "thinking_start" => {
                     let index = event_index(&event)?;
                     content_indices.start(index, ContentKind::Thinking)?;
+                    text_blocks.remove(&index);
+                    tool_calls.remove(&index);
+                    partial_tools.remove(&index);
                 }
                 "thinking_delta" | "thinking_end" => {
                     let index = event_index(&event)?;
@@ -118,6 +124,8 @@ impl PiMessagesProvider {
                 "toolcall_start" => {
                     let index = event_index(&event)?;
                     content_indices.start(index, ContentKind::ToolCall)?;
+                    text_blocks.remove(&index);
+                    tool_calls.remove(&index);
                     partial_tools.insert(index, PartialToolCall::from_start(&event)?);
                 }
                 "toolcall_delta" => {
@@ -213,13 +221,19 @@ struct ContentIndexTracker {
 
 impl ContentIndexTracker {
     fn start(&mut self, index: usize, kind: ContentKind) -> Result<()> {
-        if index != self.kinds.len() {
+        if index > self.kinds.len() {
             bail!(
-                "Pi Messages {kind:?} block started at contentIndex {index}, expected {}",
+                "Pi Messages {kind:?} block started at contentIndex {index}, expected at most {}",
                 self.kinds.len()
             );
         }
-        self.kinds.push(kind);
+        if index == self.kinds.len() {
+            self.kinds.push(kind);
+        } else {
+            // Pi's event converter allows a *_start event to replace an existing
+            // content slot (contentIndex <= current content length).
+            self.kinds[index] = kind;
+        }
         Ok(())
     }
 
@@ -251,12 +265,18 @@ fn pi_context(
             })
         })
         .collect::<Vec<_>>();
-    let mut transcript = vec![json!({
-        "role": "system",
-        "content": system,
-        "toolsAdded": tool_definitions,
-        "timestamp": 0
-    })];
+    let mut transcript = Vec::new();
+    if !system.is_empty() || !tool_definitions.is_empty() {
+        let mut initial_system = json!({
+            "role": "system",
+            "content": system,
+            "timestamp": 0
+        });
+        if !tool_definitions.is_empty() {
+            initial_system["toolsAdded"] = json!(tool_definitions);
+        }
+        transcript.push(initial_system);
+    }
     let mut tool_names = BTreeMap::<String, String>::new();
 
     for message in messages {
@@ -267,24 +287,27 @@ fn pi_context(
                 "timestamp": 0
             })),
             Message::UserWithImages { text, images } => {
-                let mut content = Vec::new();
-                if !text.trim().is_empty() {
-                    content.push(json!({"type": "text", "text": text}));
-                }
-                for image in images {
-                    content.push(json!({
-                        "type": "image",
-                        "data": image.data,
-                        "mimeType": image.mime_type
-                    }));
-                }
-                if !content.is_empty() {
-                    transcript.push(json!({
-                        "role": "user",
-                        "content": content,
-                        "timestamp": 0
-                    }));
-                }
+                let content = if images.is_empty() {
+                    json!(text)
+                } else {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(json!({"type": "text", "text": text}));
+                    }
+                    for image in images {
+                        content.push(json!({
+                            "type": "image",
+                            "data": image.data,
+                            "mimeType": image.mime_type
+                        }));
+                    }
+                    json!(content)
+                };
+                transcript.push(json!({
+                    "role": "user",
+                    "content": content,
+                    "timestamp": 0
+                }));
             }
             Message::Assistant {
                 text,
