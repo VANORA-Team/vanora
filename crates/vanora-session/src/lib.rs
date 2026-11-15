@@ -130,6 +130,14 @@ pub struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    /// Return the optional display name stored at `metadata.name`.
+    ///
+    /// Non-object metadata and non-string `name` values are left untouched and
+    /// are treated as having no display name.
+    pub fn display_name(&self) -> Option<&str> {
+        self.metadata.0.as_object()?.get("name")?.as_str()
+    }
+
     /// Find an entry by ID.
     pub fn entry(&self, id: EntryId) -> Option<&SessionEntry> {
         self.entries.iter().find(|entry| entry.id == id)
@@ -178,6 +186,16 @@ impl SessionSnapshot {
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     sessions_dir: PathBuf,
+}
+
+/// Summary of a persisted session for listings that do not need its entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub created_at_ms: u64,
+    pub display_name: Option<String>,
+    pub entry_count: usize,
+    pub active_leaf: Option<EntryId>,
 }
 
 impl SessionStore {
@@ -235,6 +253,121 @@ impl SessionStore {
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;
         self.load_unlocked(id)
+    }
+
+    /// List persisted sessions, newest first. A malformed session is returned
+    /// as an error rather than silently omitted from the listing.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        let read_dir = match fs::read_dir(&self.sessions_dir) {
+            Ok(read_dir) => read_dir,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(source) => {
+                return Err(SessionError::io(self.sessions_dir.clone(), source));
+            }
+        };
+
+        let mut ids = Vec::new();
+        for result in read_dir {
+            let entry =
+                result.map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|source| SessionError::io(entry.path(), source))?;
+            if !file_type.is_file()
+                || entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if let Ok(id) = stem.parse::<SessionId>() {
+                ids.push(id);
+            }
+        }
+
+        let mut sessions = ids
+            .into_iter()
+            .map(|id| {
+                let snapshot = self.load(id)?;
+                Ok(SessionSummary {
+                    id,
+                    created_at_ms: snapshot.created_at_ms,
+                    display_name: snapshot.display_name().map(str::to_owned),
+                    entry_count: snapshot.entries.len(),
+                    active_leaf: snapshot.active_leaf,
+                })
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        sessions.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+        });
+        Ok(sessions)
+    }
+
+    /// Copy a session's exact JSONL contents to a caller-provided writer.
+    /// The session is held under a shared lock for the duration of the copy;
+    /// this method does not create an output file or directory.
+    pub fn export_jsonl(
+        &self,
+        id: SessionId,
+        writer: &mut impl Write,
+    ) -> Result<u64, SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let mut file = File::open(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.clone(), source)
+            }
+        })?;
+        std::io::copy(&mut file, writer).map_err(SessionError::Export)
+    }
+
+    /// Set the display name stored at `metadata.name`.
+    ///
+    /// This only updates object metadata. Scalar and array metadata return
+    /// `MetadataNotObject` and remain unchanged.
+    pub fn set_display_name(
+        &self,
+        id: SessionId,
+        name: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let metadata = snapshot
+            .metadata
+            .0
+            .as_object_mut()
+            .ok_or(SessionError::MetadataNotObject(id))?;
+        metadata.insert("name".into(), Value::String(name.into()));
+        self.persist(&snapshot)
+    }
+
+    /// Remove `metadata.name`, returning whether the field was present.
+    ///
+    /// This only operates on object metadata. Scalar and array metadata return
+    /// `MetadataNotObject` and remain unchanged.
+    pub fn remove_display_name(&self, id: SessionId) -> Result<bool, SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let metadata = snapshot
+            .metadata
+            .0
+            .as_object_mut()
+            .ok_or(SessionError::MetadataNotObject(id))?;
+        if metadata.remove("name").is_none() {
+            return Ok(false);
+        }
+        self.persist(&snapshot)?;
+        Ok(true)
     }
 
     /// Append an entry to the active branch and atomically persist the updated
@@ -588,6 +721,8 @@ pub enum SessionError {
     },
     #[error("session {0} does not exist")]
     SessionNotFound(SessionId),
+    #[error("session {0} metadata is not a JSON object")]
+    MetadataNotObject(SessionId),
     #[error("entry {0} does not exist in this session")]
     EntryNotFound(EntryId),
     #[error("entry {0} is not a current branch leaf")]
@@ -621,6 +756,8 @@ pub enum SessionError {
     HomeDirectoryUnavailable,
     #[error("could not serialize session record: {0}")]
     Serialize(#[source] serde_json::Error),
+    #[error("could not write exported session JSONL: {0}")]
+    Export(#[source] std::io::Error),
 }
 
 impl SessionError {
