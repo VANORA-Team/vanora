@@ -48,6 +48,15 @@ impl MistralProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|api_key| api_key.expose_secret())
+            .unwrap_or(&self.api_key);
+        if api_key.is_empty() {
+            bail!("No API key for provider: mistral");
+        }
+
         let model_record = find_model("mistral", &self.model);
         // Pi decides whether to send image content from the selected model's
         // declared input modalities. Unknown model IDs have no local modality
@@ -196,11 +205,6 @@ impl MistralProvider {
         }
 
         let endpoint = mistral_endpoint(&self.base_url)?;
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map(|api_key| api_key.expose_secret())
-            .unwrap_or(&self.api_key);
         let (headers, wire_headers) = mistral_request_headers(
             model_record.as_ref(),
             api_key,
@@ -272,9 +276,6 @@ impl MistralProvider {
             };
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
-            }
-            if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
-                bail!("Mistral streaming error: {error}");
             }
             if let Some(reported_usage) = payload.get("usage").and_then(mistral_usage) {
                 usage = Some(reported_usage);
@@ -413,6 +414,7 @@ struct MistralSseReader {
     response: MistralResponse,
     buffer: Vec<u8>,
     finished: bool,
+    first_frame: bool,
 }
 
 impl MistralSseReader {
@@ -421,6 +423,18 @@ impl MistralSseReader {
             response,
             buffer: Vec::new(),
             finished: false,
+            first_frame: true,
+        }
+    }
+
+    fn frame_data(&mut self, frame: &[u8]) -> Option<String> {
+        let frame = String::from_utf8_lossy(frame);
+        let initial = self.first_frame;
+        self.first_frame = false;
+        if initial {
+            mistral_frame_data(frame.strip_prefix('\u{feff}').unwrap_or(&frame))
+        } else {
+            mistral_frame_data(&frame)
         }
     }
 
@@ -435,7 +449,7 @@ impl MistralSseReader {
             if let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&self.buffer) {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
                 self.buffer.drain(..delimiter_len);
-                if let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&frame)) {
+                if let Some(data) = self.frame_data(&frame) {
                     return Ok(Some(data));
                 }
                 continue;
@@ -456,7 +470,7 @@ impl MistralSseReader {
                     return Ok(None);
                 }
                 let frame = std::mem::take(&mut self.buffer);
-                return Ok(mistral_frame_data(&String::from_utf8_lossy(&frame)));
+                return Ok(self.frame_data(&frame));
             };
             self.buffer.extend_from_slice(&chunk);
         }
