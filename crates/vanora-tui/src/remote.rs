@@ -1,0 +1,282 @@
+//! Authenticated client for Vanora's HTTP and WebSocket session APIs.
+//!
+//! The transport carries the shared `vanora-protocol` records without coupling
+//! this client to the TUI's local session worker or presentation state.
+
+use std::str::FromStr;
+
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
+use reqwest::{Client as HttpClient, Url};
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue, http::header},
+};
+use vanora_protocol::{PROTOCOL_VERSION, RpcInputRecord, RpcOutputRecord};
+
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v2";
+
+type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type SessionSocketWriter = SplitSink<SessionSocket, Message>;
+type SessionSocketReader = SplitStream<SessionSocket>;
+
+/// Authenticated access to a Vanora server.
+///
+/// The bearer token is deliberately omitted from formatting and error
+/// messages. Server URLs may include a path prefix, but cannot include user
+/// information, a query, or a fragment.
+#[derive(Clone)]
+pub struct RemoteServerClient {
+    base_url: Url,
+    bearer_token: String,
+    http: HttpClient,
+}
+
+impl RemoteServerClient {
+    /// Create a client for an `http` or `https` Vanora server URL.
+    pub fn new(server_url: &str, bearer_token: impl Into<String>) -> Result<Self> {
+        let mut base_url = Url::parse(server_url).context("parse Vanora server URL")?;
+        if !matches!(base_url.scheme(), "http" | "https") {
+            bail!("Vanora server URL must use http or https");
+        }
+        if base_url.host_str().is_none() {
+            bail!("Vanora server URL must include a host");
+        }
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            bail!("Vanora server URL must not contain user information");
+        }
+        if base_url.query().is_some() || base_url.fragment().is_some() {
+            bail!("Vanora server URL must not contain a query or fragment");
+        }
+
+        let bearer_token = bearer_token.into();
+        if bearer_token.trim().is_empty() {
+            bail!("Vanora server bearer token must not be empty");
+        }
+        HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+            .context("Vanora server bearer token is not valid for an HTTP header")?;
+
+        // Ensure endpoint segments append below any reverse-proxy path prefix.
+        if !base_url.path().ends_with('/') {
+            let path = format!("{}/", base_url.path());
+            base_url.set_path(&path);
+        }
+
+        Ok(Self {
+            base_url,
+            bearer_token,
+            http: HttpClient::new(),
+        })
+    }
+
+    /// List session IDs available to this authenticated principal.
+    pub async fn list_sessions(&self) -> Result<Vec<String>> {
+        let url = self.endpoint(&["v2", "sessions"])?;
+        let response: SessionListResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list Vanora server sessions")?;
+        check_protocol_version(response.protocol_version)?;
+        if response
+            .sessions
+            .iter()
+            .any(|session_id| session_id.is_empty())
+        {
+            bail!("Vanora server returned an empty session ID");
+        }
+        Ok(response.sessions)
+    }
+
+    /// Create a session using the server's configured runtime.
+    pub async fn create_session(&self) -> Result<String> {
+        let url = self.endpoint(&["v2", "sessions"])?;
+        let response: CreatedSessionResponse = self
+            .get_json(self.http.post(url))
+            .await
+            .context("create Vanora server session")?;
+        check_protocol_version(response.protocol_version)?;
+        if response.session_id.is_empty() {
+            bail!("Vanora server returned an empty session ID");
+        }
+        Ok(response.session_id)
+    }
+
+    /// Open the versioned WebSocket for one existing session.
+    pub async fn connect_session(&self, session_id: &str) -> Result<RemoteSessionConnection> {
+        if session_id.is_empty() {
+            bail!("Vanora session ID must not be empty");
+        }
+
+        let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
+        let websocket_scheme = match websocket_url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => bail!("Vanora server URL must use http or https"),
+        };
+        websocket_url
+            .set_scheme(websocket_scheme)
+            .map_err(|_| anyhow::anyhow!("could not convert server URL to WebSocket URL"))?;
+
+        let mut request = websocket_url
+            .as_str()
+            .into_client_request()
+            .context("build Vanora session WebSocket request")?;
+        let authorization = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))
+            .context("Vanora server bearer token is not valid for a WebSocket header")?;
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(WEBSOCKET_SUBPROTOCOL),
+        );
+
+        let (socket, response) = connect_async(request)
+            .await
+            .context("connect to Vanora session WebSocket")?;
+        let selected_protocol = response
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok());
+        if selected_protocol != Some(WEBSOCKET_SUBPROTOCOL) {
+            bail!("Vanora server did not negotiate the {WEBSOCKET_SUBPROTOCOL} protocol");
+        }
+
+        let (writer, reader) = socket.split();
+        Ok(RemoteSessionConnection {
+            session_id: session_id.to_owned(),
+            writer: RemoteSessionWriter { socket: writer },
+            reader: RemoteSessionReader { socket: reader },
+        })
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Result<Url> {
+        let mut url = self.base_url.clone();
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Vanora server URL cannot contain path segments"))?;
+            path.pop_if_empty();
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        Ok(url)
+    }
+
+    async fn get_json<T>(&self, request: reqwest::RequestBuilder) -> Result<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let response = request
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await
+            .context("send authenticated request to Vanora server")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Vanora server returned HTTP {status}");
+        }
+        response
+            .json()
+            .await
+            .context("decode Vanora server response")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionListResponse {
+    protocol_version: u32,
+    sessions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedSessionResponse {
+    protocol_version: u32,
+    session_id: String,
+}
+
+fn check_protocol_version(version: u32) -> Result<()> {
+    if version != PROTOCOL_VERSION {
+        bail!(
+            "Vanora protocol version mismatch: server is {version}, client is {PROTOCOL_VERSION}"
+        );
+    }
+    Ok(())
+}
+
+/// A connected session socket, split into independently usable read/write
+/// halves so a client can wait for server events while sending commands.
+pub struct RemoteSessionConnection {
+    session_id: String,
+    writer: RemoteSessionWriter,
+    reader: RemoteSessionReader,
+}
+
+impl RemoteSessionConnection {
+    /// Return the ID of the attached session.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Split this connection into the WebSocket command writer and event reader.
+    pub fn into_parts(self) -> (RemoteSessionWriter, RemoteSessionReader) {
+        (self.writer, self.reader)
+    }
+}
+
+/// WebSocket half for sending typed Vanora RPC records.
+pub struct RemoteSessionWriter {
+    socket: SessionSocketWriter,
+}
+
+impl RemoteSessionWriter {
+    /// Serialize and send one protocol command or interaction response.
+    pub async fn send_record(&mut self, record: RpcInputRecord) -> Result<()> {
+        let record = serde_json::to_string(&record).context("serialize Vanora RPC input")?;
+        self.socket
+            .send(Message::Text(record.into()))
+            .await
+            .context("send Vanora WebSocket record")
+    }
+
+    /// Close the WebSocket command stream.
+    pub async fn close(&mut self) -> Result<()> {
+        self.socket
+            .close()
+            .await
+            .context("close Vanora session WebSocket")
+    }
+}
+
+/// WebSocket half for receiving typed Vanora RPC records.
+pub struct RemoteSessionReader {
+    socket: SessionSocketReader,
+}
+
+impl RemoteSessionReader {
+    /// Receive the next protocol record, or `None` when the server closes the
+    /// WebSocket. Binary and malformed server messages are reported as errors.
+    pub async fn receive_record(&mut self) -> Result<Option<RpcOutputRecord>> {
+        loop {
+            match self.socket.next().await {
+                None | Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Err(error)) => return Err(error).context("read Vanora session WebSocket"),
+                Some(Ok(Message::Text(text))) => {
+                    let record = serde_json::from_str(text.as_str())
+                        .context("decode Vanora WebSocket record")?;
+                    return Ok(Some(record));
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    bail!("Vanora server sent a binary WebSocket record; expected JSON text");
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
