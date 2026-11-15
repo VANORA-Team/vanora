@@ -352,10 +352,12 @@ impl OpenAiCodexResponsesProvider {
             let Some(event_text) = event_text else {
                 continue;
             };
-            saw_event = true;
             let payload: Value = match serde_json::from_str(&event_text) {
                 Ok(payload) => payload,
                 Err(error) => {
+                    // Pi treats malformed WebSocket JSON as a protocol error and does
+                    // not try SSE, even when it was the first received frame.
+                    saw_event = true;
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
                         error: error.context("parse OpenAI Codex WebSocket event"),
@@ -365,11 +367,21 @@ impl OpenAiCodexResponsesProvider {
                 }
             };
             if let Some(error) = codex_api_error(&payload) {
+                // Pi's output-start wrapper sees yielded events only. A first
+                // websocket_connection_limit_reached error is thrown before yield,
+                // so it can retry with full context and later fall back to SSE.
+                let retry_connection_limit =
+                    error.code.as_deref() == Some(CODEX_WEBSOCKET_CONNECTION_LIMIT) && !saw_event;
                 let retry_with_full_context = match error.code.as_deref() {
                     Some(CODEX_PREVIOUS_RESPONSE_NOT_FOUND) => true,
                     Some(CODEX_WEBSOCKET_CONNECTION_LIMIT) => !saw_event,
                     _ => false,
                 };
+                if !retry_connection_limit {
+                    // Other API errors are non-transport errors in Pi and must not
+                    // be converted to an SSE fallback, even before a yielded event.
+                    saw_event = true;
+                }
                 let error = anyhow::Error::new(error);
                 clear_websocket_session(&mut state);
                 return Err(WebSocketFailure {
@@ -378,6 +390,9 @@ impl OpenAiCodexResponsesProvider {
                     retry_with_full_context,
                 });
             }
+            // Pi skips JSON objects without a string `type` without starting the
+            // output stream. Typed events, including unknown event types, do start it.
+            saw_event |= payload.get("type").and_then(Value::as_str).is_some();
             if let Err(error) = accumulator.consume(payload, on_text) {
                 clear_websocket_session(&mut state);
                 return Err(WebSocketFailure {
