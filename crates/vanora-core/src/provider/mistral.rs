@@ -1,6 +1,6 @@
 //! Native Mistral Conversations streaming adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
@@ -34,13 +34,14 @@ impl MistralProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let messages = transform_mistral_transcript(messages);
         let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
         let mut tool_names = HashMap::<String, String>::new();
         if !system.is_empty() {
             chat_messages.push(json!({"role": "system", "content": system}));
         }
-        for message in messages {
+        for message in &messages {
             match message {
                 Message::User(content) => {
                     chat_messages.push(json!({"role": "user", "content": content}));
@@ -70,7 +71,7 @@ impl MistralProvider {
                         continue;
                     }
 
-                    let mut assistant = json!({"role": "assistant"});
+                    let mut assistant = json!({"role": "assistant", "prefix": false});
                     if !content_parts.is_empty() {
                         assistant["content"] = Value::Array(content_parts);
                     }
@@ -83,6 +84,7 @@ impl MistralProvider {
                                     json!({
                                         "id": normalize_id.normalize(&call.id),
                                         "type": "function",
+                                        "index": 0,
                                         "function": {
                                             "name": call.name,
                                             "arguments": call.input.to_string()
@@ -230,9 +232,8 @@ impl MistralProvider {
             Some("length" | "model_length") => "length",
             Some("tool_calls") => "toolUse",
             Some("error") => bail!("Provider stopped with: error (server error)"),
-            // pi-ai's Mistral adapter defaults missing and unrecognized finish
-            // reasons to `stop`.
-            Some(_) | None => "stop",
+            Some(reason) => bail!("Provider stopped with: {reason}"),
+            None => bail!("Mistral stream ended without a finish reason"),
         };
 
         let tool_calls = tool_calls
@@ -307,9 +308,82 @@ fn mistral_frame_data(frame: &str) -> Option<String> {
     (!data.trim().is_empty()).then(|| data.trim().to_owned())
 }
 
+/// Apply the transcript repair rules from pi-ai's `transformMessages` that fit
+/// the current text-only message contract.
+fn transform_mistral_transcript(messages: &[Message]) -> Vec<Message> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls = Vec::<(String, String)>::new();
+    let mut existing_tool_result_ids = HashSet::<String>::new();
+
+    for message in messages {
+        match message {
+            Message::Assistant {
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                close_mistral_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+                if !tool_calls.is_empty() {
+                    pending_tool_calls = tool_calls
+                        .iter()
+                        .map(|call| (call.id.clone(), call.name.clone()))
+                        .collect();
+                    existing_tool_result_ids.clear();
+                }
+                result.push(message.clone());
+            }
+            Message::ToolResult { id, .. } => {
+                existing_tool_result_ids.insert(id.clone());
+                result.push(message.clone());
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {
+                close_mistral_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                result.push(message.clone());
+            }
+        }
+    }
+    close_mistral_tool_calls(
+        &mut result,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    result
+}
+
+fn close_mistral_tool_calls(
+    result: &mut Vec<Message>,
+    pending_tool_calls: &mut Vec<(String, String)>,
+    existing_tool_result_ids: &mut HashSet<String>,
+) {
+    if pending_tool_calls.is_empty() {
+        return;
+    }
+    for (id, _) in pending_tool_calls.drain(..) {
+        if !existing_tool_result_ids.contains(&id) {
+            result.push(Message::ToolResult {
+                id,
+                content: "No result provided".to_owned(),
+                is_error: true,
+            });
+        }
+    }
+    existing_tool_result_ids.clear();
+}
+
 fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     let object = value.as_object()?;
-    let input_tokens = object
+    let reported_input_tokens = object
         .get("prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
@@ -317,6 +391,43 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
         .get("completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
+    let raw_cached_tokens = object
+        .get("promptTokensDetails")
+        .and_then(|details| details.get("cachedTokens"))
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            object
+                .get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .filter(|value| !value.is_null())
+        })
+        .or_else(|| {
+            object
+                .get("promptTokenDetails")
+                .and_then(|details| details.get("cachedTokens"))
+                .filter(|value| !value.is_null())
+        })
+        .or_else(|| {
+            object
+                .get("prompt_token_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .filter(|value| !value.is_null())
+        })
+        .or_else(|| {
+            object
+                .get("numCachedTokens")
+                .filter(|value| !value.is_null())
+        })
+        .or_else(|| {
+            object
+                .get("num_cached_tokens")
+                .filter(|value| !value.is_null())
+        });
+    let cache_read_tokens = raw_cached_tokens
+        .and_then(Value::as_u64)
+        .unwrap_or_default()
+        .min(reported_input_tokens);
+    let input_tokens = reported_input_tokens.saturating_sub(cache_read_tokens);
     let total_tokens = object
         .get("total_tokens")
         .and_then(Value::as_u64)
@@ -324,12 +435,14 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     Some(ProviderUsage {
         input_tokens,
         output_tokens,
-        cache_read_tokens: 0,
+        cache_read_tokens,
         cache_write_tokens: 0,
         total_tokens: if total_tokens > 0 {
             total_tokens
         } else {
-            input_tokens.saturating_add(output_tokens)
+            input_tokens
+                .saturating_add(output_tokens)
+                .saturating_add(cache_read_tokens)
         },
     })
 }
@@ -351,7 +464,11 @@ async fn check_mistral_response(response: Response) -> Result<Response> {
     let body = response.text().await.unwrap_or_default();
     let body = truncate_chars(body.trim(), MAX_MISTRAL_ERROR_BODY_CHARS);
     if body.is_empty() {
-        bail!("Mistral API error ({status})");
+        let detail = status
+            .canonical_reason()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Request failed with status {status}"));
+        bail!("Mistral API error ({status}): {detail}");
     }
     bail!("Mistral API error ({status}): {body}");
 }
