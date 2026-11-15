@@ -17,7 +17,9 @@ pub mod subagent_runtime;
 pub mod subagents;
 pub mod tools;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
@@ -51,6 +53,270 @@ pub use subagent_runtime::{
 };
 pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
 pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
+
+/// Whether a prompt submitted during an active run should interrupt at the
+/// next steering boundary or wait until the current work is complete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptBehavior {
+    Steer,
+    FollowUp,
+}
+
+/// Result of dispatching a prompt through an agent session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDisposition {
+    Started,
+    Queued,
+    Handled,
+}
+
+/// Result of adding input to a running session's queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputDisposition {
+    Queued,
+    Handled,
+}
+
+/// Number of queued messages drained at each steering or follow-up boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    All,
+    #[default]
+    OneAtATime,
+}
+
+/// Current queue contents and lifecycle state for an agent session.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct AgentQueueSnapshot {
+    pub running: bool,
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+}
+
+/// Messages removed from both pending queues.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ClearedQueue {
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    running: bool,
+    steering: VecDeque<String>,
+    follow_up: VecDeque<String>,
+    steering_mode: QueueMode,
+    follow_up_mode: QueueMode,
+    cancellation: Option<CancellationToken>,
+}
+
+struct QueueController {
+    state: Mutex<PendingQueue>,
+    updates: watch::Sender<AgentQueueSnapshot>,
+}
+
+/// Cloneable controls for steering a session while its owner is running a
+/// prompt. The conversation itself remains owned by `AgentSession`.
+#[derive(Clone)]
+pub struct AgentQueueHandle(Arc<QueueController>);
+
+fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
+    AgentQueueSnapshot {
+        running: state.running,
+        steering: state.steering.iter().cloned().collect(),
+        follow_up: state.follow_up.iter().cloned().collect(),
+        steering_mode: state.steering_mode,
+        follow_up_mode: state.follow_up_mode,
+    }
+}
+
+impl AgentQueueHandle {
+    fn new() -> Self {
+        let state = PendingQueue::default();
+        let (updates, _) = watch::channel(queue_snapshot(&state));
+        Self(Arc::new(QueueController {
+            state: Mutex::new(state),
+            updates,
+        }))
+    }
+
+    fn publish(&self, state: &PendingQueue) {
+        self.0.updates.send_replace(queue_snapshot(state));
+    }
+
+    /// Submit a prompt while a run is active. Pi-style prompt submission needs
+    /// an explicit behavior while streaming; idle prompts start through
+    /// `AgentSession::prompt` instead.
+    pub fn prompt(
+        &self,
+        prompt: impl Into<String>,
+        streaming_behavior: Option<PromptBehavior>,
+    ) -> Result<PromptDisposition> {
+        let mut state = queue_lock(&self.0.state);
+        if !state.running {
+            anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
+        }
+        let behavior = streaming_behavior.ok_or_else(|| {
+            anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
+        })?;
+        match behavior {
+            PromptBehavior::Steer => state.steering.push_back(prompt.into()),
+            PromptBehavior::FollowUp => state.follow_up.push_back(prompt.into()),
+        }
+        self.publish(&state);
+        Ok(PromptDisposition::Queued)
+    }
+
+    /// Queue steering input, delivered after the current assistant/tool turn
+    /// and before the next model request.
+    pub fn steer(&self, message: impl Into<String>) -> QueuedInputDisposition {
+        let mut state = queue_lock(&self.0.state);
+        state.steering.push_back(message.into());
+        self.publish(&state);
+        QueuedInputDisposition::Queued
+    }
+
+    /// Queue input to run after the current work and any steering messages.
+    pub fn follow_up(&self, message: impl Into<String>) -> QueuedInputDisposition {
+        let mut state = queue_lock(&self.0.state);
+        state.follow_up.push_back(message.into());
+        self.publish(&state);
+        QueuedInputDisposition::Queued
+    }
+
+    /// Request cancellation of the active provider/tool operation.
+    pub fn abort(&self) {
+        let cancellation = queue_lock(&self.0.state).cancellation.clone();
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    /// Remove all pending steering and follow-up input.
+    pub fn clear_queue(&self) -> ClearedQueue {
+        let mut state = queue_lock(&self.0.state);
+        let cleared = ClearedQueue {
+            steering: state.steering.drain(..).collect(),
+            follow_up: state.follow_up.drain(..).collect(),
+        };
+        self.publish(&state);
+        cleared
+    }
+
+    /// Set how many steering inputs are delivered at each poll boundary.
+    pub fn set_steering_mode(&self, mode: QueueMode) {
+        let mut state = queue_lock(&self.0.state);
+        state.steering_mode = mode;
+        self.publish(&state);
+    }
+
+    /// Set how many follow-up inputs are delivered when the agent would stop.
+    pub fn set_follow_up_mode(&self, mode: QueueMode) {
+        let mut state = queue_lock(&self.0.state);
+        state.follow_up_mode = mode;
+        self.publish(&state);
+    }
+
+    /// Read current running state, queue contents, and queue modes.
+    pub fn snapshot(&self) -> AgentQueueSnapshot {
+        queue_snapshot(&queue_lock(&self.0.state))
+    }
+
+    /// Subscribe to changes in queue contents, modes, or running state.
+    pub fn subscribe(&self) -> watch::Receiver<AgentQueueSnapshot> {
+        self.0.updates.subscribe()
+    }
+
+    /// Wait until the active run and its final event delivery have settled.
+    pub async fn wait_for_idle(&self) {
+        let mut updates = self.subscribe();
+        while updates.borrow().running {
+            if updates.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn start(&self, cancellation: CancellationToken) -> Result<()> {
+        let mut state = queue_lock(&self.0.state);
+        if state.running {
+            anyhow::bail!("agent is already processing");
+        }
+        state.running = true;
+        state.cancellation = Some(cancellation);
+        self.publish(&state);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut state = queue_lock(&self.0.state);
+        state.running = false;
+        state.cancellation = None;
+        self.publish(&state);
+    }
+
+    pub(crate) fn take_steering(&self) -> Vec<String> {
+        let mut state = queue_lock(&self.0.state);
+        let count = match state.steering_mode {
+            QueueMode::All => state.steering.len(),
+            QueueMode::OneAtATime => {
+                if state.steering.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        let messages = state.steering.drain(..count).collect();
+        self.publish(&state);
+        messages
+    }
+
+    pub(crate) fn take_follow_up(&self) -> Vec<String> {
+        let mut state = queue_lock(&self.0.state);
+        let count = match state.follow_up_mode {
+            QueueMode::All => state.follow_up.len(),
+            QueueMode::OneAtATime => {
+                if state.follow_up.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        let messages = state.follow_up.drain(..count).collect();
+        self.publish(&state);
+        messages
+    }
+
+    pub(crate) fn settle_if_empty(&self) -> bool {
+        let mut state = queue_lock(&self.0.state);
+        if !state.steering.is_empty() || !state.follow_up.is_empty() {
+            return false;
+        }
+        state.running = false;
+        state.cancellation = None;
+        self.publish(&state);
+        true
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        let state = queue_lock(&self.0.state);
+        !state.steering.is_empty() || !state.follow_up.is_empty()
+    }
+}
 
 /// Policy used to decide whether tools that can change external state may run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -294,6 +560,7 @@ pub struct AgentSession {
     goal: GoalState,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
+    queue: AgentQueueHandle,
 }
 
 struct Persistence {
@@ -322,6 +589,7 @@ impl AgentSession {
             goal: GoalState::default(),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
+            queue: AgentQueueHandle::new(),
         })
     }
 
@@ -392,6 +660,13 @@ impl AgentSession {
         &self.goal
     }
 
+    /// Return cloneable queue, cancellation, and idle controls for this
+    /// session. A frontend can retain this handle while another task owns the
+    /// mutable `AgentSession` and runs prompts.
+    pub fn queue_handle(&self) -> AgentQueueHandle {
+        self.queue.clone()
+    }
+
     /// Submit one prompt while retaining prior turns in this conversation.
     pub async fn prompt<F>(&mut self, prompt: String, sink: &mut F) -> Result<()>
     where
@@ -399,6 +674,21 @@ impl AgentSession {
     {
         let cancellation = CancellationToken::new();
         self.prompt_with_cancel(prompt, &cancellation, sink).await
+    }
+
+    /// Submit one prompt and report that it started immediately. Concurrent
+    /// submissions should use the session's [`AgentQueueHandle`] and specify a
+    /// steering or follow-up behavior.
+    pub async fn prompt_with_disposition<F>(
+        &mut self,
+        prompt: String,
+        sink: &mut F,
+    ) -> Result<PromptDisposition>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        self.prompt(prompt, sink).await?;
+        Ok(PromptDisposition::Started)
     }
 
     /// Submit one prompt that can be cancelled through a shared token.
@@ -413,57 +703,88 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
-        sink(AgentEvent::AgentStart)?;
-        let Self {
-            provider,
-            tool_dir,
-            messages,
-            persistence,
-            permission_mode,
-            interaction,
-            goal,
-            session_allowed_tools,
-            subagent_config,
-        } = self;
-        let persistence = persistence.as_ref();
-        let mut persist = |message: &model::Message| -> Result<()> {
-            if let Some(persistence) = persistence {
-                let data = serde_json::to_value(message)?;
-                persistence.store.append(persistence.id, "message", data)?;
+        let queue = self.queue.clone();
+        queue.start(cancellation.clone())?;
+        let result = async {
+            sink(AgentEvent::AgentStart)?;
+            let Self {
+                provider,
+                tool_dir,
+                messages,
+                persistence,
+                permission_mode,
+                interaction,
+                goal,
+                session_allowed_tools,
+                subagent_config,
+                ..
+            } = self;
+            let persistence = persistence.as_ref();
+            let mut persist = |message: &model::Message| -> Result<()> {
+                if let Some(persistence) = persistence {
+                    let data = serde_json::to_value(message)?;
+                    persistence.store.append(persistence.id, "message", data)?;
+                }
+                Ok(())
+            };
+            let mut persist_goal = |goal: &GoalState| -> Result<()> {
+                if let Some(persistence) = persistence {
+                    persistence.store.append(
+                        persistence.id,
+                        "goal_state",
+                        serde_json::to_value(goal)?,
+                    )?;
+                }
+                Ok(())
+            };
+
+            let mut next_prompt = Some(prompt);
+            loop {
+                let cancelled = agent::run_prompt_with_queue(
+                    provider,
+                    messages,
+                    tool_dir,
+                    *permission_mode,
+                    interaction.as_ref(),
+                    session_allowed_tools,
+                    goal,
+                    subagent_config,
+                    next_prompt.take(),
+                    cancellation,
+                    agent::SYSTEM_PROMPT,
+                    None,
+                    &mut persist,
+                    &mut persist_goal,
+                    &queue,
+                    sink,
+                )
+                .await?;
+                if cancelled {
+                    return Ok(true);
+                }
+
+                sink(AgentEvent::AgentEnd)?;
+                if queue.settle_if_empty() {
+                    return Ok(false);
+                }
+
+                if !queue.has_pending() && queue.settle_if_empty() {
+                    return Ok(false);
+                }
+
+                // Input queued by an `agent_end` observer starts one more pass
+                // against the same transcript before the session settles.
+                sink(AgentEvent::AgentStart)?;
             }
-            Ok(())
-        };
-        let mut persist_goal = |goal: &GoalState| -> Result<()> {
-            if let Some(persistence) = persistence {
-                persistence.store.append(
-                    persistence.id,
-                    "goal_state",
-                    serde_json::to_value(goal)?,
-                )?;
-            }
-            Ok(())
-        };
-        let result = agent::run_prompt(
-            provider,
-            messages,
-            tool_dir,
-            *permission_mode,
-            interaction.as_ref(),
-            session_allowed_tools,
-            goal,
-            subagent_config,
-            prompt,
-            cancellation,
-            agent::SYSTEM_PROMPT,
-            None,
-            &mut persist,
-            &mut persist_goal,
-            sink,
-        )
+        }
         .await;
+
+        // Cancellation and errors retain queued input for the next prompt but
+        // always release waiters observing this run's idle state.
+        queue.finish();
         match result {
             Ok(true) => Ok(()),
-            Ok(false) => sink(AgentEvent::AgentEnd),
+            Ok(false) => Ok(()),
             Err(error) => {
                 let _ = sink(AgentEvent::AgentError {
                     message: format!("{error:#}"),

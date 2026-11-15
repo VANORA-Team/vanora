@@ -6,7 +6,8 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::{
-    AgentEvent, CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig,
+    AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
+    SubagentConfig,
     model::{Message, ToolCall},
     provider::ProviderClient,
     tools,
@@ -36,11 +37,119 @@ pub(crate) async fn run_prompt<F>(
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
+    run_prompt_inner(
+        provider,
+        messages,
+        tool_dir,
+        permission_mode,
+        interaction,
+        session_allowed_tools,
+        goal,
+        subagent_config,
+        Some(prompt),
+        cancellation,
+        system_prompt,
+        allowed_tools,
+        persist,
+        persist_goal,
+        None,
+        sink,
+    )
+    .await
+}
+
+pub(crate) async fn run_prompt_with_queue<F>(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    tool_dir: &Path,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    subagent_config: &SubagentConfig,
+    prompt: Option<String>,
+    cancellation: &CancellationToken,
+    system_prompt: &str,
+    allowed_tools: Option<&HashSet<String>>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    queue: &AgentQueueHandle,
+    sink: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    run_prompt_inner(
+        provider,
+        messages,
+        tool_dir,
+        permission_mode,
+        interaction,
+        session_allowed_tools,
+        goal,
+        subagent_config,
+        prompt,
+        cancellation,
+        system_prompt,
+        allowed_tools,
+        persist,
+        persist_goal,
+        Some(queue),
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt_inner<F>(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    tool_dir: &Path,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    subagent_config: &SubagentConfig,
+    prompt: Option<String>,
+    cancellation: &CancellationToken,
+    system_prompt: &str,
+    allowed_tools: Option<&HashSet<String>>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    queue: Option<&AgentQueueHandle>,
+    sink: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
     let tool_specs = tools::definitions_for(allowed_tools)?;
-    append_message(messages, Message::User(prompt), persist)?;
+    let starting_from_queue = prompt.is_none();
+    let continuing_assistant_tail = starting_from_queue
+        && messages
+            .last()
+            .is_some_and(|message| matches!(message, Message::Assistant { .. }));
+    if let Some(prompt) = prompt {
+        append_message(messages, Message::User(prompt), persist)?;
+    }
     for turn in 1..=MAX_TURNS {
         if cancellation.is_cancelled() {
             return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+        }
+
+        // Pi drains steering at the initial request boundary and after every
+        // completed assistant/tool turn, but never aborts the in-flight model
+        // request merely because new steering arrived.
+        if let Some(queue) = queue {
+            let mut steering = queue.take_steering();
+            if turn == 1 && continuing_assistant_tail && steering.is_empty() {
+                steering = queue.take_follow_up();
+            }
+            if turn == 1 && starting_from_queue && steering.is_empty() {
+                return Ok(false);
+            }
+            for message in steering {
+                append_message(messages, Message::User(message), persist)?;
+            }
         }
 
         sink(AgentEvent::TurnStart { turn })?;
@@ -101,6 +210,23 @@ where
                 stop_reason,
                 response_id,
             })?;
+            if let Some(queue) = queue {
+                let steering = queue.take_steering();
+                if !steering.is_empty() {
+                    for message in steering {
+                        append_message(messages, Message::User(message), persist)?;
+                    }
+                    continue;
+                }
+
+                let follow_up = queue.take_follow_up();
+                if !follow_up.is_empty() {
+                    for message in follow_up {
+                        append_message(messages, Message::User(message), persist)?;
+                    }
+                    continue;
+                }
+            }
             return Ok(false);
         }
 
