@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::CancellationToken;
+use crate::{CancellationToken, classifier::ClassifierClientIdentity};
 
 const OPENROUTER_IMAGES_API: &str = "openrouter-images";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -110,6 +110,8 @@ pub struct ImagesContext {
 #[derive(Clone)]
 pub struct ImagesOptions {
     pub api_key: Option<String>,
+    /// User-Agent and provider attribution headers for this request.
+    pub identity: Option<ImagesClientIdentity>,
     /// Additional headers override model-level headers; `None` removes a model header.
     pub headers: BTreeMap<String, Option<String>>,
     pub timeout: Option<Duration>,
@@ -124,6 +126,10 @@ pub struct ImagesOptions {
     /// Response hook, called for a successful HTTP response before decoding it.
     pub on_response: Option<ImagesResponseHook>,
 }
+
+/// Client identity accepted by image requests. This shares the same identity
+/// shape and formatting rules as classifier requests.
+pub type ImagesClientIdentity = ClassifierClientIdentity;
 
 /// Future returned by an image request payload hook.
 pub type ImagesPayloadHookFuture =
@@ -152,6 +158,7 @@ impl std::fmt::Debug for ImagesOptions {
         formatter
             .debug_struct("ImagesOptions")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("identity", &self.identity)
             .field("headers", &self.headers)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
@@ -167,6 +174,7 @@ impl Default for ImagesOptions {
     fn default() -> Self {
         Self {
             api_key: None,
+            identity: None,
             headers: BTreeMap::new(),
             timeout: None,
             max_retries: None,
@@ -771,6 +779,14 @@ fn backoff_delay(retry_index: u32) -> Duration {
 
 fn request_headers(model: &ImagesModel, options: &ImagesOptions) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
+    for (name, value) in images_identity_headers(model, options.identity.as_ref()) {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|error| format!("invalid identity header name: {error}"))?;
+        let value = value
+            .parse::<HeaderValue>()
+            .map_err(|error| format!("invalid identity header value: {error}"))?;
+        headers.insert(name, value);
+    }
     for (name, value) in &model.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| format!("invalid provider header name: {error}"))?;
@@ -792,6 +808,27 @@ fn request_headers(model: &ImagesModel, options: &ImagesOptions) -> Result<Heade
         }
     }
     Ok(headers)
+}
+
+fn images_identity_headers(
+    model: &ImagesModel,
+    identity: Option<&ImagesClientIdentity>,
+) -> BTreeMap<String, String> {
+    let identity = identity.cloned().unwrap_or_default();
+    let mut headers = BTreeMap::from([("user-agent".to_owned(), identity.format_user_agent())]);
+    if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
+        if let Some(attribution) = identity.attribution {
+            headers.insert("HTTP-Referer".to_owned(), attribution.url);
+            headers.insert("X-OpenRouter-Title".to_owned(), attribution.name);
+            if !attribution.categories.is_empty() {
+                headers.insert(
+                    "X-OpenRouter-Categories".to_owned(),
+                    attribution.categories.join(","),
+                );
+            }
+        }
+    }
+    headers
 }
 
 fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
