@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pi-cli", "crates/pi-core", "crates/pi-session"]
+members = ["crates/pi-cli", "crates/pi-core", "crates/pi-session", "crates/pi-tui"]
 default-members = ["crates/pi-cli"]
 resolver = "3"
 
