@@ -50,8 +50,6 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::openai_responses_usage;
-
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
@@ -111,11 +109,13 @@ struct WebSocketFailure {
     error: anyhow::Error,
     saw_event: bool,
     retry_with_full_context: bool,
+    remember_sse_fallback: bool,
 }
 
 static CODEX_SESSION_STATES: OnceLock<
     StdMutex<HashMap<CodexWebSocketCacheKey, Arc<Mutex<CodexWebSocketState>>>>,
 > = OnceLock::new();
+static CODEX_SSE_FALLBACK_SESSIONS: OnceLock<StdMutex<BTreeSet<String>>> = OnceLock::new();
 static NEXT_CODEX_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Responses adapter for the ChatGPT Codex backend.
@@ -328,6 +328,22 @@ impl OpenAiCodexResponsesProvider {
                 )
                 .await;
         }
+        if codex_sse_fallback_active(session_id) {
+            return self
+                .complete_sse(
+                    &endpoint,
+                    &request_body,
+                    api_key,
+                    account_id,
+                    grammar_tool_input_properties,
+                    session_id,
+                    model_headers,
+                    options,
+                    call_context,
+                    on_text,
+                )
+                .await;
+        }
         for attempt in 0..2 {
             match self
                 .complete_websocket(
@@ -356,6 +372,7 @@ impl OpenAiCodexResponsesProvider {
                     {
                         return Err(failure.error);
                     }
+                    record_codex_sse_fallback(session_id);
                     return self
                         .complete_sse(
                             &endpoint,
@@ -371,7 +388,12 @@ impl OpenAiCodexResponsesProvider {
                         )
                         .await;
                 }
-                Err(failure) => return Err(failure.error),
+                Err(failure) => {
+                    if failure.remember_sse_fallback && !codex_request_cancelled(options) {
+                        record_codex_sse_fallback(session_id);
+                    }
+                    return Err(failure.error);
+                }
             }
         }
         self.complete_sse(
@@ -416,6 +438,7 @@ impl OpenAiCodexResponsesProvider {
                         error: anyhow::anyhow!("OpenAI Codex request was aborted"),
                         saw_event: false,
                         retry_with_full_context: false,
+                        remember_sse_fallback: false,
                     });
                 }
                 state = shared_state.lock() => state,
@@ -461,6 +484,7 @@ impl OpenAiCodexResponsesProvider {
                         error,
                         saw_event: false,
                         retry_with_full_context: false,
+                        remember_sse_fallback: true,
                     });
                 }
             }
@@ -479,6 +503,7 @@ impl OpenAiCodexResponsesProvider {
                 error: anyhow::anyhow!("Codex WebSocket connection disappeared"),
                 saw_event: false,
                 retry_with_full_context: false,
+                remember_sse_fallback: true,
             });
         };
         let send_result = if let Some(signal) = options.signal.as_ref() {
@@ -499,6 +524,7 @@ impl OpenAiCodexResponsesProvider {
                 error: error.context("send OpenAI Codex WebSocket request"),
                 saw_event: false,
                 retry_with_full_context: false,
+                remember_sse_fallback: true,
             });
         }
 
@@ -517,6 +543,7 @@ impl OpenAiCodexResponsesProvider {
                         error: error.context("read OpenAI Codex WebSocket stream"),
                         saw_event,
                         retry_with_full_context: false,
+                        remember_sse_fallback: true,
                     });
                 }
             };
@@ -530,6 +557,7 @@ impl OpenAiCodexResponsesProvider {
                         ),
                         saw_event,
                         retry_with_full_context: false,
+                        remember_sse_fallback: true,
                     });
                 }
             };
@@ -542,6 +570,7 @@ impl OpenAiCodexResponsesProvider {
                             error,
                             saw_event,
                             retry_with_full_context: false,
+                            remember_sse_fallback: false,
                         })?,
                 ),
                 WebSocketMessage::Ping(payload) => {
@@ -564,6 +593,7 @@ impl OpenAiCodexResponsesProvider {
                                 error: error.context("reply to OpenAI Codex WebSocket ping"),
                                 saw_event,
                                 retry_with_full_context: false,
+                                remember_sse_fallback: true,
                             });
                         }
                     }
@@ -585,6 +615,7 @@ impl OpenAiCodexResponsesProvider {
                         ),
                         saw_event,
                         retry_with_full_context: false,
+                        remember_sse_fallback: true,
                     });
                 }
             };
@@ -602,6 +633,7 @@ impl OpenAiCodexResponsesProvider {
                         error: error.context("parse OpenAI Codex WebSocket event"),
                         saw_event,
                         retry_with_full_context: false,
+                        remember_sse_fallback: false,
                     });
                 }
             };
@@ -619,6 +651,7 @@ impl OpenAiCodexResponsesProvider {
                     error: error.context("OpenAI Codex stream event hook"),
                     saw_event: true,
                     retry_with_full_context: false,
+                    remember_sse_fallback: false,
                 });
             }
             if let Some(error) = codex_api_error(&payload) {
@@ -643,6 +676,7 @@ impl OpenAiCodexResponsesProvider {
                     error,
                     saw_event,
                     retry_with_full_context,
+                    remember_sse_fallback: false,
                 });
             }
             // Pi skips JSON objects without a string `type` without starting the
@@ -654,6 +688,7 @@ impl OpenAiCodexResponsesProvider {
                     error,
                     saw_event,
                     retry_with_full_context: false,
+                    remember_sse_fallback: false,
                 });
             }
             if accumulator.saw_terminal_response {
@@ -669,6 +704,7 @@ impl OpenAiCodexResponsesProvider {
                     error,
                     saw_event,
                     retry_with_full_context: false,
+                    remember_sse_fallback: false,
                 });
             }
         };
@@ -762,7 +798,7 @@ impl OpenAiCodexResponsesProvider {
                 Err(error)
                     if attempt < max_retries
                         && !codex_request_cancelled(options)
-                        && !codex_terminal_rate_limit(&format!("{error:#}")) =>
+                        && !error.to_string().contains("usage limit") =>
                 {
                     codex_retry_sleep(attempt, None, options).await?;
                     continue;
@@ -782,7 +818,7 @@ impl OpenAiCodexResponsesProvider {
                 {
                     if attempt < max_retries
                         && !codex_request_cancelled(options)
-                        && !codex_terminal_rate_limit(&format!("{error:#}"))
+                        && !error.to_string().contains("usage limit")
                     {
                         codex_retry_sleep(attempt, None, options).await?;
                         continue;
@@ -796,10 +832,6 @@ impl OpenAiCodexResponsesProvider {
                 if attempt < max_retries && codex_retryable_status(metadata.status, &body_text) {
                     let delay = codex_retry_after_delay(&metadata);
                     codex_retry_sleep(attempt, delay, options).await?;
-                    continue;
-                }
-                if attempt < max_retries && !codex_terminal_rate_limit(&body_text) {
-                    codex_retry_sleep(attempt, None, options).await?;
                     continue;
                 }
                 bail!("provider returned HTTP {}: {}", metadata.status, body_text);
@@ -917,6 +949,7 @@ struct CodexSseReader {
     response: CodexHttpResponse,
     buffer: Vec<u8>,
     finished: bool,
+    first_frame: bool,
 }
 
 impl CodexSseReader {
@@ -925,6 +958,7 @@ impl CodexSseReader {
             response,
             buffer: Vec::new(),
             finished: false,
+            first_frame: true,
         }
     }
 
@@ -939,7 +973,9 @@ impl CodexSseReader {
             if let Some((frame_end, delimiter_len)) = find_codex_frame_end(&self.buffer) {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
                 self.buffer.drain(..delimiter_len);
-                if let Some(event) = codex_frame_data(&String::from_utf8_lossy(&frame)) {
+                let frame = String::from_utf8_lossy(&frame);
+                let frame = self.codex_frame(&frame);
+                if let Some(event) = codex_frame_data(&frame) {
                     return Ok(Some(event));
                 }
                 continue;
@@ -951,10 +987,20 @@ impl CodexSseReader {
                     return Ok(None);
                 }
                 let frame = std::mem::take(&mut self.buffer);
-                return Ok(codex_frame_data(&String::from_utf8_lossy(&frame)));
+                let frame = String::from_utf8_lossy(&frame);
+                let frame = self.codex_frame(&frame);
+                return Ok(codex_frame_data(&frame));
             };
             self.buffer.extend_from_slice(&chunk);
         }
+    }
+
+    fn codex_frame<'a>(&mut self, frame: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.first_frame {
+            self.first_frame = false;
+            return std::borrow::Cow::Borrowed(frame.strip_prefix('\u{feff}').unwrap_or(frame));
+        }
+        std::borrow::Cow::Borrowed(frame)
     }
 }
 
@@ -989,9 +1035,11 @@ fn codex_frame_data(frame: &str) -> Option<String> {
     let data = frame
         .lines()
         .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line).trim())
         .collect::<Vec<_>>();
-    (!data.is_empty()).then(|| data.join("\n"))
+    let data = data.join("\n");
+    let data = data.trim();
+    (!data.is_empty()).then(|| data.to_owned())
 }
 
 async fn send_codex_request(
@@ -1283,25 +1331,31 @@ fn codex_retryable_status(status: u16, body: &str) -> bool {
         return false;
     }
     matches!(status, 429 | 500 | 502 | 503 | 504)
-        || [
-            "rate limit",
-            "rate_limit",
-            "ratelimit",
-            "overloaded",
-            "service unavailable",
-            "upstream connect",
-            "connection refused",
-        ]
-        .iter()
-        .any(|needle| body.contains(needle))
+        || body.contains("overloaded")
+        || codex_contains_optional_separator(&body, "rate", "limit")
+        || codex_contains_optional_separator(&body, "service", "unavailable")
+        || codex_contains_optional_separator(&body, "upstream", "connect")
+        || codex_contains_optional_separator(&body, "connection", "refused")
+}
+
+fn codex_contains_optional_separator(body: &str, prefix: &str, suffix: &str) -> bool {
+    body.match_indices(prefix).any(|(index, _)| {
+        let remainder = &body[index + prefix.len()..];
+        remainder.starts_with(suffix)
+            || remainder
+                .chars()
+                .next()
+                .filter(|character| !matches!(character, '\n' | '\r'))
+                .is_some_and(|character| remainder[character.len_utf8()..].starts_with(suffix))
+    })
 }
 
 fn codex_terminal_rate_limit(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     [
-        "usage limit",
         "gousagelimiterror",
         "freeusagelimiterror",
+        "monthly usage limit reached",
         "available balance",
         "insufficient_quota",
         "out of budget",
@@ -1318,18 +1372,114 @@ fn codex_retry_after_delay(metadata: &ProviderResponse) -> Option<Duration> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("retry-after-ms"))
         .map(|(_, value)| value.as_str());
-    if let Some(delay_ms) = retry_after_ms.and_then(|value| value.parse::<u64>().ok()) {
-        return Some(Duration::from_millis(delay_ms));
+    if let Some(delay_ms) = retry_after_ms
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|delay_ms| delay_ms.is_finite())
+    {
+        return codex_duration_from_millis(delay_ms.max(0.0));
     }
     let retry_after = metadata
         .headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
         .map(|(_, value)| value.as_str());
-    retry_after
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    let retry_after = retry_after?;
+    if let Some(seconds) = retry_after
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+    {
+        return codex_duration_from_millis((seconds.max(0.0)) * 1000.0);
+    }
+    codex_retry_after_http_date(retry_after)
+}
+
+fn codex_duration_from_millis(milliseconds: f64) -> Option<Duration> {
+    if !milliseconds.is_finite() {
+        return None;
+    }
+    if milliseconds > u64::MAX as f64 {
+        return Some(Duration::MAX);
+    }
+    Some(Duration::from_millis(milliseconds.ceil() as u64))
+}
+
+fn codex_retry_after_http_date(value: &str) -> Option<Duration> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1_i64,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut time_parts = parts.next()?.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    if parts.next()? != "GMT"
+        || parts.next().is_some()
+        || time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    codex_duration_from_millis(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+fn codex_sse_fallback_active(session_id: Option<&str>) -> bool {
+    let Some(session_id) = session_id else {
+        return false;
+    };
+    CODEX_SSE_FALLBACK_SESSIONS
+        .get_or_init(|| StdMutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(session_id)
+}
+
+fn record_codex_sse_fallback(session_id: Option<&str>) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    CODEX_SSE_FALLBACK_SESSIONS
+        .get_or_init(|| StdMutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(session_id.to_owned());
 }
 
 async fn codex_retry_sleep(
@@ -1504,6 +1654,7 @@ fn codex_thinking_level_key(level: ThinkingLevel) -> &'static str {
 #[derive(Default)]
 struct CodexStreamAccumulator {
     text_by_index: BTreeMap<usize, String>,
+    message_output_indexes: BTreeSet<usize>,
     text_delta_indexes: BTreeSet<usize>,
     text_callback_indexes: BTreeSet<usize>,
     calls: BTreeMap<usize, ToolCall>,
@@ -1546,18 +1697,21 @@ impl CodexStreamAccumulator {
                     .map(str::to_owned);
             }
             Some("response.output_item.added") => {
-                if let Some(item) = payload.get("item")
-                    && matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("function_call" | "custom_tool_call")
-                    )
-                {
-                    let index = output_index(&payload)?;
-                    codex_merge_partial_tool_call(
-                        self.partial_calls.entry(index).or_default(),
-                        item,
-                        &self.grammar_tool_input_properties,
-                    )?;
+                if let Some(item) = payload.get("item") {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("function_call" | "custom_tool_call") => {
+                            let index = output_index(&payload)?;
+                            codex_merge_partial_tool_call(
+                                self.partial_calls.entry(index).or_default(),
+                                item,
+                                &self.grammar_tool_input_properties,
+                            )?;
+                        }
+                        Some("message") => {
+                            self.message_output_indexes.insert(output_index(&payload)?);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Some("response.function_call_arguments.delta") => {
@@ -1636,6 +1790,9 @@ impl CodexStreamAccumulator {
                 if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
                         let index = output_index(&payload)?;
+                        if !self.message_output_indexes.contains(&index) {
+                            return Ok(());
+                        }
                         self.text_by_index.entry(index).or_default().push_str(delta);
                         self.text_delta_indexes.insert(index);
                         on_text(delta)?;
@@ -1676,34 +1833,6 @@ impl CodexStreamAccumulator {
                     .get("response")
                     .context("Codex terminal event is missing its response")?;
                 validate_terminal_response(&payload, response)?;
-                if let Some(output) = response.get("output").and_then(Value::as_array) {
-                    for (index, item) in output.iter().enumerate() {
-                        match item.get("type").and_then(Value::as_str) {
-                            Some("function_call" | "custom_tool_call") => {
-                                let partial = self.partial_calls.remove(&index);
-                                self.calls.insert(
-                                    index,
-                                    response_tool_call(
-                                        item,
-                                        partial.as_ref(),
-                                        &self.grammar_tool_input_properties,
-                                    )?,
-                                );
-                            }
-                            Some("message") => {
-                                let final_text = response_message_text(item);
-                                if !self.text_delta_indexes.contains(&index)
-                                    && self.text_callback_indexes.insert(index)
-                                    && !final_text.is_empty()
-                                {
-                                    on_text(&final_text)?;
-                                }
-                                self.text_by_index.insert(index, final_text);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
                 self.usage = response.get("usage").and_then(codex_responses_usage);
                 let status = response.get("status").and_then(Value::as_str);
                 let incomplete_reason = response
@@ -1711,11 +1840,15 @@ impl CodexStreamAccumulator {
                     .and_then(|details| details.get("reason"))
                     .and_then(Value::as_str);
                 let mapped_reason = map_terminal_stop_reason(status, incomplete_reason)?;
-                self.stop_reason = Some(if mapped_reason == "stop" && !self.calls.is_empty() {
-                    "toolUse".to_owned()
-                } else {
-                    mapped_reason.to_owned()
-                });
+                self.stop_reason = Some(
+                    if mapped_reason == "stop"
+                        && (!self.calls.is_empty() || !self.partial_calls.is_empty())
+                    {
+                        "toolUse".to_owned()
+                    } else {
+                        mapped_reason.to_owned()
+                    },
+                );
                 if let Some(id) = response.get("id").and_then(Value::as_str) {
                     self.response_id = Some(id.to_owned());
                 }
@@ -2173,7 +2306,7 @@ fn output_index(payload: &Value) -> Result<usize> {
 
 fn validate_terminal_response(event: &Value, response: &Value) -> Result<()> {
     let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
-    let status = response.get("status").and_then(Value::as_str);
+    let status = normalized_codex_status(response.get("status").and_then(Value::as_str));
     let incomplete_reason = response
         .get("incomplete_details")
         .and_then(|details| details.get("reason"))
@@ -2204,6 +2337,7 @@ fn map_terminal_stop_reason(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
 ) -> Result<&'static str> {
+    let status = normalized_codex_status(status);
     match status {
         Some("completed" | "queued" | "in_progress") | None => Ok("stop"),
         Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok("length"),
@@ -2220,29 +2354,48 @@ fn map_terminal_stop_reason(
     }
 }
 
+fn normalized_codex_status(status: Option<&str>) -> Option<&str> {
+    match status {
+        Some("completed" | "incomplete" | "failed" | "cancelled" | "queued" | "in_progress") => {
+            status
+        }
+        _ => None,
+    }
+}
+
 fn codex_responses_usage(value: &Value) -> Option<crate::ProviderUsage> {
-    let mut usage = openai_responses_usage(value)?;
-    let input_tokens = value.get("input_tokens")?.as_u64()?;
+    if !value.is_object() {
+        return None;
+    }
+    let input_tokens = value
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output_tokens = value
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     let details = value.get("input_tokens_details");
     let cache_read_tokens = details
         .and_then(|details| details.get("cached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    if let Some(cache_write_tokens) = details
+    let cache_write_tokens = details
         .and_then(|details| details.get("cache_write_tokens"))
         .and_then(Value::as_u64)
-        .or_else(|| {
-            details
-                .and_then(|details| details.get("cache_creation_tokens"))
-                .and_then(Value::as_u64)
-        })
-    {
-        usage.cache_write_tokens = cache_write_tokens;
-        usage.input_tokens = input_tokens
+        .unwrap_or_default();
+    Some(crate::ProviderUsage {
+        input_tokens: input_tokens
             .saturating_sub(cache_read_tokens)
-            .saturating_sub(cache_write_tokens);
-    }
-    Some(usage)
+            .saturating_sub(cache_write_tokens),
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens: value
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    })
 }
 
 fn codex_merge_partial_tool_call(
