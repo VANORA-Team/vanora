@@ -9,12 +9,19 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
     SessionId, SessionStore,
 };
+
+mod rpc;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RunMode {
+    Rpc,
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "vanora", version, about = "Headless Rust coding agent")]
@@ -63,6 +70,10 @@ struct Args {
     #[arg(short, long)]
     print: bool,
 
+    /// Run a long-lived JSONL RPC process over stdin/stdout.
+    #[arg(long, value_enum, conflicts_with = "print")]
+    mode: Option<RunMode>,
+
     /// Working directory exposed to file tools and used for shell commands.
     #[arg(long, default_value = ".")]
     tool_dir: PathBuf,
@@ -86,6 +97,10 @@ async fn main() -> ExitCode {
 async fn run_cli() -> Result<()> {
     let args = Args::parse();
     let _print_mode = args.print;
+    let rpc_mode = args.mode == Some(RunMode::Rpc);
+    if rpc_mode && !args.prompt.is_empty() {
+        bail!("--mode rpc reads commands from stdin and does not accept an initial prompt");
+    }
     let provider_name = args
         .provider
         .or_else(|| env::var("VANORA_PROVIDER").ok())
@@ -101,7 +116,11 @@ async fn run_cli() -> Result<()> {
         })
         .or_else(|| env::var("VANORA_API_KEY").ok())
         .unwrap_or_default();
-    let prompt = read_prompt(args.prompt)?;
+    let prompt = if rpc_mode {
+        None
+    } else {
+        Some(read_prompt(args.prompt)?)
+    };
     let session_store = SessionStore::project(&args.tool_dir);
     let google_cloud_project = args
         .google_cloud_project
@@ -134,6 +153,9 @@ async fn run_cli() -> Result<()> {
     } else {
         AgentSession::create(config, session_store)?
     };
+    if rpc_mode {
+        return rpc::run(&mut agent).await;
+    }
     let interaction_worker = if io::stdin().is_terminal() {
         let (client, receiver) = InteractionClient::channel();
         agent.set_interaction_client(client);
@@ -164,7 +186,12 @@ async fn run_cli() -> Result<()> {
         }
         Ok(())
     };
-    let result = agent.prompt(prompt, &mut sink).await;
+    let result = agent
+        .prompt(
+            prompt.expect("non-RPC mode always reads a prompt"),
+            &mut sink,
+        )
+        .await;
     drop(agent);
     if let Some(worker) = interaction_worker {
         if worker.join().is_err() && result.is_ok() {

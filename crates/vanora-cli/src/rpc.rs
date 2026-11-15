@@ -1,0 +1,506 @@
+//! Pi-style stdio JSONL frontend for the shared Vanora session runtime.
+
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Write},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+use vanora_core::{
+    AgentEvent, AgentQueueHandle, AgentSession, InteractionKind as CoreInteractionKind,
+    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
+    PromptBehavior,
+};
+use vanora_protocol::{
+    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
+    parse_input_record, serialize_jsonl_record,
+};
+
+type Output = Arc<Mutex<io::Stdout>>;
+type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
+
+#[derive(Default)]
+struct PendingInteractionState {
+    closed: bool,
+    requests: HashMap<u64, InteractionRequest>,
+}
+
+enum InputRecord {
+    Record(RpcInputRecord),
+    ParseError(String),
+    ReadError(String),
+    Eof,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_record<T: Serialize>(output: &Output, record: &T) -> Result<()> {
+    let line = serialize_jsonl_record(record).context("serialize JSONL output record")?;
+    let mut stdout = lock(output);
+    stdout
+        .write_all(&line)
+        .context("write JSONL output record")?;
+    stdout.flush().context("flush JSONL output record")?;
+    Ok(())
+}
+
+fn write_response(output: &Output, response: RpcResponse) -> Result<()> {
+    write_record(output, &RpcOutputRecord::Response(response))
+}
+
+fn write_failure(
+    output: &Output,
+    id: Option<String>,
+    command: impl Into<String>,
+    error: impl Into<String>,
+) -> Result<()> {
+    write_response(output, RpcResponse::failure(id, command, error))
+}
+
+fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match input.read_until(b'\n', &mut line) {
+                Ok(0) => {
+                    let _ = sender.send(InputRecord::Eof);
+                    return;
+                }
+                Ok(_) => match parse_input_record(&line) {
+                    Ok(record) => {
+                        if sender.send(InputRecord::Record(record)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if sender
+                            .send(InputRecord::ParseError(error.to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                },
+                Err(error) => {
+                    let _ = sender.send(InputRecord::ReadError(error.to_string()));
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn to_protocol_interaction(kind: &CoreInteractionKind) -> InteractionKind {
+    match kind {
+        CoreInteractionKind::Question { question, choices } => InteractionKind::Question {
+            question: question.clone(),
+            choices: choices.clone(),
+        },
+        CoreInteractionKind::Permission { tool_name, input } => InteractionKind::Permission {
+            tool_name: tool_name.clone(),
+            input: input.clone(),
+        },
+    }
+}
+
+fn spawn_interaction_writer(
+    mut receiver: InteractionReceiver,
+    output: Output,
+    pending: PendingInteractions,
+) {
+    tokio::spawn(async move {
+        while let Some(request) = receiver.recv().await {
+            let id = request.id();
+            let kind = to_protocol_interaction(request.kind());
+            let mut state = lock(&pending);
+            if state.closed {
+                continue;
+            }
+            state.requests.insert(id, request);
+            let record = RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
+                message_type: InteractionRequestType::Request,
+                id,
+                kind,
+            });
+            if let Err(error) = write_record(&output, &record) {
+                state.requests.remove(&id);
+                eprintln!("vanora: could not write RPC interaction: {error:#}");
+                return;
+            }
+        }
+    });
+}
+
+fn handle_interaction_response(message: InteractionResponseMessage, pending: &PendingInteractions) {
+    let request = lock(pending).requests.remove(&message.id);
+    if let Some(request) = request {
+        let response = match message.response {
+            vanora_protocol::InteractionResponse::Answer(answer) => {
+                CoreInteractionResponse::Answer(answer)
+            }
+            vanora_protocol::InteractionResponse::Permission(decision) => {
+                CoreInteractionResponse::Permission(match decision {
+                    vanora_protocol::PermissionDecision::AllowOnce => {
+                        vanora_core::PermissionDecision::AllowOnce
+                    }
+                    vanora_protocol::PermissionDecision::AllowSession => {
+                        vanora_core::PermissionDecision::AllowSession
+                    }
+                    vanora_protocol::PermissionDecision::Deny => {
+                        vanora_core::PermissionDecision::Deny
+                    }
+                })
+            }
+        };
+        if let Err(error) = request.respond(response) {
+            eprintln!("vanora: could not deliver RPC interaction response: {error:#}");
+        }
+    }
+}
+
+fn close_pending_interactions(pending: &PendingInteractions) {
+    let mut state = lock(pending);
+    state.closed = true;
+    state.requests.clear();
+}
+
+/// Run one headless JSONL RPC process over stdin/stdout.
+pub async fn run(agent: &mut AgentSession) -> Result<()> {
+    let queue = agent.queue_handle();
+    let output = Arc::new(Mutex::new(io::stdout()));
+    let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
+    spawn_input_reader(input_sender);
+
+    loop {
+        match input_receiver.recv().await {
+            Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
+            Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                if let RpcCommand::Prompt {
+                    id,
+                    message,
+                    images,
+                    ..
+                } = command
+                {
+                    if !images.is_empty() {
+                        write_failure(
+                            &output,
+                            id,
+                            "prompt",
+                            "image input is not supported by the current headless runtime",
+                        )?;
+                        continue;
+                    }
+                    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+                    let (interaction_client, interaction_receiver) =
+                        vanora_core::InteractionClient::channel();
+                    agent.set_interaction_client(interaction_client);
+                    spawn_interaction_writer(
+                        interaction_receiver,
+                        Arc::clone(&output),
+                        Arc::clone(&pending),
+                    );
+                    let prompt_result = run_prompt(
+                        agent,
+                        queue.clone(),
+                        message,
+                        id,
+                        Arc::clone(&output),
+                        Arc::clone(&pending),
+                        &mut input_receiver,
+                    )
+                    .await;
+                    close_pending_interactions(&pending);
+                    agent.clear_interaction_client();
+                    if prompt_result? {
+                        break;
+                    }
+                } else {
+                    handle_idle_command(command, agent, &queue, &output)?;
+                }
+            }
+            Some(InputRecord::ParseError(error)) => {
+                write_failure(
+                    &output,
+                    None,
+                    "parse",
+                    format!("failed to parse command: {error}"),
+                )?;
+            }
+            Some(InputRecord::ReadError(error)) => {
+                write_failure(
+                    &output,
+                    None,
+                    "input",
+                    format!("could not read stdin: {error}"),
+                )?;
+                break;
+            }
+            Some(InputRecord::Eof) | None => break,
+        }
+    }
+
+    queue.abort();
+    queue.wait_for_idle().await;
+    agent.clear_interaction_client();
+    Ok(())
+}
+
+fn handle_idle_command(
+    command: RpcCommand,
+    agent: &AgentSession,
+    queue: &AgentQueueHandle,
+    output: &Output,
+) -> Result<()> {
+    match command {
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return write_failure(output, id, "steer", "image input is not supported");
+            }
+            let disposition = queue.steer(message);
+            let data = json!({ "disposition": disposition });
+            write_response(output, RpcResponse::success(id, "steer", Some(data)))
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return write_failure(output, id, "follow_up", "image input is not supported");
+            }
+            let disposition = queue.follow_up(message);
+            let data = json!({ "disposition": disposition });
+            write_response(output, RpcResponse::success(id, "follow_up", Some(data)))
+        }
+        RpcCommand::Abort { id } => {
+            queue.abort();
+            write_response(output, RpcResponse::success(id, "abort", None))
+        }
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "clear_queue",
+                    Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+                ),
+            )
+        }
+        RpcCommand::GetState { id } => {
+            let state = vanora_protocol::RpcSessionState {
+                session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                message_count: agent.message_count(),
+                goal: serde_json::to_value(agent.goal_state())?,
+            };
+            write_response(
+                output,
+                RpcResponse::success(id, "get_state", Some(serde_json::to_value(state)?)),
+            )
+        }
+        RpcCommand::Prompt { .. } => {
+            unreachable!("prompt commands are handled by the session loop")
+        }
+        unsupported => write_failure(
+            output,
+            unsupported.id().map(str::to_owned),
+            unsupported.command_name(),
+            "this command is not implemented by the current headless runtime",
+        ),
+    }
+}
+
+async fn run_prompt(
+    agent: &mut AgentSession,
+    queue: AgentQueueHandle,
+    prompt: String,
+    id: Option<String>,
+    output: Output,
+    pending: PendingInteractions,
+    input: &mut mpsc::UnboundedReceiver<InputRecord>,
+) -> Result<bool> {
+    let (result, accepted, eof) = {
+        let mut accepted = false;
+        let mut eof = false;
+        let prompt_id = id.clone();
+        let mut sink = |event: AgentEvent| -> Result<()> {
+            if !accepted && matches!(&event, AgentEvent::AgentStart) {
+                write_response(
+                    &output,
+                    RpcResponse::success(
+                        prompt_id.clone(),
+                        "prompt",
+                        Some(json!({ "disposition": "started" })),
+                    ),
+                )?;
+                accepted = true;
+            }
+            let value = serde_json::to_value(event)?;
+            write_record(&output, &RpcOutputRecord::Event(value))
+        };
+
+        let result = {
+            let prompt_future = agent.prompt(prompt, &mut sink);
+            tokio::pin!(prompt_future);
+            let mut input_closed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut prompt_future => break result,
+                    next = input.recv(), if !input_closed => {
+                        match next {
+                            Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
+                                handle_interaction_response(message, &pending);
+                            }
+                            Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                                handle_running_command(command, &queue, &output, &pending)?;
+                            }
+                            Some(InputRecord::ParseError(error)) => {
+                                write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
+                            }
+                            Some(InputRecord::ReadError(error)) => {
+                                write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
+                                close_pending_interactions(&pending);
+                                queue.abort();
+                                eof = true;
+                                input_closed = true;
+                            }
+                            Some(InputRecord::Eof) | None => {
+                                close_pending_interactions(&pending);
+                                queue.abort();
+                                eof = true;
+                                input_closed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        drop(sink);
+        (result, accepted, eof)
+    };
+
+    if !accepted {
+        match &result {
+            Ok(()) => write_response(
+                &output,
+                RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
+            )?,
+            Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
+        }
+    }
+    Ok(eof)
+}
+
+fn handle_running_command(
+    command: RpcCommand,
+    queue: &AgentQueueHandle,
+    output: &Output,
+    pending: &PendingInteractions,
+) -> Result<()> {
+    match command {
+        RpcCommand::Prompt {
+            id,
+            message,
+            images,
+            streaming_behavior,
+        } => {
+            if !images.is_empty() {
+                return write_failure(output, id, "prompt", "image input is not supported");
+            }
+            let behavior = streaming_behavior.map(|behavior| match behavior {
+                StreamingBehavior::Steer => PromptBehavior::Steer,
+                StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
+            });
+            match queue.prompt(message, behavior) {
+                Ok(disposition) => write_response(
+                    output,
+                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
+                ),
+                Err(error) => write_failure(output, id, "prompt", format!("{error:#}")),
+            }
+        }
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return write_failure(output, id, "steer", "image input is not supported");
+            }
+            let disposition = queue.steer(message);
+            write_response(
+                output,
+                RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return write_failure(output, id, "follow_up", "image input is not supported");
+            }
+            let disposition = queue.follow_up(message);
+            write_response(
+                output,
+                RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        RpcCommand::Abort { id } => {
+            close_pending_interactions(pending);
+            queue.abort();
+            let queue = queue.clone();
+            let output = Arc::clone(output);
+            tokio::spawn(async move {
+                queue.wait_for_idle().await;
+                if let Err(error) = write_response(&output, RpcResponse::success(id, "abort", None))
+                {
+                    eprintln!("vanora: could not write abort response: {error:#}");
+                }
+            });
+            Ok(())
+        }
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "clear_queue",
+                    Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+                ),
+            )
+        }
+        RpcCommand::GetState { id } => write_failure(
+            output,
+            id,
+            "get_state",
+            "get_state is unavailable while a prompt is running",
+        ),
+        unsupported => write_failure(
+            output,
+            unsupported.id().map(str::to_owned),
+            unsupported.command_name(),
+            "this command is not implemented by the current headless runtime",
+        ),
+    }
+}
