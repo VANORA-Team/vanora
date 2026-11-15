@@ -1054,7 +1054,9 @@ impl CompletionsSseReader {
         signal: Option<&crate::CancellationToken>,
     ) -> Result<Option<String>> {
         loop {
-            if let Some((frame_end, delimiter_len)) = find_sse_frame_end(&self.buffer) {
+            if let Some((frame_end, delimiter_len)) =
+                find_sse_frame_end(&self.buffer, self.finished)
+            {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
                 self.buffer.drain(..delimiter_len);
                 if let Some(data) = completions_sse_frame_data(&String::from_utf8_lossy(&frame)) {
@@ -1078,21 +1080,34 @@ impl CompletionsSseReader {
     }
 }
 
-fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+fn find_sse_frame_end(buffer: &[u8], finished: bool) -> Option<(usize, usize)> {
     for index in 0..buffer.len() {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            return Some((index, 4));
-        }
-        if buffer.get(index..index + 2) == Some(b"\n\n") {
-            return Some((index, 2));
+        let Some(first_ending_len) = sse_line_ending_len(buffer, index, finished) else {
+            continue;
+        };
+        let second_ending_index = index + first_ending_len;
+        if let Some(second_ending_len) = sse_line_ending_len(buffer, second_ending_index, finished)
+        {
+            return Some((index, first_ending_len + second_ending_len));
         }
     }
     None
 }
 
+fn sse_line_ending_len(buffer: &[u8], index: usize, finished: bool) -> Option<usize> {
+    match buffer.get(index) {
+        Some(b'\n') => Some(1),
+        Some(b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
+        Some(b'\r') if index + 1 < buffer.len() || finished => Some(1),
+        _ => None,
+    }
+}
+
 fn completions_sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
-        .lines()
+        .strip_prefix('\u{feff}')
+        .unwrap_or(frame)
+        .split(|character| matches!(character, '\r' | '\n'))
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|line| line.strip_prefix(' ').unwrap_or(line))
         .collect::<Vec<_>>();
