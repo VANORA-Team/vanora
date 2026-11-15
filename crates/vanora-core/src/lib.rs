@@ -28,7 +28,7 @@ use tokio::sync::watch;
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use classifier::{
@@ -578,7 +578,7 @@ impl SubagentConfig {
 }
 
 /// Structured lifecycle and output events emitted by the headless agent runtime.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     AgentStart,
