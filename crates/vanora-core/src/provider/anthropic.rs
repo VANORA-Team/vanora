@@ -1,7 +1,7 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets, ThinkingLevel, ToolChoice,
+    UserAgentMode, make_strict_json_schema,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -29,6 +30,7 @@ const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
+const MAX_STRICT_LIMIT_SESSIONS: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
     "message_start",
     "message_delta",
@@ -77,6 +79,48 @@ enum AnthropicThreadFallback {
 
 static ANTHROPIC_THREAD_STATE: OnceLock<Mutex<HashMap<String, AnthropicThreadState>>> =
     OnceLock::new();
+static ANTHROPIC_STRICT_LIMIT_SESSIONS: OnceLock<Mutex<AnthropicStrictLimitSessions>> =
+    OnceLock::new();
+
+#[derive(Default)]
+struct AnthropicStrictLimitSessions {
+    sessions: HashSet<String>,
+    insertion_order: VecDeque<String>,
+}
+
+fn anthropic_strict_limit_sessions() -> &'static Mutex<AnthropicStrictLimitSessions> {
+    ANTHROPIC_STRICT_LIMIT_SESSIONS
+        .get_or_init(|| Mutex::new(AnthropicStrictLimitSessions::default()))
+}
+
+fn anthropic_session_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
+    let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) else {
+        return false;
+    };
+    anthropic_strict_limit_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sessions
+        .contains(session_id)
+}
+
+fn mark_anthropic_strict_tool_limits_exceeded(session_id: Option<&str>) {
+    let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) else {
+        return;
+    };
+    let mut state = anthropic_strict_limit_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.sessions.insert(session_id.to_owned()) {
+        return;
+    }
+    state.insertion_order.push_back(session_id.to_owned());
+    while state.sessions.len() > MAX_STRICT_LIMIT_SESSIONS {
+        if let Some(oldest) = state.insertion_order.pop_front() {
+            state.sessions.remove(&oldest);
+        }
+    }
+}
 
 fn anthropic_thread_state() -> &'static Mutex<HashMap<String, AnthropicThreadState>> {
     ANTHROPIC_THREAD_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -394,20 +438,44 @@ impl AnthropicProvider {
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
-        let mut tool_definitions = tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": if is_oauth_token {
+        let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
+        let disable_preferred_strict_tools =
+            anthropic_session_exceeded_strict_tool_limits(options.session_id.as_deref());
+        let mut preferred_fallback_schemas = Vec::with_capacity(tools.len());
+        let mut has_preferred_strict_tools = false;
+        let mut tool_definitions = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let (input_schema, strict, can_fallback) = anthropic_resolve_tool_schema(
+                tool,
+                supports_strict_tools,
+                disable_preferred_strict_tools,
+            )?;
+            has_preferred_strict_tools |= can_fallback;
+            preferred_fallback_schemas.push(can_fallback.then(|| {
+                (
+                    if is_oauth_token {
                         claude_code_tool_name(tool.name)
                     } else {
                         tool.name.to_owned()
                     },
-                    "description": tool.description,
-                    "input_schema": anthropic_tool_schema(&tool.input_schema)
-                })
-            })
-            .collect::<Vec<_>>();
+                    anthropic_tool_schema(&tool.input_schema),
+                )
+            }));
+            let name = if is_oauth_token {
+                claude_code_tool_name(tool.name)
+            } else {
+                tool.name.to_owned()
+            };
+            let mut definition = json!({
+                "name": name,
+                "description": tool.description,
+                "input_schema": input_schema
+            });
+            if strict {
+                definition["strict"] = json!(true);
+            }
+            tool_definitions.push(definition);
+        }
         let supports_cache_control_on_tools = self
             .compat
             .as_ref()
@@ -590,19 +658,23 @@ impl AnthropicProvider {
         } else {
             None
         };
-        let first_body = prepared_thread
-            .as_ref()
-            .map_or(&request_body, |thread| &thread.body);
         let mut response = send_anthropic_body(
             &self.client,
             &endpoint,
             &request_headers,
             timeout_ms,
-            first_body,
+            prepared_thread
+                .as_ref()
+                .map_or(&request_body, |thread| &thread.body),
             options,
         )
         .await?;
-        if !(200..300).contains(&response.status()) {
+        let mut strict_fallback_used = false;
+        let mut thread_fallback_used = false;
+        loop {
+            if (200..300).contains(&response.status()) {
+                break;
+            }
             let status = response.status();
             let error_body = match response.read_all_body(options.signal.as_ref()).await {
                 Ok(body) => body,
@@ -616,36 +688,81 @@ impl AnthropicProvider {
                 }
                 Err(_) => String::new(),
             };
-            let fallback = prepared_thread
-                .as_ref()
-                .and_then(|_| anthropic_thread_fallback(status, &error_body));
-            match fallback {
-                Some(AnthropicThreadFallback::StartNew) => {
-                    let prepared = prepared_thread
-                        .as_ref()
-                        .context("Anthropic thread fallback lost its request")?;
-                    let mut body = prepared.full_body.clone();
+            if !strict_fallback_used
+                && has_preferred_strict_tools
+                && anthropic_strict_tool_limit_error(status, &error_body)
+                && let Some(fallback_full_body) = anthropic_preferred_tool_fallback_body(
+                    &request_body,
+                    &preferred_fallback_schemas,
+                )?
+            {
+                strict_fallback_used = true;
+                mark_anthropic_strict_tool_limits_exceeded(options.session_id.as_deref());
+                request_body = fallback_full_body;
+                if let Some(prepared) = prepared_thread.as_ref() {
+                    let mut body = request_body.clone();
                     body["thread"] = json!({"type":"create"});
                     prepared_thread = Some(PreparedAnthropicThread {
                         session_id: prepared.session_id.clone(),
-                        body: body.clone(),
-                        full_body: prepared.full_body.clone(),
+                        body,
+                        full_body: request_body.clone(),
+                    });
+                }
+                response = send_anthropic_body(
+                    &self.client,
+                    &endpoint,
+                    &request_headers,
+                    timeout_ms,
+                    prepared_thread
+                        .as_ref()
+                        .map_or(&request_body, |thread| &thread.body),
+                    options,
+                )
+                .await?;
+                continue;
+            }
+
+            let fallback = if thread_fallback_used {
+                None
+            } else {
+                prepared_thread
+                    .as_ref()
+                    .and_then(|_| anthropic_thread_fallback(status, &error_body))
+            };
+            match fallback {
+                Some(AnthropicThreadFallback::StartNew) => {
+                    thread_fallback_used = true;
+                    let prepared = prepared_thread
+                        .as_ref()
+                        .context("Anthropic thread fallback lost its request")?;
+                    request_body = prepared.full_body.clone();
+                    let mut body = request_body.clone();
+                    body["thread"] = json!({"type":"create"});
+                    prepared_thread = Some(PreparedAnthropicThread {
+                        session_id: prepared.session_id.clone(),
+                        body,
+                        full_body: request_body.clone(),
                     });
                     response = send_anthropic_body(
                         &self.client,
                         &endpoint,
                         &request_headers,
                         timeout_ms,
-                        &body,
+                        &prepared_thread
+                            .as_ref()
+                            .context("Anthropic thread fallback lost its request")?
+                            .body,
                         options,
                     )
                     .await?;
                 }
                 Some(AnthropicThreadFallback::Disable) => {
+                    thread_fallback_used = true;
                     let prepared = prepared_thread
                         .as_ref()
                         .context("Anthropic thread fallback lost its request")?;
                     let session_id = prepared.session_id.clone();
+                    request_body = prepared.full_body.clone();
                     set_anthropic_thread_state(&session_id, AnthropicThreadState::Off);
                     prepared_thread = None;
                     response = send_anthropic_body(
@@ -659,22 +776,6 @@ impl AnthropicProvider {
                     .await?;
                 }
                 None => bail!("provider returned HTTP {status}: {error_body}"),
-            }
-            if !(200..300).contains(&response.status()) {
-                let status = response.status();
-                let body = match response.read_all_body(options.signal.as_ref()).await {
-                    Ok(body) => body,
-                    Err(error)
-                        if options
-                            .signal
-                            .as_ref()
-                            .is_some_and(crate::CancellationToken::is_cancelled) =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => String::new(),
-                };
-                bail!("provider returned HTTP {status}: {body}");
             }
         }
         if let Some(hook) = options.on_response.as_ref() {
@@ -986,6 +1087,187 @@ fn anthropic_tool_schema(schema: &Value) -> Value {
         }
     }
     converted
+}
+
+fn anthropic_supports_strict_tools(compat: Option<&Value>) -> bool {
+    compat
+        .and_then(|compat| compat.get("supportsStrictTools"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+const ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "maxItems",
+    "uniqueItems",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+];
+
+const ANTHROPIC_STRICT_STRING_FORMATS: &[&str] = &[
+    "date-time",
+    "time",
+    "date",
+    "duration",
+    "email",
+    "hostname",
+    "uri",
+    "ipv4",
+    "ipv6",
+    "uuid",
+];
+
+fn validate_anthropic_strict_schema(schema: &Value) -> Result<()> {
+    let object = schema
+        .as_object()
+        .context("boolean schemas are unsupported")?;
+    for (key, value) in object {
+        if ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS.contains(&key.as_str()) {
+            bail!("{key} is unsupported by Anthropic strict tools");
+        }
+        if key == "minItems"
+            && !value
+                .as_f64()
+                .is_some_and(|number| number == 0.0 || number == 1.0)
+        {
+            bail!("minItems is unsupported by Anthropic strict tools unless it is 0 or 1");
+        }
+        if key == "format"
+            && !value
+                .as_str()
+                .is_some_and(|format| ANTHROPIC_STRICT_STRING_FORMATS.contains(&format))
+        {
+            bail!("format is unsupported by Anthropic strict tools");
+        }
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        for property_schema in properties.values() {
+            validate_anthropic_strict_schema(property_schema)?;
+        }
+    }
+    if let Some(items) = object.get("items") {
+        validate_anthropic_strict_schema(items)?;
+    }
+    if let Some(variants) = object.get("anyOf").and_then(Value::as_array) {
+        for variant in variants {
+            validate_anthropic_strict_schema(variant)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve Anthropic's provider-specific strict subset, returning the schema, whether strict
+/// sampling is active, and whether a rejected strict tool may be downgraded for this request.
+fn anthropic_resolve_tool_schema(
+    tool: &ToolSpec,
+    supports_strict_tools: bool,
+    disable_preferred: bool,
+) -> Result<(Value, bool, bool)> {
+    let non_strict_schema = anthropic_tool_schema(&tool.input_schema);
+    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling else {
+        return Ok((non_strict_schema, false, false));
+    };
+    let is_preferred = strict == StrictSampling::Prefer;
+    if is_preferred && disable_preferred {
+        return Ok((non_strict_schema, false, false));
+    }
+    if !supports_strict_tools {
+        if strict == StrictSampling::Require {
+            bail!(
+                "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
+                tool.name
+            );
+        }
+        return Ok((non_strict_schema, false, false));
+    }
+
+    let strict_schema = make_strict_json_schema(&tool.input_schema).and_then(|schema| {
+        validate_anthropic_strict_schema(&schema)?;
+        Ok(schema)
+    });
+    match strict_schema {
+        Ok(mut strict_schema) => {
+            // Preserve Pi's Anthropic input_schema projection while retaining the strict
+            // transformed root keywords and optional-property nullability.
+            let legacy_schema = anthropic_tool_schema(&strict_schema);
+            if let (Some(strict_object), Some(legacy_object)) =
+                (strict_schema.as_object_mut(), legacy_schema.as_object())
+            {
+                for key in ["type", "properties", "required", "additionalProperties"] {
+                    if let Some(value) = legacy_object.get(key) {
+                        strict_object.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+            Ok((strict_schema, true, is_preferred))
+        }
+        Err(_error) if is_preferred => Ok((non_strict_schema, false, false)),
+        Err(error) => bail!(
+            "Tool {:?} requires JSON-schema constrained sampling, but {}",
+            tool.name,
+            error
+        ),
+    }
+}
+
+fn anthropic_strict_tool_limit_error(status: u16, body: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let payload = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    let error = payload.get("error");
+    if error
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        != Some("invalid_request_error")
+    {
+        return false;
+    }
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    [
+        "The compiled grammar is too large",
+        "Too many strict tools (",
+        "Schemas contains too many parameters with union types (",
+    ]
+    .iter()
+    .any(|limit| message.contains(limit))
+}
+
+fn anthropic_preferred_tool_fallback_body(
+    body: &Value,
+    fallback_schemas: &[Option<(String, Value)>],
+) -> Result<Option<Value>> {
+    let mut fallback_body = body.clone();
+    let Some(tool_definitions) = fallback_body.get_mut("tools").and_then(Value::as_array_mut)
+    else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for fallback in fallback_schemas.iter().flatten() {
+        let (name, schema) = fallback;
+        let Some(definition) = tool_definitions.iter_mut().find(|definition| {
+            definition.get("name").and_then(Value::as_str) == Some(name)
+                && definition.get("strict").and_then(Value::as_bool) == Some(true)
+        }) else {
+            continue;
+        };
+        let object = definition
+            .as_object_mut()
+            .context("Anthropic tool definition must be an object")?;
+        object.remove("strict");
+        object.insert("input_schema".to_owned(), schema.clone());
+        changed = true;
+    }
+    Ok(changed.then_some(fallback_body))
 }
 
 fn prompt_cache_control(compat: Option<&Value>, options: &ProviderRequestOptions) -> Option<Value> {
