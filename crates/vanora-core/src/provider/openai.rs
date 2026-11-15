@@ -20,6 +20,9 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
+const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
+
 pub(crate) struct OpenAiProvider {
     pub client: Client,
     pub provider: String,
@@ -45,6 +48,22 @@ impl OpenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        self.complete_request(messages, system, tools, options, on_text)
+            .await
+            .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
+    }
+
+    async fn complete_request<F>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
         let api_key = options
             .api_key
             .as_ref()
@@ -59,12 +78,24 @@ impl OpenAiProvider {
         {
             bail!("OpenAI Responses temperature must be a finite number");
         }
-        let messages = prepare_responses_messages(messages);
-        let mut input = Vec::with_capacity(messages.len() + 1);
+        let replay_messages = prepare_responses_messages(messages);
+        let mut input = Vec::with_capacity(replay_messages.len() + 1);
         if !system.is_empty() {
-            input.push(json!({"role": "system", "content": system}));
+            let instruction_role = if self.supports_reasoning
+                && self
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.get("supportsDeveloperRole"))
+                    .and_then(Value::as_bool)
+                    != Some(false)
+            {
+                "developer"
+            } else {
+                "system"
+            };
+            input.push(json!({"role": instruction_role, "content": system}));
         }
-        for (message_index, message) in messages.iter().enumerate() {
+        for (message_index, message) in replay_messages.iter().enumerate() {
             match message {
                 Message::User(content) => {
                     input.push(json!({
@@ -210,6 +241,7 @@ impl OpenAiProvider {
             options.identity.as_ref(),
             options,
             api_key,
+            messages,
         )?;
         let body = serde_json::to_vec(&request_body).context("encode OpenAI Responses request")?;
         if options
@@ -224,7 +256,10 @@ impl OpenAiProvider {
         if !response.is_success() {
             let status = response.status();
             let body = response.read_all_body(options.signal.as_ref()).await?;
-            bail!("provider returned HTTP {status}: {body}");
+            bail!(
+                "{}",
+                format_responses_http_error(&self.provider, status, &body)
+            );
         }
         if let Some(on_response) = &options.on_response {
             let response_metadata = response.metadata();
@@ -383,13 +418,13 @@ impl OpenAiProvider {
                         // Completion cannot represent an error stop reason together with
                         // partial usage, so non-length incomplete responses become Err.
                         "incomplete" => bail!(
-                            "OpenAI Responses response incomplete: {}",
-                            incomplete_reason.unwrap_or("provider did not include a reason")
+                            "Response incomplete: {}",
+                            incomplete_reason.unwrap_or("without a provider reason")
                         ),
                         "failed" | "cancelled" => {
-                            // Completion has no error-message field for retaining usage on
-                            // a provider error; expose these terminal states as Result errors.
-                            bail!("OpenAI Responses {}: {}", status, response_error(response))
+                            // Pi maps these terminal statuses to an error without retaining
+                            // an error message when the server omitted a response.failed event.
+                            bail!("An unknown error occurred")
                         }
                         // pi-ai currently maps these unexpected terminal statuses to stop.
                         "in_progress" | "queued" => "stop".to_owned(),
@@ -415,14 +450,13 @@ impl OpenAiProvider {
                             .unwrap_or("no message")
                     );
                 }
-                Some("response.failed") | Some("response.cancelled") => {
+                Some("response.failed") => {
                     let response = payload.get("response").unwrap_or(&payload);
-                    bail!(
-                        "OpenAI Responses {}: {}",
-                        payload["type"].as_str().unwrap_or("failed"),
-                        response_error(response)
-                    );
+                    bail!("{}", response_error(response));
                 }
+                // Pi does not treat response.cancelled as a terminal event; a stream containing
+                // only this event fails the terminal-event check after iteration.
+                Some("response.cancelled") => {}
                 // The Responses stream includes events for content types the current
                 // shared types cannot represent, plus metadata-only lifecycle events.
                 _ => {}
@@ -460,14 +494,17 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 enum OpenAiResponsesResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: Option<tokio::time::Instant>,
+    },
 }
 
 impl OpenAiResponsesResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected(response) => response.metadata.status,
+            Self::Injected { response, .. } => response.metadata.status,
         }
     }
 
@@ -490,7 +527,7 @@ impl OpenAiResponsesResponse {
                     })
                     .collect(),
             },
-            Self::Injected(response) => ProviderResponse {
+            Self::Injected { response, .. } => ProviderResponse {
                 status: response.metadata.status,
                 headers: response
                     .metadata
@@ -509,7 +546,7 @@ impl OpenAiResponsesResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected(response) => response
+            Self::Injected { response, .. } => response
                 .metadata
                 .headers
                 .iter()
@@ -529,12 +566,20 @@ impl OpenAiResponsesResponse {
                     .await
                     .context("read OpenAI Responses stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected(response) => response
-                    .body
-                    .next_chunk()
-                    .await
-                    .transpose()
-                    .context("read injected OpenAI Responses stream"),
+                Self::Injected { response, deadline } => {
+                    let next_chunk = response.body.next_chunk();
+                    let chunk = match deadline {
+                        Some(deadline) => tokio::time::timeout_at(*deadline, next_chunk)
+                            .await
+                            .context(
+                                "OpenAI Responses request timed out while reading the stream",
+                            )?,
+                        None => next_chunk.await,
+                    };
+                    chunk
+                        .transpose()
+                        .context("read injected OpenAI Responses stream")
+                }
             }
         };
         match signal {
@@ -601,6 +646,7 @@ async fn send_responses_request(
 
         let (attempt, retryable_send_error) =
             if let Some(transport) = options.http_transport.as_ref() {
+                let started_at = tokio::time::Instant::now();
                 let send = transport.send(ProviderHttpRequest {
                     method: ProviderHttpMethod::Post,
                     url: url.to_owned(),
@@ -622,7 +668,13 @@ async fn send_responses_request(
                         Err(_) => Err(anyhow::anyhow!("OpenAI Responses request timed out")),
                     },
                 };
-                (send_result.map(OpenAiResponsesResponse::Injected), true)
+                (
+                    send_result.map(|response| OpenAiResponsesResponse::Injected {
+                        response,
+                        deadline: started_at.checked_add(timeout),
+                    }),
+                    true,
+                )
             } else {
                 let send = client
                     .post(url)
@@ -1327,6 +1379,7 @@ fn responses_headers(
     identity: Option<&ClientIdentity>,
     options: &ProviderRequestOptions,
     api_key: &str,
+    messages: &[Message],
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     insert_responses_header(
@@ -1378,6 +1431,20 @@ fn responses_headers(
 
     for (name, value) in model_headers {
         headers.insert(name.clone(), value.clone());
+    }
+
+    if provider == "github-copilot" {
+        let initiator = match messages.last() {
+            Some(Message::User(_) | Message::UserWithImages { .. }) | None => "user",
+            Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
+        };
+        insert_responses_header(&mut headers, "X-Initiator", initiator)?;
+        insert_responses_header(&mut headers, "Openai-Intent", "conversation-edits")?;
+        if messages.iter().any(|message| {
+            matches!(message, Message::UserWithImages { images, .. } if !images.is_empty())
+        }) {
+            insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;
+        }
     }
 
     if let Some(session_id) = options.session_id.as_deref()
@@ -1460,6 +1527,44 @@ fn responses_user_agent(identity: Option<&ClientIdentity>) -> String {
                 std::env::consts::ARCH
             )
         }
+    }
+}
+
+fn format_responses_http_error(provider: &str, status: u16, body: &str) -> String {
+    let provider_name = if provider == "openai" {
+        "OpenAI"
+    } else {
+        provider
+    };
+    let body = body.trim();
+    let body = if body.is_empty() {
+        format!("{status} status code (no body)")
+    } else {
+        let char_count = body.chars().count();
+        if char_count > 4_000 {
+            format!(
+                "{}... [truncated {} chars]",
+                body.chars().take(4_000).collect::<String>(),
+                char_count - 4_000
+            )
+        } else {
+            body.to_owned()
+        }
+    };
+    format!("{provider_name} API error ({status}): {body}")
+}
+
+fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error {
+    if provider != "openai" {
+        return error;
+    }
+    let message = format!("{error:#}");
+    if message.contains("subscription_sharing_usage_limit_exceeded") {
+        anyhow::anyhow!("{message}\nCheck your ChatGPT usage: {CHATGPT_USAGE_URL}")
+    } else if message.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") {
+        anyhow::anyhow!("{message}\n{CHATGPT_WORKSPACE_LIMIT_HINT}")
+    } else {
+        error
     }
 }
 
