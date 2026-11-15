@@ -538,6 +538,13 @@ async fn send_with_retry(
         let body_text =
             match read_response_cancellable(response, options.cancellation.as_ref()).await {
                 Ok(body) => body,
+                Err(ImageRequestError::Request(error))
+                    if retry_index < max_retries && !error.is_builder() =>
+                {
+                    pause_before_retry(retry_index, None, options).await?;
+                    retry_index += 1;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
 
