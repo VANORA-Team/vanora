@@ -9,6 +9,7 @@ mod google_genai;
 mod google_vertex;
 mod mistral;
 mod openai;
+mod openai_codex;
 mod pi_messages;
 
 use std::str::FromStr;
@@ -28,6 +29,7 @@ use crate::{
         google_vertex::GoogleVertexProvider,
         mistral::MistralProvider,
         openai::OpenAiProvider,
+        openai_codex::OpenAiCodexResponsesProvider,
         pi_messages::PiMessagesProvider,
     },
 };
@@ -70,6 +72,7 @@ impl FromStr for ProviderKind {
 pub(crate) enum ProviderClient {
     OpenAiResponses(OpenAiProvider),
     OpenAiCompletions(OpenAiCompletionsProvider),
+    OpenAiCodexResponses(OpenAiCodexResponsesProvider),
     AzureResponses(AzureOpenAiResponsesProvider),
     Bedrock(BedrockProvider),
     Anthropic(AnthropicProvider),
@@ -130,6 +133,14 @@ impl ProviderClient {
                 base_url: base_url.expect("OpenAI Completions has a registered endpoint"),
                 api_key,
             }),
+            ChatApi::OpenAiCodexResponses => {
+                Self::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url,
+                    api_key,
+                })
+            }
             ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
                 client,
                 model: model.to_owned(),
@@ -182,7 +193,6 @@ impl ProviderClient {
                 base_url: base_url.expect("Pi Messages has a registered endpoint"),
                 api_key,
             }),
-            other => bail!("Pi API {other} is registered but its Rust adapter is not wired yet"),
         };
         Ok(provider)
     }
@@ -202,6 +212,9 @@ impl ProviderClient {
                 provider.complete(model, system, tools, on_text).await
             }
             Self::OpenAiCompletions(provider) => {
+                provider.complete(model, system, tools, on_text).await
+            }
+            Self::OpenAiCodexResponses(provider) => {
                 provider.complete(model, system, tools, on_text).await
             }
             Self::AzureResponses(provider) => {
