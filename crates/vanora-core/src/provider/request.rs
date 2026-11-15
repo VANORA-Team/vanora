@@ -195,6 +195,41 @@ pub enum ThinkingLevel {
     Max,
 }
 
+/// Thinking levels accepted by Google's Gemini generation API.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GoogleThinkingLevel {
+    /// Let the model choose its thinking level.
+    ThinkingLevelUnspecified,
+    /// Minimum Gemini 3 thinking effort.
+    Minimal,
+    /// Low Gemini 3 thinking effort.
+    Low,
+    /// Medium Gemini 3 thinking effort.
+    Medium,
+    /// High Gemini 3 thinking effort.
+    High,
+}
+
+/// Google-specific thinking controls corresponding to Pi's Google adapter options.
+///
+/// `budget_tokens` is used for token-budget models such as Gemini 2.5. `level`
+/// is used for level-based models such as Gemini 3. When both are provided,
+/// `level` takes precedence, matching Pi's Google request construction.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleThinkingOptions {
+    /// Whether to enable model thinking. An explicit `false` asks Google to
+    /// apply the adapter's provider-specific disabled-thinking configuration.
+    pub enabled: bool,
+    /// Explicit Google thinking token budget (`-1` for dynamic, `0` to disable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<i64>,
+    /// Explicit Gemini 3 thinking level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<GoogleThinkingLevel>,
+}
+
 /// How Bedrock returns Anthropic Claude reasoning content.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -436,6 +471,8 @@ pub struct ProviderRequestOptions {
     pub tool_choice: Option<ToolChoice>,
     /// Provider-neutral reasoning effort.
     pub reasoning: Option<ThinkingLevel>,
+    /// Google-specific enabled/budget/level thinking controls.
+    pub google_thinking: Option<GoogleThinkingOptions>,
     /// Custom token budgets for token-based reasoning APIs.
     pub thinking_budgets: Option<ThinkingBudgets>,
     /// Requested prompt-cache retention.
@@ -515,6 +552,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("transport", &self.transport)
             .field("tool_choice", &self.tool_choice)
             .field("reasoning", &self.reasoning)
+            .field("google_thinking", &self.google_thinking)
             .field("thinking_budgets", &self.thinking_budgets)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
@@ -633,6 +671,9 @@ impl ProviderRequestOptions {
         }
         if self.reasoning.is_some() {
             names.push("reasoning");
+        }
+        if self.google_thinking.is_some() {
+            names.push("google_thinking");
         }
         if self.thinking_budgets.as_ref().is_some_and(|budgets| {
             budgets.minimal.is_some()

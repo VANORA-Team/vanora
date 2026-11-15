@@ -25,7 +25,7 @@ use crate::{
     model_catalog::find_model,
 };
 
-use super::{ThinkingBudgets, ThinkingLevel, ToolChoice};
+use super::{GoogleThinkingLevel, ThinkingBudgets, ThinkingLevel, ToolChoice};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -858,6 +858,23 @@ fn google_thinking_config(
     let level_map = model
         .as_ref()
         .and_then(|model| model.thinking_level_map.as_ref());
+    if let Some(thinking) = options.google_thinking.as_ref() {
+        if !thinking.enabled {
+            return disabled_google_thinking_config(model_id, level_map).map(Some);
+        }
+
+        let mut config = Map::from_iter([("includeThoughts".to_owned(), json!(true))]);
+        if let Some(level) = thinking.level {
+            config.insert(
+                "thinkingLevel".to_owned(),
+                json!(google_explicit_thinking_level(level)),
+            );
+        } else if let Some(budget) = thinking.budget_tokens {
+            config.insert("thinkingBudget".to_owned(), json!(budget));
+        }
+        return Ok(Some(Value::Object(config)));
+    }
+
     if let Some(requested_level) = options.reasoning {
         let requested = thinking_level_name(requested_level);
         let clamped_level = clamp_google_thinking_level(requested, level_map);
@@ -892,6 +909,37 @@ fn google_thinking_config(
                 "thinkingLevel": google_api_thinking_level(resolved_level),
             })))
         }
+    }
+}
+
+fn disabled_google_thinking_config(
+    model_id: &str,
+    level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
+) -> Result<Value> {
+    if !uses_google_thinking_level(model_id) {
+        return Ok(json!({"thinkingBudget": 0}));
+    }
+
+    // Gemini 3 may not support disabling thinking. Match Pi's model-level
+    // clamp: use the first supported level when `off` is unavailable.
+    let fallback_level = clamp_google_thinking_level("off", level_map);
+    if fallback_level == "off" {
+        Ok(json!({"thinkingBudget": 0}))
+    } else {
+        let resolved_level = resolve_google_thinking_level(fallback_level, level_map)?;
+        Ok(json!({
+            "thinkingLevel": google_api_thinking_level(resolved_level),
+        }))
+    }
+}
+
+fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
+    match level {
+        GoogleThinkingLevel::ThinkingLevelUnspecified => "THINKING_LEVEL_UNSPECIFIED",
+        GoogleThinkingLevel::Minimal => "MINIMAL",
+        GoogleThinkingLevel::Low => "LOW",
+        GoogleThinkingLevel::Medium => "MEDIUM",
+        GoogleThinkingLevel::High => "HIGH",
     }
 }
 

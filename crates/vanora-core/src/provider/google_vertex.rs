@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
@@ -482,17 +482,32 @@ fn google_thinking_config(
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
 ) -> Result<Option<Value>> {
-    let Some(requested_level) = options.reasoning else {
-        let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
-            return Ok(None);
-        };
-        return disabled_google_thinking_config(model_id, model).map(Some);
-    };
-
     let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
         // Pi silently omits thinkingConfig for models without reasoning support.
         return Ok(None);
     };
+
+    if let Some(thinking) = options.google_thinking.as_ref() {
+        if !thinking.enabled {
+            return disabled_google_thinking_config(model_id, model).map(Some);
+        }
+
+        let mut config = serde_json::Map::from_iter([("includeThoughts".to_owned(), json!(true))]);
+        if let Some(level) = thinking.level {
+            config.insert(
+                "thinkingLevel".to_owned(),
+                json!(google_explicit_thinking_level(level)),
+            );
+        } else if let Some(budget) = thinking.budget_tokens {
+            config.insert("thinkingBudget".to_owned(), json!(budget));
+        }
+        return Ok(Some(Value::Object(config)));
+    }
+
+    let Some(requested_level) = options.reasoning else {
+        return disabled_google_thinking_config(model_id, model).map(Some);
+    };
+
     let level = clamp_google_thinking_level(model_id, model, requested_level)?;
     let wire_level = resolve_google_thinking_level(model_id, model, level)?;
 
@@ -508,6 +523,16 @@ fn google_thinking_config(
         "includeThoughts": true,
         "thinkingBudget": budget,
     })))
+}
+
+fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'static str {
+    match level {
+        GoogleThinkingLevel::ThinkingLevelUnspecified => "THINKING_LEVEL_UNSPECIFIED",
+        GoogleThinkingLevel::Minimal => "MINIMAL",
+        GoogleThinkingLevel::Low => "LOW",
+        GoogleThinkingLevel::Medium => "MEDIUM",
+        GoogleThinkingLevel::High => "HIGH",
+    }
 }
 
 fn disabled_google_thinking_config(model_id: &str, model: &ModelRecord) -> Result<Value> {

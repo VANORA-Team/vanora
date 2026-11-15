@@ -46,13 +46,13 @@ pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub use credentials::resolve_pi_credential_token;
 pub use request::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
-    DeferredFetchOptions, DeferredOptions, DeferredWindow, OnPayloadHook,
-    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderBodySender,
-    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderResponseBody, ProviderTransport, ProviderTransportError, SamplingParams, SecretString,
-    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
-    ToolChoice, UserAgentMode,
+    DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
+    GoogleThinkingOptions, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook,
+    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
+    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
+    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
+    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {
@@ -452,6 +452,7 @@ impl ProviderClient {
                 "tool_choice",
                 "reasoning",
                 "thinking_budgets",
+                "google_thinking",
             ],
             Self::GoogleVertex(_) => &[
                 "api_key",
@@ -471,6 +472,7 @@ impl ProviderClient {
                 "tool_choice",
                 "reasoning",
                 "thinking_budgets",
+                "google_thinking",
                 "project",
                 "location",
             ],
