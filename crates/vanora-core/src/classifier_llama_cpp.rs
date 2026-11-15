@@ -49,8 +49,12 @@ impl ClassifierProvider for LlamaCppClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
+            // Pi creates the result before making the first request. Keep that
+            // timestamp even when the caller aborts midway through a request.
+            let timestamp = now_ms();
             with_signal(options.signal.as_ref(), async {
                 let mut result = empty_result(model);
+                result.timestamp = timestamp;
                 match classify_request(model, context, options).await {
                     Ok(answers) => result.answers = answers,
                     Err(message) => {
@@ -61,7 +65,11 @@ impl ClassifierProvider for LlamaCppClassifier {
                 result
             })
             .await
-            .unwrap_or_else(|| aborted_result(model))
+            .unwrap_or_else(|| {
+                let mut result = aborted_result(model);
+                result.timestamp = timestamp;
+                result
+            })
         })
     }
 }
@@ -211,56 +219,26 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
             builder = builder.timeout(timeout);
         }
 
-        let response = match builder.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                // pi-ai retries fetch failures without an HTTP status, including
-                // connection failures and timeouts.
-                let message = if error.is_timeout() && request.options.timeout.is_some() {
+        // Pi's retryProviderRequest retries HTTP errors that carry status and
+        // headers. Fetch failures, timeouts, and response decoding failures do
+        // not carry that shape and are returned immediately.
+        let response = builder.send().await.map_err(|error| {
+            if error.is_timeout() && request.options.timeout.is_some() {
+                timeout_message(request.options.timeout, &error)
+            } else {
+                error.to_string()
+            }
+        })?;
+
+        if response.status().is_success() {
+            let body = response.text().await.map_err(|error| {
+                if error.is_timeout() && request.options.timeout.is_some() {
                     timeout_message(request.options.timeout, &error)
                 } else {
                     error.to_string()
-                };
-                if retry_index >= max_retries {
-                    return Err(message);
                 }
-                retry_sleep(retry_index, None, request.options.max_retry_delay, &message).await?;
-                retry_index += 1;
-                continue;
-            }
-        };
-
-        if response.status().is_success() {
-            let body = match response.text().await {
-                Ok(body) => body,
-                Err(error) => {
-                    let message = if error.is_timeout() && request.options.timeout.is_some() {
-                        timeout_message(request.options.timeout, &error)
-                    } else {
-                        format!("read {LABEL} response: {error}")
-                    };
-                    if retry_index >= max_retries {
-                        return Err(message);
-                    }
-                    retry_sleep(retry_index, None, request.options.max_retry_delay, &message)
-                        .await?;
-                    retry_index += 1;
-                    continue;
-                }
-            };
-            match serde_json::from_str(&body) {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    let message = format!("parse {LABEL} response: {error}");
-                    if retry_index >= max_retries {
-                        return Err(message);
-                    }
-                    retry_sleep(retry_index, None, request.options.max_retry_delay, &message)
-                        .await?;
-                    retry_index += 1;
-                }
-            }
-            continue;
+            })?;
+            return serde_json::from_str(&body).map_err(|error| error.to_string());
         }
 
         let status = response.status();
@@ -270,22 +248,13 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(error) => {
-                let message = if error.is_timeout() && request.options.timeout.is_some() {
-                    timeout_message(request.options.timeout, &error)
-                } else {
-                    error.to_string()
-                };
-                if retry_index >= max_retries {
-                    return Err(message);
-                }
-                retry_sleep(retry_index, None, request.options.max_retry_delay, &message).await?;
-                retry_index += 1;
-                continue;
+        let body = response.text().await.map_err(|error| {
+            if error.is_timeout() && request.options.timeout.is_some() {
+                timeout_message(request.options.timeout, &error)
+            } else {
+                error.to_string()
             }
-        };
+        })?;
 
         let message = format_http_error(status, &body);
         let should_retry = match retry_override.as_deref() {
@@ -323,7 +292,7 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
         return format!(
             "{LABEL} error ({}): {LABEL} returned {}",
             status.as_u16(),
-            status
+            status.as_u16(),
         );
     }
     let body = truncate_chars(trimmed, MAX_ERROR_BODY_CHARS);
@@ -331,14 +300,26 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    let omitted = chars.count();
-    if omitted == 0 {
-        prefix
-    } else {
-        format!("{prefix}... [truncated {omitted} chars]")
+    // JavaScript string length and slice count UTF-16 code units. If the cut
+    // splits a surrogate pair, JavaScript keeps an unpaired surrogate; Rust
+    // strings cannot, so render that one unit as the replacement character.
+    let total_units = text.encode_utf16().count();
+    if total_units <= max_chars {
+        return text.to_owned();
     }
+    let mut prefix = String::new();
+    let mut used_units = 0;
+    for character in text.chars() {
+        let units = character.len_utf16();
+        if used_units + units > max_chars {
+            prefix.push('\u{FFFD}');
+            break;
+        }
+        prefix.push(character);
+        used_units += units;
+    }
+    let omitted = total_units - max_chars;
+    format!("{prefix}... [truncated {omitted} chars]")
 }
 
 fn is_retryable(status: StatusCode) -> bool {
@@ -352,27 +333,27 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_float)
+        .and_then(parse_finite_float)
     {
         return Some(Duration::from_secs_f64(
-            (millis / 1000.0).min(u64::MAX as f64 - 1.0),
+            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
         ));
     }
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
-            parse_nonnegative_float(value)
-                .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
+            parse_finite_float(value)
+                .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
                 .or_else(|| parse_http_date_delay(value))
         })
 }
 
-fn parse_nonnegative_float(value: &str) -> Option<f64> {
+fn parse_finite_float(value: &str) -> Option<f64> {
     value
         .parse::<f64>()
         .ok()
-        .filter(|number| number.is_finite() && *number >= 0.0)
+        .filter(|number| number.is_finite())
 }
 
 /// Parse the IMF-fixdate form used by HTTP Retry-After headers without adding
