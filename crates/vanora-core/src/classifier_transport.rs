@@ -1,0 +1,304 @@
+//! Shared HTTP request lifecycle for classifier adapters.
+
+use std::{collections::BTreeMap, future::Future, time::Duration};
+
+use reqwest::{Client, Response, header::HeaderMap};
+use serde_json::Value;
+
+use crate::{
+    ClassifierModel, ClassifierOptions, ClassifierSignal, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderResponse,
+};
+
+/// Classifier payload after its per-logical-request hook has run and JSON is encoded.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassifierPreparedPayload {
+    body: Vec<u8>,
+}
+
+/// Failure from the common classifier request path. Adapters can inspect HTTP status and body
+/// while keeping their own retry and provider-specific error policies.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassifierRequestError {
+    pub kind: ClassifierRequestErrorKind,
+    pub message: String,
+    pub response: Option<ProviderResponse>,
+    pub body: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClassifierRequestErrorKind {
+    Aborted,
+    Timeout,
+    Hook,
+    Encode,
+    Header,
+    Transport,
+    HttpStatus,
+    InvalidJson,
+}
+
+impl std::fmt::Display for ClassifierRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClassifierRequestError {}
+
+impl ClassifierRequestError {
+    fn new(kind: ClassifierRequestErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            response: None,
+            body: None,
+        }
+    }
+
+    fn with_response(mut self, response: ProviderResponse, body: Option<String>) -> Self {
+        self.response = Some(response);
+        self.body = body;
+        self
+    }
+}
+
+/// Run a request's payload hook and encode the resulting JSON once, before an adapter's retry
+/// loop. Reusing this value for every attempt preserves pi-ai's one-hook-call-per-logical-request
+/// behavior.
+pub(crate) async fn prepare_classifier_payload(
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+    mut payload: Value,
+) -> Result<ClassifierPreparedPayload, ClassifierRequestError> {
+    if let Some(hook) = options.on_payload.as_ref() {
+        match hook(&mut payload, model).await {
+            Ok(Some(replacement)) => payload = replacement,
+            Ok(None) => {}
+            Err(error) => {
+                return Err(ClassifierRequestError::new(
+                    ClassifierRequestErrorKind::Hook,
+                    error.to_string(),
+                ));
+            }
+        }
+    }
+
+    let body = serde_json::to_vec(&payload).map_err(|error| {
+        ClassifierRequestError::new(ClassifierRequestErrorKind::Encode, error.to_string())
+    })?;
+    Ok(ClassifierPreparedPayload { body })
+}
+
+/// POST one prepared classifier JSON request and parse its successful response as JSON.
+///
+/// `payload` should be prepared once and reused across retries. This function applies a fresh
+/// timeout deadline to each send and streamed-body collection, and invokes `on_response` only
+/// after a successful response body has been collected and decoded as JSON.
+pub(crate) async fn post_classifier_json(
+    client: &Client,
+    label: &str,
+    url: &str,
+    headers: &HeaderMap,
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+    payload: &ClassifierPreparedPayload,
+) -> Result<Value, ClassifierRequestError> {
+    let timeout = options.timeout;
+    let deadline = timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
+    let wire_headers = provider_headers(headers)?;
+
+    let metadata;
+    let body;
+    if let Some(transport) = options.http_transport.as_ref() {
+        let request = ProviderHttpRequest {
+            method: ProviderHttpMethod::Post,
+            url: url.to_owned(),
+            headers: wire_headers,
+            body: Some(payload.body.clone()),
+            timeout_ms: timeout.map(duration_millis),
+        };
+        let mut response =
+            with_request_controls(options.signal.as_ref(), deadline, timeout, async {
+                transport
+                    .send(request)
+                    .await
+                    .map_err(|error| transport_error(error.to_string()))
+            })
+            .await?;
+        metadata = normalize_response(response.metadata);
+        let mut collected = Vec::new();
+        loop {
+            let next = with_request_controls(options.signal.as_ref(), deadline, timeout, async {
+                response
+                    .body
+                    .next_chunk()
+                    .await
+                    .transpose()
+                    .map_err(|error| transport_error(error.to_string()))
+            })
+            .await
+            .map_err(|error| error.with_response(metadata.clone(), None))?;
+            let Some(chunk) = next else {
+                break;
+            };
+            collected.extend_from_slice(&chunk);
+        }
+        body = collected;
+    } else {
+        let request = client
+            .post(url)
+            .headers(headers.clone())
+            .body(payload.body.clone());
+        let request = if let Some(timeout) = timeout {
+            request.timeout(timeout)
+        } else {
+            request
+        };
+        let response = with_request_controls(options.signal.as_ref(), deadline, timeout, async {
+            request
+                .send()
+                .await
+                .map_err(|error| request_error_from_reqwest(error, timeout))
+        })
+        .await?;
+        metadata = response_metadata(&response);
+        body = with_request_controls(options.signal.as_ref(), deadline, timeout, async {
+            response
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .map_err(|error| request_error_from_reqwest(error, timeout))
+        })
+        .await
+        .map_err(|error| error.with_response(metadata.clone(), None))?;
+    }
+
+    let response_text = String::from_utf8_lossy(&body).into_owned();
+    if !(200..300).contains(&metadata.status) {
+        return Err(ClassifierRequestError::new(
+            ClassifierRequestErrorKind::HttpStatus,
+            format!("{label} returned {}", metadata.status),
+        )
+        .with_response(metadata, Some(response_text)));
+    }
+
+    let value = serde_json::from_slice::<Value>(&body).map_err(|error| {
+        ClassifierRequestError::new(ClassifierRequestErrorKind::InvalidJson, error.to_string())
+            .with_response(metadata.clone(), Some(response_text))
+    })?;
+
+    if let Some(hook) = options.on_response.as_ref() {
+        hook(&metadata, model).await.map_err(|error| {
+            ClassifierRequestError::new(ClassifierRequestErrorKind::Hook, error.to_string())
+        })?;
+    }
+
+    Ok(value)
+}
+
+async fn with_request_controls<T>(
+    signal: Option<&ClassifierSignal>,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Option<Duration>,
+    operation: impl Future<Output = Result<T, ClassifierRequestError>>,
+) -> Result<T, ClassifierRequestError> {
+    tokio::pin!(operation);
+    match (signal, deadline) {
+        (Some(signal), Some(deadline)) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err(aborted_error()),
+            result = tokio::time::timeout_at(deadline, &mut operation) => {
+                result.unwrap_or_else(|_| Err(timeout_error(timeout)))
+            },
+        },
+        (Some(signal), None) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err(aborted_error()),
+            result = &mut operation => result,
+        },
+        (None, Some(deadline)) => tokio::time::timeout_at(deadline, &mut operation)
+            .await
+            .unwrap_or_else(|_| Err(timeout_error(timeout))),
+        (None, None) => operation.await,
+    }
+}
+
+fn provider_headers(
+    headers: &HeaderMap,
+) -> Result<BTreeMap<String, String>, ClassifierRequestError> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            value
+                .to_str()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                .map_err(|error| {
+                    ClassifierRequestError::new(
+                        ClassifierRequestErrorKind::Header,
+                        format!("invalid classifier request header {name}: {error}"),
+                    )
+                })
+        })
+        .collect()
+}
+
+fn response_metadata(response: &Response) -> ProviderResponse {
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    ProviderResponse {
+        status: response.status().as_u16(),
+        headers,
+    }
+}
+
+fn normalize_response(mut response: ProviderResponse) -> ProviderResponse {
+    response.headers = response
+        .headers
+        .into_iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    response
+}
+
+fn request_error_from_reqwest(
+    error: reqwest::Error,
+    timeout: Option<Duration>,
+) -> ClassifierRequestError {
+    if error.is_timeout() {
+        if let Some(timeout) = timeout {
+            return timeout_error(Some(timeout));
+        }
+    }
+    transport_error(error.to_string())
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().min(u64::MAX as u128) as u64
+}
+
+fn aborted_error() -> ClassifierRequestError {
+    ClassifierRequestError::new(ClassifierRequestErrorKind::Aborted, "Request aborted")
+}
+
+fn timeout_error(timeout: Option<Duration>) -> ClassifierRequestError {
+    ClassifierRequestError::new(
+        ClassifierRequestErrorKind::Timeout,
+        timeout.map_or_else(
+            || "Request timed out".to_owned(),
+            |timeout| format!("Request timed out after {}ms", duration_millis(timeout)),
+        ),
+    )
+}
+
+fn transport_error(message: String) -> ClassifierRequestError {
+    ClassifierRequestError::new(ClassifierRequestErrorKind::Transport, message)
+}

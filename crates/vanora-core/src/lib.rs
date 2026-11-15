@@ -5,6 +5,7 @@ pub mod classifier;
 mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
 mod classifier_openai_decisions;
+mod classifier_transport;
 mod classifier_typesafe;
 pub mod goal;
 pub mod images;
@@ -36,7 +37,8 @@ pub use classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierChoiceQuestion,
     ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,
     ClassifierImage, ClassifierImageInput, ClassifierInputModality, ClassifierModel,
-    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
+    ClassifierOptions, ClassifierPayloadHook, ClassifierPayloadHookFuture, ClassifierProvider,
+    ClassifierQuestion, ClassifierResponseHook, ClassifierResponseHookFuture, ClassifierResult,
     ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage, ClassifierUsageCost,
 };
 pub use goal::{Goal, GoalState, GoalStatus};

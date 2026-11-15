@@ -4,12 +4,15 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
+
+use crate::{ProviderResponse, ProviderTransport};
 
 /// A classifier API supported by Pi's current built-in provider catalog.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -237,6 +240,29 @@ pub struct ClassifierResult {
     pub timestamp: u64,
 }
 
+/// Future returned by a classifier payload hook.
+pub type ClassifierPayloadHookFuture<'a> =
+    Pin<Box<dyn Future<Output = anyhow::Result<Option<Value>>> + Send + 'a>>;
+
+/// Inspect, mutate, or replace the JSON payload before a classifier request is sent. Returning
+/// `None` keeps the original value, including any in-place mutation.
+pub type ClassifierPayloadHook = Arc<
+    dyn for<'a> Fn(&'a mut Value, &'a ClassifierModel) -> ClassifierPayloadHookFuture<'a>
+        + Send
+        + Sync,
+>;
+
+/// Future returned by a classifier response hook.
+pub type ClassifierResponseHookFuture<'a> =
+    Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+/// Observe response metadata after a successful response body has been parsed as JSON.
+pub type ClassifierResponseHook = Arc<
+    dyn for<'a> Fn(&'a ProviderResponse, &'a ClassifierModel) -> ClassifierResponseHookFuture<'a>
+        + Send
+        + Sync,
+>;
+
 /// Per-request settings shared by classifier APIs.
 #[derive(Clone, Default)]
 pub struct ClassifierOptions {
@@ -256,8 +282,37 @@ pub struct ClassifierOptions {
     pub max_retries: Option<u32>,
     /// Upper bound for a server-requested retry delay.
     pub max_retry_delay: Option<Duration>,
+    /// Inspect or replace the request payload before its retry loop begins.
+    pub on_payload: Option<ClassifierPayloadHook>,
+    /// Observe response metadata after a successful JSON response is parsed.
+    pub on_response: Option<ClassifierResponseHook>,
+    /// Optional caller-provided HTTP transport for classifier requests.
+    pub http_transport: Option<Arc<dyn ProviderTransport>>,
     /// Probability temperature used by APIs that support it.
     pub temperature: Option<f64>,
+}
+
+impl std::fmt::Debug for ClassifierOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClassifierOptions")
+            .field("signal", &self.signal)
+            .field("identity", &self.identity)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &self.headers.as_ref().map(|_| "[configured]"))
+            .field("env", &self.env.as_ref().map(|_| "[REDACTED]"))
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("on_payload", &self.on_payload.as_ref().map(|_| "[hook]"))
+            .field("on_response", &self.on_response.as_ref().map(|_| "[hook]"))
+            .field(
+                "http_transport",
+                &self.http_transport.as_ref().map(|_| "[configured]"),
+            )
+            .field("temperature", &self.temperature)
+            .finish()
+    }
 }
 
 /// Cloneable, cooperative cancellation signal for classifier requests.
@@ -283,7 +338,7 @@ impl ClassifierSignal {
         *self.cancelled.borrow()
     }
 
-    async fn aborted(&self) {
+    pub(crate) async fn aborted(&self) {
         let mut receiver = self.cancelled.subscribe();
         loop {
             if *receiver.borrow_and_update() {
