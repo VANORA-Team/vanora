@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -58,7 +58,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write",
-            description: "Create or overwrite a text file in the working directory. Its parent directory must already exist.",
+            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
         },
         ToolSpec {
@@ -860,16 +860,13 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
 }
 
 async fn write_file(input: &Value, root: &Path) -> Result<String> {
-    let path = writable_path(root, string_arg(input, "path")?)?;
+    let path_arg = string_arg(input, "path")?;
+    let path = writable_path_for_write(root, path_arg).await?;
     let content = string_arg(input, "content")?;
     fs::write(&path, content)
         .await
         .with_context(|| format!("write {}", path.display()))?;
-    Ok(format!(
-        "Wrote {} bytes to {}.",
-        content.len(),
-        display_path(root, &path)
-    ))
+    Ok(format!("Successfully wrote to {path_arg}"))
 }
 
 async fn edit_file(input: &Value, root: &Path) -> Result<String> {
@@ -1092,6 +1089,73 @@ fn writable_path(root: &Path, raw_path: &str) -> Result<PathBuf> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
         Err(error) => Err(error).with_context(|| format!("inspect {}", target.display())),
     }
+}
+
+async fn writable_path_for_write(root: &Path, raw_path: &str) -> Result<PathBuf> {
+    let candidate = normalize_absolute_path(&resolve_path(root, raw_path));
+    if !candidate.starts_with(root) {
+        bail!("path escapes the working directory: {raw_path}");
+    }
+    let parent = candidate
+        .parent()
+        .context("file path has no parent directory")?;
+    let mut existing_ancestor = parent;
+    while !existing_ancestor.exists() {
+        existing_ancestor = existing_ancestor
+            .parent()
+            .context("file path has no existing parent directory")?;
+    }
+    let canonical_ancestor = existing_ancestor
+        .canonicalize()
+        .with_context(|| format!("resolve parent directory {}", existing_ancestor.display()))?;
+    if !canonical_ancestor.starts_with(root) {
+        bail!("path escapes the working directory: {raw_path}");
+    }
+
+    fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("create parent directory {}", parent.display()))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .await
+        .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+    if !canonical_parent.starts_with(root) {
+        bail!("path escapes the working directory: {raw_path}");
+    }
+    let file_name = candidate
+        .file_name()
+        .context("file path has no file name")?;
+    let target = canonical_parent.join(file_name);
+    match fs::symlink_metadata(&target).await {
+        Ok(_) => {
+            let canonical_target = fs::canonicalize(&target)
+                .await
+                .with_context(|| format!("resolve {}", target.display()))?;
+            if !canonical_target.starts_with(root) {
+                bail!("path escapes the working directory: {raw_path}");
+            }
+            Ok(canonical_target)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", target.display())),
+    }
+}
+
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !path.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn resolve_path(root: &Path, path: &str) -> PathBuf {
