@@ -135,7 +135,7 @@ impl ProviderClient {
             }
         }
         let client = Client::builder()
-            .default_headers(model_headers)
+            .default_headers(model_headers.clone())
             .build()
             .context("create HTTP client")?;
         let model_base_url = model_record
@@ -171,6 +171,7 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url,
                     api_key,
+                    model_headers: model_headers.clone(),
                 })
             }
             ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {

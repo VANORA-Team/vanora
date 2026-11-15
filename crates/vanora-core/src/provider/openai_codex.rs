@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use reqwest::{Client, Url};
+use reqwest::{Client, Url, header::HeaderMap};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
@@ -26,7 +26,11 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message as WebSocketMessage, client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{
+        Message as WebSocketMessage,
+        client::IntoClientRequest,
+        http::{HeaderName, HeaderValue},
+    },
 };
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
@@ -96,6 +100,7 @@ pub(crate) struct OpenAiCodexResponsesProvider {
     pub model: String,
     pub base_url: Option<String>,
     pub api_key: String,
+    pub model_headers: HeaderMap,
 }
 
 impl OpenAiCodexResponsesProvider {
@@ -152,6 +157,7 @@ impl OpenAiCodexResponsesProvider {
             &account_id,
             &session_id,
             messages.len(),
+            &self.model_headers,
             on_text,
         )
         .await
@@ -164,6 +170,7 @@ impl OpenAiCodexResponsesProvider {
         account_id: &str,
         session_id: &str,
         assistant_message_index: usize,
+        model_headers: &HeaderMap,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -176,6 +183,7 @@ impl OpenAiCodexResponsesProvider {
                     &request_body,
                     account_id,
                     assistant_message_index,
+                    model_headers,
                     on_text,
                 )
                 .await
@@ -200,6 +208,7 @@ impl OpenAiCodexResponsesProvider {
         full_body: &Value,
         account_id: &str,
         assistant_message_index: usize,
+        model_headers: &HeaderMap,
         on_text: &mut F,
     ) -> std::result::Result<Completion, WebSocketFailure>
     where
@@ -221,8 +230,14 @@ impl OpenAiCodexResponsesProvider {
 
         if state.socket.is_none() {
             state.continuation = None;
-            match connect_codex_websocket(endpoint, &self.api_key, account_id, &state.session_id)
-                .await
+            match connect_codex_websocket(
+                endpoint,
+                &self.api_key,
+                account_id,
+                &state.session_id,
+                model_headers,
+            )
+            .await
             {
                 Ok(socket) => {
                     state.socket = Some(socket);
@@ -350,10 +365,11 @@ impl OpenAiCodexResponsesProvider {
                 }
             };
             if let Some(error) = codex_api_error(&payload) {
-                let retry_with_full_context = matches!(
-                    error.code.as_deref(),
-                    Some(CODEX_PREVIOUS_RESPONSE_NOT_FOUND | CODEX_WEBSOCKET_CONNECTION_LIMIT)
-                );
+                let retry_with_full_context = match error.code.as_deref() {
+                    Some(CODEX_PREVIOUS_RESPONSE_NOT_FOUND) => true,
+                    Some(CODEX_WEBSOCKET_CONNECTION_LIMIT) => !saw_event,
+                    _ => false,
+                };
                 let error = anyhow::Error::new(error);
                 clear_websocket_session(&mut state);
                 return Err(WebSocketFailure {
@@ -690,6 +706,7 @@ async fn connect_codex_websocket(
     api_key: &str,
     account_id: &str,
     session_id: &str,
+    model_headers: &HeaderMap,
 ) -> Result<CodexWebSocket> {
     let mut endpoint = endpoint.clone();
     let websocket_scheme = match endpoint.scheme() {
@@ -705,6 +722,17 @@ async fn connect_codex_websocket(
         .into_client_request()
         .context("build OpenAI Codex WebSocket handshake")?;
     let headers = request.headers_mut();
+    for (name, value) in model_headers {
+        let name = HeaderName::from_bytes(name.as_str().as_bytes())
+            .context("encode Codex model header name")?;
+        let value =
+            HeaderValue::from_bytes(value.as_bytes()).context("encode Codex model header value")?;
+        headers.insert(name, value);
+    }
+    // Pi removes HTTP-only defaults before building the WebSocket handshake.
+    headers.remove("accept");
+    headers.remove("content-type");
+    headers.remove("openai-beta");
     headers.insert(
         "authorization",
         HeaderValue::from_str(&format!("Bearer {api_key}"))
