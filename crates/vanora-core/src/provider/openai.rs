@@ -168,7 +168,7 @@ impl OpenAiProvider {
                                 "input": raw_input
                             });
                             if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
-                                item["id"] = json!(item_id);
+                                item["id"] = json!(normalize_responses_custom_item_id(item_id));
                             }
                             input.push(item);
                         } else {
@@ -553,6 +553,13 @@ impl OpenAiProvider {
             }
         }
 
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("OpenAI Responses request was aborted");
+        }
         if !terminal {
             bail!("OpenAI Responses stream ended before a terminal response event");
         }
@@ -875,11 +882,95 @@ fn responses_backoff_delay(retry_index: u32) -> Duration {
 }
 
 fn parse_responses_retry_date_ms(value: &str) -> Option<f64> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1_i64,
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
+        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<i64>().ok()?;
+            let month = parse_responses_retry_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<i64>().ok()?,
+                parse_responses_retry_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<i64>().ok()?,
+            parse_responses_retry_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
+    };
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=days_in_month).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = (if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    }) / 400;
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+fn parse_responses_retry_month(value: &str) -> Option<i64> {
+    Some(match value {
+        "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
         "Apr" => 4,
@@ -892,40 +983,7 @@ fn parse_responses_retry_date_ms(value: &str) -> Option<f64> {
         "Nov" => 11,
         "Dec" => 12,
         _ => return None,
-    };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut time_parts = parts.next()?.split(':');
-    let hour = time_parts.next()?.parse::<i64>().ok()?;
-    let minute = time_parts.next()?.parse::<i64>().ok()?;
-    let second = time_parts.next()?.parse::<i64>().ok()?;
-    if parts.next()? != "GMT"
-        || time_parts.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-
-    let year_adjusted = year - i64::from(month <= 2);
-    let era = if year_adjusted >= 0 {
-        year_adjusted
-    } else {
-        year_adjusted - 399
-    } / 400;
-    let year_of_era = year_adjusted - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+    })
 }
 
 async fn sleep_responses_retry(
@@ -991,19 +1049,30 @@ impl OpenAiResponsesSseReader {
 
 fn find_responses_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
     for index in 0..buffer.len() {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            return Some((index, 4));
-        }
-        if buffer.get(index..index + 2) == Some(b"\n\n") {
-            return Some((index, 2));
+        let Some(first_end) = responses_sse_line_ending_len(buffer, index) else {
+            continue;
+        };
+        let second_start = index + first_end;
+        if let Some(second_end) = responses_sse_line_ending_len(buffer, second_start) {
+            return Some((index, first_end + second_end));
         }
     }
     None
 }
 
+fn responses_sse_line_ending_len(buffer: &[u8], index: usize) -> Option<usize> {
+    match buffer.get(index) {
+        Some(b'\n') => Some(1),
+        Some(b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
+        Some(b'\r') => Some(1),
+        _ => None,
+    }
+}
+
 fn responses_sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
-        .lines()
+        .trim_start_matches('\u{feff}')
+        .split(['\r', '\n'])
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|line| line.strip_prefix(' ').unwrap_or(line))
         .collect::<Vec<_>>();
@@ -1582,6 +1651,11 @@ fn responses_headers(
     messages: &[Message],
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
+    let host = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let is_opencode = matches!(provider, "opencode" | "opencode-go") || host == "opencode.ai";
     insert_responses_header(
         &mut headers,
         USER_AGENT.as_str(),
@@ -1598,10 +1672,6 @@ fn responses_headers(
     }
 
     if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
-        let host = reqwest::Url::parse(base_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
         if provider == "openrouter" || host.ends_with("openrouter.ai") {
             insert_responses_header(&mut headers, "HTTP-Referer", &attribution.url)?;
             insert_responses_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
@@ -1623,14 +1693,19 @@ fn responses_headers(
                 .map(|first| first.to_uppercase().chain(chars).collect::<String>())
                 .unwrap_or_default();
             insert_responses_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
-        } else if provider == "opencode" || host == "opencode.ai" || host.ends_with(".opencode.ai")
-        {
+        } else if is_opencode {
             insert_responses_header(&mut headers, "x-opencode-client", &attribution.name)?;
         }
     }
 
     for (name, value) in model_headers {
         headers.insert(name.clone(), value.clone());
+    }
+
+    // pi-ai adds this routing header in the OpenCode provider wrapper before
+    // dispatching to the OpenAI Responses adapter.
+    if is_opencode && let Some(session_id) = options.session_id.as_deref() {
+        insert_responses_header(&mut headers, "x-opencode-session", session_id)?;
     }
 
     if provider == "github-copilot" {
@@ -1822,6 +1897,15 @@ fn normalize_responses_item_id(id: &str) -> String {
     }
 }
 
+fn normalize_responses_custom_item_id(id: &str) -> String {
+    let id = normalize_responses_id(id);
+    if id.starts_with("ctc_") {
+        id
+    } else {
+        format!("ctc_{id}").chars().take(64).collect()
+    }
+}
+
 fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
     let reported_input_tokens = value
         .get("input_tokens")
@@ -1856,7 +1940,7 @@ fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
 }
 
 fn response_error(response: &Value) -> String {
-    if let Some(error) = response.get("error") {
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         let object = error.as_object();
         let code = object
             .and_then(|error| error.get("code"))
