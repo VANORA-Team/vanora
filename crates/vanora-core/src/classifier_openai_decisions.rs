@@ -14,6 +14,9 @@ use crate::classifier::{
     ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
     ClassifierStopReason, aborted_result, identity_headers, parse_usage, with_signal,
 };
+use crate::classifier_transport::{
+    ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+};
 
 const LABEL: &str = "OpenAI Decisions";
 const MAX_IMAGES: usize = 128;
@@ -105,28 +108,29 @@ async fn classify_request(
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| error.message)?;
 
     let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
     loop {
-        let mut request = client
-            .post(endpoint.clone())
-            .headers(headers.clone())
-            .json(&payload);
-        if let Some(timeout) = options.timeout {
-            request = request.timeout(timeout);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                let timeout_message = options
-                    .timeout
-                    .filter(|_| error.is_timeout())
-                    .map(|timeout| format!("Request timed out after {}ms", timeout.as_millis()));
-                let message = timeout_message.clone().unwrap_or_else(|| error.to_string());
-                // Pi's shared retry helper retries timeout errors, while ordinary fetch/network
-                // errors have no provider status and are returned immediately.
-                if retry_index >= max_retries || error.is_builder() || timeout_message.is_none() {
+        let error = match post_classifier_json(
+            &client,
+            LABEL,
+            endpoint.as_str(),
+            &headers,
+            model,
+            options,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => return Ok(body),
+            Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
+            Err(error) if error.kind == ClassifierRequestErrorKind::Timeout => {
+                let message = error.message;
+                if retry_index >= max_retries {
                     return Err(message);
                 }
                 pause_before_retry(retry_index, None, options.max_retry_delay, &message)
@@ -135,56 +139,16 @@ async fn classify_request(
                 retry_index += 1;
                 continue;
             }
+            Err(error) => return Err(error.message),
         };
-
-        if response.status().is_success() {
-            let body_text = match response.text().await {
-                Ok(body_text) => body_text,
-                Err(error) => {
-                    if let Some(timeout) = options.timeout.filter(|_| error.is_timeout()) {
-                        let message = format!("Request timed out after {}ms", timeout.as_millis());
-                        if retry_index < max_retries {
-                            pause_before_retry(
-                                retry_index,
-                                None,
-                                options.max_retry_delay,
-                                &message,
-                            )
-                            .await?;
-                            retry_index += 1;
-                            continue;
-                        }
-                        return Err(message);
-                    }
-                    return Err(error.to_string());
-                }
-            };
-            return serde_json::from_str::<Value>(&body_text).map_err(|error| error.to_string());
-        }
-
-        let status = response.status();
-        let retry_after = retry_after(&response.headers());
-        let should_retry = response
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body_text = match response.text().await {
-            Ok(body_text) => body_text,
-            Err(error) => {
-                if let Some(timeout) = options.timeout.filter(|_| error.is_timeout()) {
-                    let message = format!("Request timed out after {}ms", timeout.as_millis());
-                    if retry_index < max_retries {
-                        pause_before_retry(retry_index, None, options.max_retry_delay, &message)
-                            .await?;
-                        retry_index += 1;
-                        continue;
-                    }
-                    return Err(message);
-                }
-                return Err(error.to_string());
-            }
-        };
+        let response = error
+            .response
+            .ok_or_else(|| format!("{LABEL} returned an HTTP error without response metadata"))?;
+        let status = StatusCode::from_u16(response.status)
+            .map_err(|error| format!("invalid {LABEL} response status: {error}"))?;
+        let retry_after = retry_after(&response.headers);
+        let should_retry = response.headers.get("x-should-retry").cloned();
+        let body_text = error.body.unwrap_or_default();
 
         if status == StatusCode::GATEWAY_TIMEOUT {
             return Err(format!(
@@ -514,19 +478,17 @@ fn is_retryable(status: StatusCode) -> bool {
         || status.is_server_error()
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
+        .map(String::as_str)
         .and_then(parse_finite_f64)
     {
         return Some(Duration::from_millis(
             millis.max(0.0).min(u64::MAX as f64) as u64
         ));
     }
-    let retry_after = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())?;
+    let retry_after = headers.get("retry-after").map(String::as_str)?;
     if let Some(seconds) = parse_finite_f64(retry_after) {
         return Some(Duration::from_millis(
             (seconds.max(0.0) * 1000.0).min(u64::MAX as f64) as u64,
