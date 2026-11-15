@@ -15,9 +15,9 @@ pub use store::DurableStore;
 pub use types::{
     ContextEdit, ContextEditAction, ConversationId, ConversationOwner, ConversationParent,
     ConversationRecord, DurableTaskId, EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy,
-    ROOT_CONVERSATION_ID, ReplayWake, SubmissionCreate, SubmissionId, SubmissionKind,
-    SubmissionRecord, SubmissionSettlement, SubmissionStatus, TaskCreate, TaskOptions, TaskOutcome,
-    TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SignalState, SubmissionCreate,
+    SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement, SubmissionStatus,
+    TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
 };
 
 /// Durable SQLite schema version for newly created stores.

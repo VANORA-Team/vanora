@@ -10,11 +10,13 @@ use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::types::signal_memo_name;
 use crate::{
     ConversationId, ConversationOwner, ConversationParent, ConversationRecord, DurableTaskId,
     EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy, ROOT_CONVERSATION_ID, ReplayWake,
-    SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
-    SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    SignalDelivery, SignalKey, SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord,
+    SubmissionSettlement, SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord,
+    TaskState, TaskStatus,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -505,6 +507,76 @@ impl DurableStore {
         })
     }
 
+    /// Deliver a JSON signal value to a live task. Signals are kept in the task's
+    /// memo record so an early delivery survives until the task sleeps on its key.
+    pub(crate) fn deliver_signal(
+        &self,
+        id: DurableTaskId,
+        signal: &str,
+        key: &str,
+        version: u32,
+        value: Value,
+        now_ms: u64,
+    ) -> Result<SignalDelivery> {
+        if signal.is_empty() || signal.contains('/') || key.is_empty() || version == 0 {
+            return Ok(SignalDelivery::Invalid);
+        }
+        self.transaction(|transaction| {
+            let record = transaction
+                .query_row(
+                    "SELECT record FROM tasks WHERE id = ?1",
+                    [id.get()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(record) = record else {
+                return Ok(SignalDelivery::NotFound);
+            };
+            let mut task: TaskRecord = decode(&record)?;
+            if task.abort_requested
+                || matches!(
+                    &task.state,
+                    TaskState::Completing { .. } | TaskState::Terminal { .. }
+                )
+            {
+                return Ok(SignalDelivery::Closed);
+            }
+            let memo_name = signal_memo_name(signal, key);
+            if let Some(existing) = task.memos.get(&memo_name) {
+                return Ok(
+                    if existing.get("expired").and_then(Value::as_bool) == Some(true) {
+                        SignalDelivery::Closed
+                    } else {
+                        SignalDelivery::Duplicate
+                    },
+                );
+            }
+            if let TaskState::Sleeping {
+                until_ms: Some(deadline),
+                signals,
+                ..
+            } = &task.state
+                && *deadline <= now_ms
+                && signals
+                    .iter()
+                    .any(|waiting| waiting.signal == signal && waiting.key == key)
+            {
+                task.memos
+                    .insert(memo_name, serde_json::json!({ "expired": true }));
+                let seq = next_seq(transaction)?;
+                update_task(transaction, &task, seq)?;
+                return Ok(SignalDelivery::Closed);
+            }
+            task.memos.insert(
+                memo_name,
+                serde_json::json!({ "version": version, "value": value }),
+            );
+            let seq = next_seq(transaction)?;
+            update_task(transaction, &task, seq)?;
+            Ok(SignalDelivery::Delivered)
+        })
+    }
+
     /// Read task records in creation order, optionally scoped to one conversation.
     pub fn tasks(&self, conversation_id: Option<ConversationId>) -> Result<Vec<TaskRecord>> {
         let connection = self.connection()?;
@@ -639,9 +711,42 @@ impl DurableStore {
                         }
                     }
                 }
-                TaskState::Sleeping { until_ms, .. } => {
-                    if *until_ms == 0 {
+                TaskState::Sleeping {
+                    until_ms,
+                    signals,
+                    ..
+                } => {
+                    if until_ms.is_some_and(|deadline| deadline == 0) {
                         bail!("sleep deadline must be a positive timestamp");
+                    }
+                    if until_ms.is_none() && signals.is_empty() {
+                        bail!("sleep must have a deadline or at least one signal key");
+                    }
+                    let mut unique = std::collections::HashSet::new();
+                    for signal in signals {
+                        validate_signal_key(signal)?;
+                        if !unique.insert(signal) {
+                            bail!("sleep signal keys must be unique");
+                        }
+                        if let Some(memo) = task.memos.get(&signal_memo_name(
+                            &signal.signal,
+                            &signal.key,
+                        )) {
+                            if memo.get("expired").and_then(Value::as_bool) == Some(true) {
+                                bail!(
+                                    "task {id} cannot sleep on expired signal {} key {}",
+                                    signal.signal,
+                                    signal.key
+                                );
+                            }
+                            if memo.get("consumed").and_then(Value::as_bool) == Some(true) {
+                                bail!(
+                                    "task {id} cannot sleep on consumed signal {} key {}",
+                                    signal.signal,
+                                    signal.key
+                                );
+                            }
+                        }
                     }
                 }
                 TaskState::Terminal { .. } => {}
@@ -691,17 +796,17 @@ impl DurableStore {
             let mut abort_ids = Vec::new();
             for task in &all {
                 match &task.state {
-                    TaskState::Sleeping {
-                        checkpoint,
-                        until_ms,
-                    } if *until_ms <= now_ms => {
-                        wake_records.push((
-                            task.id,
-                            TaskState::Pending {
-                                checkpoint: checkpoint.clone(),
-                                wake: Some(ReplayWake::Time),
-                            },
-                        ));
+                    TaskState::Sleeping { checkpoint, .. } => {
+                        if let Some((wake, memos)) = sleeping_wake(task, now_ms)? {
+                            wake_records.push((
+                                task.id,
+                                TaskState::Pending {
+                                    checkpoint: checkpoint.clone(),
+                                    wake: Some(wake),
+                                },
+                                Some(memos),
+                            ));
+                        }
                     }
                     TaskState::Waiting {
                         checkpoint,
@@ -734,6 +839,7 @@ impl DurableStore {
                                         checkpoint: checkpoint.clone(),
                                         wake: Some(ReplayWake::Tasks { ended: failed }),
                                     },
+                                    None,
                                 ));
                             } else {
                                 wake_records.push((
@@ -742,6 +848,7 @@ impl DurableStore {
                                         checkpoint: checkpoint.clone(),
                                         wake: Some(ReplayWake::Tasks { ended }),
                                     },
+                                    None,
                                 ));
                             }
                         }
@@ -754,9 +861,12 @@ impl DurableStore {
             for dependency in abort_ids {
                 cascade_abort(transaction, dependency, None, seq)?;
             }
-            for (id, state) in &wake_records {
+            for (id, state, memos) in &wake_records {
                 let mut task = load_task(transaction, *id)?;
                 task.state = state.clone();
+                if let Some(memos) = memos {
+                    task.memos = memos.clone();
+                }
                 update_task(transaction, &task, seq)?;
             }
             settle_completing_tasks_all(transaction, seq)?;
@@ -1214,6 +1324,72 @@ fn settle_completing_tasks(
         }
     }
     Ok(())
+}
+
+fn validate_signal_key(signal: &SignalKey) -> Result<()> {
+    if signal.signal.is_empty() || signal.signal.contains('/') || signal.key.is_empty() {
+        bail!("signal name must be non-empty and contain no slash; signal key must be non-empty");
+    }
+    Ok(())
+}
+
+fn sleeping_wake(
+    task: &TaskRecord,
+    now_ms: u64,
+) -> Result<Option<(ReplayWake, std::collections::BTreeMap<String, Value>)>> {
+    let TaskState::Sleeping {
+        until_ms, signals, ..
+    } = &task.state
+    else {
+        return Ok(None);
+    };
+
+    let mut memos = task.memos.clone();
+    for signal in signals {
+        let name = signal_memo_name(&signal.signal, &signal.key);
+        let Some(memo) = memos.get(&name) else {
+            continue;
+        };
+        if memo.get("expired").and_then(Value::as_bool) == Some(true)
+            || memo.get("consumed").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let version = memo
+            .get("version")
+            .and_then(Value::as_u64)
+            .context("stored Durable signal has no version")?;
+        if version == 0 || version > u32::MAX as u64 || memo.get("value").is_none() {
+            bail!("stored Durable signal has an invalid version or value");
+        }
+        let mut consumed = memo.clone();
+        consumed
+            .as_object_mut()
+            .context("stored Durable signal is not an object")?
+            .insert("consumed".to_owned(), Value::Bool(true));
+        memos.insert(name, consumed);
+        return Ok(Some((
+            ReplayWake::Signal {
+                signal: signal.signal.clone(),
+                key: signal.key.clone(),
+            },
+            memos,
+        )));
+    }
+
+    if !until_ms.is_some_and(|deadline| deadline <= now_ms) {
+        return Ok(None);
+    }
+    if signals.is_empty() {
+        return Ok(Some((ReplayWake::Time, memos)));
+    }
+    for signal in signals {
+        let name = signal_memo_name(&signal.signal, &signal.key);
+        memos
+            .entry(name)
+            .or_insert_with(|| serde_json::json!({ "expired": true }));
+    }
+    Ok(Some((ReplayWake::Expired, memos)))
 }
 
 fn cascade_abort(

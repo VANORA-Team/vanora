@@ -183,10 +183,39 @@ pub enum JoinPolicy {
     Any,
 }
 
+/// One external signal key a sleeping task is waiting to receive.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalKey {
+    pub signal: String,
+    pub key: String,
+}
+
+/// A signal value delivered to a task, or the result of its deadline winning.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SignalState {
+    Value { version: u32, value: Value },
+    Expired,
+}
+
+/// Result of delivering an external signal to a Durable task.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalDelivery {
+    Delivered,
+    Duplicate,
+    Closed,
+    NotFound,
+    Invalid,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ReplayWake {
     Time,
+    Expired,
+    Signal { signal: String, key: String },
     Tasks { ended: Vec<DurableTaskId> },
 }
 
@@ -210,7 +239,10 @@ pub enum TaskState {
     },
     Sleeping {
         checkpoint: Value,
-        until_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signals: Vec<SignalKey>,
     },
     Completing {
         outcome: TaskOutcome,
@@ -358,4 +390,8 @@ pub struct TaskOptions {
     pub background: bool,
     /// Abort this task with reason `restart` if it remains live after a restart.
     pub abandon_on_restart: bool,
+}
+
+pub(crate) fn signal_memo_name(signal: &str, key: &str) -> String {
+    format!("pi.signal.{signal}/{key}")
 }

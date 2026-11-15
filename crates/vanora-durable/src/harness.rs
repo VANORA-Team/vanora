@@ -14,9 +14,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::{sync::watch, task::JoinSet};
 
+use crate::types::signal_memo_name;
 use crate::{
-    ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord, TaskCreate,
-    TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
+    SignalDelivery, SignalState, TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError,
+    TaskRecord, TaskState, TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -273,6 +275,30 @@ impl TaskRuntime {
             .with_context(|| format!("Durable task memo {name:?} was not stored"))
     }
 
+    /// Read the value or expiry state for one signal key after this task wakes.
+    pub fn read_signal(&self, signal: &str, key: &str) -> Result<Option<SignalState>> {
+        if signal.is_empty() || signal.contains('/') || key.is_empty() {
+            bail!("signal name or key is invalid");
+        }
+        let Some(memo) = self.memo(&signal_memo_name(signal, key))? else {
+            return Ok(None);
+        };
+        if memo.get("expired").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some(SignalState::Expired));
+        }
+        let version = memo
+            .get("version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            .filter(|version| *version > 0)
+            .context("stored Durable signal has an invalid version")?;
+        let value = memo
+            .get("value")
+            .cloned()
+            .context("stored Durable signal has no value")?;
+        Ok(Some(SignalState::Value { version, value }))
+    }
+
     fn take_effects(&self) -> Result<PhaseEffects> {
         let mut effects = self.lock_effects()?;
         self.active.store(false, Ordering::Release);
@@ -419,6 +445,19 @@ impl Harness {
             }
         }
         Ok(changed)
+    }
+
+    /// Deliver an external JSON value to a task's signal key.
+    pub fn deliver_signal(
+        &self,
+        id: DurableTaskId,
+        signal: &str,
+        key: &str,
+        version: u32,
+        value: Value,
+    ) -> Result<SignalDelivery> {
+        self.store
+            .deliver_signal(id, signal, key, version, value, now_ms())
     }
 
     /// Run ready tasks until no pending task or newly-ready wait remains.
