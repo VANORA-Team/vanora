@@ -1,7 +1,7 @@
-//! Versioned JSONL session storage for the Rust Pi implementation.
+//! Versioned JSONL session storage for the Vanora implementation.
 //!
-//! Project sessions live below `<project>/.pi-rust/sessions/`; user sessions live
-//! below `~/.pi-rust/sessions/`. This crate intentionally does not inspect or
+//! Project sessions live below `<project>/.vanora/sessions/`; user sessions live
+//! below `~/.vanora/sessions/`. This crate intentionally does not inspect or
 //! import any legacy Pi data.
 
 use std::fs::{self, File, OpenOptions};
@@ -174,25 +174,25 @@ impl SessionSnapshot {
     }
 }
 
-/// Store for sessions in one `.pi-rust` data directory.
+/// Store for sessions in one `.vanora` data directory.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     sessions_dir: PathBuf,
 }
 
 impl SessionStore {
-    /// Use `<project_root>/.pi-rust/sessions/` for project-local sessions.
+    /// Use `<project_root>/.vanora/sessions/` for project-local sessions.
     pub fn project(project_root: impl AsRef<Path>) -> Self {
-        Self::from_data_dir(project_root.as_ref().join(".pi-rust"))
+        Self::from_data_dir(project_root.as_ref().join(".vanora"))
     }
 
-    /// Use `~/.pi-rust/sessions/` for user-wide sessions.
+    /// Use `~/.vanora/sessions/` for user-wide sessions.
     pub fn user() -> Result<Self, SessionError> {
         let home = home_dir().ok_or(SessionError::HomeDirectoryUnavailable)?;
-        Ok(Self::from_data_dir(home.join(".pi-rust")))
+        Ok(Self::from_data_dir(home.join(".vanora")))
     }
 
-    /// Use an explicitly supplied `.pi-rust` data directory.
+    /// Use an explicitly supplied `.vanora` data directory.
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
         Self {
             sessions_dir: data_dir.as_ref().join("sessions"),

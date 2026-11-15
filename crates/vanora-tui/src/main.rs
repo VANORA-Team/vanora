@@ -1,4 +1,4 @@
-//! Terminal frontend for the headless Pi runtime.
+//! Terminal frontend for the headless Vanora runtime.
 //!
 //! A persistent `AgentSession` lives in a background task. This frontend edits
 //! prompts, streams agent events into a scrollable transcript, and keeps the
@@ -20,21 +20,21 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use pi_core::{
+use tokio::{sync::mpsc, task::JoinHandle, time};
+use unicode_width::UnicodeWidthChar;
+use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, ProviderApi, ProviderKind, RunConfig,
     all_providers,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time};
-use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "pi-tui",
+    name = "vanora-tui",
     version,
-    about = "Terminal frontend for the Rust Pi agent"
+    about = "Terminal frontend for the Vanora agent"
 )]
 struct Args {
-    /// Provider to use. Defaults to PI_PROVIDER.
+    /// Provider to use. Defaults to VANORA_PROVIDER.
     #[arg(long)]
     provider: Option<String>,
 
@@ -62,9 +62,9 @@ struct Args {
     #[arg(long)]
     api_key: Option<String>,
 
-    /// Resume a session stored under the current project's .pi-rust directory.
+    /// Resume a session stored under the current project's .vanora directory.
     #[arg(long)]
-    resume: Option<pi_core::SessionId>,
+    resume: Option<vanora_core::SessionId>,
 
     /// Working directory exposed to file tools and used for shell commands.
     #[arg(long, default_value = ".")]
@@ -93,7 +93,7 @@ struct SessionSettings {
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
     tool_dir: PathBuf,
-    store: pi_core::SessionStore,
+    store: vanora_core::SessionStore,
 }
 
 impl SessionSettings {
@@ -422,11 +422,11 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let provider_name = args
         .provider
-        .or_else(|| env::var("PI_PROVIDER").ok())
-        .context("select a provider with --provider or PI_PROVIDER")?;
+        .or_else(|| env::var("VANORA_PROVIDER").ok())
+        .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
     validate_provider_api(provider, args.api)?;
-    let store = pi_core::SessionStore::project(&args.tool_dir);
+    let store = vanora_core::SessionStore::project(&args.tool_dir);
     let settings = SessionSettings {
         provider,
         api: args.api,
@@ -883,7 +883,10 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         .as_deref()
         .map(|api| format!(" · {api}"))
         .unwrap_or_default();
-    let header = format!(" Pi · {}{} · {} ", app.provider_label, api, app.model_label);
+    let header = format!(
+        " Vanora · {}{} · {} ",
+        app.provider_label, api, app.model_label
+    );
     queue!(
         stdout,
         Clear(ClearType::All),
@@ -1061,7 +1064,7 @@ fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> String 
             return value;
         }
     }
-    if let Ok(value) = env::var("PI_API_KEY") {
+    if let Ok(value) = env::var("VANORA_API_KEY") {
         return value;
     }
     String::new()

@@ -154,7 +154,7 @@ fn request_headers(
         &mut headers,
         "user-agent",
         &format!(
-            "pi/{} ({}; rust; {})",
+            "vanora/{} ({}; rust; {})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH

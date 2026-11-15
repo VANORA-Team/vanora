@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/pi-cli", "crates/pi-core", "crates/pi-session", "crates/pi-tui"]
-default-members = ["crates/pi-cli"]
+members = ["crates/vanora-cli", "crates/vanora-core", "crates/vanora-session", "crates/vanora-tui"]
+default-members = ["crates/vanora-cli"]
 resolver = "3"
 
 [workspace.package]

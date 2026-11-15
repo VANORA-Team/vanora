@@ -1,16 +1,16 @@
 [package]
-name = "pi-cli"
+name = "vanora-cli"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "pi"
+name = "vanora"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap = { version = "=4.6.7", features = ["derive"] }
-pi-core = { path = "../pi-core" }
+vanora-core = { path = "../vanora-core" }
 tokio.workspace = true
 

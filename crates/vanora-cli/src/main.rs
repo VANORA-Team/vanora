@@ -1,4 +1,4 @@
-//! Headless command-line frontend for the shared Pi runtime.
+//! Headless command-line frontend for the shared Vanora runtime.
 
 use std::{
     env,
@@ -9,14 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pi_core::{
+use vanora_core::{
     AgentEvent, AgentSession, ProviderApi, ProviderKind, RunConfig, SessionId, SessionStore,
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "pi", version, about = "Headless Rust coding agent")]
+#[command(name = "vanora", version, about = "Headless Rust coding agent")]
 struct Args {
-    /// Provider to use. Defaults to PI_PROVIDER.
+    /// Provider to use. Defaults to VANORA_PROVIDER.
     #[arg(long)]
     provider: Option<String>,
 
@@ -44,7 +44,7 @@ struct Args {
     #[arg(long)]
     api_key: Option<String>,
 
-    /// Resume a Rust Pi session by ID. New sessions are created by default.
+    /// Resume a Vanora session by ID. New sessions are created by default.
     #[arg(long)]
     session: Option<SessionId>,
 
@@ -70,7 +70,7 @@ async fn main() -> ExitCode {
     match run_cli().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("pi: {error:#}");
+            eprintln!("vanora: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -81,8 +81,8 @@ async fn run_cli() -> Result<()> {
     let _print_mode = args.print;
     let provider_name = args
         .provider
-        .or_else(|| env::var("PI_PROVIDER").ok())
-        .context("select a provider with --provider or PI_PROVIDER")?;
+        .or_else(|| env::var("VANORA_PROVIDER").ok())
+        .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
     let api_key = args
         .api_key
@@ -92,7 +92,7 @@ async fn run_cli() -> Result<()> {
                 .iter()
                 .find_map(|name| env::var(name).ok())
         })
-        .or_else(|| env::var("PI_API_KEY").ok())
+        .or_else(|| env::var("VANORA_API_KEY").ok())
         .unwrap_or_default();
     let prompt = read_prompt(args.prompt)?;
     let session_store = SessionStore::project(&args.tool_dir);

@@ -1,5 +1,5 @@
 [package]
-name = "pi-session"
+name = "vanora-session"
 edition = "2024"
 license = "MIT"
 version = "0.1.0"

@@ -66,7 +66,7 @@ impl FromStr for ProviderKind {
         let id = value.to_ascii_lowercase();
         get_provider(&id)
             .map(Self)
-            .ok_or_else(|| anyhow::anyhow!("unknown Pi provider {value:?}"))
+            .ok_or_else(|| anyhow::anyhow!("unknown Vanora provider {value:?}"))
     }
 }
 

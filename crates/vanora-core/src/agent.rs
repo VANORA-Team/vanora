@@ -13,7 +13,7 @@ use crate::{
 
 const MAX_TURNS: usize = 64;
 
-const SYSTEM_PROMPT: &str = "You are Pi, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory.";
+const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory.";
 
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,

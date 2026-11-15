@@ -1,4 +1,4 @@
-//! Shared runtime for the Rust Pi command-line application.
+//! Shared runtime for the Vanora command-line application.
 
 mod agent;
 pub mod classifier;
@@ -25,8 +25,8 @@ pub use classifier::{
     ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
     ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage, ClassifierUsageCost,
 };
-pub use pi_session::{SessionId, SessionMetadata, SessionStore};
 pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
+pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
 
 /// Classify structured state through the built-in native classifier API selected by `model.api`.
 pub async fn classify(
@@ -209,7 +209,7 @@ impl AgentSession {
         })
     }
 
-    /// Create a persistent conversation in the supplied Rust Pi session store.
+    /// Create a persistent conversation in the supplied Vanora session store.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: RunConfig, store: SessionStore) -> Result<Self> {
         let metadata = SessionMetadata::new(serde_json::json!({
@@ -224,7 +224,7 @@ impl AgentSession {
         Ok(session)
     }
 
-    /// Resume the active branch of a persistent Rust Pi conversation.
+    /// Resume the active branch of a persistent Vanora conversation.
     pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
         let mut messages = Vec::new();
