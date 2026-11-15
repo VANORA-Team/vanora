@@ -46,32 +46,92 @@ impl OpenAiCompletionsProvider {
         F: FnMut(&str) -> Result<()>,
     {
         let transcript_messages = transform_transcript(messages);
+        let model_record = crate::model_catalog::find_model(&self.provider, &self.model);
+        let supports_reasoning = model_record
+            .as_ref()
+            .is_some_and(|record| record.capabilities.reasoning);
+        let supports_images = model_record.as_ref().is_some_and(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+        let instruction_role = if supports_reasoning
+            && supports_developer_role(
+                &self.provider,
+                &self.model,
+                &self.base_url,
+                self.compat.as_ref(),
+            ) {
+            "developer"
+        } else {
+            "system"
+        };
+        let requires_assistant_after_tool_result = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("requiresAssistantAfterToolResult"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requires_non_null_assistant_content = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("requiresNonNullAssistantContent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut transcript = Vec::with_capacity(transcript_messages.len() + 1);
         if !system.is_empty() {
-            transcript.push(json!({"role": "system", "content": system}));
+            transcript.push(json!({"role": instruction_role, "content": system}));
         }
 
+        let mut last_was_tool_result = false;
         for message in &transcript_messages {
             match message {
                 Message::User(content) => {
+                    if requires_assistant_after_tool_result && last_was_tool_result {
+                        transcript.push(json!({
+                            "role": "assistant",
+                            "content": "I have processed the tool results."
+                        }));
+                    }
                     transcript.push(json!({"role": "user", "content": content}));
+                    last_was_tool_result = false;
                 }
                 Message::UserWithImages { text, images } => {
-                    let mut content =
-                        Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                    if requires_assistant_after_tool_result && last_was_tool_result {
+                        transcript.push(json!({
+                            "role": "assistant",
+                            "content": "I have processed the tool results."
+                        }));
+                    }
+                    let mut content = Vec::with_capacity(
+                        images.len()
+                            + usize::from(
+                                !text.is_empty() || (!supports_images && !images.is_empty()),
+                            ),
+                    );
                     if !text.is_empty() {
                         content.push(json!({"type": "text", "text": text}));
                     }
-                    content.extend(images.iter().map(|image| {
-                        json!({
-                            "type": "image_url",
-                            "image_url": {"url": image.data_url()}
-                        })
-                    }));
+                    if supports_images {
+                        content.extend(images.iter().map(|image| {
+                            json!({
+                                "type": "image_url",
+                                "image_url": {"url": image.data_url()}
+                            })
+                        }));
+                    } else if !images.is_empty() {
+                        content.push(json!({
+                            "type": "text",
+                            "text": "(image omitted: model does not support images)"
+                        }));
+                    }
                     if content.is_empty() {
                         continue;
                     }
                     transcript.push(json!({"role": "user", "content": content}));
+                    last_was_tool_result = false;
                 }
                 Message::Assistant {
                     text, tool_calls, ..
@@ -84,7 +144,11 @@ impl OpenAiCompletionsProvider {
                     }
                     let mut assistant = json!({
                         "role": "assistant",
-                        "content": if text.trim().is_empty() { Value::Null } else { json!(text) }
+                        "content": if text.trim().is_empty() {
+                            if requires_non_null_assistant_content { json!("") } else { Value::Null }
+                        } else {
+                            json!(text)
+                        }
                     });
                     if !tool_calls.is_empty() {
                         assistant["tool_calls"] = Value::Array(
@@ -104,6 +168,7 @@ impl OpenAiCompletionsProvider {
                         );
                     }
                     transcript.push(assistant);
+                    last_was_tool_result = false;
                 }
                 Message::ToolResult { id, content, .. } => {
                     transcript.push(json!({
@@ -115,6 +180,7 @@ impl OpenAiCompletionsProvider {
                             content.as_str()
                         }
                     }));
+                    last_was_tool_result = true;
                 }
             }
         }
@@ -148,12 +214,23 @@ impl OpenAiCompletionsProvider {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let supports_usage_in_streaming = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsUsageInStreaming"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let mut request_body = json!({
             "model": self.model,
             "messages": transcript,
-            "stream": true,
-            "stream_options": { "include_usage": true }
+            "stream": true
         });
+        if supports_usage_in_streaming {
+            request_body["stream_options"] = json!({"include_usage": true});
+        }
+        if supports_store(&self.provider, &self.base_url, self.compat.as_ref()) {
+            request_body["store"] = json!(false);
+        }
         let cache_retention = resolve_cache_retention(options);
         let supports_long_cache_retention =
             supports_long_cache_retention(&self.provider, &self.base_url, self.compat.as_ref());
@@ -181,7 +258,37 @@ impl OpenAiCompletionsProvider {
         }
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
+            if self
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.get("zaiToolStream"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                request_body["tool_stream"] = json!(true);
+            }
+        } else if self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("requiresToolsWithToolHistory"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && has_tool_history(messages)
+        {
+            request_body["tools"] = json!([]);
         }
+
+        apply_completions_cache_control(
+            &mut request_body,
+            cache_retention,
+            supports_long_cache_retention,
+            completions_uses_anthropic_cache_control(
+                &self.provider,
+                &self.model,
+                &self.base_url,
+                self.compat.as_ref(),
+            ),
+        );
 
         if let Some(temperature) = options.temperature {
             if !temperature.is_finite() {
@@ -206,11 +313,14 @@ impl OpenAiCompletionsProvider {
         if let Some(tool_choice) = &options.tool_choice {
             request_body["tool_choice"] = completions_tool_choice(tool_choice);
         }
-
-        let model_record = crate::model_catalog::find_model(&self.provider, &self.model);
-        let supports_reasoning = model_record
+        if let Some(priority) = self
+            .compat
             .as_ref()
-            .is_some_and(|record| record.capabilities.reasoning);
+            .and_then(|compat| compat.get("vllmPriority"))
+        {
+            request_body["priority"] = priority.clone();
+        }
+
         let thinking_level_map = model_record
             .as_ref()
             .and_then(|record| record.thinking_level_map.as_ref());
@@ -229,6 +339,31 @@ impl OpenAiCompletionsProvider {
             options,
             max_output_tokens,
         );
+
+        if let Some(routing) = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("openRouterRouting"))
+            .filter(|routing| is_truthy_json(routing))
+        {
+            request_body["provider"] = routing.clone();
+        }
+        if let Some(routing) = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("vercelGatewayRouting"))
+            .and_then(Value::as_object)
+        {
+            let mut gateway = serde_json::Map::new();
+            for key in ["only", "order"] {
+                if let Some(value) = routing.get(key).filter(|value| is_truthy_json(value)) {
+                    gateway.insert(key.to_owned(), value.clone());
+                }
+            }
+            if !gateway.is_empty() {
+                request_body["providerOptions"] = json!({"gateway": Value::Object(gateway)});
+            }
+        }
 
         if let Some(sampling_params) = &options.sampling_params {
             // Pi applies arbitrary request sampling values last, so they can
@@ -280,6 +415,7 @@ impl OpenAiCompletionsProvider {
             cache_retention,
             self.compat.as_ref(),
             api_key,
+            messages,
         )?;
         let body =
             serde_json::to_vec(&request_body).context("encode OpenAI Chat Completions request")?;
@@ -382,17 +518,27 @@ impl OpenAiCompletionsProvider {
             bail!("OpenAI Chat Completions request was aborted");
         }
 
-        let raw_reason = finish_reason
-            .as_deref()
-            .context("OpenAI Chat Completions stream ended without finish_reason")?;
-        let reason = match raw_reason {
-            "stop" | "end" => "stop",
-            "length" => "length",
-            "tool_calls" | "function_call" => "toolUse",
-            "content_filter" | "network_error" => {
-                bail!("OpenAI Chat Completions finished with reason {raw_reason:?}");
+        let supports_finish_reason = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsFinishReason"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let reason = match finish_reason.as_deref() {
+            Some("stop" | "end") => "stop",
+            Some("length") => "length",
+            Some("tool_calls" | "function_call") => "toolUse",
+            Some("content_filter") => bail!("Provider finish_reason: content_filter"),
+            Some("network_error") => bail!("Provider finish_reason: network_error"),
+            Some(other) => bail!("Provider finish_reason: {other}"),
+            None if !supports_finish_reason => {
+                if streamed_calls.is_empty() {
+                    "stop"
+                } else {
+                    "toolUse"
+                }
             }
-            other => bail!("unknown OpenAI Chat Completions finish_reason {other:?}"),
+            None => bail!("Stream ended without finish_reason"),
         };
 
         // Tool deltas can be interleaved. The protocol's `index` defines their
@@ -1220,6 +1366,7 @@ fn completions_headers(
     cache_retention: CacheRetention,
     compat: Option<&Value>,
     api_key: &str,
+    messages: &[Message],
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     insert_completions_header(
@@ -1271,6 +1418,21 @@ fn completions_headers(
 
     for (name, value) in model_headers {
         headers.insert(name.clone(), value.clone());
+    }
+
+    if provider == "github-copilot" {
+        let initiator = match messages.last() {
+            Some(Message::User(_) | Message::UserWithImages { .. }) | None => "user",
+            Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
+        };
+        insert_completions_header(&mut headers, "X-Initiator", initiator)?;
+        insert_completions_header(&mut headers, "Openai-Intent", "conversation-edits")?;
+        if messages
+            .iter()
+            .any(|message| matches!(message, Message::UserWithImages { images, .. } if !images.is_empty()))
+        {
+            insert_completions_header(&mut headers, "Copilot-Vision-Request", "true")?;
+        }
     }
 
     // Pi sends a stable affinity key only when caching remains enabled. The
@@ -1381,6 +1543,176 @@ fn session_affinity_format(provider: &str, base_url: &str, compat: Option<&Value
 
 fn is_openrouter(provider: &str, base_url: &str) -> bool {
     provider == "openrouter" || base_url.to_ascii_lowercase().contains("openrouter.ai")
+}
+
+fn has_tool_history(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::ToolResult { .. } => true,
+        Message::Assistant { tool_calls, .. } => !tool_calls.is_empty(),
+        Message::User(_) | Message::UserWithImages { .. } => false,
+    })
+}
+
+fn supports_store(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
+    if let Some(value) = compat
+        .and_then(|compat| compat.get("supportsStore"))
+        .and_then(Value::as_bool)
+    {
+        return value;
+    }
+    !is_nonstandard_completions_provider(provider, base_url)
+}
+
+fn supports_developer_role(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    compat: Option<&Value>,
+) -> bool {
+    if let Some(value) = compat
+        .and_then(|compat| compat.get("supportsDeveloperRole"))
+        .and_then(Value::as_bool)
+    {
+        return value;
+    }
+    let openrouter_developer_model = is_openrouter(provider, base_url)
+        && (model.starts_with("anthropic/") || model.starts_with("openai/"));
+    openrouter_developer_model
+        || (!is_nonstandard_completions_provider(provider, base_url)
+            && !is_openrouter(provider, base_url))
+}
+
+fn is_nonstandard_completions_provider(provider: &str, base_url: &str) -> bool {
+    let provider = provider.to_ascii_lowercase();
+    let base_url = base_url.to_ascii_lowercase();
+    provider == "nvidia"
+        || base_url.contains("integrate.api.nvidia.com")
+        || provider == "cerebras"
+        || base_url.contains("cerebras.ai")
+        || provider == "xai"
+        || base_url.contains("api.x.ai")
+        || provider == "together"
+        || base_url.contains("api.together.ai")
+        || base_url.contains("api.together.xyz")
+        || base_url.contains("chutes.ai")
+        || provider == "deepseek"
+        || base_url.contains("deepseek.com")
+        || provider == "zai"
+        || provider == "zai-coding-cn"
+        || base_url.contains("api.z.ai")
+        || base_url.contains("open.bigmodel.cn")
+        || provider == "moonshotai"
+        || provider == "moonshotai-cn"
+        || base_url.contains("api.moonshot.")
+        || provider == "opencode"
+        || base_url.contains("opencode.ai")
+        || provider == "cloudflare-workers-ai"
+        || base_url.contains("api.cloudflare.com")
+        || provider == "cloudflare-ai-gateway"
+        || base_url.contains("gateway.ai.cloudflare.com")
+        || provider == "ant-ling"
+        || base_url.contains("api.ant-ling.com")
+}
+
+fn completions_uses_anthropic_cache_control(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    compat: Option<&Value>,
+) -> bool {
+    if let Some(format) = compat
+        .and_then(|compat| compat.get("cacheControlFormat"))
+        .and_then(Value::as_str)
+    {
+        return format == "anthropic";
+    }
+    provider == "openrouter" && model.starts_with("anthropic/")
+}
+
+fn apply_completions_cache_control(
+    request_body: &mut Value,
+    retention: CacheRetention,
+    supports_long_retention: bool,
+    enabled: bool,
+) {
+    if !enabled || retention == CacheRetention::None {
+        return;
+    }
+    let cache_control = if retention == CacheRetention::Long && supports_long_retention {
+        json!({"type": "ephemeral", "ttl": "1h"})
+    } else {
+        json!({"type": "ephemeral"})
+    };
+
+    if let Some(messages) = request_body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+    {
+        if let Some(system_message) = messages.iter_mut().find(|message| {
+            matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            )
+        }) {
+            let _ = add_completions_cache_control_to_message(system_message, &cache_control);
+        }
+        for message in messages.iter_mut().rev() {
+            if matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("user" | "assistant" | "tool")
+            ) && add_completions_cache_control_to_message(message, &cache_control)
+            {
+                break;
+            }
+        }
+    }
+    if let Some(last_tool) = request_body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .and_then(|tools| tools.last_mut())
+    {
+        last_tool["cache_control"] = cache_control;
+    }
+}
+
+fn add_completions_cache_control_to_message(message: &mut Value, cache_control: &Value) -> bool {
+    let Some(content) = message.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(text) if !text.is_empty() => {
+            *content = json!([{
+                "type": "text",
+                "text": std::mem::take(text),
+                "cache_control": cache_control
+            }]);
+            true
+        }
+        Value::Array(parts) => {
+            let Some(text_part) = parts
+                .iter_mut()
+                .rev()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            else {
+                return false;
+            };
+            text_part["cache_control"] = cache_control.clone();
+            true
+        }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
+            false
+        }
+    }
+}
+
+fn is_truthy_json(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }
 
 fn clamp_prompt_cache_key(value: &str) -> String {
