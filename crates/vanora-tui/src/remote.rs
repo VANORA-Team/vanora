@@ -8,7 +8,7 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use reqwest::{Client as HttpClient, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -87,6 +87,84 @@ impl RemoteServerClient {
             bail!("Vanora server returned an empty session ID");
         }
         Ok(response.sessions)
+    }
+
+    /// Return whether this bearer token is the server owner or a session grant.
+    pub async fn access(&self) -> Result<RemoteAccess> {
+        let url = self.endpoint(&["v2", "access"])?;
+        let response: AccessResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("read Vanora server access identity")?;
+        check_protocol_version(response.protocol_version)?;
+        Ok(response.principal)
+    }
+
+    /// List active sharing grants for a session. Owner credentials are required.
+    pub async fn list_session_grants(&self, session_id: &str) -> Result<Vec<RemoteSessionGrant>> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "grants"])?;
+        let response: SessionGrantListResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list Vanora session grants")?;
+        check_protocol_version(response.protocol_version)?;
+        if response.session_id != session_id
+            || response
+                .grants
+                .iter()
+                .any(|grant| grant.session_id != session_id || grant.revoked_at_ms.is_some())
+        {
+            bail!("Vanora server returned grants for an unexpected session");
+        }
+        Ok(response.grants)
+    }
+
+    /// Create a one-time bearer token for viewing or controlling a session.
+    pub async fn create_session_grant(
+        &self,
+        session_id: &str,
+        permission: RemoteGrantPermission,
+    ) -> Result<RemoteCreatedGrant> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "grants"])?;
+        let response: CreatedSessionGrantResponse = self
+            .get_json(
+                self.http
+                    .post(url)
+                    .json(&CreateSessionGrantRequest { permission }),
+            )
+            .await
+            .context("create Vanora session grant")?;
+        check_protocol_version(response.protocol_version)?;
+        if response.session_id != session_id || response.permission != permission {
+            bail!("Vanora server returned a grant with unexpected session or permission");
+        }
+        if response.grant_id.is_empty() || response.bearer_token.is_empty() {
+            bail!("Vanora server returned an incomplete session grant");
+        }
+        Ok(RemoteCreatedGrant {
+            grant: RemoteSessionGrant {
+                grant_id: response.grant_id,
+                session_id: response.session_id,
+                permission: response.permission,
+                created_at_ms: response.created_at_ms,
+                revoked_at_ms: response.revoked_at_ms,
+            },
+            bearer_token: response.bearer_token,
+        })
+    }
+
+    /// Revoke one active grant. The owner bearer token is required.
+    pub async fn revoke_session_grant(&self, grant_id: &str) -> Result<()> {
+        let url = self.endpoint(&["v2", "grants", grant_id])?;
+        let response: RevokeSessionGrantResponse = self
+            .get_json(self.http.delete(url))
+            .await
+            .context("revoke Vanora session grant")?;
+        check_protocol_version(response.protocol_version)?;
+        if !response.revoked || response.grant_id != grant_id {
+            bail!("Vanora server returned an unexpected grant revocation response");
+        }
+        Ok(())
     }
 
     /// Create a session using the server's configured runtime.
@@ -198,6 +276,110 @@ struct SessionListResponse {
 struct CreatedSessionResponse {
     protocol_version: u32,
     session_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteAccess {
+    Owner,
+    Grant {
+        #[serde(rename = "grantId")]
+        grant_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        permission: RemoteGrantPermission,
+    },
+}
+
+impl RemoteAccess {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Owner => None,
+            Self::Grant { session_id, .. } => Some(session_id),
+        }
+    }
+
+    pub fn is_view_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Grant {
+                permission: RemoteGrantPermission::View,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteGrantPermission {
+    View,
+    Full,
+}
+
+impl std::fmt::Display for RemoteGrantPermission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::View => "view",
+            Self::Full => "full",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSessionGrant {
+    pub grant_id: String,
+    pub session_id: String,
+    pub permission: RemoteGrantPermission,
+    pub created_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+}
+
+pub struct RemoteCreatedGrant {
+    pub grant: RemoteSessionGrant,
+    pub bearer_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessResponse {
+    protocol_version: u32,
+    principal: RemoteAccess,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionGrantListResponse {
+    protocol_version: u32,
+    session_id: String,
+    grants: Vec<RemoteSessionGrant>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSessionGrantRequest {
+    permission: RemoteGrantPermission,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedSessionGrantResponse {
+    protocol_version: u32,
+    grant_id: String,
+    session_id: String,
+    permission: RemoteGrantPermission,
+    created_at_ms: u64,
+    revoked_at_ms: Option<u64>,
+    bearer_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeSessionGrantResponse {
+    protocol_version: u32,
+    grant_id: String,
+    revoked: bool,
 }
 
 fn check_protocol_version(version: u32) -> Result<()> {

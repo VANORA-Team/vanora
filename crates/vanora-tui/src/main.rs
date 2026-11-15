@@ -38,7 +38,8 @@ use vanora_protocol::{
     RpcInputRecord, RpcOutputRecord,
 };
 use vanora_tui::remote::{
-    RemoteServerClient, RemoteSessionConnection, RemoteSessionReader, RemoteSessionWriter,
+    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
+    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
 };
 
 #[derive(Debug, Parser)]
@@ -186,6 +187,7 @@ enum SessionMode {
     },
     Remote {
         client: RemoteServerClient,
+        access: RemoteAccess,
     },
 }
 
@@ -210,10 +212,13 @@ impl SessionMode {
                 model.clone(),
                 event_tx,
             )),
-            Self::Remote { client } => {
-                let session_id = client.create_session().await?;
+            Self::Remote { client, access } => {
+                let session_id = match access.session_id() {
+                    Some(session_id) => session_id.to_owned(),
+                    None => client.create_session().await?,
+                };
                 let connection = client.connect_session(&session_id).await?;
-                Ok(Tab::new_remote(id, connection, event_tx))
+                Ok(Tab::new_remote(id, connection, access.clone(), event_tx))
             }
         }
     }
@@ -334,12 +339,25 @@ struct App {
     interaction_input: String,
     interaction_cursor: usize,
     interaction_choice: usize,
+    remote_access: Option<RemoteAccess>,
+    access_panel: Option<AccessPanel>,
+}
+
+struct AccessPanel {
+    identity: RemoteAccess,
+    session_id: String,
+    grants: Vec<RemoteSessionGrant>,
+    selected: usize,
+    created_token: Option<RemoteCreatedGrant>,
+    revoke_confirmation: Option<String>,
+    status: String,
 }
 
 struct Tab {
     id: usize,
     title: String,
     app: App,
+    remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<String>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
@@ -387,6 +405,7 @@ impl Tab {
             id,
             title: format!("Session {id}"),
             app,
+            remote_session_id: None,
             prompt_tx,
             remote_interaction_tx: None,
             cancel_tx,
@@ -398,6 +417,7 @@ impl Tab {
     fn new_remote(
         id: usize,
         connection: RemoteSessionConnection,
+        access: RemoteAccess,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = connection.session_id().to_owned();
@@ -406,8 +426,9 @@ impl Tab {
             None,
             "server-configured model",
             String::new(),
-            Some(session_id),
+            Some(session_id.clone()),
         );
+        app.remote_access = Some(access);
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
@@ -428,6 +449,7 @@ impl Tab {
             id,
             title: format!("Session {id}"),
             app,
+            remote_session_id: Some(session_id),
             prompt_tx,
             remote_interaction_tx: Some(remote_interaction_tx),
             cancel_tx,
@@ -462,7 +484,15 @@ impl App {
             interaction_input: String::new(),
             interaction_cursor: 0,
             interaction_choice: 0,
+            remote_access: None,
+            access_panel: None,
         }
+    }
+
+    fn is_view_only(&self) -> bool {
+        self.remote_access
+            .as_ref()
+            .is_some_and(RemoteAccess::is_view_only)
     }
 
     #[allow(unreachable_patterns)]
@@ -545,6 +575,12 @@ impl App {
         match event {
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::Interaction(request) => {
+                if self.is_view_only() && request.remote_id().is_some() {
+                    self.status =
+                        "View-only guest · answer this interaction from an owner/full-access client"
+                            .to_owned();
+                    return;
+                }
                 if matches!(
                     self.state,
                     RunState::Running | RunState::AwaitingInteraction
@@ -903,14 +939,16 @@ async fn main() -> Result<()> {
             .or_else(|| env::var("VANORA_SERVER_TOKEN").ok())
             .context("provide --server-token or set VANORA_SERVER_TOKEN")?;
         let client = RemoteServerClient::new(server_url, token)?;
+        let access = client.access().await?;
+        if access.is_view_only() && !prompt.trim().is_empty() {
+            bail!("view-only session grants cannot submit a startup prompt");
+        }
         let session_id =
-            choose_remote_session(&client, args.session.as_deref(), args.new_session).await?;
+            choose_remote_session(&client, &access, args.session.as_deref(), args.new_session)
+                .await?;
         let connection = client.connect_session(&session_id).await?;
-        (
-            SessionMode::Remote { client },
-            Tab::new_remote(1, connection, event_tx.clone()),
-            None,
-        )
+        let tab = Tab::new_remote(1, connection, access.clone(), event_tx.clone());
+        (SessionMode::Remote { client, access }, tab, None)
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
             bail!("--server-token, --session, and --new-session require --server");
@@ -1046,7 +1084,10 @@ async fn main() -> Result<()> {
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
-                            if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
+                            if tabs[active_tab].app.is_view_only() {
+                                tabs[active_tab].app.status =
+                                    "View-only guest · prompts are disabled".to_owned();
+                            } else if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
                                 tabs[active_tab].app.transcript.push_str(&format!(
                                     "> {}\n\n",
                                     sanitize_terminal_text(&prompt)
@@ -1067,7 +1108,10 @@ async fn main() -> Result<()> {
                             }
                         }
                         Action::Cancel => {
-                            if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
+                            if tabs[active_tab].app.is_view_only() {
+                                tabs[active_tab].app.status =
+                                    "View-only guest · cancellation is disabled".to_owned();
+                            } else if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
                                 tabs[active_tab].app.abandon_interactions();
@@ -1077,7 +1121,10 @@ async fn main() -> Result<()> {
                             }
                         }
                         Action::Respond(response) => {
-                            if let Some(reply) =
+                            if tabs[active_tab].app.is_view_only() {
+                                tabs[active_tab].app.status =
+                                    "View-only guest · interactions cannot be answered".to_owned();
+                            } else if let Some(reply) =
                                 tabs[active_tab].app.respond_to_interaction(response)
                             {
                                 let delivered = tabs[active_tab]
@@ -1133,17 +1180,48 @@ async fn main() -> Result<()> {
                         Action::PreviousTab => {
                             active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
                         }
+                        Action::ToggleAccess => match &mode {
+                            SessionMode::Remote { client, access } => {
+                                let session_id = tabs[active_tab]
+                                    .remote_session_id
+                                    .clone()
+                                    .context("remote tab has no session ID")?;
+                                let panel =
+                                    open_access_panel(client, access.clone(), session_id).await;
+                                tabs[active_tab].app.access_panel = Some(panel);
+                            }
+                            SessionMode::Local { .. } => {
+                                tabs[active_tab].app.status =
+                                    "Sharing controls require --server mode".to_owned();
+                            }
+                        },
+                        Action::Access(access_action) => match access_action {
+                            AccessAction::Close => {
+                                tabs[active_tab].app.access_panel = None;
+                            }
+                            action => match &mode {
+                                SessionMode::Remote { client, .. } => {
+                                    if let Some(panel) = tabs[active_tab].app.access_panel.as_mut()
+                                    {
+                                        handle_access_action(panel, action, client).await;
+                                    }
+                                }
+                                SessionMode::Local { .. } => {}
+                            },
+                        },
                         Action::None => {}
                     }
                 }
                 Event::Paste(text)
-                    if tabs[active_tab].app.state == RunState::Editing
-                        || (tabs[active_tab].app.state == RunState::AwaitingInteraction
-                            && tabs[active_tab].app.current_interaction().is_some_and(
-                                |request| {
-                                    matches!(request.kind(), InteractionKind::Question { .. })
-                                },
-                            )) =>
+                    if tabs[active_tab].app.access_panel.is_none()
+                        && !tabs[active_tab].app.is_view_only()
+                        && (tabs[active_tab].app.state == RunState::Editing
+                            || (tabs[active_tab].app.state == RunState::AwaitingInteraction
+                                && tabs[active_tab].app.current_interaction().is_some_and(
+                                    |request| {
+                                        matches!(request.kind(), InteractionKind::Question { .. })
+                                    },
+                                ))) =>
                 {
                     for ch in text.chars().filter(|ch| !ch.is_control()) {
                         if tabs[active_tab].app.state == RunState::Editing {
@@ -1177,11 +1255,23 @@ async fn main() -> Result<()> {
 
 async fn choose_remote_session(
     client: &RemoteServerClient,
+    access: &RemoteAccess,
     selected_session: Option<&str>,
     create_new: bool,
 ) -> Result<String> {
     if selected_session.is_some() && create_new {
         bail!("choose either --session or --new-session");
+    }
+    if let RemoteAccess::Grant { session_id, .. } = access {
+        if create_new {
+            bail!("session grants cannot create new sessions");
+        }
+        if let Some(selected_session) = selected_session {
+            if selected_session != session_id {
+                bail!("this bearer token only grants access to session {session_id}");
+            }
+        }
+        return Ok(session_id.clone());
     }
     if let Some(session_id) = selected_session {
         if session_id.trim().is_empty() {
@@ -1239,6 +1329,131 @@ async fn choose_remote_session(
                 }
                 println!("Choose one of the listed numbers or IDs, or enter n.");
             }
+        }
+    }
+}
+
+async fn open_access_panel(
+    client: &RemoteServerClient,
+    identity: RemoteAccess,
+    session_id: String,
+) -> AccessPanel {
+    let mut panel = AccessPanel {
+        identity,
+        session_id,
+        grants: Vec::new(),
+        selected: 0,
+        created_token: None,
+        revoke_confirmation: None,
+        status: String::new(),
+    };
+    match &panel.identity {
+        RemoteAccess::Owner => match client.list_session_grants(&panel.session_id).await {
+            Ok(grants) => {
+                panel.grants = grants;
+                panel.status = format!("Loaded {} active grant(s)", panel.grants.len());
+            }
+            Err(error) => {
+                panel.status = format!("Could not load grants: {error:#}");
+            }
+        },
+        RemoteAccess::Grant { permission, .. } => {
+            panel.status = format!("Guest access · {} permission", permission);
+        }
+    }
+    panel
+}
+
+async fn handle_access_action(
+    panel: &mut AccessPanel,
+    action: AccessAction,
+    client: &RemoteServerClient,
+) {
+    match action {
+        AccessAction::Close => {}
+        AccessAction::Refresh => {
+            if !matches!(&panel.identity, RemoteAccess::Owner) {
+                return;
+            }
+            match client.list_session_grants(&panel.session_id).await {
+                Ok(grants) => {
+                    panel.grants = grants;
+                    panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
+                    panel.status = format!("Loaded {} active grant(s)", panel.grants.len());
+                }
+                Err(error) => panel.status = format!("Could not load grants: {error:#}"),
+            }
+        }
+        AccessAction::Create(permission) => {
+            if !matches!(&panel.identity, RemoteAccess::Owner) {
+                return;
+            }
+            if panel.created_token.is_some() {
+                panel.status =
+                    "Copy or record the visible token, then press c before creating another"
+                        .to_owned();
+                return;
+            }
+            match client
+                .create_session_grant(&panel.session_id, permission)
+                .await
+            {
+                Ok(created) => {
+                    panel.grants.push(created.grant.clone());
+                    panel.selected = panel.grants.len().saturating_sub(1);
+                    panel.status = format!(
+                        "Created {} grant · bearer token shown below once",
+                        permission
+                    );
+                    panel.created_token = Some(created);
+                }
+                Err(error) => panel.status = format!("Could not create grant: {error:#}"),
+            }
+        }
+        AccessAction::MoveUp => {
+            panel.selected = panel.selected.saturating_sub(1);
+        }
+        AccessAction::MoveDown => {
+            panel.selected = (panel.selected + 1).min(panel.grants.len().saturating_sub(1));
+        }
+        AccessAction::BeginRevoke => {
+            if !matches!(&panel.identity, RemoteAccess::Owner) {
+                return;
+            }
+            if let Some(grant) = panel.grants.get(panel.selected) {
+                panel.revoke_confirmation = Some(grant.grant_id.clone());
+                panel.status = format!(
+                    "Revoke grant {}? Press y to confirm or n to cancel",
+                    grant.grant_id
+                );
+            } else {
+                panel.status = "Select an active grant to revoke".to_owned();
+            }
+        }
+        AccessAction::ConfirmRevoke => {
+            let Some(grant_id) = panel.revoke_confirmation.clone() else {
+                return;
+            };
+            match client.revoke_session_grant(&grant_id).await {
+                Ok(()) => {
+                    panel.grants.retain(|grant| grant.grant_id != grant_id);
+                    panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
+                    panel.revoke_confirmation = None;
+                    panel.status = format!("Revoked grant {grant_id}");
+                }
+                Err(error) => {
+                    panel.revoke_confirmation = None;
+                    panel.status = format!("Could not revoke grant {grant_id}: {error:#}");
+                }
+            }
+        }
+        AccessAction::CancelRevoke => {
+            panel.revoke_confirmation = None;
+            panel.status = "Grant revocation cancelled".to_owned();
+        }
+        AccessAction::AcknowledgeToken => {
+            panel.created_token = None;
+            panel.status = "Token dismissed · create another share grant when ready".to_owned();
         }
     }
 }
@@ -2140,7 +2355,21 @@ enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    ToggleAccess,
+    Access(AccessAction),
     Quit,
+}
+
+enum AccessAction {
+    Close,
+    Refresh,
+    Create(RemoteGrantPermission),
+    MoveUp,
+    MoveDown,
+    BeginRevoke,
+    ConfirmRevoke,
+    CancelRevoke,
+    AcknowledgeToken,
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
@@ -2152,6 +2381,93 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::Char('w') => return Action::CloseTab,
             _ => {}
         }
+    }
+
+    if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return if app.access_panel.is_some() {
+            Action::Access(AccessAction::Close)
+        } else {
+            Action::ToggleAccess
+        };
+    }
+
+    if let Some(panel) = app.access_panel.as_ref() {
+        if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
+            return Action::Access(AccessAction::Close);
+        }
+        if panel.revoke_confirmation.is_some() {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => Action::Access(AccessAction::ConfirmRevoke),
+                KeyCode::Char('n') => Action::Access(AccessAction::CancelRevoke),
+                _ => Action::None,
+            };
+        }
+        if panel.created_token.is_some() && key.code == KeyCode::Char('c') {
+            return Action::Access(AccessAction::AcknowledgeToken);
+        }
+        if matches!(&panel.identity, RemoteAccess::Owner) {
+            return match key.code {
+                KeyCode::Char('r') => Action::Access(AccessAction::Refresh),
+                KeyCode::Char('v') => {
+                    Action::Access(AccessAction::Create(RemoteGrantPermission::View))
+                }
+                KeyCode::Char('f') => {
+                    Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
+                }
+                KeyCode::Up => Action::Access(AccessAction::MoveUp),
+                KeyCode::Down => Action::Access(AccessAction::MoveDown),
+                KeyCode::Char('d') => Action::Access(AccessAction::BeginRevoke),
+                _ => Action::None,
+            };
+        }
+        return Action::None;
+    }
+
+    if app.is_view_only() {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match app.state {
+                RunState::Editing => Action::Quit,
+                RunState::Connecting | RunState::Unavailable => Action::CloseTab,
+                _ => {
+                    app.status = "View-only guest · cancellation is disabled".to_owned();
+                    Action::None
+                }
+            };
+        }
+        return match (app.state, key.code) {
+            (RunState::Editing, KeyCode::Esc) => Action::Quit,
+            (RunState::Editing, KeyCode::PageUp)
+            | (RunState::Running, KeyCode::PageUp)
+            | (RunState::AwaitingInteraction, KeyCode::PageUp)
+            | (RunState::Cancelling, KeyCode::PageUp)
+            | (RunState::Connecting, KeyCode::PageUp)
+            | (RunState::Unavailable, KeyCode::PageUp) => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            (RunState::Editing, KeyCode::PageDown)
+            | (RunState::Running, KeyCode::PageDown)
+            | (RunState::AwaitingInteraction, KeyCode::PageDown)
+            | (RunState::Cancelling, KeyCode::PageDown)
+            | (RunState::Connecting, KeyCode::PageDown)
+            | (RunState::Unavailable, KeyCode::PageDown) => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            (
+                RunState::Running | RunState::AwaitingInteraction | RunState::Cancelling,
+                KeyCode::Esc,
+            ) => Action::CloseTab,
+            (
+                RunState::Connecting | RunState::Unavailable,
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
+            ) => Action::CloseTab,
+            (RunState::Editing, KeyCode::Enter) => {
+                app.status = "View-only guest · prompts are disabled".to_owned();
+                Action::None
+            }
+            _ => Action::None,
+        };
     }
 
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -2373,6 +2689,83 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
+fn render_access_panel(panel: &AccessPanel) -> String {
+    let mut text = format!(
+        "── Server access and sharing ──\nSession: {}\n\n",
+        sanitize_terminal_text(&panel.session_id)
+    );
+    match &panel.identity {
+        RemoteAccess::Owner => {
+            text.push_str("Identity: server owner\n\nActive sharing grants:\n");
+            if panel.grants.is_empty() {
+                text.push_str("  (none)\n");
+            } else {
+                for (index, grant) in panel.grants.iter().enumerate() {
+                    let marker = if index == panel.selected { "›" } else { " " };
+                    text.push_str(&format!(
+                        "{marker} {} · grant {} · created {} ms\n",
+                        grant.permission,
+                        sanitize_terminal_text(&grant.grant_id),
+                        grant.created_at_ms
+                    ));
+                }
+            }
+            text.push_str("\nView grants can read this session. Full grants can send prompts and control it.\n");
+        }
+        RemoteAccess::Grant {
+            grant_id,
+            session_id,
+            permission,
+        } => {
+            text.push_str("Identity: guest bearer grant\n");
+            text.push_str(&format!("Permission: {permission}\n"));
+            text.push_str(&format!(
+                "Grant ID: {}\nSession: {}\n",
+                sanitize_terminal_text(grant_id),
+                sanitize_terminal_text(session_id)
+            ));
+            text.push_str("This token applies to this session only.\n");
+        }
+    }
+    if let Some(created) = &panel.created_token {
+        text.push_str(&format!(
+            "\n── New {} bearer token · shown once ──\n{}\n\nCopy or record it now; the server cannot retrieve it later.\n",
+            created.grant.permission,
+            sanitize_terminal_text(&created.bearer_token)
+        ));
+    }
+    if let Some(grant_id) = &panel.revoke_confirmation {
+        text.push_str(&format!(
+            "\nConfirm revocation of grant {}? Press y to revoke or n to cancel.\n",
+            sanitize_terminal_text(grant_id)
+        ));
+    }
+    text
+}
+
+fn access_panel_controls(panel: &AccessPanel) -> String {
+    if panel.revoke_confirmation.is_some() {
+        return " y confirm revoke · n cancel · Esc close ".to_owned();
+    }
+    if panel.created_token.is_some() {
+        return " c dismiss visible token · Esc close ".to_owned();
+    }
+    match &panel.identity {
+        RemoteAccess::Owner => {
+            " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
+                .to_owned()
+        }
+        RemoteAccess::Grant {
+            permission: RemoteGrantPermission::View,
+            ..
+        } => " View-only guest · prompts and cancellation disabled · Esc close ".to_owned(),
+        RemoteAccess::Grant {
+            permission: RemoteGrantPermission::Full,
+            ..
+        } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
+    }
+}
+
 fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> Result<()> {
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
@@ -2402,8 +2795,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         Print("─".repeat(safe_width))
     )?;
 
-    let mut display_text = app.transcript.clone();
-    if let Some(request) = app.current_interaction() {
+    let mut display_text = app
+        .access_panel
+        .as_ref()
+        .map(render_access_panel)
+        .unwrap_or_else(|| app.transcript.clone());
+    if app.access_panel.is_none()
+        && let Some(request) = app.current_interaction()
+    {
         display_text.push_str("\n── Agent interaction ──\n");
         match request.kind() {
             InteractionKind::Question { question, choices } => {
@@ -2474,13 +2873,22 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
+    let app_status = if let Some(panel) = &app.access_panel {
+        panel.status.clone()
+    } else if app.is_view_only() {
+        format!("{} · view-only · Ctrl+G access", app.status)
+    } else if app.provider_label == "Remote server" {
+        format!("{} · Ctrl+G access", app.status)
+    } else {
+        app.status.clone()
+    };
     let status = if pending_other_tabs.is_empty() {
-        format!(" {}", app.status)
+        format!(" {}", app_status)
     } else {
         format!(
             " Reply needed: {} · Ctrl+Tab to switch · {}",
             pending_other_tabs.join(", "),
-            app.status
+            app_status
         )
     };
     queue!(
@@ -2492,63 +2900,77 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
 
     let input_row = safe_height.saturating_sub(1);
     queue!(stdout, MoveTo(0, input_row), Clear(ClearType::CurrentLine))?;
-    match app.state {
-        RunState::Editing => {
-            let label = "> ";
-            let input_width = safe_width.saturating_sub(display_width(label)).max(1);
-            let input = sanitize_single_line(&app.prompt);
-            let (visible, cursor_col) = visible_input(&input, app.cursor, input_width);
-            queue!(
-                stdout,
-                MoveTo(0, input_row),
-                Print(label),
-                Print(visible),
-                MoveTo(
-                    display_width(label)
-                        .saturating_add(cursor_col)
-                        .min(safe_width.saturating_sub(1)) as u16,
-                    input_row
-                )
-            )?;
-        }
-        RunState::AwaitingInteraction => {
-            match app.current_interaction().map(UiInteractionRequest::kind) {
-                Some(InteractionKind::Question { .. }) => {
-                    let label = "? ";
-                    let input_width = safe_width.saturating_sub(display_width(label)).max(1);
-                    let input = sanitize_single_line(&app.interaction_input);
-                    let (visible, cursor_col) =
-                        visible_input(&input, app.interaction_cursor, input_width);
-                    queue!(
-                        stdout,
-                        MoveTo(0, input_row),
-                        Print(label),
-                        Print(visible),
-                        MoveTo(
-                            display_width(label)
-                                .saturating_add(cursor_col)
-                                .min(safe_width.saturating_sub(1))
-                                as u16,
-                            input_row
-                        )
-                    )?;
-                }
-                Some(InteractionKind::Permission { .. }) => {
-                    queue!(
-                        stdout,
-                        MoveTo(0, input_row),
-                        Print(" a Allow once · s Allow session · d Deny · Esc cancel ")
-                    )?;
-                }
-                None => {}
+    if let Some(panel) = &app.access_panel {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(access_panel_controls(panel))
+        )?;
+    } else if app.is_view_only() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(" View-only guest · prompts and cancellation disabled · Ctrl+G access ")
+        )?;
+    } else {
+        match app.state {
+            RunState::Editing => {
+                let label = "> ";
+                let input_width = safe_width.saturating_sub(display_width(label)).max(1);
+                let input = sanitize_single_line(&app.prompt);
+                let (visible, cursor_col) = visible_input(&input, app.cursor, input_width);
+                queue!(
+                    stdout,
+                    MoveTo(0, input_row),
+                    Print(label),
+                    Print(visible),
+                    MoveTo(
+                        display_width(label)
+                            .saturating_add(cursor_col)
+                            .min(safe_width.saturating_sub(1)) as u16,
+                        input_row
+                    )
+                )?;
             }
-        }
-        _ => {
-            queue!(
-                stdout,
-                MoveTo(0, input_row),
-                Print(" Ctrl+N new · Ctrl+Tab switch · Ctrl+W close · Esc/q close ")
-            )?;
+            RunState::AwaitingInteraction => {
+                match app.current_interaction().map(UiInteractionRequest::kind) {
+                    Some(InteractionKind::Question { .. }) => {
+                        let label = "? ";
+                        let input_width = safe_width.saturating_sub(display_width(label)).max(1);
+                        let input = sanitize_single_line(&app.interaction_input);
+                        let (visible, cursor_col) =
+                            visible_input(&input, app.interaction_cursor, input_width);
+                        queue!(
+                            stdout,
+                            MoveTo(0, input_row),
+                            Print(label),
+                            Print(visible),
+                            MoveTo(
+                                display_width(label)
+                                    .saturating_add(cursor_col)
+                                    .min(safe_width.saturating_sub(1))
+                                    as u16,
+                                input_row
+                            )
+                        )?;
+                    }
+                    Some(InteractionKind::Permission { .. }) => {
+                        queue!(
+                            stdout,
+                            MoveTo(0, input_row),
+                            Print(" a Allow once · s Allow session · d Deny · Esc cancel ")
+                        )?;
+                    }
+                    None => {}
+                }
+            }
+            _ => {
+                queue!(
+                    stdout,
+                    MoveTo(0, input_row),
+                    Print(" Ctrl+N new · Ctrl+Tab switch · Ctrl+W close · Esc/q close ")
+                )?;
+            }
         }
     }
     stdout.flush().context("draw TUI")

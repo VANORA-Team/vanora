@@ -499,6 +499,7 @@ pub async fn serve(
     };
     let app = Router::new()
         .route("/v2/health", get(health))
+        .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
         .route(
@@ -535,6 +536,25 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "protocolVersion": PROTOCOL_VERSION,
     }))
+}
+
+async fn access_info(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let principal = match authenticate(&headers, &state)? {
+        AuthenticatedPrincipal::Owner => json!({ "kind": "owner" }),
+        AuthenticatedPrincipal::Grant { grant, .. } => json!({
+            "kind": "grant",
+            "grantId": grant.id.to_string(),
+            "sessionId": grant.session_id.to_string(),
+            "permission": grant.permission,
+        }),
+    };
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "principal": principal,
+    })))
 }
 
 async fn list_sessions(
