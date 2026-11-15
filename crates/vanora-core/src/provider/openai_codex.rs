@@ -1942,7 +1942,7 @@ fn codex_endpoint(base_url: Option<&str>) -> Result<Url> {
     Ok(url)
 }
 
-fn extract_account_id(token: &str) -> Result<String> {
+pub(super) fn extract_account_id(token: &str) -> Result<String> {
     let mut parts = token.split('.');
     let _header = parts.next().context("Codex token is not a JWT")?;
     let payload = parts.next().context("Codex token is not a JWT")?;

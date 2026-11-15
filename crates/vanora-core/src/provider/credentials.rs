@@ -235,9 +235,11 @@ async fn refresh_codex_credential(path: &Path, observed_refresh_token: &str) -> 
     }
 
     let refreshed = request_codex_token_refresh(current_refresh).await?;
+    let account_id = super::openai_codex::extract_account_id(&refreshed.access)?;
     credential.insert("access".to_owned(), Value::String(refreshed.access.clone()));
     credential.insert("refresh".to_owned(), Value::String(refreshed.refresh));
     credential.insert("expires".to_owned(), Value::from(refreshed.expires));
+    credential.insert("accountId".to_owned(), Value::String(account_id));
 
     let serialized =
         serde_json::to_string_pretty(&data).context("serialize refreshed Pi credentials")?;
@@ -276,7 +278,16 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
         .context("request Pi Codex OAuth token refresh")?;
     let status = response.status();
     if !status.is_success() {
-        bail!("Pi Codex OAuth token refresh failed with HTTP status {status}");
+        let body = response.text().await.unwrap_or_default();
+        let detail = if body.is_empty() {
+            status
+                .canonical_reason()
+                .unwrap_or(status.as_str())
+                .to_owned()
+        } else {
+            body
+        };
+        bail!("OpenAI Codex token refresh failed ({status}): {detail}");
     }
     let payload: Value = response
         .json()
