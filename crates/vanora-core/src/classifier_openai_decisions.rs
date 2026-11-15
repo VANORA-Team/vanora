@@ -9,12 +9,14 @@ use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
-    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
-    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierStopReason, parse_usage,
+    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierInputModality, ClassifierModel,
+    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
+    ClassifierStopReason, parse_usage,
 };
 
 const LABEL: &str = "OpenAI Decisions";
 const MAX_IMAGES: usize = 128;
+const MAX_ERROR_BODY_CHARS: usize = 4000;
 const DEFAULT_MAX_RETRIES: u32 = 2;
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -70,11 +72,13 @@ async fn classify_request(
             model.api.as_str()
         ));
     }
-    let api_key = options
-        .api_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
+    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
+        return Err(format!(
+            "Model {}/{} does not accept image input",
+            model.provider, model.id
+        ));
+    }
+    let endpoint = endpoint(&model.base_url)?;
     let input = wire_input(context)?;
     let questions = wire_questions(&context.questions);
     let payload = json!({
@@ -82,8 +86,9 @@ async fn classify_request(
         "input": input,
         "questions": questions,
     });
-    let headers = request_headers(model, options, api_key)?;
-    let endpoint = endpoint(&model.base_url)?;
+    let api_key = resolve_api_key(model, options)
+        .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
+    let headers = request_headers(model, options, &api_key)?;
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
@@ -102,7 +107,9 @@ async fn classify_request(
             Ok(response) => response,
             Err(error) => {
                 let message = format!("{LABEL} API request failed: {error}");
-                if retry_index >= max_retries || error.is_builder() {
+                // Pi's shared retry helper retries timeout errors, while ordinary fetch/network
+                // errors have no provider status and are returned immediately.
+                if retry_index >= max_retries || error.is_builder() || !error.is_timeout() {
                     return Err(message);
                 }
                 pause_before_retry(retry_index, None, options.max_retry_delay)
@@ -128,7 +135,7 @@ async fn classify_request(
             .headers()
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase);
+            .map(str::to_owned);
         let body_text = response.text().await.unwrap_or_default();
 
         if status == StatusCode::GATEWAY_TIMEOUT {
@@ -137,11 +144,7 @@ async fn classify_request(
             ));
         }
 
-        let message = if body_text.is_empty() {
-            format!("{LABEL} API returned {status}")
-        } else {
-            format!("{LABEL} API returned {status}: {body_text}")
-        };
+        let message = format_http_error(status, &body_text);
         let retryable = match should_retry.as_deref() {
             Some("true") => true,
             Some("false") => false,
@@ -188,12 +191,49 @@ fn endpoint(base_url: &str) -> Result<Url, String> {
         .map_err(|error| format!("invalid {LABEL} endpoint: {error}"))
 }
 
+fn resolve_api_key(model: &ClassifierModel, options: &ClassifierOptions) -> Option<String> {
+    if let Some(api_key) = options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+    {
+        return Some(api_key.to_owned());
+    }
+
+    // Match provider env-key resolution for direct classifier calls: request-scoped values win
+    // over process environment variables.
+    let provider = model.provider.parse::<crate::ProviderKind>().ok()?;
+    provider.api_key_env().iter().find_map(|name| {
+        options
+            .env
+            .get(*name)
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                std::env::var(name)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+    })
+}
+
 fn request_headers(
     model: &ClassifierModel,
     options: &ClassifierOptions,
     api_key: &str,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
+    // ClassifierOptions does not currently expose Pi's configurable ClientIdentity.
+    insert_header(
+        &mut headers,
+        "user-agent",
+        &format!(
+            "vanora/{} ({}; rust; {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    )?;
     insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
     insert_header(&mut headers, "content-type", "application/json")?;
     for (name, value) in &model.headers {
@@ -425,22 +465,99 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_f64)
+        .and_then(parse_finite_f64)
     {
-        return Some(Duration::from_millis(millis.min(u64::MAX as f64) as u64));
+        return Some(Duration::from_millis(
+            millis.max(0.0).min(u64::MAX as f64) as u64
+        ));
     }
-    headers
+    let retry_after = headers
         .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_f64)
-        .map(|seconds| Duration::from_millis((seconds * 1000.0).min(u64::MAX as f64) as u64))
+        .and_then(|value| value.to_str().ok())?;
+    if let Some(seconds) = parse_finite_f64(retry_after) {
+        return Some(Duration::from_millis(
+            (seconds.max(0.0) * 1000.0).min(u64::MAX as f64) as u64,
+        ));
+    }
+    parse_http_date_delay(retry_after)
 }
 
-fn parse_nonnegative_f64(value: &str) -> Option<f64> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value >= 0.0)
+fn parse_finite_f64(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn parse_http_date_delay(value: &str) -> Option<Duration> {
+    // HTTP-date's IMF-fixdate form, e.g. "Wed, 21 Oct 2015 07:28:00 GMT".
+    let mut fields = value.split_ascii_whitespace();
+    let _weekday = fields.next()?;
+    let day = fields.next()?.parse::<i64>().ok()?;
+    let month = match fields.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = fields.next()?.parse::<i64>().ok()?;
+    let mut time = fields.next()?.split(':');
+    let hour = time.next()?.parse::<i64>().ok()?;
+    let minute = time.next()?.parse::<i64>().ok()?;
+    let second = time.next()?.parse::<i64>().ok()?;
+    if fields.next()? != "GMT" || fields.next().is_some() || !(1..=31).contains(&day) {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    // Convert the Gregorian date to Unix days without adding a date-time dependency.
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let unix_days = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = unix_days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    Some(Duration::from_secs(
+        target_seconds.saturating_sub(now_seconds).max(0) as u64,
+    ))
+}
+
+fn format_http_error(status: StatusCode, body: &str) -> String {
+    let body = truncate_error_body(body.trim());
+    if body.is_empty() {
+        format!("{LABEL} error ({status}): {LABEL} returned {status}")
+    } else {
+        format!("{LABEL} error ({status}): {body}")
+    }
+}
+
+fn truncate_error_body(body: &str) -> String {
+    let mut chars = body.chars();
+    let prefix = chars
+        .by_ref()
+        .take(MAX_ERROR_BODY_CHARS)
+        .collect::<String>();
+    let remaining = chars.count();
+    if remaining == 0 {
+        prefix
+    } else {
+        format!("{prefix}... [truncated {remaining} chars]")
+    }
 }
 
 async fn pause_before_retry(
