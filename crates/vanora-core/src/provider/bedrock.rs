@@ -1,6 +1,9 @@
 //! Native Amazon Bedrock ConverseStream adapter.
 
-use std::{collections::BTreeMap, env};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aws_config::{BehaviorVersion, Region};
@@ -370,6 +373,8 @@ fn bedrock_messages(
     cache_prompt: bool,
     long_cache_ttl: bool,
 ) -> Result<Vec<BedrockMessage>> {
+    let replay_messages = transform_bedrock_transcript(messages);
+    let messages = replay_messages.as_slice();
     let mut result = Vec::with_capacity(messages.len());
     let mut index = 0;
     while index < messages.len() {
@@ -492,6 +497,84 @@ fn bedrock_messages(
             .push(ContentBlock::CachePoint(cache_point(long_cache_ttl)?));
     }
     Ok(result)
+}
+
+/// Match Pi's transcript replay rules before lowering the conversation to Bedrock's
+/// stricter assistant/tool-result message sequence.
+fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
+    let mut transformed = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls = Vec::<ToolCall>::new();
+    let mut existing_tool_result_ids = BTreeSet::<String>::new();
+
+    for message in messages {
+        match message {
+            Message::Assistant {
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                close_pending_tool_calls(
+                    &mut transformed,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                if stop_reason
+                    .as_deref()
+                    .is_some_and(|reason| matches!(reason, "error" | "aborted"))
+                {
+                    continue;
+                }
+                if !tool_calls.is_empty() {
+                    pending_tool_calls.clone_from(tool_calls);
+                    existing_tool_result_ids.clear();
+                }
+                transformed.push(message.clone());
+            }
+            Message::ToolResult { id, .. } => {
+                existing_tool_result_ids.insert(id.clone());
+                transformed.push(message.clone());
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {
+                close_pending_tool_calls(
+                    &mut transformed,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                transformed.push(message.clone());
+            }
+        }
+    }
+
+    close_pending_tool_calls(
+        &mut transformed,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    transformed
+}
+
+/// Add the error tool results Pi uses when a transcript ends or advances before
+/// every call from its latest assistant turn has a corresponding result.
+fn close_pending_tool_calls(
+    output: &mut Vec<Message>,
+    pending_tool_calls: &mut Vec<ToolCall>,
+    existing_tool_result_ids: &mut BTreeSet<String>,
+) {
+    if pending_tool_calls.is_empty() {
+        return;
+    }
+
+    for call in pending_tool_calls.iter() {
+        if !existing_tool_result_ids.contains(&call.id) {
+            output.push(Message::ToolResult {
+                id: call.id.clone(),
+                content: "No result provided".to_owned(),
+                is_error: true,
+            });
+        }
+    }
+    pending_tool_calls.clear();
+    existing_tool_result_ids.clear();
 }
 
 fn cache_point(long_ttl: bool) -> Result<CachePointBlock> {
