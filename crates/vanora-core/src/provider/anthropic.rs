@@ -346,7 +346,7 @@ async fn send_anthropic_body(
                 federation.workspace_id.as_deref(),
                 &federation.identity_token_file,
                 user_agent,
-                options.http_transport.as_deref(),
+                options.http_transport.clone(),
                 timeout,
                 options.signal.as_ref(),
             )

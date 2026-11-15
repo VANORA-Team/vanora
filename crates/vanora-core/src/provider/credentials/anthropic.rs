@@ -12,7 +12,10 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url, header::HeaderMap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, watch},
+};
 
 use crate::{CancellationToken, ProviderHttpMethod, ProviderHttpRequest, ProviderTransport};
 
@@ -27,15 +30,79 @@ const FEDERATION_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer
 const OAUTH_API_BETA: &str = "oauth-2025-04-20";
 const FEDERATION_BETA: &str = "oidc-federation-2026-04-01";
 const FEDERATION_MANDATORY_REFRESH_MS: u128 = 30 * 1000;
+const FEDERATION_ADVISORY_REFRESH_MS: u128 = 120 * 1000;
+const FEDERATION_ADVISORY_BACKOFF_MS: u128 = 5 * 1000;
 const MAX_IDENTITY_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 1 << 20;
 
+#[derive(Clone)]
 struct CachedFederationToken {
     access_token: String,
     expires_at_ms: u128,
 }
 
-type FederationCacheSlot = Arc<Mutex<Option<CachedFederationToken>>>;
+type FederationRefreshOutcome = std::result::Result<CachedFederationToken, String>;
+
+struct PendingFederationRefresh {
+    generation: u64,
+    receiver: watch::Receiver<Option<FederationRefreshOutcome>>,
+}
+
+#[derive(Default)]
+struct FederationCacheState {
+    token: Option<CachedFederationToken>,
+    pending: Option<PendingFederationRefresh>,
+    generation: u64,
+    last_advisory_error_ms: u128,
+    force_refresh: bool,
+}
+
+struct FederationCacheSlotInner {
+    state: Mutex<FederationCacheState>,
+}
+
+type FederationCacheSlot = Arc<FederationCacheSlotInner>;
+
+impl FederationCacheSlotInner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FederationCacheState::default()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FederationRefreshRequest {
+    client: Client,
+    base_url: String,
+    federation_rule_id: String,
+    organization_id: String,
+    service_account_id: Option<String>,
+    workspace_id: Option<String>,
+    identity_token_file: String,
+    user_agent: String,
+    transport: Option<Arc<dyn ProviderTransport>>,
+    timeout: Duration,
+}
+
+impl FederationRefreshRequest {
+    async fn exchange(&self, signal: Option<&CancellationToken>) -> Result<(String, u128)> {
+        exchange_federation_token(
+            &self.client,
+            &self.base_url,
+            &self.federation_rule_id,
+            &self.organization_id,
+            self.service_account_id.as_deref(),
+            self.workspace_id.as_deref(),
+            &self.identity_token_file,
+            &self.user_agent,
+            self.transport.as_deref(),
+            self.timeout,
+            signal,
+        )
+        .await
+    }
+}
 
 static FEDERATION_TOKEN_CACHE: OnceLock<StdMutex<HashMap<String, FederationCacheSlot>>> =
     OnceLock::new();
@@ -53,13 +120,14 @@ fn federation_cache_slot(key: &str) -> FederationCacheSlot {
     }
     cache
         .entry(key.to_owned())
-        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .or_insert_with(|| Arc::new(FederationCacheSlotInner::new()))
         .clone()
 }
 
-/// Resolve an Anthropic workload-identity token and cache it in memory until
-/// its 30-second mandatory-refresh window. The cache key contains only a hash
-/// of the base URL and federation configuration.
+/// Resolve an Anthropic workload-identity token and cache it in memory. Tokens
+/// inside the SDK's 30–120 second advisory window are returned while a
+/// deduplicated background refresh is scheduled. The cache key contains only a
+/// hash of the base URL and federation configuration.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_federated_token(
     client: &Client,
@@ -70,7 +138,7 @@ pub(super) async fn resolve_federated_token(
     workspace_id: Option<&str>,
     identity_token_file: &str,
     user_agent: &str,
-    transport: Option<&dyn ProviderTransport>,
+    transport: Option<Arc<dyn ProviderTransport>>,
     timeout: Duration,
     signal: Option<&CancellationToken>,
 ) -> Result<(String, String)> {
@@ -83,32 +151,83 @@ pub(super) async fn resolve_federated_token(
         identity_token_file,
     );
     let slot = federation_cache_slot(&key);
-    let mut cached = lock_cache_slot(&slot, signal).await?;
+    let mut state = lock_cache_slot(&slot, signal).await?;
     let now = super::now_millis()?;
-    if let Some(token) = cached.as_ref()
-        && token.expires_at_ms > now.saturating_add(FEDERATION_MANDATORY_REFRESH_MS)
-    {
-        return Ok((token.access_token.clone(), key));
-    }
-
-    let (access_token, expires_at_ms) = exchange_federation_token(
-        client,
-        base_url,
-        federation_rule_id,
-        organization_id,
-        service_account_id,
-        workspace_id,
-        identity_token_file,
-        user_agent,
+    let refresh = FederationRefreshRequest {
+        client: client.clone(),
+        base_url: base_url.to_owned(),
+        federation_rule_id: federation_rule_id.to_owned(),
+        organization_id: organization_id.to_owned(),
+        service_account_id: service_account_id.map(str::to_owned),
+        workspace_id: workspace_id.map(str::to_owned),
+        identity_token_file: identity_token_file.to_owned(),
+        user_agent: user_agent.to_owned(),
         transport,
         timeout,
-        signal,
-    )
-    .await?;
-    *cached = Some(CachedFederationToken {
+    };
+    if state
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.receiver.has_changed().is_err())
+    {
+        state.pending = None;
+    }
+
+    if state.force_refresh {
+        state.force_refresh = false;
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        let (access_token, expires_at_ms) = refresh.exchange(signal).await?;
+        state.token = Some(CachedFederationToken {
+            access_token: access_token.clone(),
+            expires_at_ms,
+        });
+        state.last_advisory_error_ms = 0;
+        return Ok((access_token, key));
+    }
+
+    let cached_token = state.token.as_ref().map(|token| {
+        (
+            token.expires_at_ms.saturating_sub(now),
+            token.access_token.clone(),
+        )
+    });
+    if let Some((remaining_ms, access_token)) = cached_token {
+        if remaining_ms > FEDERATION_MANDATORY_REFRESH_MS {
+            if remaining_ms <= FEDERATION_ADVISORY_REFRESH_MS {
+                schedule_advisory_federation_refresh(&slot, &mut state, refresh, now);
+            }
+            return Ok((access_token, key));
+        }
+    }
+
+    let pending = state
+        .pending
+        .as_ref()
+        .map(|pending| (pending.receiver.clone(), pending.receiver.has_changed()));
+    if let Some((receiver, status)) = pending {
+        match status {
+            Ok(false) => {
+                drop(state);
+                let token = wait_for_federation_refresh(receiver, signal).await?;
+                return Ok((token.access_token, key));
+            }
+            Ok(true) => {
+                state.pending = None;
+                drop(state);
+                let token = wait_for_federation_refresh(receiver, signal).await?;
+                return Ok((token.access_token, key));
+            }
+            Err(_) => state.pending = None,
+        }
+    }
+
+    let (access_token, expires_at_ms) = refresh.exchange(signal).await?;
+    state.token = Some(CachedFederationToken {
         access_token: access_token.clone(),
         expires_at_ms,
     });
+    state.last_advisory_error_ms = 0;
     Ok((access_token, key))
 }
 
@@ -119,21 +238,115 @@ pub(super) async fn invalidate_federated_token(key: &str) {
         .get(key)
         .cloned();
     if let Some(slot) = slot {
-        *slot.lock().await = None;
+        let mut state = slot.state.lock().await;
+        state.token = None;
+        state.force_refresh = true;
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
     }
 }
 
 async fn lock_cache_slot<'a>(
     slot: &'a FederationCacheSlot,
     signal: Option<&CancellationToken>,
-) -> Result<tokio::sync::MutexGuard<'a, Option<CachedFederationToken>>> {
+) -> Result<tokio::sync::MutexGuard<'a, FederationCacheState>> {
     match signal {
         Some(signal) => tokio::select! {
             biased;
             _ = signal.cancelled() => bail!("Anthropic federation token request was aborted"),
-            guard = slot.lock() => Ok(guard),
+            guard = slot.state.lock() => Ok(guard),
         },
-        None => Ok(slot.lock().await),
+        None => Ok(slot.state.lock().await),
+    }
+}
+
+fn schedule_advisory_federation_refresh(
+    slot: &FederationCacheSlot,
+    state: &mut FederationCacheState,
+    refresh: FederationRefreshRequest,
+    now_ms: u128,
+) {
+    if state.pending.is_some()
+        || (state.last_advisory_error_ms > 0
+            && now_ms
+                < state
+                    .last_advisory_error_ms
+                    .saturating_add(FEDERATION_ADVISORY_BACKOFF_MS))
+    {
+        return;
+    }
+    let Ok(runtime) = Handle::try_current() else {
+        return;
+    };
+
+    let generation = state.generation.wrapping_add(1);
+    state.generation = generation;
+    let (sender, receiver) = watch::channel(None);
+    state.pending = Some(PendingFederationRefresh {
+        generation,
+        receiver,
+    });
+    let slot = Arc::clone(slot);
+    runtime.spawn(async move {
+        let outcome = refresh
+            .exchange(None)
+            .await
+            .map(|(access_token, expires_at_ms)| CachedFederationToken {
+                access_token,
+                expires_at_ms,
+            })
+            .map_err(|error| format!("{error:#}"));
+        {
+            let mut state = slot.state.lock().await;
+            if state.generation == generation {
+                match &outcome {
+                    Ok(token) => {
+                        state.token = Some(token.clone());
+                        state.last_advisory_error_ms = 0;
+                    }
+                    Err(_) => {
+                        state.last_advisory_error_ms = super::now_millis().unwrap_or_default();
+                    }
+                }
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.generation == generation)
+                {
+                    state.pending = None;
+                }
+            }
+        }
+        sender.send_replace(Some(outcome));
+    });
+}
+
+async fn wait_for_federation_refresh(
+    mut receiver: watch::Receiver<Option<FederationRefreshOutcome>>,
+    signal: Option<&CancellationToken>,
+) -> Result<CachedFederationToken> {
+    loop {
+        if let Some(outcome) = receiver.borrow().clone() {
+            return outcome.map_err(|error| {
+                anyhow::anyhow!("Anthropic federation token exchange failed: {error}")
+            });
+        }
+        match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Anthropic federation token request was aborted"),
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        bail!("Anthropic federation token refresh task was cancelled");
+                    }
+                }
+            },
+            None => {
+                if receiver.changed().await.is_err() {
+                    bail!("Anthropic federation token refresh task was cancelled");
+                }
+            }
+        }
     }
 }
 

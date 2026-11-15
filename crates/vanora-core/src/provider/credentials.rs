@@ -7,6 +7,7 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -272,7 +273,7 @@ pub(super) async fn resolve_anthropic_federation_token(
     workspace_id: Option<&str>,
     identity_token_file: &str,
     user_agent: &str,
-    transport: Option<&dyn crate::ProviderTransport>,
+    transport: Option<Arc<dyn crate::ProviderTransport>>,
     timeout: Duration,
     signal: Option<&crate::CancellationToken>,
 ) -> Result<(String, String)> {
