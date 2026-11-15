@@ -1,0 +1,431 @@
+//! Typed JSONL protocol for Vanora's headless runtime.
+//!
+//! Each command, response, interaction, or runtime event is a JSON object on
+//! its own line. Readers split records on LF only and may strip a CR directly
+//! before LF. Runtime events remain [`serde_json::Value`] here so this crate
+//! does not depend on `vanora-core`.
+//!
+//! The command and response shapes follow Pi's headless RPC protocol while
+//! keeping the interaction channel independent of Pi's extension UI system.
+//! A successful `prompt` response reports acceptance (`started`, `queued`, or
+//! `handled`); it does not report completion. Agent events continue as separate
+//! JSONL records. On runtimes that expose a settled event, clients should wait
+//! for it rather than treating a low-level `agent_end` as final when retry or
+//! queued work may continue.
+//!
+//! This surface intentionally omits Pi RPC features tied to its extension and
+//! interactive terminal systems, including extension UI request records,
+//! extension errors, custom widgets/status, and TUI-only actions. It also omits
+//! Pi commands outside the core headless operations represented here.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Current Vanora wire protocol version. Existing Pi-compatible records do not
+/// carry a version field; this constant versions Vanora-specific extensions to
+/// the protocol without changing the command JSON shape.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Prompt a session, optionally specifying how to queue it during streaming.
+pub const COMMAND_PROMPT: &str = "prompt";
+/// Queue an instruction for delivery before the next model call.
+pub const COMMAND_STEER: &str = "steer";
+/// Queue a prompt for after the current run completes.
+pub const COMMAND_FOLLOW_UP: &str = "follow_up";
+/// Abort the current operation and wait for the session to become idle.
+pub const COMMAND_ABORT: &str = "abort";
+/// Clear pending steering and follow-up messages.
+pub const COMMAND_CLEAR_QUEUE: &str = "clear_queue";
+/// Replace the current session with a fresh one.
+pub const COMMAND_NEW_SESSION: &str = "new_session";
+/// Read current session state.
+pub const COMMAND_GET_STATE: &str = "get_state";
+/// Read conversation messages.
+pub const COMMAND_GET_MESSAGES: &str = "get_messages";
+/// Read persisted session entries.
+pub const COMMAND_GET_ENTRIES: &str = "get_entries";
+/// Read the session's branch tree.
+pub const COMMAND_GET_TREE: &str = "get_tree";
+/// Read the most recent assistant text.
+pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
+
+/// Commands accepted by the headless runtime.
+///
+/// IDs are optional strings, matching Pi's client correlation behavior. The
+/// runtime may handle commands concurrently, so clients should correlate by
+/// ID rather than relying on response order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcCommand {
+    Prompt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Value>,
+        #[serde(
+            default,
+            rename = "streamingBehavior",
+            skip_serializing_if = "Option::is_none"
+        )]
+        streaming_behavior: Option<StreamingBehavior>,
+    },
+    Steer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Value>,
+    },
+    FollowUp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Value>,
+    },
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    ClearQueue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    NewSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(
+            default,
+            rename = "parentSession",
+            skip_serializing_if = "Option::is_none"
+        )]
+        parent_session: Option<String>,
+    },
+    GetState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetEntries {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+    },
+    GetTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetLastAssistantText {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+}
+
+impl RpcCommand {
+    /// Return the optional client-supplied correlation ID.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Prompt { id, .. }
+            | Self::Steer { id, .. }
+            | Self::FollowUp { id, .. }
+            | Self::Abort { id }
+            | Self::ClearQueue { id }
+            | Self::NewSession { id, .. }
+            | Self::GetState { id }
+            | Self::GetMessages { id }
+            | Self::GetEntries { id, .. }
+            | Self::GetTree { id }
+            | Self::GetLastAssistantText { id } => id.as_deref(),
+        }
+    }
+
+    /// Return the wire command name used in its corresponding response.
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Prompt { .. } => COMMAND_PROMPT,
+            Self::Steer { .. } => COMMAND_STEER,
+            Self::FollowUp { .. } => COMMAND_FOLLOW_UP,
+            Self::Abort { .. } => COMMAND_ABORT,
+            Self::ClearQueue { .. } => COMMAND_CLEAR_QUEUE,
+            Self::NewSession { .. } => COMMAND_NEW_SESSION,
+            Self::GetState { .. } => COMMAND_GET_STATE,
+            Self::GetMessages { .. } => COMMAND_GET_MESSAGES,
+            Self::GetEntries { .. } => COMMAND_GET_ENTRIES,
+            Self::GetTree { .. } => COMMAND_GET_TREE,
+            Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
+        }
+    }
+}
+
+/// How to handle a prompt received while the agent is streaming.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamingBehavior {
+    #[serde(rename = "steer")]
+    Steer,
+    #[serde(rename = "followUp")]
+    FollowUp,
+}
+
+/// Prompt preflight disposition returned before any long-running work settles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDisposition {
+    /// The prompt started a run immediately.
+    Started,
+    /// The prompt was accepted into a steering/follow-up queue.
+    Queued,
+    /// An input handler consumed the prompt without starting a regular run.
+    Handled,
+}
+
+/// Disposition returned by `steer` and `follow_up` commands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputDisposition {
+    Queued,
+    Handled,
+}
+
+/// Result data for an accepted `prompt` command. Acceptance is separate from
+/// completion, which is reported through subsequent event records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PromptResult {
+    pub disposition: PromptDisposition,
+}
+
+/// Result data returned by `steer` or `follow_up`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedInputResult {
+    pub disposition: QueuedInputDisposition,
+}
+
+/// Result data returned by `clear_queue`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClearQueueResult {
+    #[serde(default)]
+    pub steering: Vec<String>,
+    #[serde(default, rename = "followUp")]
+    pub follow_up: Vec<String>,
+}
+
+/// Result data returned by `new_session`; a lifecycle hook may veto the switch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NewSessionResult {
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// The current headless session state exposed by Vanora's Rust runtime.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcSessionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default)]
+    pub goal: Value,
+}
+
+/// Result data for `get_messages`. Message values remain opaque to avoid
+/// coupling the protocol crate to internal model representations.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GetMessagesResult {
+    #[serde(default)]
+    pub messages: Vec<Value>,
+}
+
+/// Result data for `get_entries`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetEntriesResult {
+    #[serde(default)]
+    pub entries: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id: Option<String>,
+}
+
+/// Result data for `get_tree`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTreeResult {
+    #[serde(default)]
+    pub tree: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id: Option<String>,
+}
+
+/// Result data for `get_last_assistant_text`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GetLastAssistantTextResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Standard success or failure response emitted for a command.
+///
+/// On success, `data` is omitted when the command has no result. On failure,
+/// `error` contains the command error. Parse errors use `command: "parse"` and
+/// omit `id` because no valid command ID was available.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    #[serde(rename = "type")]
+    pub response_type: ResponseType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub command: String,
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Marker serialized as the literal JSON string `"response"`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ResponseType {
+    #[default]
+    #[serde(rename = "response")]
+    Response,
+}
+
+impl RpcResponse {
+    /// Construct a successful response. `data: None` omits the data property.
+    pub fn success(id: Option<String>, command: impl Into<String>, data: Option<Value>) -> Self {
+        Self {
+            response_type: ResponseType::Response,
+            id,
+            command: command.into(),
+            success: true,
+            data,
+            error: None,
+        }
+    }
+
+    /// Construct a failed response for one command.
+    pub fn failure(
+        id: Option<String>,
+        command: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            response_type: ResponseType::Response,
+            id,
+            command: command.into(),
+            success: false,
+            data: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// A parsed input record. Interaction responses are independent of the
+/// extension UI system and resolve Vanora core `ask`/permission requests.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcInputRecord {
+    Command(RpcCommand),
+    InteractionResponse(InteractionResponseMessage),
+}
+
+/// A message from the frontend resolving a pending core interaction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InteractionResponseMessage {
+    #[serde(rename = "type")]
+    pub message_type: InteractionResponseType,
+    pub id: u64,
+    pub response: InteractionResponse,
+}
+
+/// A pending core interaction emitted as its own JSONL record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InteractionRequestMessage {
+    #[serde(rename = "type")]
+    pub message_type: InteractionRequestType,
+    pub id: u64,
+    pub kind: InteractionKind,
+}
+
+/// Request discriminator for a core interaction notification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InteractionRequestType {
+    #[serde(rename = "interaction_request")]
+    Request,
+}
+
+/// Response discriminator for a core interaction reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InteractionResponseType {
+    #[serde(rename = "interaction_response")]
+    Response,
+}
+
+/// Interaction kinds supported by the current Vanora runtime.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InteractionKind {
+    Question {
+        question: String,
+        #[serde(default)]
+        choices: Vec<String>,
+    },
+    Permission {
+        tool_name: String,
+        #[serde(default)]
+        input: Value,
+    },
+}
+
+/// Response forms supported by the current Vanora interaction channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum InteractionResponse {
+    Answer(String),
+    Permission(PermissionDecision),
+}
+
+/// Outcome of a tool permission interaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+/// Any runtime event serialized directly as a JSONL record.
+///
+/// The concrete event schema remains owned by `vanora-core`; this type lets a
+/// client decode and preserve events without introducing a dependency cycle.
+pub type RpcEvent = Value;
+
+/// Output records written by a headless process. Agent events are emitted in
+/// occurrence order; clients should begin reading before submitting prompts
+/// and continue reading through the runtime's completion marker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcOutputRecord {
+    Response(RpcResponse),
+    InteractionRequest(InteractionRequestMessage),
+    Event(RpcEvent),
+}
+
+/// Serialize one JSONL record, appending exactly one LF byte.
+pub fn serialize_jsonl_record<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// Parse one JSONL input record. Accepts a line with LF, CRLF, or no trailing
+/// line ending; framing outside that single record remains the caller's job.
+pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Error> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    serde_json::from_slice(line)
+}

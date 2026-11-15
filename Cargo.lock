@@ -3040,6 +3040,7 @@ dependencies = [
  "clap",
  "tokio",
  "vanora-core",
+ "vanora-protocol",
 ]
 
 [[package]]
@@ -3057,6 +3058,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "vanora-session",
+]
+
+[[package]]
+name = "vanora-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
