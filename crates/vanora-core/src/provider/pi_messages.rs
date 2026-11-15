@@ -534,14 +534,23 @@ impl PiMessagesSseReader {
 
 fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
     for index in 0..buffer.len() {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            return Some((index, 4));
-        }
-        if buffer.get(index..index + 2) == Some(b"\n\n") {
-            return Some((index, 2));
+        let Some(first_line_ending_len) = sse_line_ending_len(buffer, index) else {
+            continue;
+        };
+        let next_line_ending = index + first_line_ending_len;
+        if let Some(second_line_ending_len) = sse_line_ending_len(buffer, next_line_ending) {
+            return Some((index, first_line_ending_len + second_line_ending_len));
         }
     }
     None
+}
+
+fn sse_line_ending_len(buffer: &[u8], index: usize) -> Option<usize> {
+    match buffer.get(index..) {
+        Some([b'\n', ..]) => Some(1),
+        Some([b'\r', b'\n', ..]) => Some(2),
+        _ => None,
+    }
 }
 
 fn sse_frame_data(frame: &str) -> Option<String> {
