@@ -97,10 +97,7 @@ struct CodexApiError {
 
 impl fmt::Display for CodexApiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.code.as_deref() {
-            Some(code) => write!(formatter, "OpenAI Codex error ({code}): {}", self.message),
-            None => write!(formatter, "OpenAI Codex error: {}", self.message),
-        }
+        formatter.write_str(&self.message)
     }
 }
 
@@ -1955,31 +1952,67 @@ impl CodexStreamAccumulator {
 
 fn codex_api_error(payload: &Value) -> Option<CodexApiError> {
     let event_type = payload.get("type").and_then(Value::as_str)?;
-    let error = match event_type {
-        "error" => payload
-            .get("error")
-            .filter(|value| value.is_object())
-            .unwrap_or(payload),
-        "response.failed" | "response.cancelled" => payload
+    if event_type == "response.failed" {
+        let error = payload
             .get("response")
-            .unwrap_or(payload)
-            .get("error")
-            .unwrap_or(payload),
-        _ => return None,
-    };
-    Some(CodexApiError {
-        code: payload
-            .get("code")
-            .and_then(Value::as_str)
-            .or_else(|| error.get("code").and_then(Value::as_str))
-            .map(str::to_owned),
-        message: payload
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| error.get("message").and_then(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| payload.to_string()),
-    })
+            .and_then(|response| response.get("error"));
+        return Some(CodexApiError {
+            code: error
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            message: error
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .unwrap_or("Codex response failed")
+                .to_owned(),
+        });
+    }
+    match event_type {
+        "error" => {
+            let error = payload
+                .get("error")
+                .filter(|value| value.is_object())
+                .unwrap_or(payload);
+            let code = payload
+                .get("code")
+                .and_then(Value::as_str)
+                .or_else(|| error.get("code").and_then(Value::as_str));
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.get("message").and_then(Value::as_str))
+                .filter(|message| !message.is_empty())
+                .or_else(|| code.filter(|code| !code.is_empty()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| payload.to_string());
+            Some(CodexApiError {
+                code: code.map(str::to_owned),
+                message: format!("Codex error: {message}"),
+            })
+        }
+        "response.cancelled" => {
+            let error = payload
+                .get("response")
+                .unwrap_or(payload)
+                .get("error")
+                .unwrap_or(payload);
+            let code = error.get("code").and_then(Value::as_str);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or(code.unwrap_or("Codex response cancelled"));
+            Some(CodexApiError {
+                code: code.map(str::to_owned),
+                message: match code {
+                    Some(code) => format!("OpenAI Codex error ({code}): {message}"),
+                    None => format!("OpenAI Codex error: {message}"),
+                },
+            })
+        }
+        _ => None,
+    }
 }
 
 fn cached_websocket_body(full_body: &Value, continuation: &CodexContinuation) -> Option<Value> {
