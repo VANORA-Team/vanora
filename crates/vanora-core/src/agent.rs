@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
@@ -12,8 +12,6 @@ use crate::{
     provider::ProviderClient,
     tools,
 };
-
-const MAX_TURNS: usize = 64;
 
 pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for substantial multi-step work: set it, update progress, and complete it when finished. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
@@ -131,7 +129,8 @@ where
     if let Some(prompt) = prompt {
         append_message(messages, Message::User(prompt), persist)?;
     }
-    for turn in 1..=MAX_TURNS {
+    let mut turn = 1;
+    loop {
         if cancellation.is_cancelled() {
             return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
         }
@@ -216,6 +215,7 @@ where
                     for message in steering {
                         append_message(messages, Message::User(message), persist)?;
                     }
+                    turn = turn.saturating_add(1);
                     continue;
                 }
 
@@ -224,6 +224,7 @@ where
                     for message in follow_up {
                         append_message(messages, Message::User(message), persist)?;
                     }
+                    turn = turn.saturating_add(1);
                     continue;
                 }
             }
@@ -343,8 +344,8 @@ where
             stop_reason,
             response_id,
         })?;
+        turn = turn.saturating_add(1);
     }
-    bail!("agent exceeded the {MAX_TURNS} turn limit")
 }
 
 fn finish_cancelled<F>(
