@@ -355,6 +355,24 @@ impl PiMessagesProvider {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     usage = event.get("usage").and_then(pi_usage);
+                    // Pi's stream converter keeps an open tool-call block when the
+                    // backend terminates before toolcall_end. Completion cannot
+                    // represent streaming parser state, so retain valid partial
+                    // JSON objects and leave malformed/incomplete arguments empty.
+                    for (index, partial) in std::mem::take(&mut partial_tools) {
+                        let input = serde_json::from_str::<Value>(&partial.arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        tool_calls.insert(
+                            index,
+                            ToolCall {
+                                id: partial.id,
+                                name: partial.name,
+                                input,
+                            },
+                        );
+                    }
                     terminal = true;
                 }
                 "error" => {
@@ -380,9 +398,6 @@ impl PiMessagesProvider {
 
         if !terminal {
             bail!("Pi Messages stream ended without a done event");
-        }
-        if !partial_tools.is_empty() {
-            bail!("Pi Messages stream ended with unfinished tool calls");
         }
         let text = text_blocks.into_values().collect::<String>();
         Ok(Completion {
@@ -469,7 +484,8 @@ impl PiMessagesResponse {
         while let Some(chunk) = self.next_chunk(signal).await? {
             body.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        let body = String::from_utf8_lossy(&body);
+        Ok(body.strip_prefix('\u{feff}').unwrap_or(&body).to_owned())
     }
 }
 
