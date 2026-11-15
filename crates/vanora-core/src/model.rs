@@ -357,6 +357,7 @@ pub(crate) struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,
+    pub constrained_sampling: Option<crate::ConstrainedSampling>,
 }
 
 #[derive(Debug, Default)]

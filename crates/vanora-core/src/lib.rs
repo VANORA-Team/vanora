@@ -18,6 +18,7 @@ pub mod subagents;
 pub mod todo;
 mod tool_command;
 mod tool_fs;
+mod tool_sampling;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
@@ -77,6 +78,7 @@ pub use tool_fs::{
     LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath,
     ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
+pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
 
 /// Parse and validate Pi-style RPC image content before adding it to a session.

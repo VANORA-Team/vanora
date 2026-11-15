@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
-    AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
-    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig, TodoState,
+    AgentScope, CancellationToken, ConstrainedSampling, GoalState, InteractionClient,
+    InteractionKind, InteractionResponse, PermissionDecision, PermissionMode, StrictSampling,
+    SubagentConfig, TodoState,
     model::{ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::execute_subagent_invocation,
@@ -54,26 +55,35 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "read",
             description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
         },
         ToolSpec {
             name: "grep",
             description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Long lines are shortened.",
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "find",
             description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.",
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "ls",
             description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "bash",
             description: "Run a shell command with the working directory as its current directory.",
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
         },
         ToolSpec {
             name: "process",
@@ -96,21 +106,29 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 ],
                 "additionalProperties": false
             }),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "edit",
             description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}},"oldText":{"type":"string"},"newText":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"],"oneOf":[{"required":["edits"],"not":{"anyOf":[{"required":["oldText"]},{"required":["newText"]},{"required":["old_text"]},{"required":["new_text"]}]}},{"required":["oldText","newText"],"not":{"required":["edits"]}},{"required":["old_text","new_text"],"not":{"required":["edits"]}}],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
         },
         ToolSpec {
             name: "write",
             description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
         },
         ToolSpec {
             name: "ask",
             description: "Ask the user a question and wait for their answer. Optionally provide choices.",
             input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "goal",
@@ -140,6 +158,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 ],
                 "additionalProperties": false
             }),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "todo",
@@ -163,11 +182,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 ],
                 "additionalProperties": false
             }),
+            constrained_sampling: None,
         },
         ToolSpec {
             name: "subagent",
             description: "List configured subagents, or run one agent on a task, multiple agents in parallel, or a sequential chain. List agents first when their IDs are unknown. Project-defined agents require user confirmation before execution. Child agents use their definition's tools and instructions and cannot start further subagents.",
             input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list"]},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"chain":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"agentScope":{"type":"string","enum":["user","project","both"]}},"oneOf":[{"required":["action"],"properties":{"action":{"const":"list"}}},{"required":["agent","task"],"not":{"required":["action"]}},{"required":["tasks"],"not":{"required":["action"]}},{"required":["chain"],"not":{"required":["action"]}}],"additionalProperties":false}),
+            constrained_sampling: None,
         },
     ]
 }
