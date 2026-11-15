@@ -257,6 +257,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .or_else(|| env::var("VANORA_PROVIDER").ok())
         .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
+    let mut request_options = vanora_core::ProviderRequestOptions::default();
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
     } else if let Some(api_key) = vanora_core::resolve_pi_credential_token_for_gateway(
@@ -266,10 +267,21 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     .await?
     {
         api_key
+    } else if provider.id() == "anthropic"
+        && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    {
+        request_options.headers = Some(BTreeMap::from([(
+            "authorization".to_owned(),
+            Some(format!("Bearer {auth_token}")),
+        )]));
+        String::new()
     } else {
         provider
             .api_key_env()
             .iter()
+            .filter(|name| provider.id() != "anthropic" || *name != "ANTHROPIC_AUTH_TOKEN")
             .find_map(|name| env::var(name).ok())
             .or_else(|| env::var("VANORA_API_KEY").ok())
             .unwrap_or_default()
@@ -304,7 +316,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         tool_dir: args.tool_dir.clone(),
         agent_user_dir: user_agent_dir()?,
         agent_project_dir: project_root.join(".vanora/agents"),
-        request_options: vanora_core::ProviderRequestOptions::default(),
+        request_options,
         permission_mode: args.permission_mode,
     })
 }

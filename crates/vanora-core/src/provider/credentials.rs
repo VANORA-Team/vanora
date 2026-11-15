@@ -262,6 +262,40 @@ async fn request_provider_refresh(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_anthropic_federation_token(
+    client: &Client,
+    base_url: &str,
+    federation_rule_id: &str,
+    organization_id: &str,
+    service_account_id: Option<&str>,
+    workspace_id: Option<&str>,
+    identity_token_file: &str,
+    user_agent: &str,
+    transport: Option<&dyn crate::ProviderTransport>,
+    timeout: Duration,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<(String, String)> {
+    anthropic::resolve_federated_token(
+        client,
+        base_url,
+        federation_rule_id,
+        organization_id,
+        service_account_id,
+        workspace_id,
+        identity_token_file,
+        user_agent,
+        transport,
+        timeout,
+        signal,
+    )
+    .await
+}
+
+pub(super) async fn invalidate_anthropic_federation_token(key: &str) {
+    anthropic::invalidate_federated_token(key).await;
+}
+
 fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: RefreshedToken) {
     credential.insert("access".to_owned(), Value::String(refreshed.access));
     if let Some(refresh) = refreshed.refresh {

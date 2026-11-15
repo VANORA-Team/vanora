@@ -59,6 +59,15 @@ pub(crate) struct AnthropicProvider {
     pub compat: Option<Value>,
 }
 
+struct AnthropicFederationConfig {
+    base_url: String,
+    rule_id: String,
+    organization_id: String,
+    service_account_id: Option<String>,
+    workspace_id: Option<String>,
+    identity_token_file: String,
+}
+
 #[derive(Clone)]
 struct AnthropicThreadEntry {
     prefix_count: usize,
@@ -303,12 +312,13 @@ async fn send_anthropic_body(
     timeout_ms: u64,
     request_body: &Value,
     options: &ProviderRequestOptions,
+    federation: Option<&AnthropicFederationConfig>,
 ) -> Result<AnthropicResponse> {
     let body = serde_json::to_vec(request_body).context("encode Anthropic request")?;
     let timeout = Duration::from_millis(timeout_ms);
-    let wire_headers = anthropic_wire_headers(request_headers)?;
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retry_index = 0;
+    let mut federation_401_retry_used = false;
     loop {
         if options
             .signal
@@ -317,6 +327,37 @@ async fn send_anthropic_body(
         {
             bail!("Anthropic request was aborted");
         }
+
+        let mut attempt_headers = request_headers.clone();
+        let mut federation_cache_key = None;
+        if let Some(federation) = federation {
+            let identity_headers =
+                anthropic_identity_headers(&federation.base_url, options.identity.as_ref())?;
+            let user_agent = identity_headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let (token, key) = super::credentials::resolve_anthropic_federation_token(
+                client,
+                &federation.base_url,
+                &federation.rule_id,
+                &federation.organization_id,
+                federation.service_account_id.as_deref(),
+                federation.workspace_id.as_deref(),
+                &federation.identity_token_file,
+                user_agent,
+                options.http_transport.as_deref(),
+                timeout,
+                options.signal.as_ref(),
+            )
+            .await?;
+            let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("invalid Anthropic federation access token")?;
+            attempt_headers.insert(reqwest::header::AUTHORIZATION, authorization);
+            append_anthropic_beta(&mut attempt_headers, "oauth-2025-04-20")?;
+            federation_cache_key = Some(key);
+        }
+        let wire_headers = anthropic_wire_headers(&attempt_headers)?;
 
         let attempt = if let Some(transport) = options.http_transport.as_ref() {
             let send = transport.send(ProviderHttpRequest {
@@ -342,7 +383,7 @@ async fn send_anthropic_body(
         } else {
             let send = client
                 .post(endpoint)
-                .headers(request_headers.clone())
+                .headers(attempt_headers)
                 .body(body.clone())
                 .timeout(timeout)
                 .send();
@@ -364,6 +405,16 @@ async fn send_anthropic_body(
         };
 
         match attempt {
+            Ok(response)
+                if response.status() == 401
+                    && federation_cache_key.is_some()
+                    && !federation_401_retry_used =>
+            {
+                federation_401_retry_used = true;
+                if let Some(key) = federation_cache_key.as_deref() {
+                    super::credentials::invalidate_anthropic_federation_token(key).await;
+                }
+            }
             Ok(response) if response.is_retryable() && retry_index < max_retries => {
                 let delay = anthropic_retry_delay(&response, retry_index, options)?;
                 retry_index += 1;
@@ -403,6 +454,20 @@ impl AnthropicProvider {
         // is an authToken (Bearer), even if its contents resemble an Anthropic
         // OAuth token.
         let is_oauth_token = !is_copilot && api_key.contains("sk-ant-oat");
+        let anthropic_auth_token = if self.provider == "anthropic" && api_key.is_empty() {
+            provider_env_value(options, "ANTHROPIC_AUTH_TOKEN")
+        } else {
+            None
+        };
+        let federation = if self.provider == "anthropic"
+            && api_key.is_empty()
+            && anthropic_auth_token.is_none()
+            && !has_auth_header(options.headers.as_ref())
+        {
+            anthropic_federation_config(&self.base_url, options)
+        } else {
+            None
+        };
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -625,9 +690,15 @@ impl AnthropicProvider {
                 &format!("claude-cli/{CLAUDE_CODE_VERSION}"),
             )?;
             insert_anthropic_header(&mut request_headers, "x-app", "cli")?;
+        } else if let Some(auth_token) = anthropic_auth_token.as_deref() {
+            insert_anthropic_header(
+                &mut request_headers,
+                "authorization",
+                &format!("Bearer {auth_token}"),
+            )?;
         } else if !api_key.is_empty() {
             insert_anthropic_header(&mut request_headers, "x-api-key", api_key)?;
-        } else if !has_auth_header(options.headers.as_ref()) {
+        } else if federation.is_none() && !has_auth_header(options.headers.as_ref()) {
             bail!("No API key for provider: {}", call_context.provider);
         }
         if !is_oauth_token {
@@ -710,6 +781,7 @@ impl AnthropicProvider {
                 .as_ref()
                 .map_or(&request_body, |thread| &thread.body),
             options,
+            federation.as_ref(),
         )
         .await?;
         let mut strict_fallback_used = false;
@@ -765,6 +837,7 @@ impl AnthropicProvider {
                         .as_ref()
                         .map_or(&request_body, |thread| &thread.body),
                     options,
+                    federation.as_ref(),
                 )
                 .await?;
                 continue;
@@ -801,6 +874,7 @@ impl AnthropicProvider {
                             .context("Anthropic thread fallback lost its request")?
                             .body,
                         options,
+                        federation.as_ref(),
                     )
                     .await?;
                 }
@@ -820,6 +894,7 @@ impl AnthropicProvider {
                         timeout_ms,
                         &request_body,
                         options,
+                        federation.as_ref(),
                     )
                     .await?;
                 }
@@ -1365,6 +1440,20 @@ fn provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<St
         .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
+fn anthropic_federation_config(
+    base_url: &str,
+    options: &ProviderRequestOptions,
+) -> Option<AnthropicFederationConfig> {
+    Some(AnthropicFederationConfig {
+        base_url: base_url.to_owned(),
+        rule_id: provider_env_value(options, "ANTHROPIC_FEDERATION_RULE_ID")?,
+        organization_id: provider_env_value(options, "ANTHROPIC_ORGANIZATION_ID")?,
+        service_account_id: provider_env_value(options, "ANTHROPIC_SERVICE_ACCOUNT_ID"),
+        workspace_id: provider_env_value(options, "ANTHROPIC_WORKSPACE_ID"),
+        identity_token_file: provider_env_value(options, "ANTHROPIC_IDENTITY_TOKEN_FILE")?,
+    })
+}
+
 fn apply_generation_options(
     request_body: &mut Value,
     model_max_tokens: u64,
@@ -1620,6 +1709,30 @@ fn insert_anthropic_header(headers: &mut HeaderMap, name: &str, value: &str) -> 
         .with_context(|| format!("invalid value for Anthropic request header {name}"))?;
     headers.insert(name, value);
     Ok(())
+}
+
+fn append_anthropic_beta(headers: &mut HeaderMap, feature: &str) -> Result<()> {
+    let mut features = headers
+        .get("anthropic-beta")
+        .map(|value| {
+            value
+                .to_str()
+                .context("invalid Anthropic beta header")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if !features.iter().any(|existing| existing == feature) {
+        features.push(feature.to_owned());
+    }
+    insert_anthropic_header(headers, "anthropic-beta", &features.join(","))
 }
 
 fn has_auth_header(headers: Option<&crate::ProviderHeaders>) -> bool {
