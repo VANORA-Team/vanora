@@ -28,6 +28,8 @@ use crate::{
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_BASH_OUTPUT_LINES: usize = 2_000;
+const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
@@ -751,6 +753,112 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+struct BashTruncation {
+    truncated: bool,
+    truncated_by_lines: bool,
+    total_lines: usize,
+    output_lines: usize,
+    output_bytes: usize,
+    last_line_partial: bool,
+    last_line_bytes: usize,
+}
+
+impl BashTruncation {
+    fn notice(&self) -> Option<String> {
+        if !self.truncated {
+            return None;
+        }
+        let start_line = self.total_lines - self.output_lines + 1;
+        let end_line = self.total_lines;
+        if self.last_line_partial {
+            Some(format!(
+                "[Showing last {} of line {end_line} (line is {}).]",
+                format_size(self.output_bytes),
+                format_size(self.last_line_bytes)
+            ))
+        } else if self.truncated_by_lines {
+            Some(format!(
+                "[Showing lines {start_line}-{end_line} of {}.]",
+                self.total_lines
+            ))
+        } else {
+            Some(format!(
+                "[Showing lines {start_line}-{end_line} of {} ({} limit).]",
+                self.total_lines,
+                format_size(MAX_BASH_OUTPUT_BYTES)
+            ))
+        }
+    }
+}
+
+fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
+    // Pi counts lines without the trailing empty item, but returns the original text if it fits.
+    let mut lines = if content.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect::<Vec<_>>()
+    };
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    let total_bytes = content.len();
+    let total_lines = lines.len();
+    if total_lines <= MAX_BASH_OUTPUT_LINES && total_bytes <= MAX_BASH_OUTPUT_BYTES {
+        return (
+            content.to_owned(),
+            BashTruncation {
+                truncated: false,
+                truncated_by_lines: false,
+                total_lines,
+                output_lines: total_lines,
+                output_bytes: total_bytes,
+                last_line_partial: false,
+                last_line_bytes: 0,
+            },
+        );
+    }
+
+    let mut output_lines = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut truncated_by_lines = true;
+    let mut last_line_partial = false;
+    let mut last_line_bytes = 0usize;
+    for index in (0..lines.len()).rev().take(MAX_BASH_OUTPUT_LINES) {
+        let line = lines[index];
+        let line_bytes = line.len() + usize::from(!output_lines.is_empty());
+        if output_bytes + line_bytes > MAX_BASH_OUTPUT_BYTES {
+            truncated_by_lines = false;
+            if output_lines.is_empty() {
+                last_line_bytes = line.len();
+                let mut start = line.len().saturating_sub(MAX_BASH_OUTPUT_BYTES);
+                while !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                let truncated_line = &line[start..];
+                output_bytes = truncated_line.len();
+                output_lines.push(truncated_line);
+                last_line_partial = true;
+            }
+            break;
+        }
+        output_lines.push(line);
+        output_bytes += line_bytes;
+    }
+    output_lines.reverse();
+
+    let output = output_lines.join("\n");
+    let truncation = BashTruncation {
+        truncated: true,
+        truncated_by_lines,
+        total_lines,
+        output_lines: output_lines.len(),
+        output_bytes: output.len(),
+        last_line_partial,
+        last_line_bytes,
+    };
+    (output, truncation)
+}
+
 async fn write_file(input: &Value, root: &Path) -> Result<String> {
     let path = writable_path(root, string_arg(input, "path")?)?;
     let content = string_arg(input, "content")?;
@@ -907,13 +1015,15 @@ async fn run_shell(input: &Value, root: &Path) -> Result<String> {
         .await
         .context("shell command exceeded the 120 second timeout")?
         .context("start shell command")?;
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str("stderr:\n");
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    // Pi appends stdout and stderr chunks to the same output accumulator without labeling either
+    // stream. `Command::output` returns separate buffers, so concatenate them in a stable order.
+    let mut combined_bytes = output.stdout;
+    combined_bytes.extend_from_slice(&output.stderr);
+    let combined = String::from_utf8_lossy(&combined_bytes);
+    let (mut combined, truncation) = truncate_bash_tail(&combined);
+    if let Some(notice) = truncation.notice() {
+        combined.push_str("\n\n");
+        combined.push_str(&notice);
     }
     if !output.status.success() {
         let status = output.status.code().map_or_else(
