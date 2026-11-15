@@ -7,7 +7,7 @@ use reqwest::{Client, header::ACCEPT};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderUsage,
+    ProviderRequestOptions, ProviderUsage, ToolChoice,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -18,6 +18,8 @@ pub(crate) struct OpenAiProvider {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub supports_max_output_tokens: bool,
+    pub is_chatgpt_sign_in: bool,
 }
 
 impl OpenAiProvider {
@@ -26,11 +28,30 @@ impl OpenAiProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options
+            .temperature
+            .is_some_and(|temperature| !temperature.is_finite())
+        {
+            bail!("OpenAI Responses temperature must be a finite number");
+        }
+        if options.temperature.is_some() && self.is_chatgpt_sign_in {
+            bail!("OpenAI Responses ChatGPT sign-in does not support the temperature option");
+        }
+        if options.max_tokens.is_some_and(|max_tokens| max_tokens > 0)
+            && !self.supports_max_output_tokens
+        {
+            bail!("OpenAI Responses model does not support the max_tokens option");
+        }
+        if options.max_tokens.is_some_and(|max_tokens| max_tokens > 0) && self.is_chatgpt_sign_in {
+            bail!("OpenAI Responses ChatGPT sign-in does not support the max_tokens option");
+        }
+
         let messages = prepare_responses_messages(messages);
         let mut input = Vec::with_capacity(messages.len() + 1);
         if !system.is_empty() {
@@ -131,10 +152,17 @@ impl OpenAiProvider {
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
         }
+        if let Some(temperature) = options.temperature {
+            request_body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = options.max_tokens.filter(|max_tokens| *max_tokens > 0) {
+            // Pi clamps this field because Responses rejects values below 16.
+            request_body["max_output_tokens"] = json!(max_tokens.max(16));
+        }
+        if let Some(tool_choice) = &options.tool_choice {
+            request_body["tool_choice"] = responses_tool_choice(tool_choice);
+        }
 
-        // The current provider/model types do not carry per-model headers,
-        // request options, identity, or cancellation. Send the native Responses
-        // API stream with the credential and protocol headers we can express.
         let endpoint = format!("{}/responses", self.base_url);
         let response = self
             .client
@@ -579,6 +607,15 @@ where
     text_by_index.insert(index, final_text);
     finalized_text_indexes.insert(index);
     Ok(())
+}
+
+fn responses_tool_choice(choice: &ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Function { name } => json!({"type": "function", "name": name}),
+    }
 }
 
 fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {

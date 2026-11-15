@@ -168,6 +168,7 @@ impl SessionSettings {
             tool_dir: self.tool_dir.clone(),
             agent_user_dir: self.agent_user_dir.clone(),
             agent_project_dir: self.agent_project_dir.clone(),
+            request_options: vanora_core::ProviderRequestOptions::default(),
             permission_mode: self.permission_mode.into(),
         }
     }

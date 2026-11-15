@@ -292,6 +292,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         tool_dir: args.tool_dir.clone(),
         agent_user_dir: user_agent_dir()?,
         agent_project_dir: project_root.join(".vanora/agents"),
+        request_options: vanora_core::ProviderRequestOptions::default(),
         permission_mode: args.permission_mode,
     })
 }

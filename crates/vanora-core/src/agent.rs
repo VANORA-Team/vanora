@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
-    SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    ProviderRequestOptions, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
     model::{Message, ToolCall, UserInput},
     provider::ProviderClient,
     tools,
@@ -34,6 +34,7 @@ pub(crate) async fn run_prompt<F>(
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    request_options: &ProviderRequestOptions,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -59,6 +60,7 @@ where
         persist_goal,
         persist_todos,
         None,
+        request_options,
         sink,
     )
     .await
@@ -84,6 +86,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     queue: &AgentQueueHandle,
+    request_options: &ProviderRequestOptions,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -109,6 +112,7 @@ where
         persist_goal,
         persist_todos,
         Some(queue),
+        request_options,
         sink,
     )
     .await
@@ -135,6 +139,7 @@ async fn run_prompt_inner<F>(
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
+    request_options: &ProviderRequestOptions,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -187,6 +192,7 @@ where
                     messages.as_slice(),
                     system_prompt,
                     &tool_specs,
+                    request_options,
                     &mut on_text,
                 ) => Some(result?),
             }

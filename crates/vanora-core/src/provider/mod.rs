@@ -12,6 +12,7 @@ mod mistral;
 mod openai;
 mod openai_codex;
 mod pi_messages;
+pub mod request;
 
 use std::str::FromStr;
 
@@ -42,6 +43,15 @@ use crate::{
 
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub use credentials::resolve_pi_credential_token;
+pub use request::{
+    CacheRetention, ClientAttribution, ClientIdentity, DeferredFetchOptions, DeferredOptions,
+    DeferredWindow, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
+    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
+    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
+    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+};
 
 pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()
@@ -153,12 +163,27 @@ impl ProviderClient {
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
         let provider = match api {
-            ChatApi::OpenAiResponses => Self::OpenAiResponses(OpenAiProvider {
-                client,
-                model: model.to_owned(),
-                base_url: base_url.expect("OpenAI Responses has a registered endpoint"),
-                api_key,
-            }),
+            ChatApi::OpenAiResponses => {
+                let compat = model_record
+                    .as_ref()
+                    .and_then(|record| record.compat.as_ref());
+                let supports_max_output_tokens = compat
+                    .and_then(|compat| compat.get("supportsMaxOutputTokens"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
+                let is_chatgpt_sign_in = kind.id() == "openai"
+                    && base_url == "https://api.openai.com/v1"
+                    && !api_key.starts_with("sk-");
+                Self::OpenAiResponses(OpenAiProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url,
+                    api_key,
+                    supports_max_output_tokens,
+                    is_chatgpt_sign_in,
+                })
+            }
             ChatApi::OpenAiCompletions => Self::OpenAiCompletions(OpenAiCompletionsProvider {
                 client,
                 model: model.to_owned(),
@@ -237,14 +262,30 @@ impl ProviderClient {
         model: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let unsupported = if matches!(self, Self::OpenAiResponses(_)) {
+            options.unsupported_responses_option_names()
+        } else {
+            options.non_default_option_names()
+        };
+        if !unsupported.is_empty() {
+            bail!(
+                "provider API {} does not support request options: {}",
+                self.api_name(),
+                unsupported.join(", ")
+            );
+        }
+
         match self {
             Self::OpenAiResponses(provider) => {
-                provider.complete(model, system, tools, on_text).await
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
             }
             Self::OpenAiCompletions(provider) => {
                 provider.complete(model, system, tools, on_text).await
@@ -261,6 +302,21 @@ impl ProviderClient {
             Self::GoogleVertex(provider) => provider.complete(model, system, tools, on_text).await,
             Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
             Self::PiMessages(provider) => provider.complete(model, system, tools, on_text).await,
+        }
+    }
+
+    fn api_name(&self) -> &'static str {
+        match self {
+            Self::OpenAiResponses(_) => "openai-responses",
+            Self::OpenAiCompletions(_) => "openai-completions",
+            Self::OpenAiCodexResponses(_) => "openai-codex-responses",
+            Self::AzureResponses(_) => "azure-openai-responses",
+            Self::Bedrock(_) => "bedrock-converse-stream",
+            Self::Anthropic(_) => "anthropic-messages",
+            Self::GoogleGenAi(_) => "google-generative-ai",
+            Self::GoogleVertex(_) => "google-vertex",
+            Self::Mistral(_) => "mistral-conversations",
+            Self::PiMessages(_) => "pi-messages",
         }
     }
 }

@@ -683,6 +683,7 @@ async fn run_one_subagent(
         &mut no_persist_message,
         &mut no_persist_goal,
         &mut no_persist_todos,
+        &config.request_options,
         &mut sink,
     )
     .await?;

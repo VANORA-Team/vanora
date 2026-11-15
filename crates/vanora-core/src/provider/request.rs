@@ -4,16 +4,10 @@
 //! options where practical. Request options are deliberately not serializable:
 //! they can contain secrets, live cancellation signals, transports, and hooks.
 
-use std::{
-    collections::BTreeMap,
-    fmt,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, future::Future, pin::Pin, sync::Arc};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -118,13 +112,69 @@ pub struct ClientIdentity {
 pub type SamplingParams = BTreeMap<String, Value>;
 
 /// Provider-neutral tool selection.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+///
+/// The variants mirror Pi's OpenAI-compatible `tool_choice` values, including
+/// forcing one named function. Adapters may reject variants they do not support.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolChoice {
     /// Let the provider decide whether to call a tool.
     Auto,
     /// Do not call tools for this request.
     None,
+    /// Require the provider to call some tool.
+    Required,
+    /// Require the provider to call this named function.
+    Function { name: String },
+}
+
+impl Serialize for ToolChoice {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::None => serializer.serialize_str("none"),
+            Self::Required => serializer.serialize_str("required"),
+            Self::Function { name } => {
+                use serde::ser::SerializeStruct;
+                let mut choice = serializer.serialize_struct("ToolChoice", 2)?;
+                choice.serialize_field("type", "function")?;
+                choice.serialize_field("name", name)?;
+                choice.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolChoice {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        match Value::deserialize(deserializer)? {
+            Value::String(value) => match value.as_str() {
+                "auto" => Ok(Self::Auto),
+                "none" => Ok(Self::None),
+                "required" => Ok(Self::Required),
+                _ => Err(D::Error::custom(format!("unknown tool choice {value:?}"))),
+            },
+            Value::Object(object)
+                if object.get("type").and_then(Value::as_str) == Some("function") =>
+            {
+                let name = object.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    D::Error::custom("function tool choice requires a string name")
+                })?;
+                Ok(Self::Function {
+                    name: name.to_owned(),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "tool choice must be auto, none, required, or a function choice",
+            )),
+        }
+    }
 }
 
 /// Provider-neutral reasoning effort.
@@ -240,8 +290,9 @@ pub struct ProviderResponse {
 pub type ProviderHookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// Async hook that can inspect or mutate a provider payload before encoding.
-pub type OnPayloadHook =
-    Arc<dyn for<'a> Fn(&'a mut Value, &'a ProviderCallContext) -> ProviderHookFuture<'a> + Send + Sync>;
+pub type OnPayloadHook = Arc<
+    dyn for<'a> Fn(&'a mut Value, &'a ProviderCallContext) -> ProviderHookFuture<'a> + Send + Sync,
+>;
 
 /// Async hook called after response headers arrive and before body consumption.
 pub type OnResponseHook = Arc<
@@ -251,9 +302,8 @@ pub type OnResponseHook = Arc<
 >;
 
 /// Async observer for an adapter-parsed event before shared normalization.
-pub type OnProviderStreamEventHook = Arc<
-    dyn for<'a> Fn(&'a Value, &'a ProviderCallContext) -> ProviderHookFuture<'a> + Send + Sync,
->;
+pub type OnProviderStreamEventHook =
+    Arc<dyn for<'a> Fn(&'a Value, &'a ProviderCallContext) -> ProviderHookFuture<'a> + Send + Sync>;
 
 /// HTTP method accepted by an injected provider transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -400,13 +450,28 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("timeout_ms", &self.timeout_ms)
             .field("max_retries", &self.max_retries)
             .field("max_retry_delay_ms", &self.max_retry_delay_ms)
-            .field("websocket_connect_timeout_ms", &self.websocket_connect_timeout_ms)
-            .field("http_transport", &self.http_transport.as_ref().map(|_| "[configured]"))
-            .field("on_payload", &self.on_payload.as_ref().map(|_| "[configured]"))
-            .field("on_response", &self.on_response.as_ref().map(|_| "[configured]"))
+            .field(
+                "websocket_connect_timeout_ms",
+                &self.websocket_connect_timeout_ms,
+            )
+            .field(
+                "http_transport",
+                &self.http_transport.as_ref().map(|_| "[configured]"),
+            )
+            .field(
+                "on_payload",
+                &self.on_payload.as_ref().map(|_| "[configured]"),
+            )
+            .field(
+                "on_response",
+                &self.on_response.as_ref().map(|_| "[configured]"),
+            )
             .field(
                 "on_provider_stream_event",
-                &self.on_provider_stream_event.as_ref().map(|_| "[configured]"),
+                &self
+                    .on_provider_stream_event
+                    .as_ref()
+                    .map(|_| "[configured]"),
             )
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
@@ -440,4 +505,121 @@ pub struct DeferredFetchOptions {
     pub request: ProviderRequestOptions,
     /// Maximum provider long-poll duration in milliseconds.
     pub wait_ms: Option<u64>,
+}
+
+impl ProviderRequestOptions {
+    /// Names of options set to meaningful non-default values. This allows each
+    /// adapter to fail clearly for fields it does not yet implement.
+    pub(crate) fn non_default_option_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.signal.is_some() {
+            names.push("signal");
+        }
+        if self.api_key.is_some() {
+            names.push("api_key");
+        }
+        if self.env.as_ref().is_some_and(|values| !values.is_empty()) {
+            names.push("env");
+        }
+        if self
+            .headers
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        {
+            names.push("headers");
+        }
+        if self.identity.as_ref().is_some_and(|identity| {
+            identity.user_agent.is_some()
+                || identity.attribution.is_some()
+                || identity.version.is_some()
+        }) {
+            names.push("identity");
+        }
+        if self.timeout_ms.is_some() {
+            names.push("timeout_ms");
+        }
+        if self.max_retries.is_some() {
+            names.push("max_retries");
+        }
+        if self.max_retry_delay_ms.is_some() {
+            names.push("max_retry_delay_ms");
+        }
+        if self.websocket_connect_timeout_ms.is_some() {
+            names.push("websocket_connect_timeout_ms");
+        }
+        if self.http_transport.is_some() {
+            names.push("http_transport");
+        }
+        if self.on_payload.is_some() {
+            names.push("on_payload");
+        }
+        if self.on_response.is_some() {
+            names.push("on_response");
+        }
+        if self.on_provider_stream_event.is_some() {
+            names.push("on_provider_stream_event");
+        }
+        if self.temperature.is_some() {
+            names.push("temperature");
+        }
+        if self.max_tokens.is_some_and(|value| value > 0) {
+            names.push("max_tokens");
+        }
+        if self
+            .sampling_params
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        {
+            names.push("sampling_params");
+        }
+        if self.transport.is_some() {
+            names.push("transport");
+        }
+        if self.tool_choice.is_some() {
+            names.push("tool_choice");
+        }
+        if self.reasoning.is_some() {
+            names.push("reasoning");
+        }
+        if self.thinking_budgets.as_ref().is_some_and(|budgets| {
+            budgets.minimal.is_some()
+                || budgets.low.is_some()
+                || budgets.medium.is_some()
+                || budgets.high.is_some()
+        }) {
+            names.push("thinking_budgets");
+        }
+        if self.cache_retention.is_some() {
+            names.push("cache_retention");
+        }
+        if self.session_id.is_some() {
+            names.push("session_id");
+        }
+        if self.disable_continuation == Some(true) {
+            names.push("disable_continuation");
+        }
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|deferred| !matches!(deferred, DeferredOptions::Enabled(false)))
+        {
+            names.push("deferred");
+        }
+        if self
+            .metadata
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        {
+            names.push("metadata");
+        }
+        names
+    }
+
+    /// Names of non-default options that are not implemented by Responses.
+    pub(crate) fn unsupported_responses_option_names(&self) -> Vec<&'static str> {
+        self.non_default_option_names()
+            .into_iter()
+            .filter(|name| !matches!(*name, "temperature" | "max_tokens" | "tool_choice"))
+            .collect()
+    }
 }

@@ -49,7 +49,14 @@ pub use model_catalog::{
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
 };
 pub use provider::{
-    ProviderApi, ProviderKind, ProviderSpec, all_providers, resolve_pi_credential_token,
+    CacheRetention, ClientAttribution, ClientIdentity, DeferredFetchOptions, DeferredOptions,
+    DeferredWindow, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
+    ProviderApi, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
+    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderKind, ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderSpec,
+    ProviderTransport, ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions,
+    StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    all_providers, resolve_pi_credential_token,
 };
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
@@ -528,6 +535,8 @@ pub struct RunConfig {
     pub agent_user_dir: PathBuf,
     /// Project Markdown subagent definitions (typically `<tool_dir>/.vanora/agents`).
     pub agent_project_dir: PathBuf,
+    /// Provider request options used for each headless model turn.
+    pub request_options: ProviderRequestOptions,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
 }
@@ -544,6 +553,7 @@ pub(crate) struct SubagentConfig {
     pub google_cloud_location: Option<String>,
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
+    pub request_options: ProviderRequestOptions,
 }
 
 impl SubagentConfig {
@@ -558,6 +568,7 @@ impl SubagentConfig {
             google_cloud_location: config.google_cloud_location.clone(),
             agent_user_dir: config.agent_user_dir.clone(),
             agent_project_dir: config.agent_project_dir.clone(),
+            request_options: config.request_options.clone(),
         }
     }
 
@@ -674,6 +685,7 @@ pub struct AgentSession {
     todos: TodoState,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
+    request_options: ProviderRequestOptions,
     queue: AgentQueueHandle,
 }
 
@@ -911,6 +923,7 @@ impl AgentSession {
             todos: TodoState::default(),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
+            request_options: config.request_options,
             queue: AgentQueueHandle::new(),
         })
     }
@@ -1170,6 +1183,7 @@ impl AgentSession {
                 todos,
                 session_allowed_tools,
                 subagent_config,
+                request_options,
                 ..
             } = self;
             let persistence = persistence.as_ref();
@@ -1226,6 +1240,7 @@ impl AgentSession {
                     &mut persist_goal,
                     &mut persist_todos,
                     &queue,
+                    request_options,
                     sink,
                 )
                 .await?;
