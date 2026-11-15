@@ -52,8 +52,31 @@ impl PiMessagesProvider {
             reqwest::Url::parse(&format!("{}/messages", self.base_url.trim_end_matches('/')))
                 .context("invalid Pi Messages endpoint URL")?;
         if request_options.debug == Some(true) {
-            endpoint_url.query_pairs_mut().append_pair("debug", "1");
+            let mut query_pairs = Vec::new();
+            let mut debug_set = false;
+            for (name, value) in endpoint_url.query_pairs() {
+                let name = name.into_owned();
+                let value = value.into_owned();
+                if name == "debug" {
+                    if !debug_set {
+                        query_pairs.push((name, "1".to_owned()));
+                        debug_set = true;
+                    }
+                } else {
+                    query_pairs.push((name, value));
+                }
+            }
+            if !debug_set {
+                query_pairs.push(("debug".to_owned(), "1".to_owned()));
+            }
+            endpoint_url.set_query(None);
+            let mut query = endpoint_url.query_pairs_mut();
+            for (name, value) in query_pairs {
+                query.append_pair(&name, &value);
+            }
         }
+        // Fetch never sends URL fragments, including through an injected transport.
+        endpoint_url.set_fragment(None);
         let endpoint = endpoint_url.to_string();
         let mut backend_options = serde_json::Map::new();
         if let Some(temperature) = request_options.temperature {
@@ -129,6 +152,11 @@ impl PiMessagesProvider {
                         .to_owned(),
                 );
             }
+            let started_at = tokio::time::Instant::now();
+            let deadline = request_options
+                .timeout_ms
+                .map(Duration::from_millis)
+                .and_then(|timeout| started_at.checked_add(timeout));
             let send = transport.send(ProviderHttpRequest {
                 method: ProviderHttpMethod::Post,
                 url: endpoint.clone(),
@@ -136,19 +164,25 @@ impl PiMessagesProvider {
                 body: Some(body),
                 timeout_ms: request_options.timeout_ms,
             });
+            let send = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::timeout_at(deadline, send)
+                        .await
+                        .context("Pi Messages request timed out")?
+                } else {
+                    send.await
+                }
+            };
             let response = if let Some(signal) = request_options.signal.as_ref() {
                 tokio::select! {
+                    biased;
                     response = send => response?,
                     _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
                 }
-            } else if let Some(timeout_ms) = request_options.timeout_ms {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), send)
-                    .await
-                    .context("Pi Messages request timed out")??
             } else {
                 send.await?
             };
-            PiMessagesResponse::Injected(response)
+            PiMessagesResponse::Injected { response, deadline }
         } else {
             let mut request = self.client.post(&endpoint).headers(headers).body(body);
             if let Some(timeout_ms) = request_options.timeout_ms {
@@ -157,6 +191,7 @@ impl PiMessagesProvider {
             let send = request.send();
             let response = if let Some(signal) = request_options.signal.as_ref() {
                 tokio::select! {
+                    biased;
                     response = send => response.context("send Pi Messages request")?,
                     _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
                 }
@@ -220,6 +255,10 @@ impl PiMessagesProvider {
                 .get("type")
                 .and_then(Value::as_str)
                 .context("Pi Messages event is missing type")?;
+            if event.get("contentIndex").is_some() {
+                let index = event_index(&event)?;
+                content_indices.validate(index, kind.ends_with("_start"))?;
+            }
             match kind {
                 "start" => {}
                 "text_start" => {
@@ -358,26 +397,35 @@ impl PiMessagesProvider {
 
 enum PiMessagesResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: Option<tokio::time::Instant>,
+    },
 }
 
 impl PiMessagesResponse {
     fn metadata(&self) -> ProviderResponse {
         match self {
-            Self::Injected(response) => response.metadata.clone(),
-            Self::Reqwest(response) => ProviderResponse {
-                status: response.status().as_u16(),
-                headers: response
-                    .headers()
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        value
-                            .to_str()
-                            .ok()
-                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
-                    })
-                    .collect(),
-            },
+            Self::Injected { response, .. } => response.metadata.clone(),
+            Self::Reqwest(response) => {
+                let mut headers = BTreeMap::new();
+                for (name, value) in response.headers() {
+                    let Ok(value) = value.to_str() else {
+                        continue;
+                    };
+                    let name = name.as_str().to_owned();
+                    if let Some(existing) = headers.get_mut(&name) {
+                        existing.push_str(", ");
+                        existing.push_str(value);
+                    } else {
+                        headers.insert(name, value.to_owned());
+                    }
+                }
+                ProviderResponse {
+                    status: response.status().as_u16(),
+                    headers,
+                }
+            }
         }
     }
 
@@ -392,18 +440,24 @@ impl PiMessagesResponse {
                     .await
                     .context("read Pi Messages stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected(response) => response
-                    .body
-                    .next_chunk()
-                    .await
-                    .transpose()
-                    .context("read Pi Messages stream"),
+                Self::Injected { response, deadline } => {
+                    let next = response.body.next_chunk();
+                    let chunk = if let Some(deadline) = deadline {
+                        tokio::time::timeout_at(*deadline, next)
+                            .await
+                            .context("Pi Messages request timed out")?
+                    } else {
+                        next.await
+                    };
+                    chunk.transpose().context("read Pi Messages stream")
+                }
             }
         };
         if let Some(signal) = signal {
             tokio::select! {
-                chunk = next => chunk,
+                biased;
                 _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
+                chunk = next => chunk,
             }
         } else {
             next.await
@@ -423,6 +477,7 @@ struct PiMessagesSseReader {
     response: PiMessagesResponse,
     buffer: Vec<u8>,
     finished: bool,
+    first_frame: bool,
 }
 
 impl PiMessagesSseReader {
@@ -431,7 +486,18 @@ impl PiMessagesSseReader {
             response,
             buffer: Vec::new(),
             finished: false,
+            first_frame: true,
         }
+    }
+
+    fn parse_frame(&mut self, frame: &str) -> Option<String> {
+        let frame = if self.first_frame {
+            self.first_frame = false;
+            frame.strip_prefix('\u{feff}').unwrap_or(frame)
+        } else {
+            frame
+        };
+        sse_frame_data(frame)
     }
 
     async fn next_event(
@@ -445,7 +511,7 @@ impl PiMessagesSseReader {
             if let Some((frame_end, delimiter_len)) = find_sse_frame_end(&self.buffer) {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
                 self.buffer.drain(..delimiter_len);
-                if let Some(data) = sse_frame_data(&String::from_utf8_lossy(&frame)) {
+                if let Some(data) = self.parse_frame(&String::from_utf8_lossy(&frame)) {
                     return Ok(Some(data));
                 }
                 continue;
@@ -457,9 +523,9 @@ impl PiMessagesSseReader {
                     if self.buffer.is_empty() {
                         return Ok(None);
                     }
-                    let frame = String::from_utf8_lossy(&self.buffer);
+                    let frame = String::from_utf8_lossy(&self.buffer).into_owned();
                     self.buffer.clear();
-                    return Ok(sse_frame_data(&frame));
+                    return Ok(self.parse_frame(&frame));
                 }
             }
         }
@@ -481,10 +547,9 @@ fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
 fn sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
         .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect::<Vec<_>>();
-    (!data.is_empty()).then(|| data.join("\n"))
+        .find_map(|line| line.strip_prefix("data:"))?
+        .trim();
+    (!data.is_empty()).then(|| data.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,13 +565,18 @@ struct ContentIndexTracker {
 }
 
 impl ContentIndexTracker {
-    fn start(&mut self, index: usize, kind: ContentKind) -> Result<()> {
-        if index > self.kinds.len() {
-            bail!(
-                "Pi Messages {kind:?} block started at contentIndex {index}, expected at most {}",
-                self.kinds.len()
-            );
+    fn validate(&self, index: usize, allow_append: bool) -> Result<()> {
+        if (allow_append && index <= self.kinds.len())
+            || (!allow_append && index < self.kinds.len())
+        {
+            Ok(())
+        } else {
+            bail!("Invalid contentIndex {index} in Pi Messages event");
         }
+    }
+
+    fn start(&mut self, index: usize, kind: ContentKind) -> Result<()> {
+        self.validate(index, true)?;
         if index == self.kinds.len() {
             self.kinds.push(kind);
         } else {
@@ -608,9 +678,6 @@ fn pi_context(
                         "name": call.name,
                         "arguments": call.input
                     }));
-                }
-                if content.is_empty() {
-                    continue;
                 }
                 let usage = usage.as_ref().map_or_else(empty_usage, |usage| {
                     json!({
@@ -786,10 +853,20 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
 }
 
 fn event_index(event: &Value) -> Result<usize> {
-    event
+    let value = event
         .get("contentIndex")
-        .and_then(Value::as_u64)
+        .context("Pi Messages event has an invalid contentIndex")?;
+    value
+        .as_u64()
         .and_then(|index| usize::try_from(index).ok())
+        .or_else(|| {
+            let index = value.as_f64()?;
+            (index.is_finite()
+                && index >= 0.0
+                && index.fract() == 0.0
+                && index <= usize::MAX as f64)
+                .then_some(index as usize)
+        })
         .context("Pi Messages event has an invalid contentIndex")
 }
 
