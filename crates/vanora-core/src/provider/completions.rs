@@ -1,5 +1,7 @@
 //! OpenAI Chat Completions API streaming adapter.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
@@ -33,12 +35,13 @@ impl OpenAiCompletionsProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let mut transcript = Vec::with_capacity(messages.len() + 1);
+        let transcript_messages = transform_transcript(messages);
+        let mut transcript = Vec::with_capacity(transcript_messages.len() + 1);
         if !system.is_empty() {
             transcript.push(json!({"role": "system", "content": system}));
         }
 
-        for message in messages {
+        for message in &transcript_messages {
             match message {
                 Message::User(content) => {
                     transcript.push(json!({"role": "user", "content": content}));
@@ -247,6 +250,75 @@ impl OpenAiCompletionsProvider {
     }
 }
 
+/// Apply Pi's transcript repair rules that fit the current text-only message contract.
+fn transform_transcript(messages: &[Message]) -> Vec<Message> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls = Vec::<String>::new();
+    let mut existing_tool_result_ids = HashSet::<String>::new();
+
+    for message in messages {
+        match message {
+            Message::Assistant {
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+                if !tool_calls.is_empty() {
+                    pending_tool_calls = tool_calls.iter().map(|call| call.id.clone()).collect();
+                    existing_tool_result_ids.clear();
+                }
+                result.push(message.clone());
+            }
+            Message::ToolResult { id, .. } => {
+                existing_tool_result_ids.insert(id.clone());
+                result.push(message.clone());
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                result.push(message.clone());
+            }
+        }
+    }
+    close_pending_tool_calls(
+        &mut result,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    result
+}
+
+fn close_pending_tool_calls(
+    result: &mut Vec<Message>,
+    pending_tool_calls: &mut Vec<String>,
+    existing_tool_result_ids: &mut HashSet<String>,
+) {
+    if pending_tool_calls.is_empty() {
+        return;
+    }
+    for id in pending_tool_calls.drain(..) {
+        if !existing_tool_result_ids.contains(&id) {
+            result.push(Message::ToolResult {
+                id,
+                content: "No result provided".to_owned(),
+                is_error: true,
+            });
+        }
+    }
+    existing_tool_result_ids.clear();
+}
+
 #[derive(Default)]
 struct StreamedToolCall {
     index: Option<u64>,
@@ -348,12 +420,18 @@ fn finish_tool_call(call: StreamedToolCall) -> Result<ToolCall> {
     } else {
         &call.arguments
     };
-    let input = serde_json::from_str(arguments).with_context(|| {
+    let input = serde_json::from_str::<Value>(arguments).with_context(|| {
         format!(
             "parse OpenAI Chat Completions tool call {} arguments",
             call.order
         )
     })?;
+    if !input.is_object() {
+        bail!(
+            "OpenAI Chat Completions tool call {} arguments must be a JSON object",
+            call.order
+        );
+    }
     Ok(ToolCall {
         id: call.id,
         name: call.name,
@@ -372,7 +450,8 @@ async fn check_completions_response(response: Response) -> Result<Response> {
         .and_then(|value| {
             value
                 .get("error")
-                .or_else(|| value.get("message"))
+                .filter(|error| !error.is_null())
+                .or_else(|| value.get("message").filter(|message| !message.is_null()))
                 .map(provider_error_message)
         })
         .filter(|message| !message.is_empty())
@@ -428,9 +507,6 @@ fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
         .unwrap_or_default();
     let cache_write_tokens = details
         .and_then(|details| details.get("cache_write_tokens").and_then(Value::as_u64))
-        .or_else(|| {
-            details.and_then(|details| details.get("cache_creation_tokens").and_then(Value::as_u64))
-        })
         .unwrap_or_default();
     let input_tokens = prompt_tokens
         .saturating_sub(cache_read_tokens)
