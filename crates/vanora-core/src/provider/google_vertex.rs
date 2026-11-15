@@ -24,13 +24,9 @@ use crate::{
     model_catalog::{ModelRecord, find_model},
 };
 
-use super::{
-    google_genai::{
-        GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label,
-        google_tool_schema, response_metadata, send_google_request,
-        supports_google_strict_tool_sampling,
-    },
-    google_usage,
+use super::google_genai::{
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label, google_tool_schema,
+    response_metadata, send_google_request, supports_google_strict_tool_sampling,
 };
 
 const API_VERSION: &str = "v1";
@@ -117,7 +113,17 @@ impl GoogleVertexProvider {
         let mut body = Map::new();
         body.insert(
             "contents".to_owned(),
-            json!(google_contents(messages, &self.model)?),
+            json!(google_contents(
+                messages,
+                &self.model,
+                model_record.as_ref().is_none_or(|model| {
+                    model
+                        .capabilities
+                        .input_modalities
+                        .iter()
+                        .any(|modality| modality == "image")
+                }),
+            )?),
         );
         if !system.is_empty() {
             body.insert(
@@ -505,7 +511,10 @@ fn google_thinking_config(
     }
 
     let Some(requested_level) = options.reasoning else {
-        return disabled_google_thinking_config(model_id, model).map(Some);
+        // Pi's low-level stream API leaves Gemini's provider default untouched
+        // unless thinking was explicitly configured. `streamSimple` passes an
+        // explicit disabled setting when its caller turns reasoning off.
+        return Ok(None);
     };
 
     let level = clamp_google_thinking_level(model_id, model, requested_level)?;
@@ -760,20 +769,36 @@ fn google_vertex_error_message(error: &Value) -> String {
 }
 
 fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
-    let mut usage = google_usage(value)?;
+    // Pi materializes a usage record whenever usageMetadata is present and
+    // defaults each absent counter to zero. The shared Google helper instead
+    // requires promptTokenCount and infers a missing total, which differs here.
+    let object = value.as_object()?;
+    let reported_input_tokens = object
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let cache_read_tokens = object
+        .get("cachedContentTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let candidates_tokens = object
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     let thought_tokens = value
         .get("thoughtsTokenCount")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    usage.output_tokens = usage.output_tokens.saturating_add(thought_tokens);
-    if value
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .is_none()
-    {
-        usage.total_tokens = usage.total_tokens.saturating_add(thought_tokens);
-    }
-    Some(usage)
+    Some(crate::ProviderUsage {
+        input_tokens: reported_input_tokens.saturating_sub(cache_read_tokens),
+        output_tokens: candidates_tokens.saturating_add(thought_tokens),
+        cache_read_tokens,
+        cache_write_tokens: 0,
+        total_tokens: object
+            .get("totalTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    })
 }
 
 fn resolve_api_key(explicit: &str) -> Option<String> {
@@ -835,37 +860,86 @@ fn is_api_version(segment: &str) -> bool {
 }
 
 /// Convert the core transcript into Gemini Content objects.
-fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
+fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
     let include_tool_ids = requires_tool_call_id(model);
     let mut normalized_ids = HashMap::<String, String>::new();
+    let mut pending_tool_calls = Vec::<(String, String)>::new();
+    let mut tool_results = HashMap::<String, ()>::new();
 
     for message in messages {
         match message {
             Message::User(content) => {
+                append_missing_vertex_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
                 contents.push(json!({"role": "user", "parts": [{"text": content}]}));
             }
             Message::UserWithImages { text, images } => {
+                append_missing_vertex_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
                 let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
                 }
-                parts.extend(images.iter().map(|image| {
-                    json!({
-                        "inlineData": {
-                            "mimeType": image.mime_type,
-                            "data": image.data
-                        }
-                    })
-                }));
+                if supports_images {
+                    parts.extend(images.iter().map(|image| {
+                        json!({
+                            "inlineData": {
+                                "mimeType": image.mime_type,
+                                "data": image.data
+                            }
+                        })
+                    }));
+                } else if !images.is_empty() {
+                    // Pi downgrades unsupported images to a user-visible note
+                    // before converting the transcript for a provider.
+                    parts.push(json!({
+                        "text": "(image omitted: model does not support images)"
+                    }));
+                }
+                if parts.is_empty() {
+                    continue;
+                }
                 contents.push(json!({"role": "user", "parts": parts}));
             }
             Message::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                stop_reason,
+                ..
             } => {
+                append_missing_vertex_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
+
+                // Pi excludes incomplete assistant turns from provider replay.
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+
                 let mut parts = Vec::new();
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     parts.push(json!({"text": text}));
                 }
                 for call in tool_calls {
@@ -876,6 +950,7 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                     };
                     normalized_ids.insert(call.id.clone(), wire_id.clone());
                     tool_names.insert(call.id.clone(), call.name.clone());
+                    pending_tool_calls.push((call.id.clone(), call.name.clone()));
                     let mut function_call = json!({"name": call.name, "args": call.input});
                     if include_tool_ids {
                         function_call["id"] = json!(wire_id);
@@ -897,10 +972,17 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                 let wire_id = normalized_ids.get(id).unwrap_or(id);
                 let mut response = json!({
                     "name": name,
-                    "response": if *is_error { json!({"error": content}) } else { json!({"output": content}) },
+                    "response": if *is_error {
+                        json!({"error": google_vertex_tool_result_text(content)})
+                    } else {
+                        json!({"output": google_vertex_tool_result_text(content)})
+                    },
                 });
                 if include_tool_ids {
                     response["id"] = json!(wire_id);
+                }
+                if pending_tool_calls.iter().any(|(call_id, _)| call_id == id) {
+                    tool_results.insert(id.clone(), ());
                 }
                 let function_response = json!({"functionResponse": response});
 
@@ -924,7 +1006,79 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
             }
         }
     }
+    append_missing_vertex_tool_results(
+        &mut contents,
+        &pending_tool_calls,
+        &tool_results,
+        include_tool_ids,
+        &normalized_ids,
+    );
     Ok(contents)
+}
+
+fn google_vertex_tool_result_text(content: &str) -> &str {
+    if content.trim().is_empty() {
+        ""
+    } else {
+        content
+    }
+}
+
+fn append_missing_vertex_tool_results(
+    contents: &mut Vec<Value>,
+    pending_tool_calls: &[(String, String)],
+    tool_results: &HashMap<String, ()>,
+    include_tool_ids: bool,
+    normalized_ids: &HashMap<String, String>,
+) {
+    for (id, name) in pending_tool_calls {
+        if !tool_results.contains_key(id) {
+            append_vertex_function_response(
+                contents,
+                name,
+                id,
+                json!({"error": "No result provided"}),
+                include_tool_ids,
+                normalized_ids,
+            );
+        }
+    }
+}
+
+fn append_vertex_function_response(
+    contents: &mut Vec<Value>,
+    name: &str,
+    id: &str,
+    response_value: Value,
+    include_tool_ids: bool,
+    normalized_ids: &HashMap<String, String>,
+) {
+    let mut response = json!({"name": name, "response": response_value});
+    if include_tool_ids {
+        let wire_id = normalized_ids
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| normalize_tool_call_id(id));
+        response["id"] = json!(wire_id);
+    }
+    let function_response = json!({"functionResponse": response});
+    if let Some(last) = contents.last_mut().filter(|last| {
+        last.get("role").and_then(Value::as_str) == Some("user")
+            && last
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|part| part.get("functionResponse").is_some())
+                })
+    }) {
+        if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.push(function_response);
+        }
+    } else {
+        contents.push(json!({"role": "user", "parts": [function_response]}));
+    }
 }
 
 fn requires_tool_call_id(model: &str) -> bool {
