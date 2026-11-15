@@ -1,18 +1,21 @@
 //! Native Pi Messages streaming adapter, used by Radius and compatible gateways.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{Context, Error, Result, bail};
-use reqwest::{Client, Response};
+use anyhow::{Context, Result, bail};
+use reqwest::{
+    Client, Response,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ProviderRequestOptions, ProviderUsage,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
     provider::SecretString,
 };
-
-use super::stream_sse;
 
 pub(crate) struct PiMessagesProvider {
     pub client: Client,
@@ -20,6 +23,7 @@ pub(crate) struct PiMessagesProvider {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub model_headers: HeaderMap,
 }
 
 impl PiMessagesProvider {
@@ -44,7 +48,13 @@ impl PiMessagesProvider {
         }
 
         let context = pi_context(messages, system, tools, &self.provider, &self.model);
-        let endpoint = format!("{}/messages", self.base_url.trim_end_matches('/'));
+        let mut endpoint_url =
+            reqwest::Url::parse(&format!("{}/messages", self.base_url.trim_end_matches('/')))
+                .context("invalid Pi Messages endpoint URL")?;
+        if request_options.debug == Some(true) {
+            endpoint_url.query_pairs_mut().append_pair("debug", "1");
+        }
+        let endpoint = endpoint_url.to_string();
         let mut backend_options = serde_json::Map::new();
         if let Some(temperature) = request_options.temperature {
             backend_options.insert("temperature".to_owned(), json!(temperature));
@@ -86,20 +96,105 @@ impl PiMessagesProvider {
             };
             backend_options.insert("toolChoice".to_owned(), value);
         }
-        let response = self
-            .client
-            .post(endpoint)
-            .bearer_auth(api_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&json!({
-                "model": self.model,
-                "context": context,
-                "options": backend_options
-            }))
-            .send()
-            .await
-            .context("send Pi Messages request")?;
-        let response = check_pi_messages_response(response).await?;
+        let mut request_body = json!({
+            "model": self.model,
+            "context": context,
+            "options": backend_options
+        });
+        let call_context = ProviderCallContext {
+            provider: self.provider.clone(),
+            api: "pi-messages".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = request_options.on_payload.as_ref() {
+            hook(&mut request_body, &call_context).await?;
+        }
+        let headers = pi_messages_headers(
+            &self.provider,
+            &self.base_url,
+            &self.model_headers,
+            request_options.identity.as_ref(),
+            request_options.headers.as_ref(),
+            api_key,
+        )?;
+        let body = serde_json::to_vec(&request_body).context("encode Pi Messages request")?;
+        let response = if let Some(transport) = request_options.http_transport.as_ref() {
+            let mut wire_headers = BTreeMap::new();
+            for (name, value) in &headers {
+                wire_headers.insert(
+                    name.as_str().to_owned(),
+                    value
+                        .to_str()
+                        .with_context(|| format!("invalid Pi Messages header value for {name}"))?
+                        .to_owned(),
+                );
+            }
+            let send = transport.send(ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: endpoint.clone(),
+                headers: wire_headers,
+                body: Some(body),
+                timeout_ms: request_options.timeout_ms,
+            });
+            let response = if let Some(signal) = request_options.signal.as_ref() {
+                tokio::select! {
+                    response = send => response?,
+                    _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
+                }
+            } else if let Some(timeout_ms) = request_options.timeout_ms {
+                tokio::time::timeout(Duration::from_millis(timeout_ms), send)
+                    .await
+                    .context("Pi Messages request timed out")??
+            } else {
+                send.await?
+            };
+            PiMessagesResponse::Injected(response)
+        } else {
+            let mut request = self.client.post(&endpoint).headers(headers).body(body);
+            if let Some(timeout_ms) = request_options.timeout_ms {
+                request = request.timeout(Duration::from_millis(timeout_ms));
+            }
+            let send = request.send();
+            let response = if let Some(signal) = request_options.signal.as_ref() {
+                tokio::select! {
+                    response = send => response.context("send Pi Messages request")?,
+                    _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
+                }
+            } else {
+                send.await.context("send Pi Messages request")?
+            };
+            PiMessagesResponse::Reqwest(response)
+        };
+        let response_metadata = response.metadata();
+        if let Some(hook) = request_options.on_response.as_ref() {
+            hook(&response_metadata, &call_context).await?;
+        }
+        if !(200..300).contains(&response_metadata.status) {
+            let body = response
+                .read_all_body(request_options.signal.as_ref())
+                .await?;
+            let reason = reqwest::StatusCode::from_u16(response_metadata.status)
+                .ok()
+                .and_then(|status| status.canonical_reason().map(str::to_owned))
+                .unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&body).ok();
+            let error = parsed
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_object);
+            let message = error
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(&body);
+            let code = error
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str);
+            let code_suffix = code.map(|code| format!(" ({code})")).unwrap_or_default();
+            bail!(
+                "{} {reason}: {message}{code_suffix}",
+                response_metadata.status
+            );
+        }
 
         let mut text_blocks = BTreeMap::<usize, String>::new();
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
@@ -109,11 +204,18 @@ impl PiMessagesProvider {
         let mut stop_reason = None;
         let mut response_id = None;
         let mut content_indices = ContentIndexTracker::default();
-        let stream_result = stream_sse(response, |raw| {
+        let mut event_stream = PiMessagesSseReader::new(response);
+        while let Some(raw) = event_stream
+            .next_event(request_options.signal.as_ref())
+            .await?
+        {
             if raw == "[DONE]" {
-                return Ok(());
+                continue;
             }
-            let event: Value = serde_json::from_str(raw).context("parse Pi Messages event")?;
+            let event: Value = serde_json::from_str(&raw).context("parse Pi Messages event")?;
+            if let Some(hook) = request_options.on_provider_stream_event.as_ref() {
+                hook(&event, &call_context).await?;
+            }
             let kind = event
                 .get("type")
                 .and_then(Value::as_str)
@@ -233,16 +335,8 @@ impl PiMessagesProvider {
                 _ => {}
             }
             if terminal {
-                Err(Error::new(TerminalDone))
-            } else {
-                Ok(())
+                break;
             }
-        })
-        .await;
-        match stream_result {
-            Ok(()) => {}
-            Err(error) if error.downcast_ref::<TerminalDone>().is_some() => {}
-            Err(error) => return Err(error),
         }
 
         if !terminal {
@@ -262,16 +356,136 @@ impl PiMessagesProvider {
     }
 }
 
-#[derive(Debug)]
-struct TerminalDone;
+enum PiMessagesResponse {
+    Reqwest(Response),
+    Injected(ProviderHttpResponse),
+}
 
-impl std::fmt::Display for TerminalDone {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Pi Messages stream reached a done event")
+impl PiMessagesResponse {
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Injected(response) => response.metadata.clone(),
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    async fn next_chunk(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<Vec<u8>>> {
+        let next = async {
+            match self {
+                Self::Reqwest(response) => response
+                    .chunk()
+                    .await
+                    .context("read Pi Messages stream")
+                    .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+                Self::Injected(response) => response
+                    .body
+                    .next_chunk()
+                    .await
+                    .transpose()
+                    .context("read Pi Messages stream"),
+            }
+        };
+        if let Some(signal) = signal {
+            tokio::select! {
+                chunk = next => chunk,
+                _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
+            }
+        } else {
+            next.await
+        }
+    }
+
+    async fn read_all_body(&mut self, signal: Option<&crate::CancellationToken>) -> Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk(signal).await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 }
 
-impl std::error::Error for TerminalDone {}
+struct PiMessagesSseReader {
+    response: PiMessagesResponse,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl PiMessagesSseReader {
+    fn new(response: PiMessagesResponse) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            if let Some((frame_end, delimiter_len)) = find_sse_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(data) = sse_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(data));
+                }
+                continue;
+            }
+            match self.response.next_chunk(signal).await? {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => {
+                    self.finished = true;
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    let frame = String::from_utf8_lossy(&self.buffer);
+                    self.buffer.clear();
+                    return Ok(sse_frame_data(&frame));
+                }
+            }
+        }
+    }
+}
+
+fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            return Some((index, 4));
+        }
+        if buffer.get(index..index + 2) == Some(b"\n\n") {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn sse_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContentKind {
@@ -451,6 +665,104 @@ fn empty_usage() -> Value {
     })
 }
 
+fn pi_messages_headers(
+    provider: &str,
+    base_url: &str,
+    model_headers: &HeaderMap,
+    identity: Option<&ClientIdentity>,
+    overrides: Option<&BTreeMap<String, Option<String>>>,
+    api_key: &str,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_pi_messages_header(&mut headers, USER_AGENT.as_str(), &user_agent(identity))?;
+    if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        if provider == "openrouter" || host.ends_with("openrouter.ai") {
+            insert_pi_messages_header(&mut headers, "HTTP-Referer", &attribution.url)?;
+            insert_pi_messages_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
+            if let Some(categories) = attribution
+                .categories
+                .as_ref()
+                .filter(|categories| !categories.is_empty())
+            {
+                insert_pi_messages_header(
+                    &mut headers,
+                    "X-OpenRouter-Categories",
+                    &categories.join(","),
+                )?;
+            }
+        } else if provider == "nvidia" || host == "integrate.api.nvidia.com" {
+            let mut chars = attribution.name.chars();
+            let origin = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            insert_pi_messages_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+        } else if provider == "opencode"
+            || provider == "opencode-go"
+            || host == "opencode.ai"
+            || host.ends_with(".opencode.ai")
+        {
+            insert_pi_messages_header(&mut headers, "x-opencode-client", &attribution.name)?;
+        }
+    }
+    if !api_key.is_empty() {
+        insert_pi_messages_header(
+            &mut headers,
+            AUTHORIZATION.as_str(),
+            &format!("Bearer {api_key}"),
+        )?;
+    }
+    insert_pi_messages_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
+    insert_pi_messages_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
+    for (name, value) in model_headers {
+        headers.insert(name.clone(), value.clone());
+    }
+    if let Some(overrides) = overrides {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid Pi Messages header name {name:?}"))?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for Pi Messages header {name}"))?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_pi_messages_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid Pi Messages header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for Pi Messages header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn user_agent(identity: Option<&ClientIdentity>) -> String {
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => {
+            let version = identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!(
+                "vanora/{version} ({}; rust; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
+    }
+}
+
 fn pi_usage(value: &Value) -> Option<ProviderUsage> {
     Some(ProviderUsage {
         input_tokens: value.get("input")?.as_u64()?,
@@ -548,27 +860,4 @@ impl PartialToolCall {
             arguments: String::new(),
         })
     }
-}
-
-async fn check_pi_messages_response(response: Response) -> Result<Response> {
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let status = response.status();
-    let reason = status.canonical_reason().unwrap_or("");
-    let body = response.text().await.unwrap_or_default();
-    let parsed = serde_json::from_str::<Value>(&body).ok();
-    let error = parsed
-        .as_ref()
-        .and_then(|value| value.get("error"))
-        .and_then(Value::as_object);
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or(&body);
-    let code = error
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_str);
-    let code_suffix = code.map(|code| format!(" ({code})")).unwrap_or_default();
-    bail!("{status} {reason}: {message}{code_suffix}")
 }

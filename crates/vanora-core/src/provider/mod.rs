@@ -306,13 +306,21 @@ impl ProviderClient {
                     api_key,
                 })
             }
-            ChatApi::PiMessages => Self::PiMessages(PiMessagesProvider {
-                client,
-                provider: kind.id().to_owned(),
-                model: model.to_owned(),
-                base_url: base_url.expect("Pi Messages has a registered endpoint"),
-                api_key,
-            }),
+            ChatApi::PiMessages => {
+                // Pi Messages merges caller header removals after model defaults, so
+                // keep model headers out of reqwest's immutable client defaults.
+                let client = Client::builder()
+                    .build()
+                    .context("create Pi Messages client")?;
+                Self::PiMessages(PiMessagesProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Pi Messages has a registered endpoint"),
+                    api_key,
+                    model_headers: model_headers.clone(),
+                })
+            }
         };
         Ok(provider)
     }
@@ -375,12 +383,22 @@ impl ProviderClient {
             ],
             Self::PiMessages(_) => &[
                 "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
                 "temperature",
                 "max_tokens",
                 "tool_choice",
                 "reasoning",
                 "cache_retention",
                 "session_id",
+                "debug",
             ],
             Self::OpenAiCodexResponses(_) => &[
                 "api_key",

@@ -430,6 +430,8 @@ pub struct ProviderRequestOptions {
     pub cache_retention: Option<CacheRetention>,
     /// Stable conversation identifier for provider-side cache or routing support.
     pub session_id: Option<String>,
+    /// Ask the Pi Messages backend to include debug response metadata.
+    pub debug: Option<bool>,
     /// Avoid creating or updating provider-side continuation state for this call.
     pub disable_continuation: Option<bool>,
     /// Ask a capable provider to return a durable deferred response handle.
@@ -482,6 +484,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("thinking_budgets", &self.thinking_budgets)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
+            .field("debug", &self.debug)
             .field("disable_continuation", &self.disable_continuation)
             .field("deferred", &self.deferred)
             .field("metadata", &self.metadata)
@@ -594,6 +597,9 @@ impl ProviderRequestOptions {
         }
         if self.session_id.is_some() {
             names.push("session_id");
+        }
+        if self.debug == Some(true) {
+            names.push("debug");
         }
         if self.disable_continuation == Some(true) {
             names.push("disable_continuation");
