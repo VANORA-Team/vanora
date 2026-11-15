@@ -7,7 +7,8 @@ use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderUsage,
+    CacheRetention, ProviderRequestOptions, ProviderUsage, ThinkingBudgets, ThinkingLevel,
+    ToolChoice,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -41,6 +42,7 @@ impl AnthropicProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -48,7 +50,7 @@ impl AnthropicProvider {
     {
         let is_oauth_token = self.api_key.contains("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
-        let cache_control = prompt_cache_control(self.compat.as_ref());
+        let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let mut tool_definitions = tools
             .iter()
@@ -78,13 +80,22 @@ impl AnthropicProvider {
         ) {
             last_tool["cache_control"] = cache_control.clone();
         }
-        let max_tokens = self.max_output_tokens.unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
+        let model_max_tokens = self.max_output_tokens.unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
         let mut request_body = json!({
             "model": self.model,
             "messages": request_messages,
-            "max_tokens": max_tokens,
+            "max_tokens": options
+                .max_tokens
+                .map(|max_tokens| u64::from(max_tokens.max(1)))
+                .unwrap_or(model_max_tokens),
             "stream": true
         });
+        apply_generation_options(
+            &mut request_body,
+            model_max_tokens,
+            self.compat.as_ref(),
+            options,
+        )?;
         if is_oauth_token || !system.is_empty() {
             let mut system_blocks = Vec::new();
             if is_oauth_token {
@@ -111,6 +122,9 @@ impl AnthropicProvider {
         }
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
+        }
+        if let Some(tool_choice) = &options.tool_choice {
+            request_body["tool_choice"] = anthropic_tool_choice(tool_choice);
         }
 
         let endpoint = format!("{}/messages", self.base_url);
@@ -424,22 +438,154 @@ fn anthropic_tool_schema(schema: &Value) -> Value {
     converted
 }
 
-fn prompt_cache_control(compat: Option<&Value>) -> Option<Value> {
-    let vanora_retention = std::env::var("VANORA_CACHE_RETENTION").ok();
-    let pi_retention = std::env::var("PI_CACHE_RETENTION").ok();
-    if vanora_retention.as_deref() == Some("none") {
+fn prompt_cache_control(compat: Option<&Value>, options: &ProviderRequestOptions) -> Option<Value> {
+    let retention = options.cache_retention.unwrap_or_else(|| {
+        let vanora_retention = provider_env_value(options, "VANORA_CACHE_RETENTION");
+        let pi_retention = provider_env_value(options, "PI_CACHE_RETENTION");
+        if vanora_retention.as_deref() == Some("none") {
+            CacheRetention::None
+        } else if vanora_retention.as_deref() == Some("long")
+            || pi_retention.as_deref() == Some("long")
+        {
+            CacheRetention::Long
+        } else {
+            CacheRetention::Short
+        }
+    });
+    if retention == CacheRetention::None {
         return None;
     }
-    let wants_long_retention =
-        vanora_retention.as_deref() == Some("long") || pi_retention.as_deref() == Some("long");
     let supports_long_retention = compat
         .and_then(|compat| compat.get("supportsLongCacheRetention"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if wants_long_retention && supports_long_retention {
+    if retention == CacheRetention::Long && supports_long_retention {
         Some(json!({"type": "ephemeral", "ttl": "1h"}))
     } else {
         Some(json!({"type": "ephemeral"}))
+    }
+}
+
+fn provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|env| env.get(name))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
+fn apply_generation_options(
+    request_body: &mut Value,
+    model_max_tokens: u64,
+    compat: Option<&Value>,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    let supports_temperature = compat
+        .and_then(|compat| compat.get("supportsTemperature"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let supports_mid_conversation_effort = compat
+        .and_then(|compat| compat.get("supportsMidConvoEffort"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let custom_thinking_budgets = options.thinking_budgets.as_ref().is_some_and(|budgets| {
+        budgets.minimal.is_some()
+            || budgets.low.is_some()
+            || budgets.medium.is_some()
+            || budgets.high.is_some()
+    });
+
+    if let Some(temperature) = options.temperature {
+        if !temperature.is_finite() || !(0.0..=1.0).contains(&temperature) {
+            bail!("Anthropic temperature must be a finite number between 0 and 1");
+        }
+        if !supports_temperature {
+            bail!("Anthropic model does not support the temperature option");
+        }
+        if options.reasoning.is_some() || supports_mid_conversation_effort {
+            bail!("Anthropic temperature cannot be combined with extended thinking");
+        }
+        request_body["temperature"] = json!(temperature);
+    }
+
+    let Some(reasoning) = options.reasoning else {
+        if custom_thinking_budgets {
+            bail!("Anthropic thinking_budgets requires a reasoning level");
+        }
+        return Ok(());
+    };
+
+    let force_adaptive = compat
+        .and_then(|compat| compat.get("forceAdaptiveThinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if supports_mid_conversation_effort {
+        bail!("Anthropic mid-conversation effort requires transcript message support");
+    }
+    if force_adaptive {
+        if custom_thinking_budgets {
+            bail!("Anthropic adaptive thinking does not accept token budgets");
+        }
+        request_body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        request_body["output_config"] = json!({"effort": anthropic_effort(reasoning)});
+        return Ok(());
+    }
+
+    let budget = thinking_budget(reasoning, options.thinking_budgets.as_ref());
+    let model_max_tokens = model_max_tokens.max(1);
+    let mut max_tokens = if options.max_tokens.is_some() {
+        u64::from(options.max_tokens.unwrap_or_default().max(1))
+            .saturating_add(u64::from(budget))
+            .min(model_max_tokens)
+    } else {
+        model_max_tokens
+    };
+    max_tokens = max_tokens.max(1);
+    let budget = u64::from(budget).min(max_tokens.saturating_sub(1024));
+    // Pi's Anthropic adapter falls back to its 1024 token default when the
+    // context clamp reduces the computed budget to zero.
+    let budget = if budget == 0 { 1024 } else { budget };
+    request_body["max_tokens"] = json!(max_tokens);
+    request_body["thinking"] = json!({
+        "type": "enabled",
+        "budget_tokens": budget,
+        "display": "summarized"
+    });
+    Ok(())
+}
+
+fn anthropic_effort(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
+    }
+}
+
+fn thinking_budget(level: ThinkingLevel, budgets: Option<&ThinkingBudgets>) -> u32 {
+    let defaults = match level {
+        ThinkingLevel::Minimal => 1024,
+        ThinkingLevel::Low => 2048,
+        ThinkingLevel::Medium => 8192,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16384,
+    };
+    let configured = budgets.and_then(|budgets| match level {
+        ThinkingLevel::Minimal => budgets.minimal,
+        ThinkingLevel::Low => budgets.low,
+        ThinkingLevel::Medium => budgets.medium,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
+    });
+    configured.unwrap_or(defaults)
+}
+
+fn anthropic_tool_choice(choice: &ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!({"type": "auto"}),
+        ToolChoice::None => json!({"type": "none"}),
+        ToolChoice::Required => json!({"type": "any"}),
+        ToolChoice::Function { name } => json!({"type": "tool", "name": name}),
     }
 }
 
