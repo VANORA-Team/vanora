@@ -1,7 +1,8 @@
 //! TypeSafe's native System One classifier adapter.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -104,13 +105,14 @@ async fn classify(
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                let message = format!("System One API request failed: {error}");
-                if retry_index >= max_retries || error.is_builder() {
-                    return Err(message.into());
+                if error.is_timeout() {
+                    if let Some(timeout) = options.timeout {
+                        return Err(
+                            format!("Request timed out after {}ms", timeout.as_millis()).into()
+                        );
+                    }
                 }
-                pause_before_retry(retry_index, None, options.max_retry_delay, None).await?;
-                retry_index += 1;
-                continue;
+                return Err(format!("System One API request failed: {error}").into());
             }
         };
 
@@ -129,31 +131,12 @@ async fn classify(
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let retry_after = response
-            .headers()
-            .get("retry-after-ms")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|delay| delay.is_finite() && *delay >= 0.0)
-            .map(|delay| Duration::from_secs_f64((delay / 1000.0).min(u64::MAX as f64 - 1.0)))
-            .or_else(|| {
-                response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                    .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
-            });
-        let body_text = response
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<failed to read response body: {error}>"));
-        let message = if body_text.is_empty() {
-            format!("System One API returned {status}")
-        } else {
-            format!("System One API returned {status}: {body_text}")
+        let retry_after = retry_after(response.headers());
+        let body_text = match response.text().await {
+            Ok(body) => body.trim().to_owned(),
+            Err(error) => return Err(format!("read System One API response: {error}").into()),
         };
+        let message = format_http_error(status, &body_text);
 
         if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
             return Err(message.into());
@@ -263,7 +246,10 @@ fn make_payload(
     context: &ClassifierContext,
 ) -> Result<(Value, bool), String> {
     if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
-        return Err("Classifier model does not support image input".to_owned());
+        return Err(format!(
+            "System One API does not support image input for {}",
+            model.id
+        ));
     }
 
     let (image_input, default_image_opt_in) = detected_image_compat(model);
@@ -290,7 +276,7 @@ fn make_payload(
             let mut assets = Map::new();
             let mut image_refs = Vec::with_capacity(context.images.len() + 1);
             for (index, image) in context.images.iter().enumerate() {
-                let format = asset_image_format(&image.mime_type)?;
+                let format = asset_image_format(&image.mime_type, &model.id)?;
                 let name = format!("<image-{}>", index + 1);
                 assets.insert(
                     name.clone(),
@@ -308,13 +294,17 @@ fn make_payload(
         }
         ClassifierImageInput::Images => {
             if context.images.len() > 4 {
-                return Err("System One images input supports at most four images".to_owned());
+                return Err(format!(
+                    "System One API accepts at most 4 images for {}, got {}",
+                    model.id,
+                    context.images.len()
+                ));
             }
             let images = context
                 .images
                 .iter()
                 .map(|image| {
-                    validate_image_mime(&image.mime_type)?;
+                    validate_image_mime(&image.mime_type, &model.id)?;
                     Ok(Value::String(format!(
                         "data:{};base64,{}",
                         image.mime_type, image.data
@@ -342,32 +332,28 @@ fn make_payload(
 }
 
 fn detected_image_compat(model: &ClassifierModel) -> (ClassifierImageInput, bool) {
-    let is_openrouter = model.provider.eq_ignore_ascii_case("openrouter")
-        || model
-            .base_url
-            .to_ascii_lowercase()
-            .contains("openrouter.ai");
+    let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
     if is_openrouter {
         return (ClassifierImageInput::StateImageUrls, false);
     }
     (ClassifierImageInput::Assets, true)
 }
 
-fn asset_image_format(mime_type: &str) -> Result<&'static str, String> {
+fn asset_image_format(mime_type: &str, model_id: &str) -> Result<&'static str, String> {
     match mime_type {
         "image/png" => Ok("png"),
         "image/jpeg" => Ok("jpeg"),
         _ => Err(format!(
-            "System One assets input does not support image MIME type {mime_type}"
+            "System One API accepts PNG and JPEG images for {model_id}, got {mime_type}"
         )),
     }
 }
 
-fn validate_image_mime(mime_type: &str) -> Result<(), String> {
+fn validate_image_mime(mime_type: &str, model_id: &str) -> Result<(), String> {
     match mime_type {
         "image/png" | "image/jpeg" | "image/webp" => Ok(()),
         _ => Err(format!(
-            "System One does not support image MIME type {mime_type}"
+            "System One API accepts PNG, JPEG, and WebP images for {model_id}, got {mime_type}"
         )),
     }
 }
@@ -483,6 +469,89 @@ fn is_retryable(status: StatusCode, override_value: Option<&str>) -> bool {
     }
 }
 
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(millis) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_nonnegative_f64)
+    {
+        return Some(Duration::from_secs_f64(
+            (millis / 1000.0).min(u64::MAX as f64 - 1.0),
+        ));
+    }
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            parse_nonnegative_f64(value)
+                .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
+                .or_else(|| parse_http_date_delay(value))
+        })
+}
+
+fn parse_nonnegative_f64(value: &str) -> Option<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite() && *number >= 0.0)
+}
+
+/// Parse the IMF-fixdate form used by HTTP Retry-After headers without a date dependency.
+fn parse_http_date_delay(value: &str) -> Option<Duration> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut clock = time.split(':');
+    let hour = clock.next()?.parse::<i64>().ok()?;
+    let minute = clock.next()?.parse::<i64>().ok()?;
+    let second = clock.next()?.parse::<i64>().ok()?;
+    if clock.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let epoch_seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(Duration::from_secs(
+        epoch_seconds.saturating_sub(now).max(0) as u64,
+    ))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let year = year.checked_sub(i64::from(month <= 2))?;
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
+}
+
 async fn pause_before_retry(
     retry_index: u32,
     retry_after: Option<Duration>,
@@ -506,9 +575,40 @@ async fn pause_before_retry(
         }
         None => {
             let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
-            Duration::from_secs_f64(seconds.min(8.0))
+            let mut hasher = RandomState::new().build_hasher();
+            retry_index.hash(&mut hasher);
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .hash(&mut hasher);
+            let jitter = hasher.finish() as f64 / u64::MAX as f64;
+            Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
         }
     };
     tokio::time::sleep(delay).await;
     Ok(())
+}
+
+fn format_http_error(status: StatusCode, body: &str) -> String {
+    let body = truncate_error_body(body, 4_000);
+    if body.is_empty() {
+        format!(
+            "System One API error ({}): System One API returned {status}",
+            status.as_u16()
+        )
+    } else {
+        format!("System One API error ({}): {body}", status.as_u16())
+    }
+}
+
+fn truncate_error_body(body: &str, max_chars: usize) -> String {
+    let mut chars = body.chars();
+    let prefix = chars.by_ref().take(max_chars).collect::<String>();
+    let rest = chars.count();
+    if rest == 0 {
+        prefix
+    } else {
+        format!("{prefix}... [truncated {rest} chars]")
+    }
 }
