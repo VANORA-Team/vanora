@@ -507,6 +507,7 @@ impl OpenAiCompletionsProvider {
                     provider_error_message(error)
                 );
             }
+            let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
             if let Some(reported_usage) = payload.get("usage").and_then(parse_chat_usage) {
                 usage = Some(reported_usage);
             }
@@ -533,7 +534,7 @@ impl OpenAiCompletionsProvider {
             {
                 finish_reason = Some(reason.to_owned());
             }
-            if usage.is_none()
+            if !has_top_level_usage
                 && let Some(reported_usage) = choice.get("usage").and_then(parse_chat_usage)
             {
                 // Some OpenAI-compatible providers put usage on each choice
@@ -593,9 +594,8 @@ impl OpenAiCompletionsProvider {
             None => bail!("Stream ended without finish_reason"),
         };
 
-        // Tool deltas can be interleaved. The protocol's `index` defines their
-        // order in the assistant message, independent of arrival order.
-        streamed_calls.sort_by_key(|call| call.index.unwrap_or(call.order as u64));
+        // Pi creates each content block when its first delta arrives and keeps
+        // that order, even when deltas for calls are interleaved.
         let tool_calls = streamed_calls
             .into_iter()
             .map(finish_tool_call)
@@ -825,17 +825,16 @@ fn completions_retry_delay(
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| parse_float_prefix(&value))
         .filter(|value| value.is_finite())
         .or_else(|| {
             response.header("retry-after").and_then(|value| {
-                value
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|seconds| seconds.is_finite())
-                    .map(|seconds| seconds * 1000.0)
-                    .or_else(|| parse_http_retry_date_ms(&value))
+                let seconds = parse_float_prefix(&value);
+                let delay_ms = match seconds {
+                    Some(seconds) => seconds * 1000.0,
+                    None => parse_http_retry_date_ms(&value)?,
+                };
+                delay_ms.is_finite().then_some(delay_ms)
             })
         });
     if let Some(requested_ms) = requested_ms {
@@ -865,11 +864,91 @@ fn completions_backoff_delay(retry_index: u32) -> Duration {
 }
 
 fn parse_http_retry_date_ms(value: &str) -> Option<f64> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1_i64,
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
+        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<i64>().ok()?;
+            let month = parse_http_retry_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<i64>().ok()?,
+                parse_http_retry_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<i64>().ok()?,
+            parse_http_retry_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
+    };
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=days_in_month).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = year_adjusted.div_euclid(400);
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+fn parse_http_retry_month(value: &str) -> Option<i64> {
+    Some(match value {
+        "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
         "Apr" => 4,
@@ -882,40 +961,60 @@ fn parse_http_retry_date_ms(value: &str) -> Option<f64> {
         "Nov" => 11,
         "Dec" => 12,
         _ => return None,
-    };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut time_parts = parts.next()?.split(':');
-    let hour = time_parts.next()?.parse::<i64>().ok()?;
-    let minute = time_parts.next()?.parse::<i64>().ok()?;
-    let second = time_parts.next()?.parse::<i64>().ok()?;
-    if parts.next()? != "GMT"
-        || time_parts.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
+    })
+}
+
+/// Match JavaScript `Number.parseFloat` prefix parsing from Pi's retry helper.
+fn parse_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    if value.starts_with("Infinity") || value.starts_with("+Infinity") {
+        return Some(f64::INFINITY);
+    }
+    if value.starts_with("-Infinity") {
+        return Some(f64::NEG_INFINITY);
     }
 
-    let year_adjusted = year - i64::from(month <= 2);
-    let era = if year_adjusted >= 0 {
-        year_adjusted
-    } else {
-        year_adjusted - 399
-    } / 400;
-    let year_of_era = year_adjusted - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+    let bytes = value.as_bytes();
+    let mut end = usize::from(
+        bytes
+            .first()
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-'),
+    );
+    let mut has_digit = false;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        has_digit = true;
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            has_digit = true;
+            end += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|byte| *byte == b'e' || *byte == b'E')
+    {
+        let mut exponent_end = end + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-')
+        {
+            exponent_end += 1;
+        }
+        let first_exponent_digit = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > first_exponent_digit {
+            end = exponent_end;
+        }
+    }
+    value[..end].parse().ok()
 }
 
 async fn sleep_completions_retry(
