@@ -13,12 +13,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
-use reqwest::{Client, Url};
+use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value, json};
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
 
-use super::{check_response, google_usage, stream_sse};
+use super::{google_usage, stream_sse};
 
 const API_VERSION: &str = "v1";
 const VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
@@ -65,17 +65,15 @@ impl GoogleVertexProvider {
         let location = location.filter(|value| !value.trim().is_empty());
 
         let adc = if api_key.is_none() {
-            if base_url.is_none() {
-                if project.is_none() {
-                    bail!(
-                        "Vertex AI requires a project ID; set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or configure a project"
-                    );
-                }
-                if location.is_none() {
-                    bail!(
-                        "Vertex AI requires a location; set GOOGLE_CLOUD_LOCATION or configure a location"
-                    );
-                }
+            if project.is_none() {
+                bail!(
+                    "Vertex AI requires a project ID; set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or configure a project"
+                );
+            }
+            if location.is_none() {
+                bail!(
+                    "Vertex AI requires a location; set GOOGLE_CLOUD_LOCATION or configure a location"
+                );
             }
             Some(
                 Builder::default()
@@ -134,7 +132,11 @@ impl GoogleVertexProvider {
         // Pi disables automatic continuation in the SDK. A direct REST request
         // performs one stream request and therefore has no hidden continuation.
         let endpoint = self.stream_endpoint()?;
-        let request = self.client.post(endpoint).json(&Value::Object(body));
+        let request = self
+            .client
+            .post(endpoint)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&Value::Object(body));
         let request = if self.api_key.is_empty() {
             let credentials = self
                 .adc
@@ -152,7 +154,7 @@ impl GoogleVertexProvider {
             .send()
             .await
             .context("send Google Vertex AI request")?;
-        let response = check_response(response).await?;
+        let response = check_vertex_response(response).await?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -167,15 +169,19 @@ impl GoogleVertexProvider {
             let payload: Value =
                 serde_json::from_str(event).context("parse Google Vertex AI stream event")?;
             if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-                bail!("Google Vertex AI stream error: {error}");
+                bail!(
+                    "Google Vertex AI stream error: {}",
+                    google_vertex_error_message(error)
+                );
             }
-            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_usage) {
+            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage) {
                 usage = Some(raw_usage);
             }
             if response_id.is_none() {
                 response_id = payload
                     .get("responseId")
                     .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
 
@@ -235,7 +241,11 @@ impl GoogleVertexProvider {
                 }
             }
 
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            if let Some(reason) = candidate
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+            {
                 finish_reason = Some(reason.to_owned());
             }
             Ok(())
@@ -245,8 +255,10 @@ impl GoogleVertexProvider {
         let reason = finish_reason
             .as_deref()
             .context("Google Vertex AI stream ended without a finish reason")?;
-        match reason {
-            "STOP" | "MAX_TOKENS" | "CONTINUATION" => {}
+        let stop_reason = match reason {
+            "STOP" if calls.is_empty() => "stop",
+            "STOP" => "toolUse",
+            "MAX_TOKENS" | "CONTINUATION" => "length",
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"
@@ -264,13 +276,13 @@ impl GoogleVertexProvider {
             | "TOO_MANY_TOOL_CALLS"
             | "NO_IMAGE" => bail!("Google Vertex AI stopped with reason {reason:?}"),
             other => bail!("unknown Google Vertex AI finish reason {other:?}"),
-        }
+        };
 
         Ok(Completion {
             text,
             tool_calls: calls,
             usage,
-            stop_reason: finish_reason,
+            stop_reason: Some(stop_reason.to_owned()),
             response_id,
         })
     }
@@ -322,6 +334,69 @@ impl GoogleVertexProvider {
         url.query_pairs_mut().append_pair("alt", "sse");
         Ok(url)
     }
+}
+
+async fn check_vertex_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .context("read Google Vertex AI error response")?;
+    match serde_json::from_str::<Value>(&body) {
+        Ok(error) => bail!(
+            "Google Vertex AI returned HTTP {status}: {}",
+            google_vertex_error_message(&error)
+        ),
+        Err(_) => bail!("Google Vertex AI returned HTTP {status}: {body}"),
+    }
+}
+
+fn google_vertex_error_message(error: &Value) -> String {
+    let error = error.get("error").unwrap_or(error);
+    if let Some(message) = error.as_str() {
+        return message.to_owned();
+    }
+    let Some(object) = error.as_object() else {
+        return error.to_string();
+    };
+    let label = object
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            object.get("code").and_then(|code| match code {
+                Value::String(value) => Some(value.clone()),
+                Value::Number(_) => Some(code.to_string()),
+                _ => None,
+            })
+        });
+    let message = object.get("message").and_then(Value::as_str);
+    match (label.as_deref(), message) {
+        (Some(label), Some(message)) => format!("{label}: {message}"),
+        (Some(label), None) => label.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => error.to_string(),
+    }
+}
+
+fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
+    let mut usage = google_usage(value)?;
+    let thought_tokens = value
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    usage.output_tokens = usage.output_tokens.saturating_add(thought_tokens);
+    if value
+        .get("totalTokenCount")
+        .and_then(Value::as_u64)
+        .is_none()
+    {
+        usage.total_tokens = usage.total_tokens.saturating_add(thought_tokens);
+    }
+    Some(usage)
 }
 
 fn resolve_api_key(explicit: &str) -> Option<String> {
