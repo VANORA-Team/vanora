@@ -184,12 +184,24 @@ impl ProviderClient {
                     is_chatgpt_sign_in,
                 })
             }
-            ChatApi::OpenAiCompletions => Self::OpenAiCompletions(OpenAiCompletionsProvider {
-                client,
-                model: model.to_owned(),
-                base_url: base_url.expect("OpenAI Completions has a registered endpoint"),
-                api_key,
-            }),
+            ChatApi::OpenAiCompletions => {
+                // This adapter applies model and per-request headers explicitly so caller
+                // `None` entries can remove defaults before the request is sent.
+                let client = Client::builder()
+                    .build()
+                    .context("create OpenAI Chat Completions client")?;
+                Self::OpenAiCompletions(OpenAiCompletionsProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("OpenAI Completions has a registered endpoint"),
+                    api_key,
+                    model_headers,
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                })
+            }
             ChatApi::OpenAiCodexResponses => {
                 Self::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
                     client,
@@ -285,6 +297,16 @@ impl ProviderClient {
     {
         let supported_options: &[&str] = match self {
             Self::OpenAiResponses(_) => &["temperature", "max_tokens", "tool_choice"],
+            Self::OpenAiCompletions(_) => &[
+                "api_key",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+            ],
             Self::Anthropic(_) => &[
                 "temperature",
                 "max_tokens",
@@ -339,7 +361,9 @@ impl ProviderClient {
                     .await
             }
             Self::OpenAiCompletions(provider) => {
-                provider.complete(model, system, tools, on_text).await
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
             }
             Self::OpenAiCodexResponses(provider) => {
                 provider.complete(model, system, tools, on_text).await

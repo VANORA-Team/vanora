@@ -23,9 +23,12 @@ use super::stream_sse;
 /// translate other provider APIs into the Completions protocol.
 pub(crate) struct OpenAiCompletionsProvider {
     pub client: Client,
+    pub provider: String,
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub model_headers: reqwest::header::HeaderMap,
+    pub compat: Option<Value>,
 }
 
 impl OpenAiCompletionsProvider {
@@ -145,10 +148,13 @@ impl OpenAiCompletionsProvider {
             request_body["temperature"] = json!(temperature);
         }
         if let Some(max_tokens) = options.max_tokens.filter(|value| *value > 0) {
-            // Pi chooses the legacy field for these known OpenAI-compatible
-            // endpoints. Explicit per-model compat overrides still require
-            // model metadata that is not passed into this adapter.
-            let field = if uses_legacy_max_tokens_field(&self.base_url) {
+            // Pi allows a per-model compat override, then detects the field
+            // from the provider and base URL when the override is absent.
+            let field = if uses_legacy_max_tokens_field(
+                &self.provider,
+                &self.base_url,
+                self.compat.as_ref(),
+            ) {
                 "max_tokens"
             } else {
                 "max_completion_tokens"
@@ -170,8 +176,14 @@ impl OpenAiCompletionsProvider {
             .api_key
             .as_ref()
             .map_or(self.api_key.as_str(), |value| value.expose_secret());
-        let headers =
-            completions_headers(&self.base_url, options.identity.as_ref(), options, api_key)?;
+        let headers = completions_headers(
+            &self.provider,
+            &self.base_url,
+            &self.model_headers,
+            options.identity.as_ref(),
+            options,
+            api_key,
+        )?;
         let mut request = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
@@ -308,26 +320,50 @@ fn completions_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-fn uses_legacy_max_tokens_field(base_url: &str) -> bool {
+fn uses_legacy_max_tokens_field(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
+    match compat
+        .and_then(|compat| compat.get("maxTokensField"))
+        .and_then(Value::as_str)
+    {
+        Some("max_tokens") => return true,
+        Some("max_completion_tokens") => return false,
+        _ => {}
+    }
+    let provider = provider.to_ascii_lowercase();
     let base_url = base_url.to_ascii_lowercase();
-    [
-        "chutes.ai",
-        "deepseek.com",
-        "api.moonshot.",
-        "gateway.ai.cloudflare.com",
-        "api.together.ai",
-        "api.together.xyz",
-        "integrate.api.nvidia.com",
-        "api.ant-ling.com",
-        "api.z.ai",
-        "open.bigmodel.cn",
-    ]
-    .iter()
-    .any(|host| base_url.contains(host))
+    let legacy_by_provider = matches!(
+        provider.as_str(),
+        "deepseek"
+            | "moonshotai"
+            | "moonshotai-cn"
+            | "cloudflare-ai-gateway"
+            | "together"
+            | "nvidia"
+            | "ant-ling"
+            | "zai"
+            | "zai-coding-cn"
+    );
+    legacy_by_provider
+        || [
+            "chutes.ai",
+            "deepseek.com",
+            "api.moonshot.",
+            "gateway.ai.cloudflare.com",
+            "api.together.ai",
+            "api.together.xyz",
+            "integrate.api.nvidia.com",
+            "api.ant-ling.com",
+            "api.z.ai",
+            "open.bigmodel.cn",
+        ]
+        .iter()
+        .any(|host| base_url.contains(host))
 }
 
 fn completions_headers(
+    provider: &str,
     base_url: &str,
+    model_headers: &HeaderMap,
     identity: Option<&ClientIdentity>,
     options: &ProviderRequestOptions,
     api_key: &str,
@@ -353,7 +389,7 @@ fn completions_headers(
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_default();
-        if host.ends_with("openrouter.ai") {
+        if provider == "openrouter" || host.ends_with("openrouter.ai") {
             insert_completions_header(&mut headers, "HTTP-Referer", &attribution.url)?;
             insert_completions_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
             if let Some(categories) = attribution
@@ -367,16 +403,21 @@ fn completions_headers(
                     &categories.join(","),
                 )?;
             }
-        } else if host == "integrate.api.nvidia.com" {
+        } else if provider == "nvidia" || host == "integrate.api.nvidia.com" {
             let mut chars = attribution.name.chars();
             let origin = chars
                 .next()
                 .map(|first| first.to_uppercase().chain(chars).collect::<String>())
                 .unwrap_or_default();
             insert_completions_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
-        } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        } else if provider == "opencode" || host == "opencode.ai" || host.ends_with(".opencode.ai")
+        {
             insert_completions_header(&mut headers, "x-opencode-client", &attribution.name)?;
         }
+    }
+
+    for (name, value) in model_headers {
+        headers.insert(name.clone(), value.clone());
     }
 
     // Caller headers have final precedence and a null value removes a default,
