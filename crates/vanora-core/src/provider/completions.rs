@@ -1419,7 +1419,12 @@ fn resolve_chat_template_values(
                     .map(|effort| json!(effort))
                     .or_else(|| reasoning_level.map(|level| json!(level))),
                 Some("thinking.budget") => thinking_budget.map(|budget| json!(budget)),
-                _ => Some(value.clone()),
+                // Pi treats any object without a recognized $var as an
+                // effort template too: use the mapped effort, or the raw
+                // requested level when the model has no mapping.
+                _ => mapped_effort
+                    .map(|effort| json!(effort))
+                    .or_else(|| reasoning_level.map(|level| json!(level))),
             };
             if let Some(value) = resolved_value {
                 resolved.insert(name.clone(), value);
