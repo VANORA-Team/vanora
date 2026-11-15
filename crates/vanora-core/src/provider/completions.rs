@@ -119,19 +119,34 @@ impl OpenAiCompletionsProvider {
             }
         }
 
+        let supports_strict_mode = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let tool_definitions = tools
             .iter()
             .map(|tool| {
-                json!({
+                let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
+                    tool,
+                    supports_strict_mode,
+                    json!(false),
+                )?;
+                let mut function = json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": parameters
+                });
+                if let Some(strict) = strict {
+                    function["strict"] = strict;
+                }
+                Ok(json!({
                     "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.input_schema
-                    }
-                })
+                    "function": function
+                }))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         let mut request_body = json!({
             "model": self.model,

@@ -13,9 +13,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderRequestOptions, ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel,
-    ToolChoice, UserAgentMode,
+    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
+    make_strict_json_schema,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -135,19 +136,29 @@ impl OpenAiProvider {
             }
         }
 
+        let supports_strict_mode = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let tool_definitions = tools
             .iter()
             .map(|tool| {
-                json!({
+                let (parameters, strict) =
+                    resolve_json_schema_tool_sampling(tool, supports_strict_mode, json!(false))?;
+                let mut definition = json!({
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.input_schema,
-                    // pi-ai's Responses converter defaults function tools to non-strict mode.
-                    "strict": false
-                })
+                    "parameters": parameters
+                });
+                if let Some(strict) = strict {
+                    definition["strict"] = strict;
+                }
+                Ok(definition)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let mut request_body = json!({
             "model": self.model,
             "input": input,
@@ -1068,6 +1079,46 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("required"),
         ToolChoice::Function { name } => json!({"type": "function", "name": name}),
+    }
+}
+
+/// Resolve Pi's constrained JSON-schema sampling request for OpenAI-compatible
+/// tool definitions. `None` for `strict` means the provider must not receive
+/// the field, including when a preferred strict schema falls back. Providers
+/// can supply their Pi-compatible default marker (for example `false` or
+/// Codex's explicit `null`).
+pub(super) fn resolve_json_schema_tool_sampling(
+    tool: &ToolSpec,
+    supports_strict_mode: bool,
+    default_strict_marker: Value,
+) -> Result<(Value, Option<Value>)> {
+    match tool.constrained_sampling {
+        None => Ok((
+            tool.input_schema.clone(),
+            supports_strict_mode.then_some(default_strict_marker),
+        )),
+        Some(ConstrainedSampling::JsonSchema { strict }) => {
+            if !supports_strict_mode {
+                if strict == StrictSampling::Require {
+                    bail!(
+                        "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
+                        tool.name
+                    );
+                }
+                return Ok((tool.input_schema.clone(), None));
+            }
+
+            match make_strict_json_schema(&tool.input_schema) {
+                Ok(parameters) => Ok((parameters, Some(true))),
+                Err(_error) if strict == StrictSampling::Prefer => {
+                    Ok((tool.input_schema.clone(), None))
+                }
+                Err(error) => bail!(
+                    "Tool {:?} requires JSON-schema constrained sampling, but {error}",
+                    tool.name
+                ),
+            }
+        }
     }
 }
 

@@ -158,18 +158,30 @@ impl OpenAiCodexResponsesProvider {
         // generic OpenAI API key is not valid for the Codex backend.
         let account_id = extract_account_id(api_key)?;
         let input = codex_input(messages)?;
+        let supports_strict_mode = crate::model_catalog::find_model("openai-codex", &self.model)
+            .and_then(|record| record.compat)
+            .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
+            .unwrap_or(true);
         let tool_definitions = tools
             .iter()
             .map(|tool| {
-                json!({
+                let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
+                    tool,
+                    supports_strict_mode,
+                    Value::Null,
+                )?;
+                let mut definition = json!({
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.input_schema,
-                    "strict": null
-                })
+                    "parameters": parameters
+                });
+                if let Some(strict) = strict {
+                    definition["strict"] = strict;
+                }
+                Ok(definition)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
         let prompt_cache_key = codex_prompt_cache_key(options);

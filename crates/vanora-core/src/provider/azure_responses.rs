@@ -129,18 +129,30 @@ impl AzureOpenAiResponsesProvider {
             }
         }
 
+        let supports_strict_mode = crate::model_catalog::find_model("azure", &self.model)
+            .and_then(|record| record.compat)
+            .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
+            .unwrap_or(true);
         let tool_definitions = tools
             .iter()
             .map(|tool| {
-                json!({
+                let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
+                    tool,
+                    supports_strict_mode,
+                    json!(false),
+                )?;
+                let mut definition = json!({
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.input_schema,
-                    "strict": false
-                })
+                    "parameters": parameters
+                });
+                if let Some(strict) = strict {
+                    definition["strict"] = strict;
+                }
+                Ok(definition)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         let (base_url, api_version) = azure_request_config(self, options)?;
         let deployment = azure_request_deployment(self, options);
