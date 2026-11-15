@@ -220,6 +220,14 @@ impl DurableStore {
         })
     }
 
+    pub(crate) fn reserve_entry_id(&self) -> Result<EntryId> {
+        self.transaction(|transaction| Ok(EntryId::from_raw(next_id(transaction)?)))
+    }
+
+    pub(crate) fn reserve_task_id(&self) -> Result<DurableTaskId> {
+        self.transaction(|transaction| Ok(DurableTaskId::from_raw(next_id(transaction)?)))
+    }
+
     /// Read one conversation's entries in commit order.
     pub fn entries(&self, conversation_id: ConversationId) -> Result<Vec<EntryRecord>> {
         let connection = self.connection()?;
@@ -489,6 +497,16 @@ impl DurableStore {
     /// Persist a task's next checkpoint, wait, sleep, or terminal outcome.
     /// Terminal parents remain `completing` until all owned child tasks settle.
     pub fn commit_task_state(&self, id: DurableTaskId, next: TaskState) -> Result<TaskRecord> {
+        self.commit_task_phase(id, next, Vec::new(), Vec::new())
+    }
+
+    pub(crate) fn commit_task_phase(
+        &self,
+        id: DurableTaskId,
+        next: TaskState,
+        entries: Vec<EntryRecord>,
+        children: Vec<TaskRecord>,
+    ) -> Result<TaskRecord> {
         self.transaction(|transaction| {
             let mut task = load_task(transaction, id)?;
             if task.state.status() != TaskStatus::Running {
@@ -499,10 +517,39 @@ impl DurableStore {
                     &next,
                     TaskState::Terminal {
                         outcome: TaskOutcome::Aborted { .. }
+                            | TaskOutcome::Faulted { .. }
+                            | TaskOutcome::Orphaned { .. }
                     }
                 )
             {
                 bail!("task {id} has an abort request and must settle as aborted");
+            }
+            let seq = next_seq(transaction)?;
+            let pending_entry_ids = entries.iter().map(|entry| entry.id).collect();
+            let pending_task_ids = children.iter().map(|child| child.id).collect();
+            for child in &children {
+                if child.owner != Some(id)
+                    || child.conversation_id != task.conversation_id
+                    || child.background
+                    || child.state.status() != TaskStatus::Pending
+                {
+                    bail!("task phase created an invalid owned child task");
+                }
+                insert_task(transaction, child, seq)?;
+            }
+            for entry in &entries {
+                validate_pending_entry(
+                    transaction,
+                    entry,
+                    &pending_entry_ids,
+                    &pending_task_ids,
+                    task.id,
+                    task.conversation_id,
+                )?;
+                transaction.execute(
+                    "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
+                    params![entry.id.get(), entry.conversation_id.get(), seq, encode(entry)?],
+                )?;
             }
             match &next {
                 TaskState::Running { .. } => {}
@@ -533,8 +580,6 @@ impl DurableStore {
                     bail!("task invocation cannot directly commit pending or completing state");
                 }
             }
-
-            let seq = next_seq(transaction)?;
             match next {
                 TaskState::Terminal { outcome } => {
                     task.state = if has_live_children(transaction, id)? {
@@ -771,6 +816,44 @@ fn append_entry_tx(
         params![id.get(), conversation_id.get(), seq, encode(&entry)?],
     )?;
     Ok(entry)
+}
+
+fn validate_pending_entry(
+    transaction: &Transaction<'_>,
+    entry: &EntryRecord,
+    pending_entry_ids: &std::collections::HashSet<EntryId>,
+    pending_task_ids: &std::collections::HashSet<DurableTaskId>,
+    owner_task_id: DurableTaskId,
+    conversation_id: ConversationId,
+) -> Result<()> {
+    if entry.kind.trim().is_empty() || entry.conversation_id != conversation_id {
+        bail!("task phase created an invalid transcript entry");
+    }
+    if let Some(task_id) = entry.by_task_id {
+        if task_id != owner_task_id && !pending_task_ids.contains(&task_id) {
+            let task = load_task(transaction, task_id)?;
+            if task.conversation_id != conversation_id {
+                bail!("entry task attribution belongs to another conversation");
+            }
+        }
+    }
+    if let Some(head) = entry.head
+        && !pending_entry_ids.contains(&head)
+    {
+        ensure_entry_in_conversation(transaction, head, conversation_id)?;
+    }
+    for edit in &entry.edits {
+        if !pending_entry_ids.contains(&edit.target) {
+            ensure_entry_in_conversation(transaction, edit.target, conversation_id)?;
+        }
+        if edit.action == crate::ContextEditAction::Replace && edit.messages.is_none() {
+            bail!("replacement context edit must include messages");
+        }
+        if edit.action == crate::ContextEditAction::Omit && edit.messages.is_some() {
+            bail!("omit context edit cannot include replacement messages");
+        }
+    }
+    Ok(())
 }
 
 fn insert_submission(
@@ -1066,13 +1149,29 @@ fn cascade_abort(
         let Some(mut task) = tasks.iter().find(|task| task.id == id).cloned() else {
             bail!("Durable task {id} does not exist");
         };
-        if !task.state.is_terminal() && !task.abort_requested {
-            task.abort_requested = true;
-            if let Some(reason) = abort_reason {
-                task.abort_reason = Some(reason.to_owned());
+        if !task.state.is_terminal() {
+            let mut should_update = false;
+            if !task.abort_requested {
+                task.abort_requested = true;
+                if let Some(reason) = abort_reason {
+                    task.abort_reason = Some(reason.to_owned());
+                }
+                changed += 1;
+                should_update = true;
             }
-            update_task(transaction, &task, seq)?;
-            changed += 1;
+            task.state = match task.state {
+                TaskState::Waiting { checkpoint, .. } | TaskState::Sleeping { checkpoint, .. } => {
+                    should_update = true;
+                    TaskState::Pending {
+                        checkpoint,
+                        wake: None,
+                    }
+                }
+                state => state,
+            };
+            if should_update {
+                update_task(transaction, &task, seq)?;
+            }
         }
         for child in tasks.iter().filter(|child| child.owner == Some(id)) {
             if !child.background && !child.state.is_terminal() {

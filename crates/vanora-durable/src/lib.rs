@@ -4,9 +4,11 @@
 //! session is an interactive coding-agent history, while a Durable harness is
 //! a transactional scheduler whose work can resume after a process restart.
 
+mod harness;
 mod store;
 mod types;
 
+pub use harness::{Harness, RunSummary, TaskDefinition, TaskFuture, TaskRegistry, TaskRuntime};
 pub use store::DurableStore;
 pub use types::{
     ContextEdit, ContextEditAction, ConversationId, ConversationOwner, ConversationParent,

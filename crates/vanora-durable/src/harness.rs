@@ -1,0 +1,551 @@
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::{sync::watch, task::JoinSet};
+
+use crate::{
+    ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord, TaskCreate,
+    TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+};
+
+/// Future returned by one registered Durable task definition.
+pub type TaskFuture<'a> = Pin<Box<dyn Future<Output = Result<TaskState>> + Send + 'a>>;
+
+/// Native Rust definition for a Durable task kind.
+///
+/// Definitions are compiled into Vanora's fixed task registry. They are not
+/// JavaScript extensions: task code advances only by returning a checkpoint,
+/// wait, sleep, or terminal outcome to the Harness.
+pub trait TaskDefinition: Send + Sync + 'static {
+    fn kind(&self) -> &'static str;
+
+    fn version(&self) -> u32;
+
+    fn initial_checkpoint(&self, input: &Value) -> Result<Value>;
+
+    /// Run one checkpoint phase. Returning `TaskState::Running` commits a new
+    /// checkpoint and starts the next phase without releasing the task slot.
+    fn run<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a>;
+
+    /// Handle a durable abort mark in a fresh phase invocation.
+    fn abort<'a>(&'a self, task: &'a TaskRecord, _runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+        Box::pin(async move {
+            Ok(TaskState::Terminal {
+                outcome: TaskOutcome::Aborted {
+                    reason: task.abort_reason.clone(),
+                    result: None,
+                },
+            })
+        })
+    }
+}
+
+/// Fixed registry of built-in Rust task definitions.
+#[derive(Clone, Default)]
+pub struct TaskRegistry {
+    definitions: HashMap<String, Arc<dyn TaskDefinition>>,
+}
+
+impl TaskRegistry {
+    /// Add one built-in definition. Names are stable persisted task kinds.
+    pub fn register(&mut self, definition: impl TaskDefinition) -> Result<()> {
+        let kind = definition.kind().to_owned();
+        if kind.trim().is_empty() {
+            bail!("task definition kind must not be empty");
+        }
+        if definition.version() == 0 {
+            bail!("task definition version must be positive");
+        }
+        if self.definitions.contains_key(&kind) {
+            bail!("duplicate Durable task definition {kind:?}");
+        }
+        self.definitions.insert(kind, Arc::new(definition));
+        Ok(())
+    }
+
+    pub fn contains(&self, kind: &str) -> bool {
+        self.definitions.contains_key(kind)
+    }
+
+    fn get(&self, kind: &str) -> Option<Arc<dyn TaskDefinition>> {
+        self.definitions.get(kind).cloned()
+    }
+}
+
+/// Operations scoped to one active task invocation.
+#[derive(Clone)]
+pub struct TaskRuntime {
+    store: DurableStore,
+    registry: Arc<TaskRegistry>,
+    task_id: DurableTaskId,
+    cancellation: watch::Receiver<bool>,
+    active: Arc<AtomicBool>,
+    effects: Arc<Mutex<PhaseEffects>>,
+}
+
+#[derive(Default)]
+struct PhaseEffects {
+    entries: Vec<EntryRecord>,
+    children: Vec<TaskRecord>,
+}
+
+struct ActivePhase(Arc<AtomicBool>);
+
+impl Drop for ActivePhase {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl TaskRuntime {
+    pub const fn task_id(&self) -> DurableTaskId {
+        self.task_id
+    }
+
+    /// Read the newest committed task record, including a concurrent abort mark.
+    pub fn task(&self) -> Result<TaskRecord> {
+        self.ensure_active()?;
+        self.store
+            .task(self.task_id)?
+            .with_context(|| format!("Durable task {} disappeared", self.task_id))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancellation.borrow()
+    }
+
+    /// Wait until the Harness requests cancellation for this invocation.
+    pub async fn cancelled(&self) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.is_cancelled() {
+            return true;
+        }
+        let mut cancellation = self.cancellation.clone();
+        cancellation.changed().await.is_err() || *cancellation.borrow()
+    }
+
+    /// Stage a child task owned by this invocation. Its creation commits
+    /// atomically with the next checkpoint returned by the task definition.
+    pub fn create_child(
+        &self,
+        kind: &str,
+        input: Value,
+        abandon_on_restart: bool,
+    ) -> Result<TaskRecord> {
+        let mut effects = self.lock_effects()?;
+        self.ensure_active()?;
+        let definition = self
+            .registry
+            .get(kind)
+            .with_context(|| format!("unknown Durable task definition {kind:?}"))?;
+        let parent = self.task()?;
+        let initial_checkpoint = definition.initial_checkpoint(&input)?;
+        let child = TaskRecord {
+            id: self.store.reserve_task_id()?,
+            conversation_id: parent.conversation_id,
+            kind: kind.to_owned(),
+            version: definition.version(),
+            input,
+            state: TaskState::Pending {
+                checkpoint: initial_checkpoint,
+                wake: None,
+            },
+            owner: Some(self.task_id),
+            background: false,
+            abort_requested: false,
+            abort_reason: None,
+            abandon_on_restart: Some(abandon_on_restart),
+            started_at_ms: None,
+            ended_at_ms: None,
+            restarts: 0,
+        };
+        effects.children.push(child.clone());
+        Ok(child)
+    }
+
+    /// Stage an immutable entry attributed to this task. It commits atomically
+    /// with the next checkpoint returned by the task definition.
+    pub fn append_entry(&self, draft: EntryDraft) -> Result<EntryRecord> {
+        let mut effects = self.lock_effects()?;
+        self.ensure_active()?;
+        let task = self.task()?;
+        let id = self.store.reserve_entry_id()?;
+        let head = match draft.head {
+            Some(EntryHead::Entry(entry)) => Some(entry),
+            Some(EntryHead::SelfEntry) => Some(id),
+            None => None,
+        };
+        let entry = EntryRecord {
+            id,
+            conversation_id: task.conversation_id,
+            kind: draft.kind,
+            model: draft.model,
+            data: draft.data,
+            head,
+            edits: draft.edits,
+            by_task_id: Some(self.task_id),
+        };
+        effects.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    fn take_effects(&self) -> Result<PhaseEffects> {
+        let mut effects = self.lock_effects()?;
+        self.active.store(false, Ordering::Release);
+        Ok(std::mem::take(&mut *effects))
+    }
+
+    fn lock_effects(&self) -> Result<MutexGuard<'_, PhaseEffects>> {
+        self.effects
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Durable task effect buffer lock was poisoned"))
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        if self.active.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            bail!("Durable task invocation has ended")
+        }
+    }
+}
+
+/// Small result summary for one `run_until_idle` scheduler pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunSummary {
+    pub claimed: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub parked: usize,
+}
+
+/// Durable task scheduler over a single-owner SQLite store.
+#[derive(Clone)]
+pub struct Harness {
+    store: DurableStore,
+    registry: Arc<TaskRegistry>,
+    active: Arc<Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>>,
+}
+
+struct ActiveTaskGuard {
+    active: Arc<Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>>,
+    task_id: DurableTaskId,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.task_id);
+        }
+    }
+}
+
+impl Harness {
+    /// Open the database, recover prior running invocations, then build the Harness.
+    pub fn open(
+        path: impl AsRef<Path>,
+        registry: TaskRegistry,
+        restart_limit: u32,
+    ) -> Result<Self> {
+        let store = DurableStore::open(path)?;
+        store.recover_running_tasks(restart_limit)?;
+        Ok(Self::with_store(store, registry))
+    }
+
+    /// Build a scheduler around an already-open store.
+    pub fn with_store(store: DurableStore, registry: TaskRegistry) -> Self {
+        Self {
+            store,
+            registry: Arc::new(registry),
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn store(&self) -> &DurableStore {
+        &self.store
+    }
+
+    /// Create a conversation-owned task from its registered definition.
+    pub fn spawn(
+        &self,
+        conversation_id: ConversationId,
+        kind: &str,
+        input: Value,
+        background: bool,
+        abandon_on_restart: bool,
+    ) -> Result<TaskRecord> {
+        let definition = self
+            .registry
+            .get(kind)
+            .with_context(|| format!("unknown Durable task definition {kind:?}"))?;
+        let initial_checkpoint = definition.initial_checkpoint(&input)?;
+        self.store.create_task(TaskCreate {
+            conversation_id,
+            kind: kind.to_owned(),
+            version: definition.version(),
+            input,
+            initial_checkpoint,
+            owner: None,
+            background,
+            abandon_on_restart,
+        })
+    }
+
+    /// Mark a task and its ordinary children for abort, and signal active invocations.
+    pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
+        let changed = self.store.request_abort(id)?;
+        let records = self.store.tasks(None)?;
+        let mut affected = HashSet::from([id]);
+        loop {
+            let before = affected.len();
+            for task in &records {
+                if !task.background
+                    && !task.state.is_terminal()
+                    && task.owner.is_some_and(|owner| affected.contains(&owner))
+                {
+                    affected.insert(task.id);
+                }
+            }
+            if affected.len() == before {
+                break;
+            }
+        }
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Durable active-task map lock was poisoned"))?;
+        for task_id in affected {
+            if let Some(sender) = active.get(&task_id) {
+                sender.send_replace(true);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Run ready tasks until no pending task or newly-ready wait remains.
+    /// Sleeping tasks with a future deadline and waits on live work remain stored.
+    pub async fn run_until_idle(&self, max_parallelism: usize) -> Result<RunSummary> {
+        if max_parallelism == 0 {
+            bail!("Durable scheduler parallelism must be positive");
+        }
+        let mut summary = RunSummary::default();
+        let mut workers = JoinSet::new();
+        loop {
+            self.store.wake_ready_tasks(now_ms())?;
+            while workers.len() < max_parallelism {
+                let Some(task) = self.store.claim_next_task()? else {
+                    break;
+                };
+                summary.claimed += 1;
+                let harness = self.clone();
+                workers.spawn(async move { harness.run_claimed(task).await });
+            }
+            let Some(result) = workers.join_next().await else {
+                break;
+            };
+            let task = result.context("join Durable task worker")??;
+            match task.state {
+                TaskState::Terminal { outcome } => {
+                    if outcome.is_success() {
+                        summary.completed += 1;
+                    } else {
+                        summary.failed += 1;
+                    }
+                }
+                TaskState::Waiting { .. }
+                | TaskState::Sleeping { .. }
+                | TaskState::Completing { .. } => summary.parked += 1,
+                TaskState::Pending { .. } | TaskState::Running { .. } => {
+                    bail!(
+                        "Durable task worker returned while task {} remained runnable",
+                        task.id
+                    )
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    async fn run_claimed(&self, mut task: TaskRecord) -> Result<TaskRecord> {
+        let (sender, receiver) = watch::channel(task.abort_requested);
+        self.active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Durable active-task map lock was poisoned"))?
+            .insert(task.id, sender);
+        let _active_guard = ActiveTaskGuard {
+            active: self.active.clone(),
+            task_id: task.id,
+        };
+        let result = self.drive_task(&mut task, receiver).await;
+        result
+    }
+
+    async fn drive_task(
+        &self,
+        task: &mut TaskRecord,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<TaskRecord> {
+        let Some(definition) = self.registry.get(&task.kind) else {
+            return self.finish_orphaned(task, "task definition is not registered");
+        };
+        if definition.version() != task.version {
+            return self.finish_orphaned(
+                task,
+                &format!(
+                    "stored task version {} does not match registered version {}",
+                    task.version,
+                    definition.version()
+                ),
+            );
+        }
+
+        loop {
+            if let Some(latest) = self.store.task(task.id)? {
+                *task = latest;
+            }
+            if task.state.status() != TaskStatus::Running {
+                return Ok(task.clone());
+            }
+            let active = Arc::new(AtomicBool::new(true));
+            let phase_guard = ActivePhase(active.clone());
+            let runtime = TaskRuntime {
+                store: self.store.clone(),
+                registry: self.registry.clone(),
+                task_id: task.id,
+                cancellation: cancellation.clone(),
+                active: active.clone(),
+                effects: Arc::new(Mutex::new(PhaseEffects::default())),
+            };
+            let phase = if task.abort_requested || runtime.is_cancelled() {
+                definition.abort(task, &runtime).await
+            } else {
+                definition.run(task, &runtime).await
+            };
+            let phase_succeeded = phase.is_ok();
+            let mut next = match phase {
+                Ok(next) => next,
+                Err(error) => TaskState::Terminal {
+                    outcome: TaskOutcome::Faulted {
+                        error: TaskOutcomeError {
+                            message: format!("{}: {error:#}", definition.kind()),
+                            detail: None,
+                        },
+                    },
+                },
+            };
+            let effects = runtime.take_effects()?;
+            drop(phase_guard);
+            let has_effects = !effects.entries.is_empty() || !effects.children.is_empty();
+            let (entries, children) = if phase_succeeded {
+                (effects.entries, effects.children)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let invalid_transition = matches!(
+                &next,
+                TaskState::Pending { .. } | TaskState::Completing { .. }
+            ) || (task.abort_requested
+                && !matches!(
+                    &next,
+                    TaskState::Terminal {
+                        outcome: TaskOutcome::Aborted { .. }
+                            | TaskOutcome::Faulted { .. }
+                            | TaskOutcome::Orphaned { .. }
+                    }
+                ));
+            if invalid_transition {
+                next = TaskState::Terminal {
+                    outcome: TaskOutcome::Faulted {
+                        error: TaskOutcomeError {
+                            message: format!(
+                                "{} phase returned a state that violates the task lifecycle",
+                                definition.kind()
+                            ),
+                            detail: None,
+                        },
+                    },
+                };
+            }
+            if next == task.state && !has_effects {
+                next = TaskState::Terminal {
+                    outcome: TaskOutcome::Faulted {
+                        error: TaskOutcomeError {
+                            message: format!(
+                                "{} phase returned without committing durable progress",
+                                definition.kind()
+                            ),
+                            detail: None,
+                        },
+                    },
+                };
+            }
+            match self
+                .store
+                .commit_task_phase(task.id, next, entries, children)
+            {
+                Ok(updated) => *task = updated,
+                Err(error) => {
+                    let Some(latest) = self.store.task(task.id)? else {
+                        return Err(error).context("read Durable task after commit failure");
+                    };
+                    if latest.abort_requested && !task.abort_requested {
+                        *task = latest;
+                        continue;
+                    }
+                    let failure = TaskState::Terminal {
+                        outcome: TaskOutcome::Faulted {
+                            error: TaskOutcomeError {
+                                message: format!(
+                                    "commit {} task phase: {error:#}",
+                                    definition.kind()
+                                ),
+                                detail: None,
+                            },
+                        },
+                    };
+                    *task = self
+                        .store
+                        .commit_task_state(task.id, failure)
+                        .context("persist Durable task phase failure")?;
+                    return Ok(task.clone());
+                }
+            }
+            if task.state.status() != TaskStatus::Running {
+                return Ok(task.clone());
+            }
+        }
+    }
+
+    fn finish_orphaned(&self, task: &mut TaskRecord, reason: &str) -> Result<TaskRecord> {
+        let updated = self.store.commit_task_state(
+            task.id,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Orphaned {
+                    reason: reason.to_owned(),
+                },
+            },
+        )?;
+        *task = updated.clone();
+        Ok(updated)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
