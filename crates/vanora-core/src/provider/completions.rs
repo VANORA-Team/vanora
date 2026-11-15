@@ -1205,7 +1205,7 @@ fn apply_completions_reasoning_options(
                 if let Some(values) = resolve_chat_template_values(
                     compat.and_then(|compat| compat.get("chatTemplateKwargs")),
                     reasoning_level,
-                    resolve_template_effort(reasoning_level, thinking_level_map),
+                    thinking_level_map,
                     thinking_budget,
                 ) {
                     request_body["chat_template_kwargs"] = values;
@@ -1215,7 +1215,7 @@ fn apply_completions_reasoning_options(
                 if let Some(values) = resolve_chat_template_values(
                     compat.and_then(|compat| compat.get("chatTemplateArgs")),
                     reasoning_level,
-                    resolve_template_effort(reasoning_level, thinking_level_map),
+                    thinking_level_map,
                     thinking_budget,
                 ) {
                     request_body["chat_template_args"] = values;
@@ -1397,7 +1397,7 @@ fn resolve_template_effort<'a>(
 fn resolve_chat_template_values(
     configured: Option<&Value>,
     reasoning_level: Option<&str>,
-    mapped_effort: Option<&str>,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     thinking_budget: Option<u32>,
 ) -> Option<Value> {
     let configured = configured?.as_object()?;
@@ -1415,16 +1415,16 @@ fn resolve_chat_template_values(
             let variable = template.get("$var").and_then(Value::as_str);
             let resolved_value = match variable {
                 Some("thinking.enabled") => Some(json!(reasoning_level.is_some())),
-                Some("thinking.effort") => mapped_effort
-                    .map(|effort| json!(effort))
-                    .or_else(|| reasoning_level.map(|level| json!(level))),
+                Some("thinking.effort") => {
+                    resolve_chat_template_effort(reasoning_level, thinking_level_map)
+                        .map(|effort| json!(effort))
+                }
                 Some("thinking.budget") => thinking_budget.map(|budget| json!(budget)),
                 // Pi treats any object without a recognized $var as an
-                // effort template too: use the mapped effort, or the raw
-                // requested level when the model has no mapping.
-                _ => mapped_effort
-                    .map(|effort| json!(effort))
-                    .or_else(|| reasoning_level.map(|level| json!(level))),
+                // effort template too. An explicit null mapping suppresses
+                // the field; only a missing mapping falls back to the level.
+                _ => resolve_chat_template_effort(reasoning_level, thinking_level_map)
+                    .map(|effort| json!(effort)),
             };
             if let Some(value) = resolved_value {
                 resolved.insert(name.clone(), value);
@@ -1434,6 +1434,22 @@ fn resolve_chat_template_values(
         }
     }
     (!resolved.is_empty()).then_some(Value::Object(resolved))
+}
+
+fn resolve_chat_template_effort<'a>(
+    reasoning_level: Option<&'a str>,
+    thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
+) -> Option<&'a str> {
+    match reasoning_level {
+        Some(level) => match thinking_level_map.and_then(|map| map.get(level)) {
+            Some(Some(effort)) => Some(effort),
+            Some(None) => None,
+            None => Some(level),
+        },
+        None => thinking_level_map
+            .and_then(|map| map.get("off"))
+            .and_then(Option::as_deref),
+    }
 }
 
 fn detected_thinking_format(provider: &str, base_url: &str) -> &'static str {
