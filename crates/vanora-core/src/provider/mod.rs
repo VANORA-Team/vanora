@@ -267,12 +267,19 @@ impl ProviderClient {
                 google_cloud_project,
                 google_cloud_location,
             )?),
-            ChatApi::MistralConversations => Self::Mistral(MistralProvider {
-                client,
-                model: model.to_owned(),
-                base_url: base_url.expect("Mistral has a registered endpoint"),
-                api_key,
-            }),
+            ChatApi::MistralConversations => {
+                // The Mistral adapter merges model and request headers itself so a
+                // caller can explicitly remove a default header with `None`.
+                let client = Client::builder()
+                    .build()
+                    .context("create Mistral Conversations client")?;
+                Self::Mistral(MistralProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Mistral has a registered endpoint"),
+                    api_key,
+                })
+            }
             ChatApi::PiMessages => Self::PiMessages(PiMessagesProvider {
                 client,
                 provider: kind.id().to_owned(),
@@ -339,6 +346,23 @@ impl ProviderClient {
                 "reasoning",
                 "session_id",
             ],
+            Self::Mistral(_) => &[
+                "api_key",
+                "signal",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+            ],
             _ => &[],
         };
         let unsupported = options
@@ -389,7 +413,11 @@ impl ProviderClient {
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::Mistral(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
             Self::PiMessages(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
