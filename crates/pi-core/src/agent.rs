@@ -4,7 +4,12 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::{AgentEvent, model::Message, provider::ProviderClient, tools};
+use crate::{
+    AgentEvent, CancellationToken,
+    model::{Message, ToolCall},
+    provider::ProviderClient,
+    tools,
+};
 
 const MAX_TURNS: usize = 64;
 
@@ -15,30 +20,55 @@ pub(crate) async fn run_prompt<F>(
     messages: &mut Vec<Message>,
     tool_dir: &Path,
     prompt: String,
+    cancellation: &CancellationToken,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     sink: &mut F,
-) -> Result<()>
+) -> Result<bool>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     let tool_specs = tools::definitions();
     append_message(messages, Message::User(prompt), persist)?;
     for turn in 1..=MAX_TURNS {
+        if cancellation.is_cancelled() {
+            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+        }
+
         sink(AgentEvent::TurnStart { turn })?;
-        let mut on_text = |text: &str| {
-            sink(AgentEvent::TextDelta {
-                text: text.to_owned(),
-            })
+        let mut streamed_text = String::new();
+        let completion = {
+            let mut on_text = |text: &str| {
+                streamed_text.push_str(text);
+                sink(AgentEvent::TextDelta {
+                    text: text.to_owned(),
+                })
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => None,
+                result = provider.complete(
+                    messages.as_slice(),
+                    SYSTEM_PROMPT,
+                    &tool_specs,
+                    &mut on_text,
+                ) => Some(result?),
+            }
         };
-        let completion = provider
-            .complete(
-                messages.as_slice(),
-                SYSTEM_PROMPT,
-                &tool_specs,
-                &mut on_text,
-            )
-            .await?;
-        drop(on_text);
+        let Some(completion) = completion else {
+            return finish_cancelled(messages, streamed_text, persist, sink).map(|()| true);
+        };
+
+        // The token may be cancelled after the provider future wins the select
+        // but before the completion is added to the conversation.
+        if cancellation.is_cancelled() {
+            let text = if completion.text.is_empty() {
+                streamed_text
+            } else {
+                completion.text
+            };
+            return finish_cancelled(messages, text, persist, sink).map(|()| true);
+        }
+
         let call_count = completion.tool_calls.len();
         let usage = completion.usage.clone();
         let stop_reason = completion.stop_reason.clone();
@@ -62,15 +92,44 @@ where
                 stop_reason,
                 response_id,
             })?;
-            return Ok(());
+            return Ok(false);
         }
-        for call in &completion.tool_calls {
+
+        for (index, call) in completion.tool_calls.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                finish_cancelled_tool_batch(
+                    messages,
+                    &completion.tool_calls,
+                    index,
+                    false,
+                    persist,
+                    sink,
+                )?;
+                return Ok(true);
+            }
+
             sink(AgentEvent::ToolCallStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
             })?;
-            let result = tools::execute(call, tool_dir).await;
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => None,
+                result = tools::execute(call, tool_dir) => Some(result),
+            };
+            let Some(result) = result else {
+                finish_cancelled_tool_batch(
+                    messages,
+                    &completion.tool_calls,
+                    index,
+                    true,
+                    persist,
+                    sink,
+                )?;
+                return Ok(true);
+            };
+
             sink(AgentEvent::ToolCallEnd {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -87,6 +146,11 @@ where
                 persist,
             )?;
         }
+
+        if cancellation.is_cancelled() {
+            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+        }
+
         sink(AgentEvent::TurnEnd {
             turn,
             tool_calls: call_count,
@@ -96,6 +160,74 @@ where
         })?;
     }
     bail!("agent exceeded the {MAX_TURNS} turn limit")
+}
+
+fn finish_cancelled<F>(
+    messages: &mut Vec<Message>,
+    text: String,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    sink: &mut F,
+) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    append_message(
+        messages,
+        Message::Assistant {
+            text,
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("aborted".to_owned()),
+            response_id: None,
+        },
+        persist,
+    )?;
+    sink(AgentEvent::AgentCancelled)
+}
+
+fn finish_cancelled_tool_batch<F>(
+    messages: &mut Vec<Message>,
+    calls: &[ToolCall],
+    first_unfinished: usize,
+    first_was_started: bool,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    sink: &mut F,
+) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    for (index, call) in calls.iter().enumerate().skip(first_unfinished) {
+        let content = if index == first_unfinished && first_was_started {
+            "tool execution interrupted by cancellation; side effects may have completed"
+        } else {
+            "tool was not executed because the agent was cancelled"
+        };
+
+        if index != first_unfinished || !first_was_started {
+            sink(AgentEvent::ToolCallStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.input.clone(),
+            })?;
+        }
+        append_message(
+            messages,
+            Message::ToolResult {
+                id: call.id.clone(),
+                content: content.to_owned(),
+                is_error: true,
+            },
+            persist,
+        )?;
+        sink(AgentEvent::ToolCallEnd {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            content: content.to_owned(),
+            is_error: true,
+        })?;
+    }
+
+    finish_cancelled(messages, String::new(), persist, sink)
 }
 
 fn append_message(

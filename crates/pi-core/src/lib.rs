@@ -12,6 +12,7 @@ mod provider;
 pub mod tools;
 
 use std::path::PathBuf;
+use tokio::sync::watch;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -118,7 +119,54 @@ pub enum AgentEvent {
     AgentError {
         message: String,
     },
+    AgentCancelled,
     AgentEnd,
+}
+
+/// A cloneable signal that asks an in-flight agent prompt to stop.
+///
+/// Cancellation is cooperative at the agent boundary: provider requests and
+/// tools are dropped when possible, and the conversation records an aborted
+/// assistant turn before returning successfully.
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    cancelled: watch::Sender<bool>,
+}
+
+impl CancellationToken {
+    /// Create a token that has not been cancelled.
+    pub fn new() -> Self {
+        let (cancelled, _) = watch::channel(false);
+        Self { cancelled }
+    }
+
+    /// Request cancellation. This operation is synchronous and idempotent.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    /// Check whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.cancelled.subscribe();
+        loop {
+            if *receiver.borrow_and_update() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A headless conversation runtime. Frontends own presentation and send prompts
@@ -207,6 +255,22 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        let cancellation = CancellationToken::new();
+        self.prompt_with_cancel(prompt, &cancellation, sink).await
+    }
+
+    /// Submit one prompt that can be cancelled through a shared token.
+    /// User cancellation emits [`AgentEvent::AgentCancelled`] and returns
+    /// `Ok(())` after recording the interrupted turn.
+    pub async fn prompt_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
         sink(AgentEvent::AgentStart)?;
         let Self {
             provider,
@@ -221,10 +285,19 @@ impl AgentSession {
             }
             Ok(())
         };
-        let result =
-            agent::run_prompt(provider, messages, tool_dir, prompt, &mut persist, sink).await;
+        let result = agent::run_prompt(
+            provider,
+            messages,
+            tool_dir,
+            prompt,
+            cancellation,
+            &mut persist,
+            sink,
+        )
+        .await;
         match result {
-            Ok(()) => sink(AgentEvent::AgentEnd),
+            Ok(true) => Ok(()),
+            Ok(false) => sink(AgentEvent::AgentEnd),
             Err(error) => {
                 let _ = sink(AgentEvent::AgentError {
                     message: format!("{error:#}"),

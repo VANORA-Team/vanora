@@ -20,7 +20,10 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use pi_core::{AgentEvent, AgentSession, ProviderApi, ProviderKind, RunConfig, all_providers};
+use pi_core::{
+    AgentEvent, AgentSession, CancellationToken, ProviderApi, ProviderKind, RunConfig,
+    all_providers,
+};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 
@@ -80,6 +83,7 @@ enum RunState {
     Unavailable,
 }
 
+#[derive(Clone)]
 struct SessionSettings {
     provider: ProviderKind,
     api: Option<ProviderApi>,
@@ -113,10 +117,7 @@ impl SessionSettings {
 
 enum UiEvent {
     Agent(AgentEvent),
-    Interrupted {
-        previous_session_id: Option<String>,
-        session_id: Option<String>,
-    },
+    Interrupted,
     PromptFinished {
         error: Option<String>,
         previous_session_id: Option<String>,
@@ -147,6 +148,43 @@ struct App {
     scroll_from_bottom: usize,
 }
 
+struct Tab {
+    id: usize,
+    title: String,
+    app: App,
+    prompt_tx: mpsc::UnboundedSender<String>,
+    cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
+    worker: Option<JoinHandle<Result<()>>>,
+}
+
+impl Tab {
+    fn new(
+        id: usize,
+        session: AgentSession,
+        settings: SessionSettings,
+        provider: ProviderKind,
+        api: Option<ProviderApi>,
+        model: String,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Self {
+        let session_id = session.session_id().map(|id| id.to_string());
+        let app = App::new(provider, api, model, String::new(), session_id);
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let worker = tokio::spawn(run_session_worker(
+            id, session, settings, prompt_rx, cancel_rx, event_tx,
+        ));
+        Self {
+            id,
+            title: format!("Session {id}"),
+            app,
+            prompt_tx,
+            cancel_tx,
+            worker: Some(worker),
+        }
+    }
+}
+
 impl App {
     fn new(
         provider: ProviderKind,
@@ -165,7 +203,7 @@ impl App {
             cursor: prompt.chars().count(),
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C to quit".to_owned(),
+            status: "Enter to send · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             state: RunState::Editing,
             scroll_from_bottom: 0,
         }
@@ -233,6 +271,11 @@ impl App {
                 }
                 self.status = "Response complete".to_owned();
             }
+            AgentEvent::AgentCancelled => {
+                self.transcript.push_str("\n[interrupted]\n");
+                self.status = "Interrupted · finishing current turn…".to_owned();
+                self.follow_output();
+            }
             // Keep this frontend source-compatible as the headless core adds
             // richer structured lifecycle, usage, and reasoning events.
             _ => {}
@@ -273,24 +316,9 @@ impl App {
                     None => "Completed · enter another prompt".to_owned(),
                 };
             }
-            UiEvent::Interrupted {
-                previous_session_id,
-                session_id,
-            } => {
-                self.prompt.clear();
-                self.cursor = 0;
-                self.transcript
-                    .push_str("\n[interrupted; session restarted]\n");
-                self.append_previous_session(previous_session_id);
-                if let Some(id) = session_id {
-                    self.transcript.push_str(&format!(
-                        "[session id: {}]\n\n",
-                        sanitize_terminal_text(&id)
-                    ));
-                }
-                self.follow_output();
+            UiEvent::Interrupted => {
                 self.state = RunState::Editing;
-                self.status = "Interrupted · session restarted; enter another prompt".to_owned();
+                self.status = "Interrupted · enter another prompt".to_owned();
             }
             UiEvent::SessionUnavailable {
                 message,
@@ -420,7 +448,6 @@ async fn main() -> Result<()> {
         Some(id) => AgentSession::resume(settings.run_config(), store.clone(), id)?,
         None => AgentSession::create(settings.run_config(), store.clone())?,
     };
-    let session_id = session.session_id().map(|id| id.to_string());
     let prompt = args.prompt.join(" ");
     let display_api = args.api.or_else(|| {
         all_providers()
@@ -428,91 +455,130 @@ async fn main() -> Result<()> {
             .find(|spec| spec.id == provider.id())
             .and_then(|spec| spec.chat_apis.first().copied())
     });
-    let mut app = App::new(provider, display_api, args.model, prompt, session_id);
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<UiEvent>();
-    let mut events_open = true;
-    let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
-    let mut worker = Some(tokio::spawn(run_session_worker(
-        session, settings, prompt_rx, cancel_rx, event_tx,
-    )));
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
+    let mut tabs = vec![Tab::new(
+        1,
+        session,
+        settings.clone(),
+        provider,
+        display_api,
+        args.model.clone(),
+        event_tx.clone(),
+    )];
+    tabs[0].app.prompt = prompt;
+    tabs[0].app.cursor = tabs[0].app.prompt.chars().count();
+    let mut active_tab = 0usize;
+    let mut next_tab_id = 2usize;
     let mut ticker = time::interval(Duration::from_millis(50));
 
     loop {
-        while let Ok(event) = event_rx.try_recv() {
-            app.handle_worker_event(event);
+        while let Ok((tab_id, event)) = event_rx.try_recv() {
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.app.handle_worker_event(event);
+            }
         }
-        if worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            events_open = false;
-            let task = worker.take().expect("worker checked above");
-            match task.await {
-                Ok(Ok(())) => {
-                    app.state = RunState::Unavailable;
-                    app.status = "Session ended · press Esc or q to close".to_owned();
+        for tab in &mut tabs {
+            if tab.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                let task = tab.worker.take().expect("worker checked above");
+                match task.await {
+                    Ok(Ok(())) => {
+                        tab.app.state = RunState::Unavailable;
+                        tab.app.status = "Session ended · close this tab to continue".to_owned();
+                    }
+                    Ok(Err(error)) => {
+                        tab.app.transcript.push_str(&format!(
+                            "\n[session error] {}\n",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        ));
+                        tab.app.state = RunState::Unavailable;
+                        tab.app.status =
+                            "Session unavailable · close this tab to continue".to_owned();
+                    }
+                    Err(error) => {
+                        tab.app.transcript.push_str(&format!(
+                            "\n[session task error] {}\n",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        ));
+                        tab.app.state = RunState::Unavailable;
+                        tab.app.status =
+                            "Session unavailable · close this tab to continue".to_owned();
+                    }
                 }
-                Ok(Err(error)) => {
-                    app.transcript.push_str(&format!(
-                        "\n[session error] {}\n",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    ));
-                    app.state = RunState::Unavailable;
-                    app.status = "Session unavailable · press Esc or q to close".to_owned();
-                }
-                Err(error) => {
-                    app.transcript.push_str(&format!(
-                        "\n[session task error] {}\n",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    ));
-                    app.state = RunState::Unavailable;
-                    app.status = "Session unavailable · press Esc or q to close".to_owned();
-                }
+                tab.app.follow_output();
             }
-            while let Ok(event) = event_rx.try_recv() {
-                app.handle_worker_event(event);
-            }
-            app.follow_output();
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
-        draw(&app, width, height)?;
+        draw(&tabs[active_tab].app, &tabs, active_tab, width, height)?;
 
         if event::poll(Duration::ZERO).context("poll terminal input")? {
             match event::read().context("read terminal input")? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let action = handle_key(&mut app, key);
+                    let action = handle_key(&mut tabs[active_tab].app, key);
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
-                            if prompt_tx.send(prompt.clone()).is_ok() {
-                                app.transcript.push_str(&format!(
+                            if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
+                                tabs[active_tab].app.transcript.push_str(&format!(
                                     "> {}\n\n",
                                     sanitize_terminal_text(&prompt)
                                 ));
-                                app.state = RunState::Running;
-                                app.status = "Starting agent…".to_owned();
-                                app.follow_output();
-                                app.prompt.clear();
-                                app.cursor = 0;
+                                if tabs[active_tab].title.starts_with("Session ") {
+                                    tabs[active_tab].title =
+                                        tab_title(&prompt, tabs[active_tab].id);
+                                }
+                                tabs[active_tab].app.state = RunState::Running;
+                                tabs[active_tab].app.status = "Starting agent…".to_owned();
+                                tabs[active_tab].app.follow_output();
+                                tabs[active_tab].app.prompt.clear();
+                                tabs[active_tab].app.cursor = 0;
                             } else {
-                                app.state = RunState::Unavailable;
-                                app.status =
+                                tabs[active_tab].app.state = RunState::Unavailable;
+                                tabs[active_tab].app.status =
                                     "Session unavailable · press Esc or q to close".to_owned();
                             }
                         }
                         Action::Cancel => {
-                            if cancel_tx.send_replace(CancelCommand::User)
+                            if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
-                                app.state = RunState::Cancelling;
-                                app.status = "Interrupting current request…".to_owned();
+                                tabs[active_tab].app.state = RunState::Cancelling;
+                                tabs[active_tab].app.status =
+                                    "Interrupting current request…".to_owned();
                             }
+                        }
+                        Action::NewTab => {
+                            let session = settings.create_session()?;
+                            tabs.push(Tab::new(
+                                next_tab_id,
+                                session,
+                                settings.clone(),
+                                provider,
+                                display_api,
+                                args.model.clone(),
+                                event_tx.clone(),
+                            ));
+                            active_tab = tabs.len() - 1;
+                            next_tab_id += 1;
+                        }
+                        Action::CloseTab => {
+                            if tabs.len() == 1 {
+                                break;
+                            }
+                            let tab = tabs.remove(active_tab);
+                            shutdown_tab(tab).await;
+                            active_tab = active_tab.min(tabs.len() - 1);
+                        }
+                        Action::NextTab => active_tab = (active_tab + 1) % tabs.len(),
+                        Action::PreviousTab => {
+                            active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
                         }
                         Action::None => {}
                     }
                 }
-                Event::Paste(text) if app.state == RunState::Editing => {
+                Event::Paste(text) if tabs[active_tab].app.state == RunState::Editing => {
                     for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        app.insert_char(ch);
+                        tabs[active_tab].app.insert_char(ch);
                     }
                 }
                 _ => {}
@@ -521,82 +587,131 @@ async fn main() -> Result<()> {
 
         tokio::select! {
             _ = ticker.tick() => {}
-            event = event_rx.recv(), if events_open => {
-                if let Some(event) = event {
-                    app.handle_worker_event(event);
-                } else {
-                    events_open = false;
-                    app.state = RunState::Unavailable;
-                    app.status = "Session unavailable · press Esc or q to close".to_owned();
+            event = event_rx.recv() => {
+                if let Some((tab_id, event)) = event {
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.app.handle_worker_event(event);
+                    }
                 }
             }
         }
     }
 
-    cancel_tx.send_replace(CancelCommand::Shutdown);
-    drop(prompt_tx);
-    drop(cancel_tx);
-    if let Some(task) = worker.take() {
-        let _ = task.await;
+    for tab in tabs {
+        shutdown_tab(tab).await;
     }
     Ok(())
 }
 
+fn tab_title(prompt: &str, id: usize) -> String {
+    let prompt = sanitize_single_line(prompt);
+    let title = prompt.chars().take(18).collect::<String>();
+    if title.is_empty() {
+        format!("Session {id}")
+    } else if prompt.chars().count() > 18 {
+        format!("{title}…")
+    } else {
+        title
+    }
+}
+
+async fn shutdown_tab(tab: Tab) {
+    tab.cancel_tx.send_replace(CancelCommand::Shutdown);
+    drop(tab.prompt_tx);
+    drop(tab.cancel_tx);
+    if let Some(worker) = tab.worker {
+        let _ = worker.await;
+    }
+}
+
 async fn run_session_worker(
+    tab_id: usize,
     mut session: AgentSession,
     settings: SessionSettings,
     mut prompt_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
-    event_tx: mpsc::UnboundedSender<UiEvent>,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
     while let Some(prompt) = prompt_rx.recv().await {
+        if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
+            return Ok(());
+        }
         let sink_tx = event_tx.clone();
         let mut sink = move |event| {
             sink_tx
-                .send(UiEvent::Agent(event))
+                .send((tab_id, UiEvent::Agent(event)))
                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
         };
-        let outcome = tokio::select! {
-            result = session.prompt(prompt, &mut sink) => PromptOutcome::Finished(result),
-            command = cancel_rx.changed() => PromptOutcome::Cancelled(
-                if command.is_ok() { *cancel_rx.borrow() } else { CancelCommand::Shutdown }
-            ),
+        let cancellation = CancellationToken::new();
+        let mut prompt_future =
+            Box::pin(session.prompt_with_cancel(prompt, &cancellation, &mut sink));
+        let mut user_cancelled = false;
+        let result = loop {
+            tokio::select! {
+                result = &mut prompt_future => break Some(result),
+                command = cancel_rx.changed() => {
+                    let command = if command.is_ok() {
+                        *cancel_rx.borrow_and_update()
+                    } else {
+                        CancelCommand::Shutdown
+                    };
+                    match command {
+                        CancelCommand::User => {
+                            cancellation.cancel();
+                            user_cancelled = true;
+                            break None;
+                        }
+                        CancelCommand::Shutdown => {
+                            cancellation.cancel();
+                            return Ok(());
+                        }
+                        CancelCommand::Idle => {}
+                    }
+                }
+            }
         };
+        let outcome = if user_cancelled {
+            let _ = prompt_future.as_mut().await;
+            PromptOutcome::Interrupted
+        } else {
+            PromptOutcome::Finished(result.expect("prompt future completed"))
+        };
+        drop(prompt_future);
         drop(sink);
 
         match outcome {
             PromptOutcome::Finished(Ok(())) => {
                 event_tx
-                    .send(UiEvent::PromptFinished {
-                        error: None,
-                        previous_session_id: None,
-                        session_id: None,
-                    })
+                    .send((
+                        tab_id,
+                        UiEvent::PromptFinished {
+                            error: None,
+                            previous_session_id: None,
+                            session_id: None,
+                        },
+                    ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
             PromptOutcome::Finished(Err(error)) => {
                 let message = format!("{error:#}");
                 let previous_session_id = session.session_id().map(|id| id.to_string());
-                let id = reset_session(&mut session, &settings, &event_tx)?;
+                let id = reset_session(tab_id, &mut session, &settings, &event_tx)?;
                 event_tx
-                    .send(UiEvent::PromptFinished {
-                        error: Some(message),
-                        previous_session_id,
-                        session_id: id,
-                    })
+                    .send((
+                        tab_id,
+                        UiEvent::PromptFinished {
+                            error: Some(message),
+                            previous_session_id,
+                            session_id: id,
+                        },
+                    ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
-            PromptOutcome::Cancelled(CancelCommand::User | CancelCommand::Idle) => {
-                let previous_session_id = session.session_id().map(|id| id.to_string());
-                let id = reset_session(&mut session, &settings, &event_tx)?;
+            PromptOutcome::Interrupted => {
                 event_tx
-                    .send(UiEvent::Interrupted {
-                        previous_session_id,
-                        session_id: id,
-                    })
+                    .send((tab_id, UiEvent::Interrupted))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
-            PromptOutcome::Cancelled(CancelCommand::Shutdown) => return Ok(()),
         }
     }
     Ok(())
@@ -604,13 +719,14 @@ async fn run_session_worker(
 
 enum PromptOutcome {
     Finished(Result<()>),
-    Cancelled(CancelCommand),
+    Interrupted,
 }
 
 fn reset_session(
+    tab_id: usize,
     session: &mut AgentSession,
     settings: &SessionSettings,
-    event_tx: &mpsc::UnboundedSender<UiEvent>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<Option<String>> {
     let previous_session_id = session.session_id().map(|id| id.to_string());
     match settings.create_session() {
@@ -621,10 +737,13 @@ fn reset_session(
         }
         Err(error) => {
             let message = format!("{error:#}");
-            let _ = event_tx.send(UiEvent::SessionUnavailable {
-                message,
-                previous_session_id,
-            });
+            let _ = event_tx.send((
+                tab_id,
+                UiEvent::SessionUnavailable {
+                    message,
+                    previous_session_id,
+                },
+            ));
             Err(error)
         }
     }
@@ -634,10 +753,24 @@ enum Action {
     None,
     Submit(String),
     Cancel,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
     Quit,
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
+            KeyCode::PageUp => return Action::PreviousTab,
+            KeyCode::Char('n') => return Action::NewTab,
+            KeyCode::Char('w') => return Action::CloseTab,
+            _ => {}
+        }
+    }
+
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match app.state {
             RunState::Running => Action::Cancel,
@@ -740,11 +873,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
-fn draw(app: &App, width: u16, height: u16) -> Result<()> {
+fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> Result<()> {
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
-    let output_rows = usize::from(safe_height.saturating_sub(5).max(1));
+    let output_rows = usize::from(safe_height.saturating_sub(6).max(1));
     let api = app
         .api_label
         .as_deref()
@@ -757,7 +890,25 @@ fn draw(app: &App, width: u16, height: u16) -> Result<()> {
         MoveTo(0, 0),
         Print(clip_width(&header, safe_width))
     )?;
-    queue!(stdout, MoveTo(0, 1), Print("─".repeat(safe_width)))?;
+    let tab_strip = tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            if index == active_tab {
+                format!("[{}]", tab.title)
+            } else {
+                format!(" {} ", tab.title)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    queue!(
+        stdout,
+        MoveTo(0, 1),
+        Print(clip_width(&tab_strip, safe_width)),
+        MoveTo(0, 2),
+        Print("─".repeat(safe_width))
+    )?;
 
     let lines = wrap_text(&app.transcript, safe_width);
     let end = lines.len().saturating_sub(app.scroll_from_bottom);
@@ -768,7 +919,7 @@ fn draw(app: &App, width: u16, height: u16) -> Result<()> {
         }
         queue!(
             stdout,
-            MoveTo(0, (row + 2).min(usize::from(u16::MAX)) as u16),
+            MoveTo(0, (row + 3).min(usize::from(u16::MAX)) as u16),
             Print(clip_width(line, safe_width))
         )?;
     }
@@ -806,7 +957,7 @@ fn draw(app: &App, width: u16, height: u16) -> Result<()> {
             queue!(
                 stdout,
                 MoveTo(0, input_row),
-                Print(" Esc/q to close · PgUp/PgDn to scroll ")
+                Print(" Ctrl+N new · Ctrl+Tab switch · Ctrl+W close · Esc/q close ")
             )?;
         }
     }
