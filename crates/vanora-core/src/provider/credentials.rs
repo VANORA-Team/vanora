@@ -158,7 +158,8 @@ async fn refresh_openai_chatgpt_credential(
         .get("clientId")
         .and_then(Value::as_str)
         .filter(|client_id| !client_id.trim().is_empty())
-        .context("Pi OpenAI OAuth credential has no issued client ID")?;
+        .context("Pi OpenAI OAuth credential has no issued client ID")?
+        .to_owned();
     let expires = credential
         .get("expires")
         .and_then(Value::as_u64)
@@ -174,14 +175,11 @@ async fn refresh_openai_chatgpt_credential(
         return Ok(current_access.to_owned());
     }
 
-    let refreshed = openai_chatgpt::request_refresh(current_refresh, current_client_id).await?;
+    let refreshed = openai_chatgpt::request_refresh(current_refresh, &current_client_id).await?;
     credential.insert("access".to_owned(), Value::String(refreshed.access.clone()));
     credential.insert("refresh".to_owned(), Value::String(refreshed.refresh));
     credential.insert("expires".to_owned(), Value::from(refreshed.expires));
-    credential.insert(
-        "clientId".to_owned(),
-        Value::String(current_client_id.to_owned()),
-    );
+    credential.insert("clientId".to_owned(), Value::String(current_client_id));
     credential.insert(
         "scopes".to_owned(),
         Value::Array(refreshed.scopes.into_iter().map(Value::String).collect()),
