@@ -51,8 +51,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace one exact occurrence of text in an existing file.",
-            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}),
+            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.",
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}},"oldText":{"type":"string"},"newText":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"],"oneOf":[{"required":["edits"],"not":{"anyOf":[{"required":["oldText"]},{"required":["newText"]},{"required":["old_text"]},{"required":["new_text"]}]}},{"required":["oldText","newText"],"not":{"required":["edits"]}},{"required":["old_text","new_text"],"not":{"required":["edits"]}}],"additionalProperties":false}),
         },
         ToolSpec {
             name: "write",
@@ -766,27 +766,133 @@ async fn write_file(input: &Value, root: &Path) -> Result<String> {
 
 async fn edit_file(input: &Value, root: &Path) -> Result<String> {
     let path = existing_path(root, string_arg(input, "path")?)?;
-    let old_text = string_arg(input, "old_text")?;
-    if old_text.is_empty() {
-        bail!("old_text must not be empty");
-    }
-    let new_text = string_arg(input, "new_text")?;
+    let path_arg = string_arg(input, "path")?;
+    let edits = parse_edit_replacements(input)?;
     let mut content = fs::read_to_string(&path)
         .await
         .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
-    let mut matches = content.match_indices(old_text);
-    let first = matches
-        .next()
-        .map(|(index, _)| index)
-        .context("old_text was not found")?;
-    if matches.next().is_some() {
-        bail!("old_text matched more than once; provide a larger unique snippet");
+
+    let mut replacements = Vec::with_capacity(edits.len());
+    for (edit_index, (old_text, new_text)) in edits.iter().enumerate() {
+        if old_text.is_empty() {
+            if edits.len() == 1 {
+                bail!("oldText must not be empty in {path_arg}.");
+            }
+            bail!("edits[{edit_index}].oldText must not be empty in {path_arg}.");
+        }
+        let matches = content
+            .match_indices(old_text)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            if edits.len() == 1 {
+                bail!(
+                    "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines."
+                );
+            }
+            bail!(
+                "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
+            );
+        }
+        if matches.len() > 1 {
+            if edits.len() == 1 {
+                bail!(
+                    "Found {} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique.",
+                    matches.len()
+                );
+            }
+            bail!(
+                "Found {} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique.",
+                matches.len()
+            );
+        }
+        replacements.push((matches[0], old_text.len(), edit_index, new_text.as_str()));
     }
-    content.replace_range(first..first + old_text.len(), new_text);
+
+    replacements.sort_by_key(|replacement| replacement.0);
+    for pair in replacements.windows(2) {
+        let previous = &pair[0];
+        let current = &pair[1];
+        if previous.0 + previous.1 > current.0 {
+            bail!(
+                "edits[{}] and edits[{}] overlap in {path_arg}. Merge them into one edit or target disjoint regions.",
+                previous.2,
+                current.2
+            );
+        }
+    }
+
+    let original_content = content.clone();
+    for (start, length, _, new_text) in replacements.iter().rev() {
+        content.replace_range(*start..*start + *length, new_text);
+    }
+    if content == original_content {
+        if edits.len() == 1 {
+            bail!("No changes made to {path_arg}. The replacement produced identical content.");
+        }
+        bail!("No changes made to {path_arg}. The replacements produced identical content.");
+    }
     fs::write(&path, content)
         .await
         .with_context(|| format!("write {}", path.display()))?;
     Ok(format!("Edited {}.", display_path(root, &path)))
+}
+
+fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
+    let has_legacy_fields = ["oldText", "newText", "old_text", "new_text"]
+        .iter()
+        .any(|name| input.get(name).is_some());
+
+    if let Some(raw_edits) = input.get("edits") {
+        if has_legacy_fields {
+            bail!("provide `edits` or a single oldText/newText pair, not both");
+        }
+        let parsed;
+        let edits = match raw_edits {
+            Value::Array(edits) => edits.as_slice(),
+            Value::String(json) => {
+                parsed = serde_json::from_str::<Value>(json)
+                    .context("`edits` string must contain a JSON array or edit object")?;
+                match &parsed {
+                    Value::Array(edits) => edits.as_slice(),
+                    Value::Object(_) => std::slice::from_ref(&parsed),
+                    _ => bail!("`edits` must be an array of edit objects"),
+                }
+            }
+            Value::Object(_) => std::slice::from_ref(raw_edits),
+            _ => bail!("`edits` must be an array of edit objects"),
+        };
+        if edits.is_empty() {
+            bail!("Edit tool input is invalid. edits must contain at least one replacement.");
+        }
+        return edits
+            .iter()
+            .enumerate()
+            .map(|(index, edit)| {
+                let old_text = edit
+                    .get("oldText")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("edits[{index}] requires string field \"oldText\""))?;
+                let new_text = edit
+                    .get("newText")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("edits[{index}] requires string field \"newText\""))?;
+                Ok((old_text.to_owned(), new_text.to_owned()))
+            })
+            .collect();
+    }
+
+    let old_text = input
+        .get("oldText")
+        .or_else(|| input.get("old_text"))
+        .and_then(Value::as_str)
+        .context("edit input requires string field \"oldText\" (or legacy \"old_text\")")?;
+    let new_text = input
+        .get("newText")
+        .or_else(|| input.get("new_text"))
+        .and_then(Value::as_str)
+        .context("edit input requires string field \"newText\" (or legacy \"new_text\")")?;
+    Ok(vec![(old_text.to_owned(), new_text.to_owned())])
 }
 
 async fn run_shell(input: &Value, root: &Path) -> Result<String> {
