@@ -726,7 +726,11 @@ fn apply_responses_options(
     }
 
     if supports_reasoning {
-        if let Some(summary) = options.reasoning_summary.as_deref() {
+        if let Some(summary) = options
+            .reasoning_summary
+            .as_deref()
+            .filter(|summary| !summary.is_empty())
+        {
             if !matches!(summary, "auto" | "concise" | "detailed") {
                 bail!("unsupported OpenAI Responses reasoning summary {summary:?}");
             }

@@ -184,10 +184,18 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
-        if let Some(service_tier) = options.service_tier.as_deref() {
+        if let Some(service_tier) = options
+            .service_tier
+            .as_deref()
+            .filter(|service_tier| !service_tier.is_empty())
+        {
             request_body["service_tier"] = json!(service_tier);
         }
-        if let Some(text_verbosity) = options.text_verbosity.as_deref() {
+        if let Some(text_verbosity) = options
+            .text_verbosity
+            .as_deref()
+            .filter(|text_verbosity| !text_verbosity.is_empty())
+        {
             if !matches!(text_verbosity, "low" | "medium" | "high") {
                 bail!("unsupported OpenAI Codex text verbosity {text_verbosity:?}");
             }
@@ -1354,7 +1362,11 @@ fn apply_codex_generation_options(
         if let Some(effort) =
             clamp_codex_reasoning(requested, supports_reasoning, thinking_level_map)
         {
-            let summary = options.reasoning_summary.as_deref().unwrap_or("auto");
+            let summary = options
+                .reasoning_summary
+                .as_deref()
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or("auto");
             if !matches!(summary, "auto" | "concise" | "detailed" | "off" | "on") {
                 bail!("unsupported OpenAI Codex reasoning summary {summary:?}");
             }
