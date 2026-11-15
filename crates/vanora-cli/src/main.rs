@@ -13,7 +13,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::model_catalog::{
-    RemoteCatalogRefreshOptions, RemoteModelCatalogClient, parse_remote_model_catalog_cache,
+    RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
+    parse_remote_model_catalog_cache, personalize_openrouter_catalog,
     replace_dynamic_provider_models,
 };
 use vanora_core::{
@@ -255,7 +256,6 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .or_else(|| env::var("VANORA_PROVIDER").ok())
         .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
-    refresh_runtime_model_catalog(provider.id()).await;
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
     } else if let Some(api_key) = vanora_core::resolve_pi_credential_token_for_gateway(
@@ -273,6 +273,12 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             .or_else(|| env::var("VANORA_API_KEY").ok())
             .unwrap_or_default()
     };
+    refresh_runtime_model_catalog(
+        provider.id(),
+        (!api_key.is_empty()).then_some(api_key.as_str()),
+        args.base_url.as_deref(),
+    )
+    .await;
     let google_cloud_project = args
         .google_cloud_project
         .clone()
@@ -302,7 +308,11 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     })
 }
 
-async fn refresh_runtime_model_catalog(provider_id: &str) {
+async fn refresh_runtime_model_catalog(
+    provider_id: &str,
+    credential: Option<&str>,
+    base_url: Option<&str>,
+) {
     let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
         eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
         replace_dynamic_provider_models(provider_id, Vec::new());
@@ -349,7 +359,7 @@ async fn refresh_runtime_model_catalog(provider_id: &str) {
             RemoteCatalogRefreshOptions::default(),
         )
         .await;
-    let models = match result {
+    let catalog = match result {
         Ok(refresh) => {
             if let Some(error) = refresh.error.as_deref() {
                 eprintln!("vanora: model catalog refresh for {provider_id} failed: {error}");
@@ -371,15 +381,33 @@ async fn refresh_runtime_model_catalog(provider_id: &str) {
                     }
                 }
             }
-            refresh.models
+            TypedProviderCatalog {
+                models: refresh.models,
+                images: refresh.images,
+                classifiers: refresh.classifiers,
+                raw_typed_models: refresh.raw_typed_models,
+            }
         }
         Err(error) => {
             eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
             stored
                 .as_ref()
-                .map(|cache| cache.models_newer_than(0).to_vec())
+                .map(|cache| cache.catalog_newer_than(0))
                 .unwrap_or_default()
         }
+    };
+    let models = if provider_id == "openrouter" {
+        match personalize_openrouter_catalog(catalog.clone(), credential, base_url, None).await {
+            Ok(personalized) => personalized.models,
+            Err(error) => {
+                eprintln!(
+                    "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
+                );
+                catalog.models
+            }
+        }
+    } else {
+        catalog.models
     };
     replace_dynamic_provider_models(provider_id, models);
 }
