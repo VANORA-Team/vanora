@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 mod discovery;
+mod openrouter;
 pub use discovery::{
     DEFAULT_REMOTE_CATALOG_URL, REMOTE_CATALOG_REFRESH_INTERVAL_MS,
     REMOTE_CATALOG_REQUEST_TIMEOUT_MS, RemoteCatalogRefresh, RemoteCatalogRefreshOptions,
@@ -16,6 +17,7 @@ pub use discovery::{
     merge_provider_image_models, merge_provider_models, parse_provider_catalog,
     parse_remote_model_catalog_cache, parse_typed_provider_catalog,
 };
+pub use openrouter::personalize_openrouter_catalog;
 
 use serde::{Deserialize, Serialize};
 
