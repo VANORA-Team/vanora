@@ -115,47 +115,45 @@ async fn classify_request(
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                if retry_index >= max_retries {
-                    return Err(ClassifierError::new(error.to_string()));
+                if error.is_timeout() {
+                    if let Some(timeout) = options.timeout {
+                        retry_timed_out_request(
+                            &mut retry_index,
+                            max_retries,
+                            timeout,
+                            options.max_retry_delay,
+                        )
+                        .await
+                        .map_err(ClassifierError::new)?;
+                        continue;
+                    }
                 }
-                pause_before_retry(retry_index, None, options.max_retry_delay, None)
-                    .await
-                    .map_err(ClassifierError::new)?;
-                retry_index += 1;
-                continue;
+                return Err(ClassifierError::new(error.to_string()));
             }
         };
 
         if response.status().is_success() {
             let body_text = match response.text().await {
                 Ok(body) => body,
-                Err(error) => {
-                    if retry_index >= max_retries {
-                        return Err(ClassifierError::new(format!(
-                            "read {LABEL} response: {error}"
-                        )));
-                    }
-                    pause_before_retry(retry_index, None, options.max_retry_delay, None)
+                Err(error) if error.is_timeout() => {
+                    if let Some(timeout) = options.timeout {
+                        retry_timed_out_request(
+                            &mut retry_index,
+                            max_retries,
+                            timeout,
+                            options.max_retry_delay,
+                        )
                         .await
                         .map_err(ClassifierError::new)?;
-                    retry_index += 1;
-                    continue;
+                        continue;
+                    }
+                    return Err(ClassifierError::new(error.to_string()));
                 }
+                Err(error) => return Err(ClassifierError::new(error.to_string())),
             };
             match serde_json::from_str::<Value>(&body_text) {
                 Ok(body) => break body,
-                Err(error) => {
-                    if retry_index >= max_retries {
-                        return Err(ClassifierError::new(format!(
-                            "parse {LABEL} response: {error}"
-                        )));
-                    }
-                    pause_before_retry(retry_index, None, options.max_retry_delay, None)
-                        .await
-                        .map_err(ClassifierError::new)?;
-                    retry_index += 1;
-                    continue;
-                }
+                Err(error) => return Err(ClassifierError::new(error.to_string())),
             }
         }
 
@@ -168,18 +166,21 @@ async fn classify_request(
         let retry_override = retry_override.map(str::to_owned);
         let body_text = match response.text().await {
             Ok(body) => body.trim().to_owned(),
-            Err(error) => {
-                if retry_index >= max_retries {
-                    return Err(ClassifierError::new(format!(
-                        "read {LABEL} response: {error}"
-                    )));
-                }
-                pause_before_retry(retry_index, None, options.max_retry_delay, None)
+            Err(error) if error.is_timeout() => {
+                if let Some(timeout) = options.timeout {
+                    retry_timed_out_request(
+                        &mut retry_index,
+                        max_retries,
+                        timeout,
+                        options.max_retry_delay,
+                    )
                     .await
                     .map_err(ClassifierError::new)?;
-                retry_index += 1;
-                continue;
+                    continue;
+                }
+                return Err(ClassifierError::new(error.to_string()));
             }
+            Err(error) => return Err(ClassifierError::new(error.to_string())),
         };
         let message = format_http_error(status, &body_text);
         if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
@@ -603,6 +604,20 @@ fn is_retryable(status: StatusCode, override_value: Option<&str>) -> bool {
                 || status.is_server_error()
         }
     }
+}
+
+async fn retry_timed_out_request(
+    retry_index: &mut u32,
+    max_retries: u32,
+    timeout: Duration,
+    max_retry_delay: Option<Duration>,
+) -> Result<(), String> {
+    if *retry_index >= max_retries {
+        return Err(format!("Request timed out after {}ms", timeout.as_millis()));
+    }
+    pause_before_retry(*retry_index, None, max_retry_delay, None).await?;
+    *retry_index += 1;
+    Ok(())
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {

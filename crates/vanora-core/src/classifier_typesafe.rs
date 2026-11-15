@@ -112,22 +112,40 @@ async fn classify(
             Err(error) => {
                 if error.is_timeout() {
                     if let Some(timeout) = options.timeout {
-                        return Err(
-                            format!("Request timed out after {}ms", timeout.as_millis()).into()
-                        );
+                        retry_timed_out_request(
+                            &mut retry_index,
+                            max_retries,
+                            timeout,
+                            options.max_retry_delay,
+                        )
+                        .await?;
+                        continue;
                     }
                 }
-                return Err(format!("System One API request failed: {error}").into());
+                return Err(error.to_string().into());
             }
         };
 
         if response.status().is_success() {
-            let body_text = response
-                .text()
-                .await
-                .map_err(|error| format!("read System One API response: {error}"))?;
-            break serde_json::from_str::<Value>(&body_text)
-                .map_err(|error| format!("parse System One API response: {error}"))?;
+            let body_text = match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    if error.is_timeout() {
+                        if let Some(timeout) = options.timeout {
+                            retry_timed_out_request(
+                                &mut retry_index,
+                                max_retries,
+                                timeout,
+                                options.max_retry_delay,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                    return Err(error.to_string().into());
+                }
+            };
+            break serde_json::from_str::<Value>(&body_text).map_err(|error| error.to_string())?;
         }
 
         let status = response.status();
@@ -139,7 +157,21 @@ async fn classify(
         let retry_after = retry_after(response.headers());
         let body_text = match response.text().await {
             Ok(body) => body.trim().to_owned(),
-            Err(error) => return Err(format!("read System One API response: {error}").into()),
+            Err(error) => {
+                if error.is_timeout() {
+                    if let Some(timeout) = options.timeout {
+                        retry_timed_out_request(
+                            &mut retry_index,
+                            max_retries,
+                            timeout,
+                            options.max_retry_delay,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                return Err(error.to_string().into());
+            }
         };
         let message = format_http_error(status, &body_text);
 
@@ -475,6 +507,20 @@ fn is_retryable(status: StatusCode, override_value: Option<&str>) -> bool {
                 || status.is_server_error()
         }
     }
+}
+
+async fn retry_timed_out_request(
+    retry_index: &mut u32,
+    max_retries: u32,
+    timeout: Duration,
+    max_retry_delay: Option<Duration>,
+) -> Result<(), String> {
+    if *retry_index >= max_retries {
+        return Err(format!("Request timed out after {}ms", timeout.as_millis()));
+    }
+    pause_before_retry(*retry_index, None, max_retry_delay, None).await?;
+    *retry_index += 1;
+    Ok(())
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
