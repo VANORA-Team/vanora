@@ -40,11 +40,17 @@ where
             .await?;
         drop(on_text);
         let call_count = completion.tool_calls.len();
+        let usage = completion.usage.clone();
+        let stop_reason = completion.stop_reason.clone();
+        let response_id = completion.response_id.clone();
         append_message(
             messages,
             Message::Assistant {
                 text: completion.text,
                 tool_calls: completion.tool_calls.clone(),
+                usage: usage.clone(),
+                stop_reason: stop_reason.clone(),
+                response_id: response_id.clone(),
             },
             persist,
         )?;
@@ -52,6 +58,9 @@ where
             sink(AgentEvent::TurnEnd {
                 turn,
                 tool_calls: 0,
+                usage,
+                stop_reason,
+                response_id,
             })?;
             return Ok(());
         }
@@ -81,6 +90,9 @@ where
         sink(AgentEvent::TurnEnd {
             turn,
             tool_calls: call_count,
+            usage,
+            stop_reason,
+            response_id,
         })?;
     }
     bail!("agent exceeded the {MAX_TURNS} turn limit")

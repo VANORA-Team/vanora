@@ -6,7 +6,10 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 use super::{check_response, stream_sse};
 
@@ -59,10 +62,48 @@ impl AnthropicProvider {
         let response = check_response(response).await?;
         let mut text = String::new();
         let mut calls = BTreeMap::<usize, PartialToolCall>::new();
+        let mut usage = ProviderUsage::default();
+        let mut saw_usage = false;
+        let mut stop_reason = None;
+        let mut response_id = None;
         stream_sse(response, |event| {
             let payload: Value =
                 serde_json::from_str(event).context("parse Anthropic stream event")?;
             match payload.get("type").and_then(Value::as_str) {
+                Some("message_start") => {
+                    if let Some(message) = payload.get("message") {
+                        response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                        if let Some(raw_usage) = message.get("usage") {
+                            usage.input_tokens = raw_usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            usage.cache_read_tokens = raw_usage
+                                .get("cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            usage.cache_write_tokens = raw_usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            saw_usage = true;
+                        }
+                    }
+                }
+                Some("message_delta") => {
+                    if let Some(raw_usage) = payload.get("usage") {
+                        usage.output_tokens = raw_usage
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default();
+                        saw_usage = true;
+                    }
+                    stop_reason = payload
+                        .get("delta")
+                        .and_then(|delta| delta.get("stop_reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
                 Some("content_block_start") => {
                     let index = payload
                         .get("index")
@@ -139,7 +180,18 @@ impl AnthropicProvider {
             .into_values()
             .map(PartialToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Completion { text, tool_calls })
+        usage.total_tokens = usage
+            .input_tokens
+            .saturating_add(usage.output_tokens)
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens);
+        Ok(Completion {
+            text,
+            tool_calls,
+            usage: saw_usage.then_some(usage),
+            stop_reason,
+            response_id,
+        })
     }
 }
 
@@ -152,7 +204,9 @@ fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
                 result.push(json!({"role": "user", "content": content}));
                 index += 1;
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {
                     content.push(json!({"type": "text", "text": text}));

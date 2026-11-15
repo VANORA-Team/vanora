@@ -1,6 +1,7 @@
 //! Shared runtime for the Rust Pi command-line application.
 
 mod agent;
+pub mod classifier;
 mod model;
 mod provider;
 pub mod tools;
@@ -11,8 +12,27 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
+pub use classifier::{
+    ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierChoiceQuestion,
+    ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,
+    ClassifierImage, ClassifierImageInput, ClassifierInputModality, ClassifierModel,
+    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
+    ClassifierScoreQuestion, ClassifierStopReason,
+};
 pub use pi_session::{SessionId, SessionMetadata, SessionStore};
 pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
+
+/// Token counts reported by a provider for one model response.
+/// `input_tokens` excludes the separately reported cache counts; `total_tokens`
+/// includes input, output, cache-read, and cache-write tokens.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct ProviderUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+}
 
 /// Runtime inputs used to start a headless agent session.
 pub struct RunConfig {
@@ -54,6 +74,9 @@ pub enum AgentEvent {
     TurnEnd {
         turn: usize,
         tool_calls: usize,
+        usage: Option<ProviderUsage>,
+        stop_reason: Option<String>,
+        response_id: Option<String>,
     },
     AgentError {
         message: String,

@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 
 use crate::{
+    ProviderUsage,
     model::{Completion, Message, ToolSpec},
     provider::{
         anthropic::AnthropicProvider,
@@ -263,6 +264,96 @@ pub(crate) async fn check_response(response: Response) -> Result<Response> {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     bail!("provider returned HTTP {status}: {body}")
+}
+
+pub(crate) fn openai_responses_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
+    let reported_input_tokens = value.get("input_tokens")?.as_u64()?;
+    let output_tokens = value
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let cache_read_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let cache_write_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cache_creation_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let input_tokens = reported_input_tokens
+        .saturating_sub(cache_read_tokens)
+        .saturating_sub(cache_write_tokens);
+    let total_tokens = value
+        .get("total_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(reported_input_tokens.saturating_add(output_tokens));
+    Some(ProviderUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+pub(crate) fn openai_chat_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
+    let reported_input_tokens = value
+        .get("prompt_tokens")
+        .and_then(serde_json::Value::as_u64)?;
+    let output_tokens = value
+        .get("completion_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let cache_read_tokens = value
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let cache_write_tokens = value
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cache_creation_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let input_tokens = reported_input_tokens
+        .saturating_sub(cache_read_tokens)
+        .saturating_sub(cache_write_tokens);
+    let total_tokens = value
+        .get("total_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(reported_input_tokens.saturating_add(output_tokens));
+    Some(ProviderUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+pub(crate) fn google_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
+    let reported_input_tokens = value.get("promptTokenCount")?.as_u64()?;
+    let output_tokens = value
+        .get("candidatesTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let cache_read_tokens = value
+        .get("cachedContentTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let input_tokens = reported_input_tokens.saturating_sub(cache_read_tokens);
+    let total_tokens = value
+        .get("totalTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(reported_input_tokens.saturating_add(output_tokens));
+    Some(ProviderUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens: 0,
+        total_tokens,
+    })
 }
 
 pub(crate) async fn stream_sse<F>(response: Response, mut on_event: F) -> Result<()>

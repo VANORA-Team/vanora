@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
 
-use super::{check_response, stream_sse};
+use super::{check_response, openai_chat_usage, stream_sse};
 
 /// Native adapter for providers that implement OpenAI Chat Completions.
 ///
@@ -42,7 +42,9 @@ impl OpenAiCompletionsProvider {
                 Message::User(content) => {
                     transcript.push(json!({"role": "user", "content": content}));
                 }
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => {
                     // Chat Completions accepts null assistant content when the
                     // message consists only of tool calls. Empty assistant
                     // records with neither text nor calls are transcript noise.
@@ -120,6 +122,8 @@ impl OpenAiCompletionsProvider {
         let mut text = String::new();
         let mut streamed_calls = BTreeMap::<u64, StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
+        let mut usage = None;
+        let mut response_id = None;
         stream_sse(response, |event| {
             if event == "[DONE]" {
                 return Ok(());
@@ -130,10 +134,13 @@ impl OpenAiCompletionsProvider {
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                 bail!("OpenAI Chat Completions stream error: {error}");
             }
+            if let Some(reported_usage) = payload.get("usage").and_then(openai_chat_usage) {
+                usage = Some(reported_usage);
+            }
+            if response_id.is_none() {
+                response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+            }
 
-            // The final usage-only chunk has an empty choices array. Usage is
-            // accepted here but Completion currently has no usage field to
-            // return it through.
             let Some(choice) = payload
                 .get("choices")
                 .and_then(Value::as_array)
@@ -186,7 +193,13 @@ impl OpenAiCompletionsProvider {
             .map(|(index, call)| finish_tool_call(index, call))
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Completion { text, tool_calls })
+        Ok(Completion {
+            text,
+            tool_calls,
+            usage,
+            stop_reason: Some(reason.to_owned()),
+            response_id,
+        })
     }
 }
 

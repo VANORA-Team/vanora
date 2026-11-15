@@ -6,7 +6,10 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 use super::{check_response, stream_sse};
 
@@ -50,6 +53,9 @@ impl PiMessagesProvider {
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_tools = BTreeMap::<usize, PartialToolCall>::new();
         let mut terminal = false;
+        let mut usage = None;
+        let mut stop_reason = None;
+        let mut response_id = None;
         stream_sse(response, |raw| {
             if raw == "[DONE]" {
                 return Ok(());
@@ -109,13 +115,20 @@ impl PiMessagesProvider {
                     partial_tools.remove(&index);
                 }
                 "done" => {
-                    match event.get("reason").and_then(Value::as_str) {
+                    let reason = event.get("reason").and_then(Value::as_str);
+                    match reason {
                         Some("stop" | "length" | "toolUse") => {}
                         Some(other) => {
                             bail!("Pi Messages completed with unsupported reason {other:?}")
                         }
                         None => bail!("Pi Messages done event is missing its reason"),
                     }
+                    stop_reason = reason.map(str::to_owned);
+                    response_id = event
+                        .get("responseId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    usage = event.get("usage").and_then(pi_usage);
                     terminal = true;
                 }
                 "error" => {
@@ -141,6 +154,9 @@ impl PiMessagesProvider {
         Ok(Completion {
             text,
             tool_calls: tool_calls.into_values().collect(),
+            usage,
+            stop_reason,
+            response_id,
         })
     }
 }
@@ -177,7 +193,13 @@ fn pi_context(
                 "content": content,
                 "timestamp": 0
             })),
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text,
+                tool_calls,
+                usage,
+                stop_reason,
+                response_id,
+            } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {
                     content.push(json!({"type": "text", "text": text}));
@@ -191,16 +213,30 @@ fn pi_context(
                         "arguments": call.input
                     }));
                 }
-                transcript.push(json!({
+                let usage = usage.as_ref().map_or_else(empty_usage, |usage| {
+                    json!({
+                        "input": usage.input_tokens,
+                        "output": usage.output_tokens,
+                        "cacheRead": usage.cache_read_tokens,
+                        "cacheWrite": usage.cache_write_tokens,
+                        "totalTokens": usage.total_tokens,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+                    })
+                });
+                let mut assistant = json!({
                     "role": "assistant",
                     "content": content,
                     "api": "pi-messages",
                     "provider": provider,
                     "model": model,
-                    "usage": empty_usage(),
-                    "stopReason": if tool_calls.is_empty() { "stop" } else { "toolUse" },
+                    "usage": usage,
+                    "stopReason": stop_reason.as_deref().unwrap_or(if tool_calls.is_empty() { "stop" } else { "toolUse" }),
                     "timestamp": 0
-                }));
+                });
+                if let Some(response_id) = response_id {
+                    assistant["responseId"] = json!(response_id);
+                }
+                transcript.push(assistant);
             }
             Message::ToolResult {
                 id,
@@ -227,6 +263,28 @@ fn empty_usage() -> Value {
         "cacheWrite": 0,
         "totalTokens": 0,
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+    })
+}
+
+fn pi_usage(value: &Value) -> Option<ProviderUsage> {
+    Some(ProviderUsage {
+        input_tokens: value.get("input")?.as_u64()?,
+        output_tokens: value
+            .get("output")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        cache_read_tokens: value
+            .get("cacheRead")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        cache_write_tokens: value
+            .get("cacheWrite")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        total_tokens: value
+            .get("totalTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
     })
 }
 

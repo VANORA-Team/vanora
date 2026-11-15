@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
 
-use super::stream_sse;
+use super::{openai_chat_usage, stream_sse};
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
@@ -43,7 +43,9 @@ impl MistralProvider {
                 Message::User(content) => {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => {
                     let mut content_parts = Vec::new();
                     if !text.trim().is_empty() {
                         content_parts.push(json!({"type": "text", "text": text}));
@@ -128,6 +130,8 @@ impl MistralProvider {
         let mut text = String::new();
         let mut tool_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
+        let mut usage = None;
+        let mut response_id = None;
         stream_sse(response, |event| {
             if event.trim() == "[DONE]" {
                 return Ok(());
@@ -137,13 +141,16 @@ impl MistralProvider {
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                 bail!("Mistral streaming error: {error}");
             }
+            if let Some(reported_usage) = payload.get("usage").and_then(openai_chat_usage) {
+                usage = Some(reported_usage);
+            }
+            if response_id.is_none() {
+                response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+            }
             let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
                 bail!("Invalid Mistral streaming event: missing choices array");
             };
 
-            // Mistral sends usage on a final chunk whose choices array is empty.
-            // Completion currently has no usage field, so the usage payload is
-            // accepted but cannot be surfaced by this adapter yet.
             let Some(choice) = choices.first() else {
                 return Ok(());
             };
@@ -203,7 +210,13 @@ impl MistralProvider {
             .into_iter()
             .map(StreamedToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Completion { text, tool_calls })
+        Ok(Completion {
+            text,
+            tool_calls,
+            usage,
+            stop_reason: finish_reason,
+            response_id,
+        })
     }
 }
 

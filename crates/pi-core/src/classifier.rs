@@ -1,0 +1,241 @@
+//! Public types and provider contract for structured classifier models.
+
+use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::ProviderUsage;
+
+/// A classifier API supported by Pi's current built-in provider catalog.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClassifierApi {
+    TypesafeSystemOne,
+    CloudflareWorkersAiSystemOne,
+    LlamaCppClassify,
+    OpenAiDecisions,
+}
+
+impl ClassifierApi {
+    /// Return the API identifier used by Pi's model catalog.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TypesafeSystemOne => "typesafe-system-one",
+            Self::CloudflareWorkersAiSystemOne => "cloudflare-workers-ai-system-one",
+            Self::LlamaCppClassify => "llama-cpp-classify",
+            Self::OpenAiDecisions => "openai-decisions",
+        }
+    }
+}
+
+/// Input modality accepted by a classifier model.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClassifierInputModality {
+    Text,
+    Image,
+}
+
+/// Provider-specific image encoding supported by System One-compatible APIs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClassifierImageInput {
+    /// TypeSafe assets map, referenced by name from the state.
+    Assets,
+    /// Clef data URL list.
+    Images,
+    /// OpenRouter data URL parts prepended to the state.
+    StateImageUrls,
+}
+
+/// Compatibility settings used by System One classifier providers.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierCompat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<ClassifierImageInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_image_opt_in_header: Option<bool>,
+}
+
+/// Per-million-token price for classifier model input/output.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<ClassifierCostTier>,
+}
+
+/// Price tier selected when a request exceeds its input token threshold.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierCostTier {
+    pub input_tokens_above: u64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// Catalog description for a structured classifier model.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierModel {
+    pub id: String,
+    pub name: String,
+    pub api: ClassifierApi,
+    pub provider: String,
+    pub base_url: String,
+    pub input: Vec<ClassifierInputModality>,
+    pub context_window: u64,
+    pub cost: ClassifierCost,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<ClassifierCompat>,
+}
+
+/// Image data included alongside a classifier state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierImage {
+    /// Base64-encoded image bytes.
+    pub data: String,
+    /// Image MIME type, such as `image/png` or `image/jpeg`.
+    pub mime_type: String,
+}
+
+/// Describes a choice among named criteria.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClassifierChoiceQuestion {
+    pub instructions: String,
+    pub criteria: BTreeMap<String, String>,
+}
+
+/// Describes a numeric score against ordered rubric levels.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClassifierScoreQuestion {
+    pub instructions: String,
+    pub criteria: Vec<String>,
+}
+
+/// Describes the meanings of the two boolean outcomes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClassifierBoolCriteria {
+    #[serde(rename = "true")]
+    pub when_true: String,
+    #[serde(rename = "false")]
+    pub when_false: String,
+}
+
+/// One typed question sent with a classifier request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClassifierQuestion {
+    Bool {
+        instructions: String,
+        criteria: ClassifierBoolCriteria,
+    },
+    Choice {
+        instructions: String,
+        criteria: BTreeMap<String, String>,
+    },
+    Score {
+        instructions: String,
+        criteria: Vec<String>,
+    },
+}
+
+/// Structured input to a classifier model.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierContext {
+    /// JSON object describing the state to evaluate.
+    pub state: Map<String, Value>,
+    /// Optional images judged together with the state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ClassifierImage>,
+    /// Stable question IDs and their type-specific descriptions.
+    pub questions: BTreeMap<String, ClassifierQuestion>,
+}
+
+/// A typed classifier answer matching its corresponding question.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClassifierAnswer {
+    Bool {
+        probability: f64,
+    },
+    Choice {
+        choice: String,
+        probabilities: BTreeMap<String, f64>,
+        confidence: f64,
+    },
+    Score {
+        score: f64,
+        confidence: f64,
+    },
+}
+
+/// Whether classification completed, failed, or was cancelled.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClassifierStopReason {
+    Stop,
+    Error,
+    Aborted,
+}
+
+/// Result of a classifier request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierResult {
+    pub api: ClassifierApi,
+    pub provider: String,
+    pub model: String,
+    pub answers: BTreeMap<String, ClassifierAnswer>,
+    /// Provider-reported token counts, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProviderUsage>,
+    pub stop_reason: ClassifierStopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: u64,
+}
+
+/// Per-request settings shared by classifier APIs.
+#[derive(Clone, Default)]
+pub struct ClassifierOptions {
+    /// Explicit API key. Provider configuration may supply one when this is absent.
+    pub api_key: Option<String>,
+    /// Header overrides applied after model-specific default headers.
+    pub headers: BTreeMap<String, String>,
+    /// Maximum time to spend on one attempt.
+    pub timeout: Option<Duration>,
+    /// Maximum number of retries after the initial request.
+    pub max_retries: Option<u32>,
+    /// Upper bound for a server-requested retry delay.
+    pub max_retry_delay: Option<Duration>,
+    /// Probability temperature used by APIs that support it.
+    pub temperature: Option<f64>,
+}
+
+/// Boxed asynchronous classifier result future, kept object-safe for later provider dispatch.
+pub type ClassifierFuture<'a> = Pin<Box<dyn Future<Output = ClassifierResult> + Send + 'a>>;
+
+/// An asynchronous implementation of one or more classifier APIs.
+pub trait ClassifierProvider: Send + Sync {
+    /// Classify structured state and return a typed result.
+    fn classify<'a>(
+        &'a self,
+        model: &'a ClassifierModel,
+        context: &'a ClassifierContext,
+        options: &'a ClassifierOptions,
+    ) -> ClassifierFuture<'a>;
+}

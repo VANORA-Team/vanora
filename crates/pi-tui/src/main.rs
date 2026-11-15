@@ -210,7 +210,9 @@ impl App {
                     format!("Tool completed: {}", sanitize_terminal_text(&name))
                 };
             }
-            AgentEvent::TurnEnd { turn, tool_calls } => {
+            AgentEvent::TurnEnd {
+                turn, tool_calls, ..
+            } => {
                 self.status = if tool_calls == 0 {
                     format!("Turn {turn} complete")
                 } else {

@@ -19,7 +19,10 @@ use aws_smithy_types::{Document, Number};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 
@@ -86,6 +89,7 @@ impl BedrockProvider {
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
         let mut stop_reason: Option<StopReason> = None;
+        let mut usage = None;
 
         while let Some(event) = response
             .stream
@@ -135,9 +139,32 @@ impl BedrockProvider {
                 ConverseStreamOutput::MessageStop(event) => {
                     stop_reason = Some(event.stop_reason().clone());
                 }
-                // Usage arrives in a separate metadata event. Completion has no
-                // usage fields yet, so this event is intentionally consumed.
-                ConverseStreamOutput::Metadata(_) => {}
+                ConverseStreamOutput::Metadata(event) => {
+                    if let Some(raw_usage) = event.usage() {
+                        let reported_input_tokens = u64::try_from(raw_usage.input_tokens())
+                            .context("Bedrock returned a negative input token count")?;
+                        let output_tokens = u64::try_from(raw_usage.output_tokens())
+                            .context("Bedrock returned a negative output token count")?;
+                        let cache_read_tokens = raw_usage
+                            .cache_read_input_tokens()
+                            .and_then(|count| u64::try_from(count).ok())
+                            .unwrap_or_default();
+                        let cache_write_tokens = raw_usage
+                            .cache_write_input_tokens()
+                            .and_then(|count| u64::try_from(count).ok())
+                            .unwrap_or_default();
+                        usage = Some(ProviderUsage {
+                            input_tokens: reported_input_tokens
+                                .saturating_sub(cache_read_tokens)
+                                .saturating_sub(cache_write_tokens),
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            total_tokens: u64::try_from(raw_usage.total_tokens())
+                                .context("Bedrock returned a negative total token count")?,
+                        });
+                    }
+                }
                 ConverseStreamOutput::ContentBlockStop(_) => {}
                 _ => {}
             }
@@ -148,7 +175,15 @@ impl BedrockProvider {
             .into_values()
             .map(PartialToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Completion { text, tool_calls })
+        Ok(Completion {
+            text,
+            tool_calls,
+            usage,
+            stop_reason: stop_reason
+                .as_ref()
+                .map(|reason| reason.as_str().to_owned()),
+            response_id: None,
+        })
     }
 
     async fn client(&self) -> Result<&Client> {
@@ -297,7 +332,9 @@ fn bedrock_messages(messages: &[Message]) -> Result<Vec<BedrockMessage>> {
                 );
                 index += 1;
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut content = Vec::new();
                 if !text.trim().is_empty() {
                     content.push(ContentBlock::Text(text.clone()));

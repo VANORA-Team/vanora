@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
 
-use super::{check_response, stream_sse};
+use super::{check_response, google_usage, stream_sse};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -83,6 +83,8 @@ impl GoogleGenAiProvider {
         let mut calls = Vec::new();
         let mut seen_ids = HashMap::<String, ()>::new();
         let mut finish_reason: Option<String> = None;
+        let mut usage = None;
+        let mut response_id = None;
         stream_sse(response, |event| {
             if event == "[DONE]" {
                 return Ok(());
@@ -91,6 +93,15 @@ impl GoogleGenAiProvider {
                 serde_json::from_str(event).context("parse Google Generative AI stream event")?;
             if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
                 bail!("Google Generative AI stream error: {error}");
+            }
+            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_usage) {
+                usage = Some(raw_usage);
+            }
+            if response_id.is_none() {
+                response_id = payload
+                    .get("responseId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
             }
 
             let Some(candidate) = payload
@@ -186,6 +197,9 @@ impl GoogleGenAiProvider {
         Ok(Completion {
             text,
             tool_calls: calls,
+            usage,
+            stop_reason: finish_reason,
+            response_id,
         })
     }
 }
@@ -225,7 +239,9 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                     "parts": [{"text": content}],
                 }));
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut parts = Vec::new();
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));

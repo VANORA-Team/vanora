@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::model::{Completion, Message, ToolCall, ToolSpec};
 
-use super::{check_response, stream_sse};
+use super::{check_response, openai_responses_usage, stream_sse};
 
 /// Azure OpenAI Responses API client.
 ///
@@ -44,7 +44,9 @@ impl AzureOpenAiResponsesProvider {
         for message in messages {
             match message {
                 Message::User(content) => input.push(json!({"role": "user", "content": content})),
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => {
                     if !text.is_empty() {
                         input.push(json!({"role": "assistant", "content": text}));
                     }
@@ -114,6 +116,9 @@ impl AzureOpenAiResponsesProvider {
         let mut text = String::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut saw_terminal_response = false;
+        let mut usage = None;
+        let mut stop_reason = None;
+        let mut response_id = None;
         stream_sse(response, |event| {
             if event == "[DONE]" {
                 return Ok(());
@@ -173,6 +178,21 @@ impl AzureOpenAiResponsesProvider {
                             }
                         }
                     }
+                    usage = response.get("usage").and_then(openai_responses_usage);
+                    stop_reason = Some(if calls.is_empty() {
+                        response
+                            .get("incomplete_details")
+                            .and_then(|details| details.get("reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("stop")
+                            .to_owned()
+                    } else {
+                        "tool_use".to_owned()
+                    });
+                    response_id = response
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     saw_terminal_response = true;
                 }
                 Some("response.failed") => {
@@ -220,6 +240,9 @@ impl AzureOpenAiResponsesProvider {
         Ok(Completion {
             text,
             tool_calls: calls.into_values().collect(),
+            usage,
+            stop_reason,
+            response_id,
         })
     }
 }
