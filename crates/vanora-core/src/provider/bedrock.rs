@@ -110,6 +110,7 @@ impl BedrockProvider {
             inference_configuration(&self.model, model_record.as_ref(), options)?;
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
+        let request_metadata = bedrock_request_metadata(options)?;
         let request_messages = bedrock_messages(messages, cache_prompt, long_cache_ttl)?;
         let mut request_system = Vec::new();
         if !system.is_empty() {
@@ -123,6 +124,11 @@ impl BedrockProvider {
             .converse_stream()
             .model_id(&self.model)
             .inference_config(inference_config.clone());
+        if let Some(metadata) = request_metadata.as_ref() {
+            for (key, value) in metadata {
+                request = request.request_metadata(key.clone(), value.clone());
+            }
+        }
         for message in request_messages.iter().cloned() {
             request = request.messages(message);
         }
@@ -145,6 +151,7 @@ impl BedrockProvider {
                 &inference_config,
                 tool_config.as_ref(),
                 additional_model_request_fields.as_ref(),
+                request_metadata.as_ref(),
             )?;
             hook(&mut payload, &context).await?;
             let payload = payload
@@ -932,6 +939,7 @@ fn bedrock_request_payload(
     inference: &InferenceConfiguration,
     tool_config: Option<&ToolConfiguration>,
     additional_model_request_fields: Option<&Document>,
+    request_metadata: Option<&BTreeMap<String, String>>,
 ) -> Result<Value> {
     let mut payload = serde_json::Map::new();
     payload.insert("modelId".to_owned(), Value::String(model_id.to_owned()));
@@ -986,8 +994,34 @@ fn bedrock_request_payload(
             document_to_value(fields),
         );
     }
+    if let Some(metadata) = request_metadata {
+        payload.insert("requestMetadata".to_owned(), json!(metadata));
+    }
 
     Ok(Value::Object(payload))
+}
+
+fn bedrock_request_metadata(
+    options: &ProviderRequestOptions,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let Some(metadata) = options
+        .metadata
+        .as_ref()
+        .filter(|metadata| !metadata.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    metadata
+        .iter()
+        .map(|(key, value)| {
+            let value = value.as_str().with_context(|| {
+                format!("Bedrock request metadata value for key {key:?} must be a string")
+            })?;
+            Ok((key.clone(), value.to_owned()))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()
+        .map(Some)
 }
 
 fn bedrock_message_value(message: &BedrockMessage) -> Result<Value> {

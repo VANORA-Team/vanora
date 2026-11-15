@@ -540,6 +540,7 @@ impl ProviderClient {
                 "on_payload",
                 "on_response",
                 "on_provider_stream_event",
+                "metadata",
                 "temperature",
                 "max_tokens",
                 "tool_choice",
