@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use pi_core::{AgentEvent, ProviderApi, ProviderKind, RunConfig};
+use pi_core::{
+    AgentEvent, AgentSession, ProviderApi, ProviderKind, RunConfig, SessionId, SessionStore,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "pi", version, about = "Headless Rust coding agent")]
@@ -33,6 +35,14 @@ struct Args {
     /// Provider credential. Falls back to the provider-specific environment variable.
     #[arg(long)]
     api_key: Option<String>,
+
+    /// Resume a Rust Pi session by ID. New sessions are created by default.
+    #[arg(long)]
+    session: Option<SessionId>,
+
+    /// Run without saving a session.
+    #[arg(long, conflicts_with = "session")]
+    no_session: bool,
 
     /// Run once and print the assistant response (the current CLI is headless by default).
     #[arg(short, long)]
@@ -77,6 +87,7 @@ async fn run_cli() -> Result<()> {
         .or_else(|| env::var("PI_API_KEY").ok())
         .unwrap_or_default();
     let prompt = read_prompt(args.prompt)?;
+    let session_store = SessionStore::project(&args.tool_dir);
     let config = RunConfig {
         provider,
         api: args.api,
@@ -85,6 +96,16 @@ async fn run_cli() -> Result<()> {
         base_url: args.base_url,
         tool_dir: args.tool_dir,
     };
+    let mut agent = if args.no_session {
+        AgentSession::new(config)?
+    } else if let Some(id) = args.session {
+        AgentSession::resume(config, session_store, id)?
+    } else {
+        AgentSession::create(config, session_store)?
+    };
+    if let Some(id) = agent.session_id() {
+        eprintln!("session: {id}");
+    }
     let mut wrote_text = false;
     let mut stdout = io::stdout();
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -105,7 +126,7 @@ async fn run_cli() -> Result<()> {
         }
         Ok(())
     };
-    pi_core::run(config, prompt, &mut sink).await
+    agent.prompt(prompt, &mut sink).await
 }
 
 fn read_prompt(arguments: Vec<String>) -> Result<String> {
