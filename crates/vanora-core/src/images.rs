@@ -8,13 +8,12 @@ use std::{collections::BTreeMap, time::Duration};
 
 use reqwest::{
     Client,
-    header::{HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const OPENROUTER_IMAGES_API: &str = "openrouter-images";
-const OPENROUTER_PROVIDER: &str = "openrouter";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// An output modality supported by an image model.
@@ -148,6 +147,8 @@ pub struct ImagesCost {
     pub cache_read: f64,
     pub cache_write: f64,
     pub total: f64,
+    #[serde(default)]
+    pub total_from_provider: bool,
 }
 
 /// Structured response returned for both successful and failed requests.
@@ -201,9 +202,9 @@ pub async fn generate_images(
 ) -> AssistantImages {
     let mut result = AssistantImages::new(model);
 
-    if model.api != OPENROUTER_IMAGES_API || model.provider != OPENROUTER_PROVIDER {
+    if model.api != OPENROUTER_IMAGES_API {
         result.fail(format!(
-            "OpenRouter Images API requires api={OPENROUTER_IMAGES_API:?} and provider={OPENROUTER_PROVIDER:?}"
+            "OpenRouter Images API requires api={OPENROUTER_IMAGES_API:?}"
         ));
         return result;
     }
@@ -256,6 +257,7 @@ pub async fn generate_images(
     let response = match client
         .post(endpoint)
         .bearer_auth(api_key)
+        .header(ACCEPT, "application/json")
         .headers(headers)
         .json(&body)
         .send()
@@ -277,9 +279,7 @@ pub async fn generate_images(
         }
     };
     if !status.is_success() {
-        result.fail(format!(
-            "OpenRouter returned HTTP {status}: {response_body}"
-        ));
+        result.fail(format_http_error(status, &response_body));
         return result;
     }
 
@@ -405,6 +405,7 @@ fn parse_usage(raw: &Value, cost: &ImageModelCost) -> ImagesUsage {
             cache_read: cost_cache_read,
             cache_write: cost_cache_write,
             total: cost_input + cost_output + cost_cache_read + cost_cache_write,
+            total_from_provider: false,
         },
     }
 }
@@ -414,11 +415,52 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
 }
 
 fn format_api_error(error: &Value) -> String {
-    error
-        .get("message")
+    let code = error.get("code").and_then(Value::as_str);
+    let message = error.get("message").and_then(Value::as_str);
+    match (code, message) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        (Some(code), None) => code.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => error.to_string(),
+    }
+}
+
+fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let error = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_object);
+    let message = error
+        .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| error.to_string())
+        .unwrap_or_else(|| {
+            if body.trim().is_empty() {
+                "no response body".to_owned()
+            } else {
+                truncate_error_body(body)
+            }
+        });
+    let code_suffix = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+        .map(|code| format!(" ({code})"))
+        .unwrap_or_default();
+    format!("OpenRouter returned HTTP {status}: {message}{code_suffix}")
+}
+
+fn truncate_error_body(body: &str) -> String {
+    const MAX_ERROR_BODY_CHARS: usize = 4000;
+    match body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+        Some((end, _)) => format!(
+            "{}... [truncated {} chars]",
+            &body[..end],
+            body[end..].chars().count()
+        ),
+        None => body.to_owned(),
+    }
 }
 
 fn timestamp_millis() -> u64 {
