@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,13 +18,14 @@ use reqwest::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ClientIdentity, ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::find_model,
 };
 
-use super::{ThinkingBudgets, ThinkingLevel, ToolChoice, check_response};
+use super::{ThinkingBudgets, ThinkingLevel, ToolChoice};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -146,7 +147,7 @@ impl GoogleGenAiProvider {
             let metadata = response_metadata(&response);
             hook(&metadata, &call_context).await?;
         }
-        let response = check_response(response).await?;
+        let response = check_google_response(response, options.signal.as_ref()).await?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -302,9 +303,10 @@ pub(super) async fn send_google_request(
     base_url: &str,
     model_headers: &HeaderMap,
     provider_label: &str,
-) -> Result<Response> {
+) -> Result<GoogleResponse> {
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retries = 0_u32;
+    let body = serde_json::to_vec(body).context("encode Google request payload")?;
     loop {
         if options
             .signal
@@ -317,6 +319,10 @@ pub(super) async fn send_google_request(
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
         );
         match auth {
             GoogleRequestAuth::ApiKey(api_key) => {
@@ -358,18 +364,46 @@ pub(super) async fn send_google_request(
                 }
             }
         }
-        let mut request = client.post(endpoint.clone()).json(body).headers(headers);
-        if let Some(timeout_ms) = options.timeout_ms {
-            request = request.timeout(Duration::from_millis(timeout_ms));
-        }
-        let sent = if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
-                result = request.send() => result,
-            }
+        let wire_headers = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let started_at = Instant::now();
+        let sent = if let Some(transport) = options.http_transport.as_ref() {
+            let request = ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: endpoint.to_string(),
+                headers: wire_headers,
+                body: Some(body.clone()),
+                timeout_ms: options.timeout_ms,
+            };
+            let send = transport.send(request);
+            let response = await_google_send(send, options, provider_label).await;
+            response.map(|response| GoogleResponse::Injected {
+                response,
+                deadline: options
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .and_then(|timeout| started_at.checked_add(timeout)),
+                provider_label: provider_label.to_owned(),
+            })
         } else {
-            request.send().await
+            let mut request = client
+                .post(endpoint.clone())
+                .headers(headers)
+                .body(body.clone());
+            if let Some(timeout_ms) = options.timeout_ms {
+                request = request.timeout(Duration::from_millis(timeout_ms));
+            }
+            let send = async move { request.send().await.map_err(anyhow::Error::from) };
+            await_google_send(send, options, provider_label)
+                .await
+                .map(GoogleResponse::Reqwest)
         };
         match sent {
             Ok(response) if is_retryable_response(&response) && retries < max_retries => {
@@ -396,37 +430,145 @@ pub(super) async fn send_google_request(
     }
 }
 
-fn is_retryable_response(response: &Response) -> bool {
-    match response
-        .headers()
-        .get("x-should-retry")
-        .and_then(|value| value.to_str().ok())
-    {
+async fn await_google_send<F, T>(
+    send: F,
+    options: &ProviderRequestOptions,
+    provider_label: &str,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let send = async {
+        if let Some(timeout_ms) = options.timeout_ms {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), send)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "{provider_label} response headers timed out after {timeout_ms}ms"
+                    )
+                })?
+        } else {
+            send.await
+        }
+    };
+    if let Some(signal) = options.signal.as_ref() {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
+            result = send => result,
+        }
+    } else {
+        send.await
+    }
+}
+
+pub(super) enum GoogleResponse {
+    Reqwest(Response),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: Option<Instant>,
+        provider_label: String,
+    },
+}
+
+impl GoogleResponse {
+    pub(super) fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Reqwest(response) => response_metadata_from_reqwest(response),
+            Self::Injected { response, .. } => response.metadata.clone(),
+        }
+    }
+
+    pub(super) fn status(&self) -> u16 {
+        self.metadata().status
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        self.metadata()
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    pub(super) async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Reqwest(response) => response
+                .chunk()
+                .await
+                .context("read Google streaming response")
+                .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+            Self::Injected {
+                response,
+                deadline,
+                provider_label,
+            } => {
+                let next = response.body.next_chunk();
+                let chunk = if let Some(deadline) = *deadline {
+                    tokio::time::timeout_at(deadline.into(), next)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("{provider_label} response body timed out"))?
+                } else {
+                    next.await
+                };
+                chunk
+                    .transpose()
+                    .with_context(|| format!("read {provider_label} streaming response"))
+            }
+        }
+    }
+
+    pub(super) async fn read_all_body(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+        provider_label: &str,
+    ) -> Result<String> {
+        let mut body = Vec::new();
+        loop {
+            let next = self.next_chunk();
+            let chunk = if let Some(signal) = signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
+                    chunk = next => chunk?,
+                }
+            } else {
+                next.await?
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+fn is_retryable_response(response: &GoogleResponse) -> bool {
+    match response.header("x-should-retry").as_deref() {
         Some("true") => true,
         Some("false") => false,
         _ => {
-            let status = response.status().as_u16();
+            let status = response.status();
             matches!(status, 408 | 409 | 429) || status >= 500
         }
     }
 }
 
 fn retry_delay(
-    response: &Response,
+    response: &GoogleResponse,
     retry_index: u32,
     max_retry_delay_ms: Option<u64>,
 ) -> Result<Duration> {
     let server_delay = response
-        .headers()
-        .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
+        .header("retry-after-ms")
+        .as_deref()
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
         .or_else(|| {
             response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
+                .header("retry-after")
+                .as_deref()
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_secs)
         });
@@ -509,7 +651,7 @@ pub(super) fn google_identity_headers(
     headers
 }
 
-pub(super) fn response_metadata(response: &Response) -> ProviderResponse {
+fn response_metadata_from_reqwest(response: &Response) -> ProviderResponse {
     ProviderResponse {
         status: response.status().as_u16(),
         headers: response
@@ -525,14 +667,41 @@ pub(super) fn response_metadata(response: &Response) -> ProviderResponse {
     }
 }
 
+pub(super) fn response_metadata(response: &GoogleResponse) -> ProviderResponse {
+    response.metadata()
+}
+
+pub(super) async fn check_google_response(
+    mut response: GoogleResponse,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<GoogleResponse> {
+    if (200..300).contains(&response.status()) {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response
+        .read_all_body(signal, "Google Generative AI")
+        .await?;
+    bail!(
+        "provider returned HTTP {}: {body}",
+        google_status_label(status)
+    )
+}
+
+pub(super) fn google_status_label(status: u16) -> String {
+    reqwest::StatusCode::from_u16(status)
+        .map(|status| status.to_string())
+        .unwrap_or_else(|_| status.to_string())
+}
+
 pub(super) struct GoogleSseReader {
-    response: Response,
+    response: GoogleResponse,
     buffer: Vec<u8>,
     finished: bool,
 }
 
 impl GoogleSseReader {
-    pub(super) fn new(response: Response) -> Self {
+    pub(super) fn new(response: GoogleResponse) -> Self {
         Self {
             response,
             buffer: Vec::new(),
@@ -560,13 +729,10 @@ impl GoogleSseReader {
                 tokio::select! {
                     biased;
                     _ = signal.cancelled() => bail!("Google Generative AI request was aborted"),
-                    chunk = self.response.chunk() => chunk.context("read Google Generative AI stream")?,
+                    chunk = self.response.next_chunk() => chunk?,
                 }
             } else {
-                self.response
-                    .chunk()
-                    .await
-                    .context("read Google Generative AI stream")?
+                self.response.next_chunk().await?
             };
             let Some(chunk) = chunk else {
                 self.finished = true;

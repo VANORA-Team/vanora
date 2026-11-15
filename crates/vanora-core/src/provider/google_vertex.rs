@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, Url};
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
@@ -25,7 +25,10 @@ use crate::{
 };
 
 use super::{
-    google_genai::{GoogleRequestAuth, GoogleSseReader, response_metadata, send_google_request},
+    google_genai::{
+        GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label, response_metadata,
+        send_google_request,
+    },
     google_usage,
 };
 
@@ -240,7 +243,7 @@ impl GoogleVertexProvider {
             let metadata = response_metadata(&response);
             hook(&metadata, &call_context).await?;
         }
-        let response = check_vertex_response(response).await?;
+        let response = check_vertex_response(response, options.signal.as_ref()).await?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -670,15 +673,15 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
         || id.contains("gemma-4")
 }
 
-async fn check_vertex_response(response: Response) -> Result<Response> {
-    if response.status().is_success() {
+async fn check_vertex_response(
+    mut response: GoogleResponse,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<GoogleResponse> {
+    if (200..300).contains(&response.status()) {
         return Ok(response);
     }
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .context("read Google Vertex AI error response")?;
+    let status = google_status_label(response.status());
+    let body = response.read_all_body(signal, "Google Vertex AI").await?;
     match serde_json::from_str::<Value>(&body) {
         Ok(error) => bail!(
             "Google Vertex AI returned HTTP {status}: {}",
