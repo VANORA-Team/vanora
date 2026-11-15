@@ -23,4 +23,5 @@ aws-smithy-types.workspace = true
 globset.workspace = true
 ignore.workspace = true
 regex.workspace = true
+zstd.workspace = true
 

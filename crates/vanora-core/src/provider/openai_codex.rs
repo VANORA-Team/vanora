@@ -53,6 +53,7 @@ use crate::{
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
+const CODEX_REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 const CODEX_PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const CODEX_WEBSOCKET_CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -746,7 +747,7 @@ impl OpenAiCodexResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let headers = codex_request_headers(
+        let mut headers = codex_request_headers(
             model_headers,
             options,
             api_key,
@@ -754,8 +755,20 @@ impl OpenAiCodexResponsesProvider {
             session_id,
             false,
         )?;
+        let uncompressed_body =
+            serde_json::to_vec(request_body).context("encode OpenAI Codex request")?;
+        let body =
+            match zstd::bulk::compress(&uncompressed_body, CODEX_REQUEST_COMPRESSION_ZSTD_LEVEL) {
+                Ok(compressed_body) => {
+                    insert_codex_header(&mut headers, "content-encoding", "zstd")?;
+                    compressed_body
+                }
+                // Pi falls back to its original JSON body if zstd is unavailable or
+                // compression fails. Keep the same behavior and omit the generated
+                // encoding header in that case.
+                Err(_) => uncompressed_body,
+            };
         let wire_headers = header_map_to_wire(&headers);
-        let body = serde_json::to_vec(request_body).context("encode OpenAI Codex request")?;
         let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
         let removes_model_default = options.headers.as_ref().is_some_and(|headers| {
             headers.iter().any(|(name, value)| {

@@ -25,6 +25,7 @@ aws-smithy-types = "=1.9.4"
 globset = "=0.4.20"
 ignore = "=0.4.33"
 regex = "=1.13.1"
+zstd = { version = "=0.13.3", default-features = false }
 fs2 = "=0.4.3"
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 sha2 = "=0.11.1"
