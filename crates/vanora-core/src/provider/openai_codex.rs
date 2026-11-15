@@ -1388,7 +1388,7 @@ fn codex_http_error_message(status: u16, body: &str) -> String {
             .get("plan_type")
             .and_then(Value::as_str)
             .filter(|plan| !plan.is_empty())
-            .map(|plan| format!(" ({})", plan.to_lowercase()))
+            .map(|plan| format!(" ({} plan)", plan.to_lowercase()))
             .unwrap_or_default();
         let when = error
             .get("resets_at")
