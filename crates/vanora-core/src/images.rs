@@ -7,9 +7,11 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    hash::{Hash, Hasher},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -355,11 +357,7 @@ pub async fn generate_images(
             Ok(Some(next_body)) => body = next_body,
             Ok(None) => {}
             Err(error) => {
-                fail_or_abort(
-                    &mut result,
-                    options,
-                    format!("OpenRouter Images payload hook: {error}"),
-                );
+                fail_or_abort(&mut result, options, error);
                 return result;
             }
         }
@@ -403,11 +401,7 @@ pub async fn generate_images(
             headers: response.headers,
         };
         if let Err(error) = on_response(info, model.clone()).await {
-            fail_or_abort(
-                &mut result,
-                options,
-                format!("OpenRouter Images response hook: {error}"),
-            );
+            fail_or_abort(&mut result, options, error);
             return result;
         }
     }
@@ -749,9 +743,22 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
 
 fn backoff_delay(retry_index: u32) -> Duration {
     let base_seconds = (0.5_f64 * 2_f64.powi(retry_index.min(4) as i32)).min(8.0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    retry_index.hash(&mut hasher);
-    let jitter = 0.75 + (hasher.finish() % 2_500) as f64 / 10_000.0;
+    // Pi's retry helper randomizes each retry in the range [0.75, 1.0) of
+    // the exponential delay. Mix the clock with an atomic sequence so
+    // concurrent requests do not all use the same deterministic delay.
+    static JITTER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or_default();
+    let sequence = JITTER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut sample = now
+        ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(retry_index).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    sample ^= sample >> 12;
+    sample ^= sample << 25;
+    sample ^= sample >> 27;
+    let jitter = 0.75 + (sample.wrapping_mul(0x2545_F491_4F6C_DD1D) % 2_500) as f64 / 10_000.0;
     Duration::from_secs_f64(base_seconds * jitter)
 }
 
@@ -784,7 +791,13 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
     let value = url.strip_prefix("data:")?;
     let (metadata, data) = value.split_once(',')?;
     let (mime_type, encoding) = metadata.split_once(';')?;
-    if mime_type.is_empty() || encoding != "base64" || data.is_empty() {
+    if mime_type.is_empty()
+        || encoding != "base64"
+        || data.is_empty()
+        || data
+            .chars()
+            .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+    {
         return None;
     }
     Some((mime_type, data))
