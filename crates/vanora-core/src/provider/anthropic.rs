@@ -835,6 +835,7 @@ impl AnthropicProvider {
         let mut usage: Option<ProviderUsage> = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut response_model_matches = true;
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
@@ -862,6 +863,9 @@ impl AnthropicProvider {
                     usage = Some(ProviderUsage::default());
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                        if let Some(response_model) = message.get("model").and_then(Value::as_str) {
+                            response_model_matches = response_model == self.model.as_str();
+                        }
                         if let Some(raw_usage) = message.get("usage") {
                             update_usage(&mut usage, raw_usage);
                         }
@@ -998,6 +1002,7 @@ impl AnthropicProvider {
             bail!("Anthropic stream ended before message_stop");
         }
         let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
+        let should_record_thread = response_model_matches && stop_reason != "error";
         let tool_calls = calls
             .into_iter()
             .map(PartialToolCall::finish)
@@ -1012,7 +1017,8 @@ impl AnthropicProvider {
             stop_reason: Some(stop_reason),
             response_id,
         };
-        if options.disable_continuation != Some(true)
+        if should_record_thread
+            && options.disable_continuation != Some(true)
             && let Some(prepared) = prepared_thread.as_ref()
         {
             record_anthropic_thread_reply(
@@ -1857,57 +1863,117 @@ fn anthropic_backoff_delay(retry_index: u32) -> Duration {
 }
 
 fn parse_anthropic_retry_date_ms(value: &str) -> Option<f64> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1_i64,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+    // Pi delegates this to Date.parse, which also accepts the obsolete RFC 850
+    // and ANSI C asctime forms in addition to IMF-fixdate.
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, fields)) = value.split_once(", ") {
+        let fields = fields.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<u32>().ok()?;
+            let month = parse_anthropic_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<u32>().ok()?,
+                parse_anthropic_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<u32>().ok()?,
+            parse_anthropic_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
     };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut time_parts = parts.next()?.split(':');
-    let hour = time_parts.next()?.parse::<i64>().ok()?;
-    let minute = time_parts.next()?.parse::<i64>().ok()?;
-    let second = time_parts.next()?.parse::<i64>().ok()?;
-    if parts.next()? != "GMT"
-        || time_parts.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
+    let (hour, minute, second) = parse_anthropic_time(time)?;
+    if !(1601..=9999).contains(&year)
+        || day == 0
+        || day > anthropic_days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
 
-    let year_adjusted = year - i64::from(month <= 2);
-    let era = if year_adjusted >= 0 {
-        year_adjusted
-    } else {
-        year_adjusted - 399
-    } / 400;
-    let year_of_era = year_adjusted - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let target_seconds = (anthropic_days_from_civil(year, month, day) as f64 * 86_400.0)
+        + f64::from(hour * 3_600 + minute * 60 + second);
     let now_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs_f64();
-    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+    Some((target_seconds - now_seconds) * 1000.0)
+}
+
+fn parse_anthropic_month(month: &str) -> Option<u32> {
+    match month {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_anthropic_time(time: &str) -> Option<(u32, u32, u32)> {
+    let mut fields = time.split(':');
+    let result = (
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+    );
+    fields.next().is_none().then_some(result)
+}
+
+fn anthropic_days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
+fn anthropic_days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 async fn sleep_anthropic_retry(
