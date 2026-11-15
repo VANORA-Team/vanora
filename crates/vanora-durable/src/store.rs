@@ -426,6 +426,7 @@ impl DurableStore {
                 started_at_ms: None,
                 ended_at_ms: None,
                 restarts: 0,
+                memos: Default::default(),
             };
             let seq = next_seq(transaction)?;
             insert_task(transaction, &record, seq)?;
@@ -474,6 +475,34 @@ impl DurableStore {
             )
             .optional()?;
         record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Read or establish a task's first-writer-wins memo while it is running.
+    pub(crate) fn task_memo(
+        &self,
+        id: DurableTaskId,
+        name: &str,
+        candidate: Option<Value>,
+    ) -> Result<Option<Value>> {
+        self.transaction(|transaction| {
+            let mut task = load_task(transaction, id)?;
+            if task.state.status() != TaskStatus::Running {
+                bail!("Durable task {id} has no active invocation");
+            }
+            if candidate.is_some() && task.abort_requested {
+                bail!("Durable task {id} is aborting and cannot change memos");
+            }
+            if let Some(value) = task.memos.get(name) {
+                return Ok(Some(value.clone()));
+            }
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            task.memos.insert(name.to_owned(), candidate.clone());
+            let seq = next_seq(transaction)?;
+            update_task(transaction, &task, seq)?;
+            Ok(Some(candidate))
+        })
     }
 
     /// Read task records in creation order, optionally scoped to one conversation.
@@ -625,6 +654,7 @@ impl DurableStore {
                     if !outcome.is_success() {
                         cascade_abort_owned_children(transaction, id, None, seq)?;
                     }
+                    task.memos.clear();
                     task.state = if has_live_children(transaction, id)? {
                         TaskState::Completing { outcome }
                     } else {
@@ -737,7 +767,7 @@ impl DurableStore {
     /// Recover task invocations left by a process exit. Call before scheduling
     /// after startup; the store's owner lock ensures only one process can
     /// perform recovery or claim work at a time.
-    pub fn recover_running_tasks(&self, restart_limit: u32) -> Result<usize> {
+    pub fn recover_after_restart(&self, restart_limit: u32) -> Result<usize> {
         if restart_limit == 0 {
             bail!("task restart limit must be positive");
         }
@@ -774,6 +804,7 @@ impl DurableStore {
                                 task.ended_at_ms = Some(now_ms());
                                 TaskState::Terminal { outcome }
                             };
+                            task.memos.clear();
                             failed_roots.push(task.id);
                         } else {
                             task.state = TaskState::Pending { checkpoint, wake };

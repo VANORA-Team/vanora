@@ -185,6 +185,7 @@ impl TaskRuntime {
             started_at_ms: None,
             ended_at_ms: None,
             restarts: 0,
+            memos: Default::default(),
         };
         effects.children.push(child.clone());
         Ok(child)
@@ -254,6 +255,22 @@ impl TaskRuntime {
             outcomes.push(outcome);
         }
         Ok(outcomes)
+    }
+
+    /// Read a durable memo written by this task's earlier invocation.
+    pub fn memo(&self, name: &str) -> Result<Option<Value>> {
+        let _effects = self.lock_effects()?;
+        self.ensure_active()?;
+        self.store.task_memo(self.task_id, name, None)
+    }
+
+    /// Store `candidate` if no value exists, then return the committed winner.
+    pub fn memo_or_store(&self, name: &str, candidate: Value) -> Result<Value> {
+        let _effects = self.lock_effects()?;
+        self.ensure_active()?;
+        self.store
+            .task_memo(self.task_id, name, Some(candidate))?
+            .with_context(|| format!("Durable task memo {name:?} was not stored"))
     }
 
     fn take_effects(&self) -> Result<PhaseEffects> {
@@ -330,7 +347,7 @@ impl Harness {
         restart_limit: u32,
     ) -> Result<Self> {
         let store = DurableStore::open(path)?;
-        store.recover_running_tasks(restart_limit)?;
+        store.recover_after_restart(restart_limit)?;
         Ok(Self::with_store(store, registry))
     }
 
