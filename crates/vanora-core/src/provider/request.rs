@@ -615,7 +615,7 @@ impl ProviderRequestOptions {
         if self.temperature.is_some() {
             names.push("temperature");
         }
-        if self.max_tokens.is_some_and(|value| value > 0) {
+        if self.max_tokens.is_some() {
             names.push("max_tokens");
         }
         if self
