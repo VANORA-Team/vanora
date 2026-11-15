@@ -47,7 +47,8 @@ impl AnthropicProvider {
     {
         let is_oauth_token = self.api_key.starts_with("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
-        add_conversation_cache_control(&mut request_messages);
+        let cache_control = prompt_cache_control(&self.model);
+        add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let mut tool_definitions = tools
             .iter()
             .map(|tool| {
@@ -62,8 +63,10 @@ impl AnthropicProvider {
                 })
             })
             .collect::<Vec<_>>();
-        if let Some(last_tool) = tool_definitions.last_mut() {
-            last_tool["cache_control"] = json!({"type": "ephemeral"});
+        if let (Some(last_tool), Some(cache_control)) =
+            (tool_definitions.last_mut(), &cache_control)
+        {
+            last_tool["cache_control"] = cache_control.clone();
         }
         let max_tokens = find_static_model("anthropic", &self.model)
             .map(|model| model.max_output_tokens)
@@ -77,18 +80,24 @@ impl AnthropicProvider {
         if is_oauth_token || !system.is_empty() {
             let mut system_blocks = Vec::new();
             if is_oauth_token {
-                system_blocks.push(json!({
+                let mut block = json!({
                     "type": "text",
-                    "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-                    "cache_control": {"type": "ephemeral"}
-                }));
+                    "text": "You are Claude Code, Anthropic's official CLI for Claude."
+                });
+                if let Some(cache_control) = &cache_control {
+                    block["cache_control"] = cache_control.clone();
+                }
+                system_blocks.push(block);
             }
             if !system.is_empty() {
-                system_blocks.push(json!({
+                let mut block = json!({
                     "type": "text",
-                    "text": system,
-                    "cache_control": {"type": "ephemeral"}
-                }));
+                    "text": system
+                });
+                if let Some(cache_control) = &cache_control {
+                    block["cache_control"] = cache_control.clone();
+                }
+                system_blocks.push(block);
             }
             request_body["system"] = Value::Array(system_blocks);
         }
@@ -364,7 +373,30 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
     result
 }
 
-fn add_conversation_cache_control(messages: &mut [Value]) {
+fn prompt_cache_control(model: &str) -> Option<Value> {
+    let vanora_retention = std::env::var("VANORA_CACHE_RETENTION").ok();
+    let pi_retention = std::env::var("PI_CACHE_RETENTION").ok();
+    if vanora_retention.as_deref() == Some("none") {
+        return None;
+    }
+    let wants_long_retention =
+        vanora_retention.as_deref() == Some("long") || pi_retention.as_deref() == Some("long");
+    let supports_long_retention = find_static_model("anthropic", model)
+        .and_then(|model| model.compat.as_ref())
+        .and_then(|compat| compat.get("supportsLongCacheRetention"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if wants_long_retention && supports_long_retention {
+        Some(json!({"type": "ephemeral", "ttl": "1h"}))
+    } else {
+        Some(json!({"type": "ephemeral"}))
+    }
+}
+
+fn add_conversation_cache_control(messages: &mut [Value], cache_control: Option<&Value>) {
+    let Some(cache_control) = cache_control else {
+        return;
+    };
     let Some(last_message) = messages.last_mut() else {
         return;
     };
@@ -379,14 +411,14 @@ fn add_conversation_cache_control(messages: &mut [Value]) {
             *content = json!([{
                 "type": "text",
                 "text": text,
-                "cache_control": {"type": "ephemeral"}
+                "cache_control": cache_control
             }]);
         }
         Value::Array(blocks) => {
             if let Some(last_block) = blocks.last_mut()
                 && let Some(block) = last_block.as_object_mut()
             {
-                block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                block.insert("cache_control".into(), cache_control.clone());
             }
         }
         _ => {}
