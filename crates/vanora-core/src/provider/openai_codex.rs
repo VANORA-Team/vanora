@@ -2731,10 +2731,12 @@ fn response_message_text(item: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|block| {
-            block
-                .get("text")
-                .or_else(|| block.get("refusal"))
-                .and_then(Value::as_str)
+            let content = if block.get("type").and_then(Value::as_str) == Some("output_text") {
+                block.get("text")
+            } else {
+                block.get("refusal")
+            };
+            content.and_then(Value::as_str)
         })
         .collect::<Vec<_>>()
         .join("")
