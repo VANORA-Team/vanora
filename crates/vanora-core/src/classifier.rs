@@ -1,9 +1,15 @@
 //! Public types and provider contract for structured classifier models.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 /// A classifier API supported by Pi's current built-in provider catalog.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -234,6 +240,10 @@ pub struct ClassifierResult {
 /// Per-request settings shared by classifier APIs.
 #[derive(Clone, Default)]
 pub struct ClassifierOptions {
+    /// Abort this request, including an in-flight HTTP exchange or retry delay.
+    pub signal: Option<ClassifierSignal>,
+    /// User-Agent and provider attribution headers for this caller.
+    pub identity: Option<ClassifierClientIdentity>,
     /// Explicit API key. Provider configuration may supply one when this is absent.
     pub api_key: Option<String>,
     /// Header overrides applied after model-specific default headers.
@@ -248,6 +258,168 @@ pub struct ClassifierOptions {
     pub max_retry_delay: Option<Duration>,
     /// Probability temperature used by APIs that support it.
     pub temperature: Option<f64>,
+}
+
+/// Cloneable, cooperative cancellation signal for classifier requests.
+#[derive(Clone, Debug)]
+pub struct ClassifierSignal {
+    cancelled: watch::Sender<bool>,
+}
+
+impl ClassifierSignal {
+    /// Create a signal that has not been aborted.
+    pub fn new() -> Self {
+        let (cancelled, _) = watch::channel(false);
+        Self { cancelled }
+    }
+
+    /// Abort all classifier requests using a clone of this signal.
+    pub fn abort(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    /// Return whether this signal has already been aborted.
+    pub fn is_aborted(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    async fn aborted(&self) {
+        let mut receiver = self.cancelled.subscribe();
+        loop {
+            if *receiver.borrow_and_update() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for ClassifierSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// User-Agent format used by classifier provider requests.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClassifierUserAgent {
+    /// A short product-only value (`vanora`).
+    Short,
+    /// A detailed value including package version, platform, Rust runtime, and architecture.
+    Detailed,
+    /// Use this exact User-Agent value.
+    Custom(String),
+}
+
+/// Provider attribution sent by APIs that recognize client metadata.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierAttribution {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+}
+
+/// Configurable caller identity, matching pi-ai's `ClientIdentity` fields.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierClientIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<ClassifierUserAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<ClassifierAttribution>,
+}
+
+impl ClassifierClientIdentity {
+    /// Format this identity's User-Agent. The default is the detailed Vanora identity.
+    pub fn format_user_agent(&self) -> String {
+        match self.user_agent.as_ref() {
+            Some(ClassifierUserAgent::Short) => "vanora".to_owned(),
+            Some(ClassifierUserAgent::Custom(value)) => value.clone(),
+            Some(ClassifierUserAgent::Detailed) | None => format!(
+                "vanora/{} ({}; rust; {})",
+                self.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        }
+    }
+}
+
+/// Race an adapter operation against its optional abort signal.
+pub(crate) async fn with_signal<T>(
+    signal: Option<&ClassifierSignal>,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => None,
+            result = operation => Some(result),
+        },
+        None => Some(operation.await),
+    }
+}
+
+/// Build the common aborted classifier result.
+pub(crate) fn aborted_result(model: &ClassifierModel) -> ClassifierResult {
+    ClassifierResult {
+        api: model.api,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        answers: BTreeMap::new(),
+        usage: None,
+        stop_reason: ClassifierStopReason::Aborted,
+        error_message: None,
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or_default(),
+    }
+}
+
+/// Identity headers shared by the HTTP classifier adapters. They are inserted before model and
+/// request headers so the latter retain pi-ai's documented override order.
+pub(crate) fn identity_headers(
+    model: &ClassifierModel,
+    identity: Option<&ClassifierClientIdentity>,
+) -> BTreeMap<String, String> {
+    let identity = identity.cloned().unwrap_or_default();
+    let mut headers = BTreeMap::from([("user-agent".to_owned(), identity.format_user_agent())]);
+    let Some(attribution) = identity.attribution else {
+        return headers;
+    };
+
+    let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    if openrouter {
+        headers.insert("HTTP-Referer".to_owned(), attribution.url);
+        headers.insert("X-OpenRouter-Title".to_owned(), attribution.name);
+        if !attribution.categories.is_empty() {
+            headers.insert(
+                "X-OpenRouter-Categories".to_owned(),
+                attribution.categories.join(","),
+            );
+        }
+    } else if model.provider == "nvidia" || model.base_url.contains("integrate.api.nvidia.com") {
+        let mut chars = attribution.name.chars();
+        let origin = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        headers.insert("X-BILLING-INVOKE-ORIGIN".to_owned(), origin);
+    } else if model.provider == "opencode"
+        || model.provider == "opencode-go"
+        || model.base_url.contains("opencode.ai")
+    {
+        headers.insert("x-opencode-client".to_owned(), attribution.name);
+    }
+    headers
 }
 
 /// Boxed asynchronous classifier result future, kept object-safe for API dispatch.

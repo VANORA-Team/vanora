@@ -185,7 +185,7 @@ impl GoogleGenAiProvider {
             .context("Google Generative AI stream ended without a finish reason")?;
         let stop_reason = match reason {
             "STOP" => "stop",
-            "MAX_TOKENS" | "CONTINUATION" => "length",
+            "MAX_TOKENS" => "length",
             // These are the error-producing FinishReason values in Pi's
             // google-shared adapter. Completion has no error-message field, so
             // preserve the provider's reason in the returned error.

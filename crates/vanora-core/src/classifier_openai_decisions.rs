@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierInputModality, ClassifierModel,
     ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
-    ClassifierStopReason, parse_usage,
+    ClassifierStopReason, aborted_result, identity_headers, parse_usage, with_signal,
 };
 
 const LABEL: &str = "OpenAI Decisions";
@@ -32,31 +32,35 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
-            let mut result = empty_result(model);
-            match classify_request(model, context, options).await {
-                Ok(body) => {
-                    if let Some(object) = body.as_object() {
-                        // Keep provider usage even when a later answer validation fails.
-                        result.usage = parse_usage(object.get("usage"), model);
-                        match parse_answers(object.get("answers"), context) {
-                            Ok(answers) => result.answers = answers,
-                            Err(error) => {
-                                result.stop_reason = ClassifierStopReason::Error;
-                                result.error_message = Some(error);
+            with_signal(options.signal.as_ref(), async {
+                let mut result = empty_result(model);
+                match classify_request(model, context, options).await {
+                    Ok(body) => {
+                        if let Some(object) = body.as_object() {
+                            // Keep provider usage even when a later answer validation fails.
+                            result.usage = parse_usage(object.get("usage"), model);
+                            match parse_answers(object.get("answers"), context) {
+                                Ok(answers) => result.answers = answers,
+                                Err(error) => {
+                                    result.stop_reason = ClassifierStopReason::Error;
+                                    result.error_message = Some(error);
+                                }
                             }
+                        } else {
+                            result.stop_reason = ClassifierStopReason::Error;
+                            result.error_message =
+                                Some(format!("{LABEL} returned an unexpected response"));
                         }
-                    } else {
+                    }
+                    Err(error) => {
                         result.stop_reason = ClassifierStopReason::Error;
-                        result.error_message =
-                            Some(format!("{LABEL} returned an unexpected response"));
+                        result.error_message = Some(error);
                     }
                 }
-                Err(error) => {
-                    result.stop_reason = ClassifierStopReason::Error;
-                    result.error_message = Some(error);
-                }
-            }
-            result
+                result
+            })
+            .await
+            .unwrap_or_else(|| aborted_result(model))
         })
     }
 }
@@ -223,17 +227,9 @@ fn request_headers(
     api_key: &str,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    // ClassifierOptions does not currently expose Pi's configurable ClientIdentity.
-    insert_header(
-        &mut headers,
-        "user-agent",
-        &format!(
-            "vanora/{} ({}; rust; {})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-    )?;
+    for (name, value) in identity_headers(model, options.identity.as_ref()) {
+        insert_header(&mut headers, &name, &value)?;
+    }
     insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
     insert_header(&mut headers, "content-type", "application/json")?;
     for (name, value) in &model.headers {

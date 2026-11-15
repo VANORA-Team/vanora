@@ -11,7 +11,7 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::{openai_chat_usage, stream_sse};
+use super::openai_chat_usage;
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
@@ -141,9 +141,9 @@ impl MistralProvider {
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
+        stream_mistral_sse(response, |event| {
             if event.trim() == "[DONE]" {
-                return Ok(());
+                return Ok(false);
             }
             let payload: Value =
                 serde_json::from_str(event).context("parse Mistral streaming event")?;
@@ -165,7 +165,7 @@ impl MistralProvider {
             };
 
             let Some(choice) = choices.first() else {
-                return Ok(());
+                return Ok(true);
             };
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
                 && !reason.is_empty()
@@ -174,7 +174,7 @@ impl MistralProvider {
             }
 
             let Some(delta) = choice.get("delta") else {
-                return Ok(());
+                return Ok(true);
             };
             if let Some(content) = delta.get("content") {
                 match content {
@@ -206,7 +206,7 @@ impl MistralProvider {
                     merge_tool_delta(&mut tool_calls, tool_delta)?;
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .await?;
 
@@ -231,6 +231,64 @@ impl MistralProvider {
             response_id,
         })
     }
+}
+
+/// Mistral's upstream adapter accepts all SSE line endings, combines repeated
+/// `data:` fields, and stops consuming the response once it sees `[DONE]`.
+async fn stream_mistral_sse<F>(mut response: Response, mut on_event: F) -> Result<()>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    let mut buffer = Vec::<u8>::new();
+    while let Some(chunk) = response.chunk().await.context("read Mistral stream")? {
+        buffer.extend_from_slice(&chunk);
+        while let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&buffer) {
+            let frame = buffer.drain(..frame_end).collect::<Vec<_>>();
+            buffer.drain(..delimiter_len);
+            if let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&frame))
+                && !on_event(&data)?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    if !buffer.is_empty()
+        && let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&buffer))
+    {
+        on_event(&data)?;
+    }
+    Ok(())
+}
+
+fn find_mistral_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    let mut index = 0;
+    while index < buffer.len() {
+        if !matches!(buffer[index], b'\r' | b'\n') {
+            index += 1;
+            continue;
+        }
+        let first_len =
+            usize::from(buffer[index] == b'\r' && buffer.get(index + 1) == Some(&b'\n')) + 1;
+        let next = index + first_len;
+        if next < buffer.len() && matches!(buffer[next], b'\r' | b'\n') {
+            let second_len =
+                usize::from(buffer[next] == b'\r' && buffer.get(next + 1) == Some(&b'\n')) + 1;
+            return Some((index, first_len + second_len));
+        }
+        index = next;
+    }
+    None
+}
+
+fn mistral_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .split(['\r', '\n'])
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start)
+        .collect::<Vec<_>>();
+    let data = data.join("\n");
+    (!data.trim().is_empty()).then(|| data.trim().to_owned())
 }
 
 fn mistral_usage(value: &Value) -> Option<ProviderUsage> {

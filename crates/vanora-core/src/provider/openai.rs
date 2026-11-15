@@ -35,27 +35,40 @@ impl OpenAiProvider {
         if !system.is_empty() {
             input.push(json!({"role": "system", "content": system}));
         }
-        for message in messages {
+        for (message_index, message) in messages.iter().enumerate() {
             match message {
                 Message::User(content) => {
-                    input.push(json!({"role": "user", "content": content}));
+                    input.push(json!({
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": content}]
+                    }));
                 }
                 Message::Assistant {
                     text, tool_calls, ..
                 } => {
                     if !text.is_empty() {
-                        input.push(json!({"role": "assistant", "content": text}));
+                        input.push(json!({
+                            "type": "message",
+                            "id": format!("msg_pi_{message_index}"),
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{
+                                "type": "output_text",
+                                "text": text,
+                                "annotations": []
+                            }]
+                        }));
                     }
                     for call in tool_calls {
                         let (call_id, item_id) = split_responses_tool_call_id(&call.id);
                         let mut item = json!({
                             "type": "function_call",
-                            "call_id": call_id,
+                            "call_id": normalize_responses_id(call_id),
                             "name": call.name,
                             "arguments": call.input.to_string()
                         });
                         if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
-                            item["id"] = json!(item_id);
+                            item["id"] = json!(normalize_responses_item_id(item_id));
                         }
                         input.push(item);
                     }
@@ -66,7 +79,7 @@ impl OpenAiProvider {
                     let (call_id, _) = split_responses_tool_call_id(id);
                     input.push(json!({
                         "type": "function_call_output",
-                        "call_id": call_id,
+                        "call_id": normalize_responses_id(call_id),
                         "output": content
                     }));
                 }
@@ -80,8 +93,7 @@ impl OpenAiProvider {
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.input_schema,
-                    "strict": false
+                    "parameters": tool.input_schema
                 })
             })
             .collect::<Vec<_>>();
@@ -272,7 +284,7 @@ impl OpenAiProvider {
                         other => bail!("unknown OpenAI Responses status {other:?}"),
                     });
                     if stop_reason.as_deref() == Some("stop") && !calls.is_empty() {
-                        stop_reason = Some("tool_use".to_owned());
+                        stop_reason = Some("toolUse".to_owned());
                     }
                     terminal = true;
                 }
@@ -456,6 +468,30 @@ where
 fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {
     id.split_once('|')
         .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+}
+
+fn normalize_responses_id(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect::<String>()
+        .trim_end_matches('_')
+        .to_owned()
+}
+
+fn normalize_responses_item_id(id: &str) -> String {
+    let id = normalize_responses_id(id);
+    if id.starts_with("fc_") {
+        id
+    } else {
+        format!("fc_{id}").chars().take(64).collect()
+    }
 }
 
 fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {

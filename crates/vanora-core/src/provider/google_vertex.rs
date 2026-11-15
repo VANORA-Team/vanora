@@ -258,7 +258,7 @@ impl GoogleVertexProvider {
         let stop_reason = match reason {
             "STOP" if calls.is_empty() => "stop",
             "STOP" => "toolUse",
-            "MAX_TOKENS" | "CONTINUATION" => "length",
+            "MAX_TOKENS" => "length",
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"

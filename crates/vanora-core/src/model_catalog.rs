@@ -1,12 +1,21 @@
-//! Static chat model metadata copied from Pi's provider catalog definitions.
+//! Static and dynamically discovered chat model metadata following Pi's catalog sources.
 //!
-//! This catalog intentionally contains only entries whose identity and metadata are
-//! declared in the checked-in Pi sources. Provider listings backed by models.dev,
-//! OpenRouter, Vercel AI Gateway, NVIDIA, Radius, or another live source belong in
-//! model discovery and are not guessed here.
+//! Static entries contain only models declared in checked-in Pi sources. Runtime
+//! discovery lives in [`discovery`] and follows Pi's provider catalog endpoint;
+//! the individual build-time feeds are not guessed or synthesized here.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+mod discovery;
+pub use discovery::{
+    DEFAULT_REMOTE_CATALOG_URL, REMOTE_CATALOG_REFRESH_INTERVAL_MS,
+    REMOTE_CATALOG_REQUEST_TIMEOUT_MS, RemoteCatalogRefresh, RemoteCatalogRefreshOptions,
+    RemoteCatalogRefreshState, RemoteModelCatalogCache, RemoteModelCatalogClient,
+    RemoteRawTypedModel, TypedProviderCatalog, merge_provider_classifier_models,
+    merge_provider_image_models, merge_provider_models, parse_provider_catalog,
+    parse_remote_model_catalog_cache, parse_typed_provider_catalog,
+};
 
 use serde::{Deserialize, Serialize};
 

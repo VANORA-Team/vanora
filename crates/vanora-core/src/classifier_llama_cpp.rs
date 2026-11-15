@@ -19,7 +19,8 @@ use tokio::sync::OnceCell;
 
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
-    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierStopReason,
+    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierStopReason, aborted_result,
+    identity_headers, with_signal,
 };
 
 const LABEL: &str = "llama.cpp";
@@ -48,15 +49,19 @@ impl ClassifierProvider for LlamaCppClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
-            let mut result = empty_result(model);
-            match classify_request(model, context, options).await {
-                Ok(answers) => result.answers = answers,
-                Err(message) => {
-                    result.stop_reason = ClassifierStopReason::Error;
-                    result.error_message = Some(message);
+            with_signal(options.signal.as_ref(), async {
+                let mut result = empty_result(model);
+                match classify_request(model, context, options).await {
+                    Ok(answers) => result.answers = answers,
+                    Err(message) => {
+                        result.stop_reason = ClassifierStopReason::Error;
+                        result.error_message = Some(message);
+                    }
                 }
-            }
-            result
+                result
+            })
+            .await
+            .unwrap_or_else(|| aborted_result(model))
         })
     }
 }
@@ -151,16 +156,9 @@ fn request_headers(
     options: &ClassifierOptions,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    insert_header(
-        &mut headers,
-        "user-agent",
-        &format!(
-            "vanora/{} ({}; rust; {})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-    )?;
+    for (name, value) in identity_headers(model, options.identity.as_ref()) {
+        insert_header(&mut headers, &name, &value)?;
+    }
     insert_header(&mut headers, "content-type", "application/json")?;
     if let Some(api_key) = options.api_key.as_deref().filter(|key| !key.is_empty()) {
         insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;

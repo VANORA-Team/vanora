@@ -4,7 +4,14 @@
 //! the provider registry. Its public types describe only the inputs and output
 //! needed by image generation.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    hash::{Hash, Hasher},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use reqwest::{
     Client,
@@ -12,6 +19,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::sleep;
+
+use crate::CancellationToken;
 
 const OPENROUTER_IMAGES_API: &str = "openrouter-images";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -95,12 +105,75 @@ pub struct ImagesContext {
 }
 
 /// Per-request authentication and transport options.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct ImagesOptions {
     pub api_key: Option<String>,
-    /// Additional headers override model-level headers with the same name.
-    pub headers: BTreeMap<String, String>,
+    /// Additional headers override model-level headers; `None` removes a model header.
+    pub headers: BTreeMap<String, Option<String>>,
     pub timeout: Option<Duration>,
+    /// Number of retries for retryable transport and HTTP errors. Defaults to zero.
+    pub max_retries: Option<u32>,
+    /// Maximum provider-requested retry delay. Defaults to 60 seconds; zero disables the limit.
+    pub max_retry_delay: Option<Duration>,
+    /// Cancels an active request or retry delay.
+    pub cancellation: Option<CancellationToken>,
+    /// Request payload hook, called after the default body is built.
+    pub on_payload: Option<ImagesPayloadHook>,
+    /// Response hook, called for a successful HTTP response before decoding it.
+    pub on_response: Option<ImagesResponseHook>,
+}
+
+/// Future returned by an image request payload hook.
+pub type ImagesPayloadHookFuture =
+    Pin<Box<dyn Future<Output = Result<Option<Value>, String>> + Send>>;
+
+/// Async equivalent of Pi's image `onPayload` hook.
+pub type ImagesPayloadHook =
+    Arc<dyn Fn(Value, ImagesModel) -> ImagesPayloadHookFuture + Send + Sync>;
+
+/// Response metadata exposed to an image response hook.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImagesResponseInfo {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Future returned by an image response hook.
+pub type ImagesResponseHookFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Async equivalent of Pi's image `onResponse` hook.
+pub type ImagesResponseHook =
+    Arc<dyn Fn(ImagesResponseInfo, ImagesModel) -> ImagesResponseHookFuture + Send + Sync>;
+
+impl std::fmt::Debug for ImagesOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImagesOptions")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &self.headers)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("cancellation", &self.cancellation)
+            .field("on_payload", &self.on_payload.as_ref().map(|_| "[hook]"))
+            .field("on_response", &self.on_response.as_ref().map(|_| "[hook]"))
+            .finish()
+    }
+}
+
+impl Default for ImagesOptions {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            headers: BTreeMap::new(),
+            timeout: None,
+            max_retries: None,
+            max_retry_delay: None,
+            cancellation: None,
+            on_payload: None,
+            on_response: None,
+        }
+    }
 }
 
 /// Generated text or image output.
@@ -189,6 +262,11 @@ impl AssistantImages {
         self.stop_reason = ImagesStopReason::Error;
         self.error_message = Some(message.into());
     }
+
+    fn abort(&mut self) {
+        self.stop_reason = ImagesStopReason::Aborted;
+        self.error_message = Some("Request aborted".to_owned());
+    }
 }
 
 /// Generate images through OpenRouter's Chat Completions endpoint.
@@ -202,22 +280,37 @@ pub async fn generate_images(
 ) -> AssistantImages {
     let mut result = AssistantImages::new(model);
 
+    if options
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        result.abort();
+        return result;
+    }
+
     if model.api != OPENROUTER_IMAGES_API {
-        result.fail(format!(
-            "OpenRouter Images API requires api={OPENROUTER_IMAGES_API:?}"
-        ));
+        fail_or_abort(
+            &mut result,
+            options,
+            format!("OpenRouter Images API requires api={OPENROUTER_IMAGES_API:?}"),
+        );
         return result;
     }
 
     let Some(api_key) = options.api_key.as_deref().filter(|key| !key.is_empty()) else {
-        result.fail(format!("No API key for provider: {}", model.provider));
+        fail_or_abort(
+            &mut result,
+            options,
+            format!("No API key for provider: {}", model.provider),
+        );
         return result;
     };
 
     let headers = match request_headers(model, options) {
         Ok(headers) => headers,
         Err(error) => {
-            result.fail(error);
+            fail_or_abort(&mut result, options, error);
             return result;
         }
     };
@@ -226,7 +319,11 @@ pub async fn generate_images(
     let client = match client_builder.build() {
         Ok(client) => client,
         Err(error) => {
-            result.fail(format!("create OpenRouter HTTP client: {error}"));
+            fail_or_abort(
+                &mut result,
+                options,
+                format!("create OpenRouter HTTP client: {error}"),
+            );
             return result;
         }
     };
@@ -247,54 +344,91 @@ pub async fn generate_images(
     } else {
         json!(["image"])
     };
-    let body = json!({
+    let mut body = json!({
         "model": model.id,
         "messages": [{ "role": "user", "content": content }],
         "stream": false,
         "modalities": modalities,
     });
+    if let Some(on_payload) = &options.on_payload {
+        match on_payload(body.clone(), model.clone()).await {
+            Ok(Some(next_body)) => body = next_body,
+            Ok(None) => {}
+            Err(error) => {
+                fail_or_abort(
+                    &mut result,
+                    options,
+                    format!("OpenRouter Images payload hook: {error}"),
+                );
+                return result;
+            }
+        }
+    }
     let endpoint = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
-    let response = match client
-        .post(endpoint)
-        .bearer_auth(api_key)
-        .header(ACCEPT, "application/json")
-        .headers(headers)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            result.fail(format!("send OpenRouter Images request: {error}"));
-            return result;
-        }
-    };
+    let response =
+        match send_with_retry(&client, &endpoint, api_key, &headers, &body, options).await {
+            Ok(response) => response,
+            Err(ImageRequestError::Aborted) => {
+                result.abort();
+                return result;
+            }
+            Err(ImageRequestError::Request(error)) => {
+                fail_or_abort(
+                    &mut result,
+                    options,
+                    format!("send OpenRouter Images request: {error}"),
+                );
+                return result;
+            }
+            Err(ImageRequestError::RetryDelay(error)) => {
+                fail_or_abort(&mut result, options, error);
+                return result;
+            }
+        };
 
-    let status = response.status();
-    let response_body = match response.text().await {
-        Ok(body) => body,
-        Err(error) => {
-            result.fail(format!("read OpenRouter Images response: {error}"));
+    let status = response.status;
+    let response_body = response.body;
+    if !status.is_success() {
+        fail_or_abort(
+            &mut result,
+            options,
+            format_http_error(status, &response_body),
+        );
+        return result;
+    }
+
+    if let Some(on_response) = &options.on_response {
+        let info = ImagesResponseInfo {
+            status: status.as_u16(),
+            headers: response.headers,
+        };
+        if let Err(error) = on_response(info, model.clone()).await {
+            fail_or_abort(
+                &mut result,
+                options,
+                format!("OpenRouter Images response hook: {error}"),
+            );
             return result;
         }
-    };
-    if !status.is_success() {
-        result.fail(format_http_error(status, &response_body));
-        return result;
     }
 
     let response: Value = match serde_json::from_str(&response_body) {
         Ok(response) => response,
         Err(error) => {
-            result.fail(format!("parse OpenRouter Images response: {error}"));
+            fail_or_abort(
+                &mut result,
+                options,
+                format!("parse OpenRouter Images response: {error}"),
+            );
             return result;
         }
     };
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
-        result.fail(format!(
-            "OpenRouter Images error: {}",
-            format_api_error(error)
-        ));
+        fail_or_abort(
+            &mut result,
+            options,
+            format!("OpenRouter Images error: {}", format_api_error(error)),
+        );
         return result;
     }
 
@@ -339,15 +473,309 @@ pub async fn generate_images(
     result
 }
 
+fn fail_or_abort(
+    result: &mut AssistantImages,
+    options: &ImagesOptions,
+    message: impl Into<String>,
+) {
+    if options
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        result.abort();
+    } else {
+        result.fail(message);
+    }
+}
+
+struct ImageHttpResponse {
+    status: reqwest::StatusCode,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+enum ImageRequestError {
+    Aborted,
+    Request(reqwest::Error),
+    RetryDelay(String),
+}
+
+async fn send_with_retry(
+    client: &Client,
+    endpoint: &str,
+    api_key: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    options: &ImagesOptions,
+) -> Result<ImageHttpResponse, ImageRequestError> {
+    let max_retries = options.max_retries.unwrap_or(0);
+    let mut retry_index = 0;
+
+    loop {
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ImageRequestError::Aborted);
+        }
+
+        let request = client
+            .post(endpoint)
+            .bearer_auth(api_key)
+            .header(ACCEPT, "application/json")
+            .headers(headers.clone())
+            .json(body);
+        let response = match send_cancellable(request, options.cancellation.as_ref()).await {
+            Ok(response) => response,
+            Err(ImageRequestError::Request(error))
+                if retry_index < max_retries && !error.is_builder() =>
+            {
+                pause_before_retry(retry_index, None, options).await?;
+                retry_index += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let status = response.status();
+        let response_headers = response.headers().clone();
+        let body_text =
+            match read_response_cancellable(response, options.cancellation.as_ref()).await {
+                Ok(body) => body,
+                Err(error) => return Err(error),
+            };
+
+        if !status.is_success()
+            && retry_index < max_retries
+            && is_retryable_status(status, &response_headers)
+        {
+            let provider_error = format_http_error(status, &body_text);
+            let retry_after =
+                retry_after_delay(&response_headers, options.max_retry_delay, &provider_error)
+                    .map_err(ImageRequestError::RetryDelay)?;
+            pause_before_retry(retry_index, retry_after, options).await?;
+            retry_index += 1;
+            continue;
+        }
+
+        let headers = response_headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect();
+        return Ok(ImageHttpResponse {
+            status,
+            headers,
+            body: body_text,
+        });
+    }
+}
+
+async fn send_cancellable(
+    request: reqwest::RequestBuilder,
+    cancellation: Option<&CancellationToken>,
+) -> Result<reqwest::Response, ImageRequestError> {
+    let Some(cancellation) = cancellation else {
+        return request.send().await.map_err(ImageRequestError::Request);
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ImageRequestError::Aborted),
+        response = request.send() => response.map_err(ImageRequestError::Request),
+    }
+}
+
+async fn read_response_cancellable(
+    response: reqwest::Response,
+    cancellation: Option<&CancellationToken>,
+) -> Result<String, ImageRequestError> {
+    let Some(cancellation) = cancellation else {
+        return response.text().await.map_err(ImageRequestError::Request);
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ImageRequestError::Aborted),
+        body = response.text() => body.map_err(ImageRequestError::Request),
+    }
+}
+
+async fn pause_before_retry(
+    retry_index: u32,
+    retry_after: Option<Duration>,
+    options: &ImagesOptions,
+) -> Result<(), ImageRequestError> {
+    let delay = retry_after.unwrap_or_else(|| backoff_delay(retry_index));
+    if let Some(cancellation) = &options.cancellation {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(ImageRequestError::Aborted),
+            _ = sleep(delay) => Ok(()),
+        }
+    } else {
+        sleep(delay).await;
+        Ok(())
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
+    match headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::CONFLICT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+        }
+    }
+}
+
+fn retry_after_delay(
+    headers: &HeaderMap,
+    max_retry_delay: Option<Duration>,
+    provider_error: &str,
+) -> Result<Option<Duration>, String> {
+    let retry_after_ms = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0);
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok());
+    let delay = retry_after_ms
+        .and_then(duration_from_millis)
+        .or_else(|| {
+            retry_after.and_then(|value| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .and_then(duration_from_seconds)
+            })
+        })
+        .or_else(|| retry_after.and_then(parse_http_date_delay));
+
+    let Some(delay) = delay else {
+        return Ok(None);
+    };
+    let max_delay = max_retry_delay.unwrap_or(Duration::from_secs(60));
+    if !max_delay.is_zero() && delay > max_delay {
+        return Err(format!(
+            "Server requested {}s retry delay (max: {}s). {provider_error}",
+            delay.as_secs_f64().ceil(),
+            max_delay.as_secs_f64().ceil()
+        ));
+    }
+    Ok(Some(delay))
+}
+
+fn duration_from_millis(value: f64) -> Option<Duration> {
+    duration_from_seconds(value / 1_000.0)
+}
+
+fn duration_from_seconds(value: f64) -> Option<Duration> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    if value >= Duration::MAX.as_secs_f64() {
+        return Some(Duration::MAX);
+    }
+    Duration::try_from_secs_f64(value).ok()
+}
+
+fn parse_http_date_delay(value: &str) -> Option<Duration> {
+    let mut fields = value.split_ascii_whitespace();
+    let _weekday = fields.next()?;
+    let day = fields.next()?.parse::<i64>().ok()?;
+    let month = match fields.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = fields.next()?.parse::<i64>().ok()?;
+    let mut time = fields.next()?.split(':');
+    let hour = time.next()?.parse::<i64>().ok()?;
+    let minute = time.next()?.parse::<i64>().ok()?;
+    let second = time.next()?.parse::<i64>().ok()?;
+    if fields.next()? != "GMT"
+        || fields.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    // Convert the Gregorian date to Unix days without adding a date-time dependency.
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let unix_days = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = unix_days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    Some(Duration::from_secs(
+        target_seconds.saturating_sub(now_seconds).max(0) as u64,
+    ))
+}
+
+fn backoff_delay(retry_index: u32) -> Duration {
+    let base_seconds = (0.5_f64 * 2_f64.powi(retry_index.min(4) as i32)).min(8.0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    retry_index.hash(&mut hasher);
+    let jitter = 0.75 + (hasher.finish() % 2_500) as f64 / 10_000.0;
+    Duration::from_secs_f64(base_seconds * jitter)
+}
+
 fn request_headers(model: &ImagesModel, options: &ImagesOptions) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    for (name, value) in model.headers.iter().chain(options.headers.iter()) {
+    for (name, value) in &model.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| format!("invalid provider header name: {error}"))?;
         let value = value
             .parse::<HeaderValue>()
             .map_err(|error| format!("invalid provider header value: {error}"))?;
         headers.insert(name, value);
+    }
+    for (name, value) in &options.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|error| format!("invalid provider header name: {error}"))?;
+        if let Some(value) = value {
+            let value = value
+                .parse::<HeaderValue>()
+                .map_err(|error| format!("invalid provider header value: {error}"))?;
+            headers.insert(name, value);
+        } else {
+            headers.remove(name);
+        }
     }
     Ok(headers)
 }
@@ -415,14 +843,25 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
 }
 
 fn format_api_error(error: &Value) -> String {
-    let code = error.get("code").and_then(Value::as_str);
+    if let Some(error) = error.as_str() {
+        return error.to_owned();
+    }
+    let code = error.get("code").and_then(format_error_code);
     let message = error.get("message").and_then(Value::as_str);
     match (code, message) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
-        (Some(code), None) => code.to_owned(),
+        (Some(code), None) => code,
         (None, Some(message)) => message.to_owned(),
         (None, None) => error.to_string(),
     }
+}
+
+fn format_error_code(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_i64().map(|value| value.to_string()))
+        .or_else(|| value.as_u64().map(|value| value.to_string()))
 }
 
 fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
@@ -445,7 +884,7 @@ fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
         });
     let code_suffix = error
         .and_then(|error| error.get("code"))
-        .and_then(Value::as_str)
+        .and_then(format_error_code)
         .map(|code| format!(" ({code})"))
         .unwrap_or_default();
     format!("OpenRouter returned HTTP {status}: {message}{code_suffix}")

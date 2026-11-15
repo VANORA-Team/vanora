@@ -52,7 +52,7 @@ impl OpenAiCodexResponsesProvider {
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.input_schema,
-                    "strict": false
+                    "strict": null
                 })
             })
             .collect::<Vec<_>>();

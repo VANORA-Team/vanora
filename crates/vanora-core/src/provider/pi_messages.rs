@@ -59,6 +59,7 @@ impl PiMessagesProvider {
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut content_indices = ContentIndexTracker::default();
         stream_sse(response, |raw| {
             if terminal {
                 return Ok(());
@@ -75,10 +76,12 @@ impl PiMessagesProvider {
                 "start" => {}
                 "text_start" => {
                     let index = event_index(&event)?;
+                    content_indices.start(index, ContentKind::Text)?;
                     text_blocks.insert(index, String::new());
                 }
                 "text_delta" => {
                     let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::Text)?;
                     let delta = event
                         .get("delta")
                         .and_then(Value::as_str)
@@ -93,6 +96,7 @@ impl PiMessagesProvider {
                 }
                 "text_end" => {
                     let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::Text)?;
                     let content = event
                         .get("content")
                         .and_then(Value::as_str)
@@ -102,15 +106,23 @@ impl PiMessagesProvider {
                         .context("Pi Messages text end arrived before its start")? =
                         content.to_owned();
                 }
-                "thinking_start" | "thinking_delta" | "thinking_end" => {
+                "thinking_start" => {
+                    let index = event_index(&event)?;
+                    content_indices.start(index, ContentKind::Thinking)?;
+                }
+                "thinking_delta" | "thinking_end" => {
+                    let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::Thinking)?;
                     // The shared Message type has no reasoning block or signature slot.
                 }
                 "toolcall_start" => {
                     let index = event_index(&event)?;
+                    content_indices.start(index, ContentKind::ToolCall)?;
                     partial_tools.insert(index, PartialToolCall::from_start(&event)?);
                 }
                 "toolcall_delta" => {
                     let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::ToolCall)?;
                     let delta = event
                         .get("delta")
                         .and_then(Value::as_str)
@@ -123,11 +135,14 @@ impl PiMessagesProvider {
                 }
                 "toolcall_end" => {
                     let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::ToolCall)?;
                     let call = event
                         .get("toolCall")
                         .context("Pi Messages tool-call end is missing toolCall")?;
-                    let partial = partial_tools.get(&index);
-                    tool_calls.insert(index, parse_tool_call(call, partial)?);
+                    let partial = partial_tools
+                        .get(&index)
+                        .context("Pi Messages tool-call end arrived before its start")?;
+                    tool_calls.insert(index, parse_tool_call(call, Some(partial))?);
                     partial_tools.remove(&index);
                 }
                 "done" => {
@@ -181,6 +196,41 @@ impl PiMessagesProvider {
             stop_reason,
             response_id,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentKind {
+    Text,
+    Thinking,
+    ToolCall,
+}
+
+#[derive(Default)]
+struct ContentIndexTracker {
+    kinds: Vec<ContentKind>,
+}
+
+impl ContentIndexTracker {
+    fn start(&mut self, index: usize, kind: ContentKind) -> Result<()> {
+        if index != self.kinds.len() {
+            bail!(
+                "Pi Messages {kind:?} block started at contentIndex {index}, expected {}",
+                self.kinds.len()
+            );
+        }
+        self.kinds.push(kind);
+        Ok(())
+    }
+
+    fn require(&self, index: usize, kind: ContentKind) -> Result<()> {
+        match self.kinds.get(index) {
+            Some(actual) if *actual == kind => Ok(()),
+            Some(actual) => bail!(
+                "Pi Messages {kind:?} event at contentIndex {index} targets a {actual:?} block"
+            ),
+            None => bail!("Pi Messages {kind:?} event arrived before its start"),
+        }
     }
 }
 

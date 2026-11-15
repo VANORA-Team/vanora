@@ -204,6 +204,9 @@ impl OpenAiCompletionsProvider {
             other => bail!("unknown OpenAI Chat Completions finish_reason {other:?}"),
         };
 
+        // Tool deltas can be interleaved. The protocol's `index` defines their
+        // order in the assistant message, independent of arrival order.
+        streamed_calls.sort_by_key(|call| call.index.unwrap_or(call.order as u64));
         let tool_calls = streamed_calls
             .into_iter()
             .map(finish_tool_call)

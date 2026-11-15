@@ -12,7 +12,8 @@ use serde_json::{Map, Value, json};
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, parse_usage,
+    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, aborted_result,
+    identity_headers, parse_usage, with_signal,
 };
 
 const LABEL: &str = "Cloudflare Workers AI";
@@ -32,19 +33,23 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
-            let mut result = empty_result(model);
-            match classify_request(model, context, options).await {
-                Ok((answers, usage)) => {
-                    result.answers = answers;
-                    result.usage = usage;
+            with_signal(options.signal.as_ref(), async {
+                let mut result = empty_result(model);
+                match classify_request(model, context, options).await {
+                    Ok((answers, usage)) => {
+                        result.answers = answers;
+                        result.usage = usage;
+                    }
+                    Err(error) => {
+                        result.stop_reason = ClassifierStopReason::Error;
+                        result.error_message = Some(error.message);
+                        result.usage = error.usage;
+                    }
                 }
-                Err(error) => {
-                    result.stop_reason = ClassifierStopReason::Error;
-                    result.error_message = Some(error.message);
-                    result.usage = error.usage;
-                }
-            }
-            result
+                result
+            })
+            .await
+            .unwrap_or_else(|| aborted_result(model))
         })
     }
 }
@@ -267,6 +272,9 @@ fn make_headers(
     image_opt_in: bool,
 ) -> Result<HeaderMap, ClassifierError> {
     let mut headers = HeaderMap::new();
+    for (name, value) in identity_headers(model, options.identity.as_ref()) {
+        insert_header(&mut headers, &name, &value)?;
+    }
     insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
     insert_header(&mut headers, "content-type", "application/json")?;
     for (name, value) in &model.headers {

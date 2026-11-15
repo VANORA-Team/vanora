@@ -583,12 +583,97 @@ impl PartialToolCall {
         } else {
             &self.arguments
         };
-        let input = serde_json::from_str::<Value>(arguments)
-            .context("parse Bedrock tool call arguments")?;
+        let input = parse_tool_input(arguments).context("parse Bedrock tool call arguments")?;
+        if !input.is_object() {
+            bail!("Bedrock tool call arguments must be a JSON object");
+        }
         Ok(ToolCall {
             id: self.id,
             name: self.name,
             input,
         })
     }
+}
+
+/// Match Pi's JSON repair for malformed string literals in streamed tool arguments:
+/// escape raw control characters and preserve invalid backslashes as literal text.
+fn parse_tool_input(raw: &str) -> Result<Value> {
+    match serde_json::from_str(raw) {
+        Ok(value) => Ok(value),
+        Err(original_error) => {
+            let repaired = repair_json_strings(raw);
+            if repaired == raw {
+                return Err(original_error.into());
+            }
+            serde_json::from_str(&repaired).map_err(Into::into)
+        }
+    }
+}
+
+fn repair_json_strings(raw: &str) -> String {
+    const VALID_ESCAPES: &str = "\"\\/bfnrt";
+
+    fn is_hex(value: char) -> bool {
+        value.is_ascii_hexdigit()
+    }
+
+    let chars = raw.chars().collect::<Vec<_>>();
+    let mut repaired = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if !in_string {
+            repaired.push(character);
+            if character == '"' {
+                in_string = true;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' => {
+                repaired.push(character);
+                in_string = false;
+            }
+            '\\' => {
+                let Some(next) = chars.get(index + 1).copied() else {
+                    repaired.push_str("\\\\");
+                    index += 1;
+                    continue;
+                };
+                if next == 'u'
+                    && chars.get(index + 2..index + 6).is_some_and(|digits| {
+                        digits.len() == 4 && digits.iter().all(|digit| is_hex(*digit))
+                    })
+                {
+                    repaired.push('\\');
+                    repaired.push('u');
+                    for digit in &chars[index + 2..index + 6] {
+                        repaired.push(*digit);
+                    }
+                    index += 5;
+                    continue;
+                }
+                if VALID_ESCAPES.contains(next) {
+                    repaired.push('\\');
+                    repaired.push(next);
+                    index += 1;
+                } else {
+                    repaired.push_str("\\\\");
+                }
+            }
+            control if (control as u32) <= 0x1f => match control {
+                '\u{8}' => repaired.push_str("\\b"),
+                '\u{c}' => repaired.push_str("\\f"),
+                '\n' => repaired.push_str("\\n"),
+                '\r' => repaired.push_str("\\r"),
+                '\t' => repaired.push_str("\\t"),
+                other => repaired.push_str(&format!("\\u{:04x}", other as u32)),
+            },
+            other => repaired.push(other),
+        }
+        index += 1;
+    }
+    repaired
 }
