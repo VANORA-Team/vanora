@@ -58,8 +58,9 @@ Commands already accepted by the session worker continue if their WebSocket
 disconnects. Pending ask and permission requests remain attached to the session
 and are replayed when a client reconnects to that session. Other earlier events
 are not replayed as live events. Clients can reconstruct persisted history after
-connecting with the read-only `get_messages`, `get_entries`, and `get_tree` RPC
-commands. `get_messages` returns the active conversation branch;
+connecting with the read-only `get_messages`, `get_fork_messages`, `get_entries`,
+and `get_tree` RPC commands. `get_messages` returns the active conversation branch;
+`get_fork_messages` lists non-empty persisted user messages with their entry IDs;
 `get_entries` returns all persisted tree entries, optionally after a `since`
 entry ID; `get_tree` returns the complete parent-linked entry tree and active
 leaf.

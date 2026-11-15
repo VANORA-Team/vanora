@@ -605,6 +605,7 @@ pub struct SessionReadSnapshot {
     pub goal: Value,
     pub todos: Value,
     pub messages: Vec<Value>,
+    pub fork_messages: Vec<Value>,
     pub entries: Vec<Value>,
     pub tree: Vec<Value>,
     pub active_leaf: Option<String>,
@@ -683,6 +684,23 @@ impl SessionReadHandle {
             .iter()
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut fork_messages = Vec::new();
+        for entry in &snapshot.entries {
+            if entry.kind != "message" {
+                continue;
+            }
+            if entry.data.get("type").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            if let Some(text) = entry.data.get("payload").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    fork_messages.push(serde_json::json!({
+                        "entryId": entry.id.to_string(),
+                        "text": text,
+                    }));
+                }
+            }
+        }
         let mut entry_indices = HashMap::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
             if let Some(id) = entry.get("id").and_then(Value::as_str) {
@@ -713,6 +731,7 @@ impl SessionReadHandle {
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
             messages,
+            fork_messages,
             entries,
             tree,
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),

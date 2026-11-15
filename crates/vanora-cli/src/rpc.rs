@@ -16,10 +16,11 @@ use vanora_core::{
     PromptBehavior, SessionReadHandle, SessionReadSnapshot,
 };
 use vanora_protocol::{
-    GetEntriesResult, GetLastAssistantTextResult, GetMessagesResult, GetTreeResult,
-    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcSessionState, StreamingBehavior,
-    parse_input_record, serialize_jsonl_record,
+    ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
+    GetMessagesResult, GetTreeResult, InteractionKind, InteractionRequestMessage,
+    InteractionRequestType, InteractionResponseMessage, RpcCommand, RpcInputRecord,
+    RpcOutputRecord, RpcResponse, RpcSessionState, StreamingBehavior, parse_input_record,
+    serialize_jsonl_record,
 };
 
 type Output = Arc<Mutex<io::Stdout>>;
@@ -320,6 +321,7 @@ fn handle_idle_command(
             )
         }
         command @ (RpcCommand::GetMessages { .. }
+        | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => write_response(
@@ -512,6 +514,7 @@ fn handle_running_command(
         }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }
+        | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => write_response(
@@ -551,6 +554,18 @@ fn session_read_response(
                 Ok(serde_json::to_value(GetMessagesResult {
                     messages: snapshot.messages,
                 })?)
+            }),
+        ),
+        RpcCommand::GetForkMessages { id } => (
+            id.clone(),
+            "get_fork_messages",
+            session_read_value(reader, |snapshot| {
+                let messages = snapshot
+                    .fork_messages
+                    .into_iter()
+                    .map(serde_json::from_value::<ForkMessage>)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(serde_json::to_value(GetForkMessagesResult { messages })?)
             }),
         ),
         RpcCommand::GetEntries { id, since } => (

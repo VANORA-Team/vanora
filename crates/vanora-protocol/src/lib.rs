@@ -42,6 +42,8 @@ pub const COMMAND_NEW_SESSION: &str = "new_session";
 pub const COMMAND_GET_STATE: &str = "get_state";
 /// Read conversation messages.
 pub const COMMAND_GET_MESSAGES: &str = "get_messages";
+/// Read user-message entries that can be selected as session fork points.
+pub const COMMAND_GET_FORK_MESSAGES: &str = "get_fork_messages";
 /// Read persisted session entries.
 pub const COMMAND_GET_ENTRIES: &str = "get_entries";
 /// Read the session's branch tree.
@@ -111,6 +113,11 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Read user messages from persisted entries for branch selection.
+    GetForkMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// Read persisted entries in append order. `since` is an entry ID whose
     /// record is excluded from the returned suffix.
     GetEntries {
@@ -143,6 +150,7 @@ impl RpcCommand {
             | Self::NewSession { id, .. }
             | Self::GetState { id }
             | Self::GetMessages { id }
+            | Self::GetForkMessages { id }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
             | Self::GetLastAssistantText { id } => id.as_deref(),
@@ -160,6 +168,7 @@ impl RpcCommand {
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::GetState { .. } => COMMAND_GET_STATE,
             Self::GetMessages { .. } => COMMAND_GET_MESSAGES,
+            Self::GetForkMessages { .. } => COMMAND_GET_FORK_MESSAGES,
             Self::GetEntries { .. } => COMMAND_GET_ENTRIES,
             Self::GetTree { .. } => COMMAND_GET_TREE,
             Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
@@ -245,6 +254,21 @@ pub struct RpcSessionState {
 pub struct GetMessagesResult {
     #[serde(default)]
     pub messages: Vec<Value>,
+}
+
+/// One user message that can be selected as a fork point.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkMessage {
+    pub entry_id: String,
+    pub text: String,
+}
+
+/// Result data for `get_fork_messages`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetForkMessagesResult {
+    #[serde(default)]
+    pub messages: Vec<ForkMessage>,
 }
 
 /// Result data for `get_entries`.
