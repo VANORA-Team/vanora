@@ -2416,20 +2416,8 @@ fn validate_terminal_response(event: &Value, response: &Value) -> Result<()> {
     match status {
         Some("completed" | "queued" | "in_progress") | None => Ok(()),
         Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok(()),
-        Some("incomplete") => bail!(
-            "OpenAI Codex response was incomplete{}",
-            incomplete_reason
-                .map(|reason| format!(": {reason}"))
-                .unwrap_or_default()
-        ),
-        Some("failed" | "cancelled") => bail!(
-            "OpenAI Codex response ended with status {:?}: {}",
-            status.unwrap_or_default(),
-            response
-                .get("error")
-                .map(Value::to_string)
-                .unwrap_or_else(|| "no error details".to_owned())
-        ),
+        Some("incomplete") => bail!("{}", codex_incomplete_error(incomplete_reason)),
+        Some("failed" | "cancelled") => bail!("An unknown error occurred"),
         Some(other) => bail!("unknown OpenAI Codex response status {other:?} in {event_type}"),
     }
 }
@@ -2442,16 +2430,16 @@ fn map_terminal_stop_reason(
     match status {
         Some("completed" | "queued" | "in_progress") | None => Ok("stop"),
         Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok("length"),
-        Some("incomplete") => bail!(
-            "OpenAI Codex response was incomplete{}",
-            incomplete_reason
-                .map(|reason| format!(": {reason}"))
-                .unwrap_or_default()
-        ),
-        Some("failed" | "cancelled") => {
-            bail!("OpenAI Codex response ended with status {status:?}")
-        }
+        Some("incomplete") => bail!("{}", codex_incomplete_error(incomplete_reason)),
+        Some("failed" | "cancelled") => bail!("An unknown error occurred"),
         Some(other) => bail!("unknown OpenAI Codex response status {other:?}"),
+    }
+}
+
+fn codex_incomplete_error(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("Response incomplete: {reason}"),
+        None => "Response incomplete without a provider reason".to_owned(),
     }
 }
 
