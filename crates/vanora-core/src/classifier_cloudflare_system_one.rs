@@ -86,6 +86,8 @@ async fn classify_request(
             model.api.as_str()
         )));
     }
+    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
+    let endpoint = endpoint(&model.base_url, options)?;
     let api_key = options
         .api_key
         .as_deref()
@@ -93,10 +95,7 @@ async fn classify_request(
         .ok_or_else(|| {
             ClassifierError::new(format!("No API key for provider: {}", model.provider))
         })?;
-
-    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
     let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
-    let endpoint = endpoint(&model.base_url, options)?;
     let client = Client::builder()
         .build()
         .map_err(|error| ClassifierError::new(format!("build {LABEL} HTTP client: {error}")))?;
@@ -186,11 +185,12 @@ async fn classify_request(
         if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
             return Err(ClassifierError::new(message));
         }
+        let retry_error_message = format!("{LABEL} returned {}", status.as_u16());
         pause_before_retry(
             retry_index,
             retry_after,
             options.max_retry_delay,
-            Some(&message),
+            Some(&retry_error_message),
         )
         .await
         .map_err(ClassifierError::new)?;
@@ -643,11 +643,20 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 fn parse_finite_f64(value: &str) -> Option<f64> {
+    // JavaScript's Number.parseFloat accepts the longest numeric prefix rather than requiring the
+    // entire header value to be numeric (for example, `"1.5 seconds"` becomes 1.5).
+    let value = value.trim_start();
     value
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .rev()
+        .find_map(|end| {
+            value[..end]
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+        })
 }
 
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
@@ -747,23 +756,33 @@ fn pause_before_retry(
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
     let body = truncate_error_body(body, 4000);
-    if body.is_empty() {
-        format!(
-            "{LABEL} error ({}): {LABEL} returned {status}",
-            status.as_u16()
-        )
+    let status_message = format!("{LABEL} returned {}", status.as_u16());
+    // pi-ai's normalizer keeps the SDK error message when it already contains the entire body.
+    if body.is_empty() || status_message.contains(&body) {
+        format!("{LABEL} error ({}): {status_message}", status.as_u16(),)
     } else {
         format!("{LABEL} error ({}): {body}", status.as_u16())
     }
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
-    let mut chars = body.chars();
-    let prefix = chars.by_ref().take(max_chars).collect::<String>();
-    let rest = chars.count();
-    if rest == 0 {
-        prefix
+    // Pi's error helper caps JavaScript strings by UTF-16 code units. Keep Rust's UTF-8 output at a
+    // scalar boundary while using the same unit count for the cap and omitted-length suffix.
+    let mut kept_utf16_units = 0;
+    let mut end = 0;
+    for (index, character) in body.char_indices() {
+        let width = character.len_utf16();
+        if kept_utf16_units + width > max_chars {
+            break;
+        }
+        kept_utf16_units += width;
+        end = index + character.len_utf8();
+    }
+    let total_utf16_units = body.encode_utf16().count();
+    if total_utf16_units <= max_chars {
+        body.to_owned()
     } else {
-        format!("{prefix}... [truncated {rest} chars]")
+        let rest = total_utf16_units - kept_utf16_units;
+        format!("{}... [truncated {rest} chars]", &body[..end])
     }
 }
