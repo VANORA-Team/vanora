@@ -399,6 +399,14 @@ impl SessionStore {
         self.set_active_leaf(id, Some(at), false)
     }
 
+    /// Reset the active branch cursor to the session root.
+    ///
+    /// The next appended entry becomes a new root while existing branches
+    /// remain intact. This mirrors Pi's `SessionManager.resetLeaf()` behavior.
+    pub fn reset_leaf(&self, id: SessionId) -> Result<(), SessionError> {
+        self.set_active_leaf(id, None, false)
+    }
+
     /// Continue an existing branch from one of the session's current leaves.
     pub fn continue_branch(&self, id: SessionId, leaf: EntryId) -> Result<(), SessionError> {
         self.set_active_leaf(id, Some(leaf), true)
