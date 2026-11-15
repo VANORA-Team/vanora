@@ -29,9 +29,8 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::openai_responses_usage;
-
 const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
+const OPENAI_SDK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Azure OpenAI Responses API client.
 ///
@@ -448,38 +447,6 @@ impl AzureOpenAiResponsesProvider {
                         if let Some(raw_usage) = response.get("usage") {
                             usage = Some(azure_responses_usage(raw_usage));
                         }
-                        if let Some(output) = response.get("output").and_then(Value::as_array) {
-                            for (index, item) in output.iter().enumerate() {
-                                match item.get("type").and_then(Value::as_str) {
-                                    Some("function_call" | "custom_tool_call") => {
-                                        let partial = partial_calls.remove(&index);
-                                        calls.insert(
-                                            index,
-                                            response_tool_call(
-                                                item,
-                                                partial.as_ref(),
-                                                &grammar_tool_input_properties,
-                                            )?,
-                                        );
-                                    }
-                                    Some("message") => {
-                                        set_final_text(
-                                            index,
-                                            response_message_text(item),
-                                            &mut text_by_index,
-                                            &text_delta_indexes,
-                                            &mut finalized_text_indexes,
-                                            on_text,
-                                        )?;
-                                    }
-                                    _ => {
-                                        // Reasoning and non-function output items cannot be
-                                        // represented by the current shared Message/Completion.
-                                    }
-                                }
-                            }
-                        }
-
                         let status = response.get("status").and_then(Value::as_str);
                         let incomplete_reason = response
                             .get("incomplete_details")
@@ -769,7 +736,12 @@ async fn send_azure_responses_request(
     body: &[u8],
     options: &ProviderRequestOptions,
 ) -> Result<AzureResponsesResponse> {
-    let timeout = options.timeout_ms.map(Duration::from_millis);
+    // Pi constructs AzureOpenAI without a timeout override, so the OpenAI SDK's
+    // ten-minute default applies unless the caller supplies timeoutMs.
+    let timeout_ms = options
+        .timeout_ms
+        .unwrap_or(OPENAI_SDK_DEFAULT_TIMEOUT.as_millis() as u64);
+    let timeout = Duration::from_millis(timeout_ms);
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retry_index = 0;
 
@@ -783,9 +755,7 @@ async fn send_azure_responses_request(
         }
 
         let mut request_builder = client.post(endpoint.clone()).body(body.to_vec());
-        if let Some(timeout) = timeout {
-            request_builder = request_builder.timeout(timeout);
-        }
+        request_builder = request_builder.timeout(timeout);
         let mut request = request_builder
             .build()
             .context("build Azure OpenAI Responses request")?;
@@ -813,17 +783,13 @@ async fn send_azure_responses_request(
                 url: request.url().to_string(),
                 headers: wire_headers,
                 body: Some(body.to_vec()),
-                timeout_ms: options.timeout_ms,
+                timeout_ms: Some(timeout_ms),
             };
             let send = transport.send(http_request);
             let send = async {
-                if let Some(timeout) = timeout {
-                    tokio::time::timeout(timeout, send)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("Azure OpenAI Responses request timed out"))?
-                } else {
-                    send.await
-                }
+                tokio::time::timeout(timeout, send)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Azure OpenAI Responses request timed out"))?
             };
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
@@ -836,7 +802,7 @@ async fn send_azure_responses_request(
             (
                 send_result.map(|response| AzureResponsesResponse::Injected {
                     response,
-                    deadline: timeout.and_then(|timeout| started_at.checked_add(timeout)),
+                    deadline: started_at.checked_add(timeout),
                 }),
                 true,
             )
@@ -885,17 +851,17 @@ fn azure_retry_delay(
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| parse_azure_float_prefix(&value))
         .filter(|value| value.is_finite())
         .or_else(|| {
             response.header("retry-after").and_then(|value| {
-                value
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|seconds| seconds.is_finite())
-                    .map(|seconds| seconds * 1000.0)
-                    .or_else(|| parse_azure_retry_date_ms(&value))
+                let delay_ms = match parse_azure_float_prefix(&value) {
+                    // Pi's retry helper accepts parseFloat prefixes and passes
+                    // Infinity through to its server-delay cap check.
+                    Some(seconds) => Some(seconds * 1000.0),
+                    None => parse_azure_retry_date_ms(&value),
+                };
+                delay_ms.filter(|delay_ms| !delay_ms.is_nan())
             })
         });
     if let Some(requested_ms) = requested_ms {
@@ -903,9 +869,15 @@ fn azure_retry_delay(
             .max_retry_delay_ms
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
         if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+            let requested_seconds = (requested_ms / 1000.0).ceil();
+            let requested_seconds = if requested_seconds.is_infinite() {
+                "Infinity".to_owned()
+            } else {
+                requested_seconds.to_string()
+            };
             bail!(
                 "server requested {}s retry delay (max: {}s)",
-                (requested_ms / 1000.0).ceil() as u64,
+                requested_seconds,
                 max_delay_ms.div_ceil(1000)
             );
         }
@@ -925,33 +897,66 @@ fn azure_backoff_delay(retry_index: u32) -> Duration {
 }
 
 fn parse_azure_retry_date_ms(value: &str) -> Option<f64> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1_i64,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
+        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<i64>().ok()?;
+            let month = parse_azure_retry_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<i64>().ok()?,
+                parse_azure_retry_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<i64>().ok()?,
+            parse_azure_retry_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
     };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut time_parts = parts.next()?.split(':');
+    let mut time_parts = time.split(':');
     let hour = time_parts.next()?.parse::<i64>().ok()?;
     let minute = time_parts.next()?.parse::<i64>().ok()?;
     let second = time_parts.next()?.parse::<i64>().ok()?;
-    if parts.next()? != "GMT"
-        || time_parts.next().is_some()
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if time_parts.next().is_some()
         || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
         || !(0..=60).contains(&second)
@@ -976,6 +981,77 @@ fn parse_azure_retry_date_ms(value: &str) -> Option<f64> {
         .ok()?
         .as_secs_f64();
     Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+fn parse_azure_retry_month(value: &str) -> Option<i64> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
+/// Match JavaScript `Number.parseFloat` prefix parsing used by Pi's retry helper.
+fn parse_azure_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    if value.starts_with("Infinity") || value.starts_with("+Infinity") {
+        return Some(f64::INFINITY);
+    }
+    if value.starts_with("-Infinity") {
+        return Some(f64::NEG_INFINITY);
+    }
+
+    let bytes = value.as_bytes();
+    let mut end = usize::from(
+        bytes
+            .first()
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-'),
+    );
+    let mut has_digit = false;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        has_digit = true;
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            has_digit = true;
+            end += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|byte| *byte == b'e' || *byte == b'E')
+    {
+        let mut exponent_end = end + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-')
+        {
+            exponent_end += 1;
+        }
+        let first_exponent_digit = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > first_exponent_digit {
+            end = exponent_end;
+        }
+    }
+    value[..end].parse().ok()
 }
 
 async fn sleep_azure_retry(
