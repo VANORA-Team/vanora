@@ -94,7 +94,11 @@ impl OpenAiProvider {
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": normalize_responses_id(call_id),
-                        "output": content
+                        "output": if content.trim().is_empty() {
+                            "(no tool output)"
+                        } else {
+                            content.as_str()
+                        }
                     }));
                 }
             }
@@ -107,7 +111,9 @@ impl OpenAiProvider {
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.input_schema
+                    "parameters": tool.input_schema,
+                    // pi-ai's Responses converter defaults function tools to non-strict mode.
+                    "strict": false
                 })
             })
             .collect::<Vec<_>>();
