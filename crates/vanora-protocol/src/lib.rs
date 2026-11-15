@@ -351,6 +351,23 @@ pub struct InteractionRequestMessage {
     pub kind: InteractionKind,
 }
 
+/// Notification that an interaction request has been answered or closed.
+/// The notification contains no answer payload and can safely be broadcast to
+/// every authorized subscriber of the session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InteractionResolvedMessage {
+    #[serde(rename = "type")]
+    pub message_type: InteractionResolvedType,
+    pub id: u64,
+}
+
+/// Discriminator for a resolved or closed interaction notification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InteractionResolvedType {
+    #[serde(rename = "interaction_resolved")]
+    Resolved,
+}
+
 /// Request discriminator for a core interaction notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum InteractionRequestType {
@@ -412,6 +429,7 @@ pub type RpcEvent = Value;
 pub enum RpcOutputRecord {
     Response(RpcResponse),
     InteractionRequest(InteractionRequestMessage),
+    InteractionResolved(InteractionResolvedMessage),
     Event(RpcEvent),
 }
 

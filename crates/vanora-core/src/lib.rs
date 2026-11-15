@@ -38,8 +38,8 @@ pub use classifier::{
 };
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
-    InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse, PermissionDecision,
+    InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
+    InteractionRequest, InteractionResponse, PermissionDecision,
 };
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,

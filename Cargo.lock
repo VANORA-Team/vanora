@@ -3174,6 +3174,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tokio",
+ "vanora-core",
+ "vanora-protocol",
+]
+
+[[package]]
 name = "vanora-session"
 version = "0.1.0"
 dependencies = [

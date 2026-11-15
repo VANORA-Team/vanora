@@ -44,7 +44,32 @@ pub enum PermissionDecision {
 #[derive(Clone, Debug)]
 pub struct InteractionClient {
     sender: mpsc::Sender<PendingInteraction>,
+    id_allocator: InteractionIdAllocator,
+}
+
+/// Session-scoped source of unique interaction IDs.
+///
+/// A headless server can create a fresh interaction channel for each prompt
+/// while keeping IDs unique across prompts, so a delayed reply cannot resolve
+/// a request from a later prompt.
+#[derive(Clone, Debug)]
+pub struct InteractionIdAllocator {
     next_id: Arc<AtomicU64>,
+}
+
+impl InteractionIdAllocator {
+    /// Create an allocator whose first generated ID is 1.
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
+
+impl Default for InteractionIdAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The frontend-side end of an interaction channel.
@@ -68,11 +93,18 @@ struct PendingInteraction {
 impl InteractionClient {
     /// Create a bounded interaction channel between an agent and a frontend.
     pub fn channel() -> (Self, InteractionReceiver) {
+        Self::channel_with_allocator(InteractionIdAllocator::new())
+    }
+
+    /// Create a channel that draws request IDs from a shared allocator.
+    pub fn channel_with_allocator(
+        id_allocator: InteractionIdAllocator,
+    ) -> (Self, InteractionReceiver) {
         let (sender, receiver) = mpsc::channel(32);
         (
             Self {
                 sender,
-                next_id: Arc::new(AtomicU64::new(1)),
+                id_allocator,
             },
             InteractionReceiver { receiver },
         )
@@ -80,7 +112,7 @@ impl InteractionClient {
 
     /// Send an interaction to the frontend and wait for its response.
     pub async fn request(&self, kind: InteractionKind) -> Result<InteractionResponse> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.id_allocator.next_id.fetch_add(1, Ordering::Relaxed);
         let expected_kind = kind.clone();
         let (responder, response) = oneshot::channel();
 

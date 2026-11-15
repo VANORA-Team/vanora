@@ -1,0 +1,657 @@
+//! Long-lived, transport-independent session workers for Vanora server mode.
+//!
+//! A worker owns exactly one [`AgentSession`]. Requests for that session are
+//! serialized through its command queue, while runtime events are broadcast to
+//! all connected clients. Network transports authenticate clients and enforce
+//! session grants before calling [`SessionHandle::request`].
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use vanora_core::{
+    AgentEvent, AgentQueueHandle, AgentSession, InteractionClient, InteractionIdAllocator,
+    InteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, PromptBehavior, SessionId,
+};
+use vanora_protocol::{
+    InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
+    InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
+};
+
+const EVENT_CAPACITY: usize = 256;
+const COMMAND_CAPACITY: usize = 128;
+
+type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
+
+#[derive(Default)]
+struct PendingInteractionState {
+    closed: bool,
+    requests: HashMap<u64, PendingInteraction>,
+}
+
+struct PendingInteraction {
+    request: InteractionRequest,
+    record: InteractionRequestMessage,
+}
+
+struct SessionWorker {
+    commands: mpsc::Sender<WorkerRequest>,
+    events: broadcast::Sender<RpcOutputRecord>,
+    pending: PendingInteractions,
+}
+
+struct WorkerRequest {
+    record: RpcInputRecord,
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+}
+
+/// Registry of independent per-session workers.
+///
+/// The supervisor does not construct sessions or decide who may access them.
+/// The application supplies a persisted [`AgentSession`], and its authenticated
+/// transport must authorize a principal before forwarding any request.
+#[derive(Clone, Default)]
+pub struct SessionSupervisor {
+    sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
+}
+
+impl SessionSupervisor {
+    /// Register a persisted session and start its dedicated worker task.
+    pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
+        let session_id = agent
+            .session_id()
+            .context("server sessions must be persisted")?;
+        let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
+        let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+        let handle = SessionHandle {
+            session_id,
+            commands: command_tx.clone(),
+            events: event_tx.clone(),
+            pending: Arc::clone(&pending),
+        };
+
+        let mut sessions = write_lock(&self.sessions);
+        if sessions.contains_key(&session_id) {
+            bail!("session {session_id} already has a server worker");
+        }
+        tokio::runtime::Handle::try_current()
+            .context("session workers must be registered inside a Tokio runtime")?
+            .spawn(run_worker(agent, command_rx, event_tx, pending.clone()));
+        sessions.insert(
+            session_id,
+            SessionWorker {
+                commands: command_tx,
+                events: handle.events.clone(),
+                pending,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Attach to a session already managed by this server process.
+    pub fn get(&self, session_id: SessionId) -> Option<SessionHandle> {
+        let sessions = read_lock(&self.sessions);
+        sessions.get(&session_id).map(|worker| SessionHandle {
+            session_id,
+            commands: worker.commands.clone(),
+            events: worker.events.clone(),
+            pending: Arc::clone(&worker.pending),
+        })
+    }
+
+    /// Return IDs of sessions that currently have an in-process worker.
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        read_lock(&self.sessions).keys().copied().collect()
+    }
+}
+
+/// A client attachment to one server-owned session worker.
+#[derive(Clone)]
+pub struct SessionHandle {
+    session_id: SessionId,
+    commands: mpsc::Sender<WorkerRequest>,
+    events: broadcast::Sender<RpcOutputRecord>,
+    pending: PendingInteractions,
+}
+
+/// Ordered event subscription with pending interactions replayed first.
+pub struct SessionSubscription {
+    pending: VecDeque<RpcOutputRecord>,
+    receiver: broadcast::Receiver<RpcOutputRecord>,
+}
+
+impl SessionSubscription {
+    /// Receive the next replayed or live session event.
+    pub async fn recv(
+        &mut self,
+    ) -> std::result::Result<RpcOutputRecord, broadcast::error::RecvError> {
+        if let Some(record) = self.pending.pop_front() {
+            return Ok(record);
+        }
+        self.receiver.recv().await
+    }
+}
+
+impl SessionHandle {
+    /// Return the persistent ID of the attached session.
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Subscribe to agent and interaction events for this session.
+    ///
+    /// A receiver that falls behind the bounded event buffer gets Tokio's
+    /// `Lagged` error and must resynchronize from session state.
+    pub fn subscribe(&self) -> SessionSubscription {
+        // Interaction creation sends its event while holding this same lock.
+        // Taking the receiver before releasing it makes replay and live delivery
+        // gap-free without delivering the same pending request twice.
+        let pending = mutex_lock(&self.pending);
+        let receiver = self.events.subscribe();
+        let pending = pending
+            .requests
+            .values()
+            .map(|pending| RpcOutputRecord::InteractionRequest(pending.record.clone()))
+            .collect();
+        SessionSubscription { pending, receiver }
+    }
+
+    /// Submit one RPC input record to the session worker.
+    ///
+    /// Commands are processed in the order they enter the worker queue. A
+    /// prompt response acknowledges acceptance; completion arrives separately
+    /// through the event subscription. Interaction responses do not produce a
+    /// command response record.
+    pub async fn request(&self, record: RpcInputRecord) -> Result<Option<RpcOutputRecord>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.commands
+            .send(WorkerRequest {
+                record,
+                response: response_tx,
+            })
+            .await
+            .context("session worker is no longer available")?;
+        response_rx
+            .await
+            .context("session worker dropped a request response")?
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn mutex_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn emit<T: Serialize>(events: &broadcast::Sender<RpcOutputRecord>, value: T) -> Result<()> {
+    let value = serde_json::to_value(value).context("serialize server event")?;
+    let _ = events.send(RpcOutputRecord::Event(value));
+    Ok(())
+}
+
+fn emit_interaction(
+    events: &broadcast::Sender<RpcOutputRecord>,
+    pending: &PendingInteractions,
+    request: InteractionRequest,
+) {
+    let id = request.id();
+    let kind = match request.kind() {
+        InteractionKind::Question { question, choices } => ProtocolInteractionKind::Question {
+            question: question.clone(),
+            choices: choices.clone(),
+        },
+        InteractionKind::Permission { tool_name, input } => ProtocolInteractionKind::Permission {
+            tool_name: tool_name.clone(),
+            input: input.clone(),
+        },
+    };
+    let mut pending = mutex_lock(pending);
+    if pending.closed {
+        return;
+    }
+    let record = InteractionRequestMessage {
+        message_type: InteractionRequestType::Request,
+        id,
+        kind,
+    };
+    pending.requests.insert(
+        id,
+        PendingInteraction {
+            request,
+            record: record.clone(),
+        },
+    );
+    let _ = events.send(RpcOutputRecord::InteractionRequest(record));
+}
+
+fn resolve_interaction(
+    message: InteractionResponseMessage,
+    pending: &PendingInteractions,
+    events: &broadcast::Sender<RpcOutputRecord>,
+) {
+    let Some(request) = mutex_lock(pending)
+        .requests
+        .remove(&message.id)
+        .map(|pending| pending.request)
+    else {
+        return;
+    };
+    let response = match message.response {
+        vanora_protocol::InteractionResponse::Answer(answer) => {
+            CoreInteractionResponse::Answer(answer)
+        }
+        vanora_protocol::InteractionResponse::Permission(decision) => {
+            CoreInteractionResponse::Permission(match decision {
+                vanora_protocol::PermissionDecision::AllowOnce => {
+                    vanora_core::PermissionDecision::AllowOnce
+                }
+                vanora_protocol::PermissionDecision::AllowSession => {
+                    vanora_core::PermissionDecision::AllowSession
+                }
+                vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
+            })
+        }
+    };
+    let _ = request.respond(response);
+    let _ = events.send(RpcOutputRecord::InteractionResolved(
+        InteractionResolvedMessage {
+            message_type: InteractionResolvedType::Resolved,
+            id: message.id,
+        },
+    ));
+}
+
+async fn forward_interactions(
+    mut receiver: InteractionReceiver,
+    events: broadcast::Sender<RpcOutputRecord>,
+    pending: PendingInteractions,
+) {
+    while let Some(request) = receiver.recv().await {
+        emit_interaction(&events, &pending, request);
+    }
+}
+
+fn close_pending_interactions(
+    pending: &PendingInteractions,
+    events: &broadcast::Sender<RpcOutputRecord>,
+) {
+    let mut pending = mutex_lock(pending);
+    pending.closed = true;
+    for id in pending.requests.keys().copied().collect::<Vec<_>>() {
+        let _ = events.send(RpcOutputRecord::InteractionResolved(
+            InteractionResolvedMessage {
+                message_type: InteractionResolvedType::Resolved,
+                id,
+            },
+        ));
+    }
+    pending.requests.clear();
+}
+
+async fn run_worker(
+    mut agent: AgentSession,
+    mut commands: mpsc::Receiver<WorkerRequest>,
+    events: broadcast::Sender<RpcOutputRecord>,
+    pending: PendingInteractions,
+) {
+    let queue = agent.queue_handle();
+    let interaction_ids = InteractionIdAllocator::new();
+    while let Some(request) = commands.recv().await {
+        match request.record {
+            RpcInputRecord::InteractionResponse(message) => {
+                // Match stdio RPC behavior: stale interaction replies are
+                // ignored once the prompt that issued them has settled.
+                let _ = message;
+                let _ = request.response.send(Ok(None));
+            }
+            RpcInputRecord::Command(RpcCommand::Prompt {
+                id,
+                message,
+                images,
+                ..
+            }) => {
+                if !images.is_empty() {
+                    send_failure(
+                        request.response,
+                        id,
+                        "prompt",
+                        "image input is not supported by the current headless runtime",
+                    );
+                    continue;
+                }
+                run_prompt(
+                    &mut agent,
+                    &queue,
+                    message,
+                    id,
+                    request.response,
+                    &mut commands,
+                    &events,
+                    &pending,
+                    &interaction_ids,
+                )
+                .await;
+            }
+            RpcInputRecord::Command(command) => {
+                let response = handle_idle_command(command, &agent, &queue);
+                let _ = request.response.send(response);
+            }
+        }
+    }
+    queue.abort();
+    queue.wait_for_idle().await;
+    close_pending_interactions(&pending, &events);
+    agent.clear_interaction_client();
+}
+
+fn send_response(
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    value: RpcResponse,
+) {
+    let _ = response.send(Ok(Some(RpcOutputRecord::Response(value))));
+}
+
+fn send_failure(
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    id: Option<String>,
+    command: impl Into<String>,
+    error: impl Into<String>,
+) {
+    send_response(response, RpcResponse::failure(id, command, error));
+}
+
+fn success(
+    id: Option<String>,
+    command: impl Into<String>,
+    data: Option<serde_json::Value>,
+) -> RpcOutputRecord {
+    RpcOutputRecord::Response(RpcResponse::success(id, command, data))
+}
+
+fn handle_idle_command(
+    command: RpcCommand,
+    agent: &AgentSession,
+    queue: &AgentQueueHandle,
+) -> Result<Option<RpcOutputRecord>, String> {
+    match command {
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return Ok(Some(failure(id, "steer", "image input is not supported")));
+            }
+            Ok(Some(success(
+                id,
+                "steer",
+                Some(json!({ "disposition": queue.steer(message) })),
+            )))
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                return Ok(Some(failure(
+                    id,
+                    "follow_up",
+                    "image input is not supported",
+                )));
+            }
+            Ok(Some(success(
+                id,
+                "follow_up",
+                Some(json!({ "disposition": queue.follow_up(message) })),
+            )))
+        }
+        RpcCommand::Abort { id } => {
+            queue.abort();
+            Ok(Some(success(id, "abort", None)))
+        }
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            Ok(Some(success(
+                id,
+                "clear_queue",
+                Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+            )))
+        }
+        RpcCommand::GetState { id } => {
+            let state = vanora_protocol::RpcSessionState {
+                session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                message_count: agent.message_count(),
+                goal: serde_json::to_value(agent.goal_state())
+                    .map_err(|error| format!("serialize session state: {error}"))?,
+            };
+            let data = serde_json::to_value(state)
+                .map_err(|error| format!("serialize session state: {error}"))?;
+            Ok(Some(success(id, "get_state", Some(data))))
+        }
+        RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
+        unsupported => Ok(Some(failure(
+            unsupported.id().map(str::to_owned),
+            unsupported.command_name(),
+            "this command is not implemented by the current headless runtime",
+        ))),
+    }
+}
+
+fn failure(
+    id: Option<String>,
+    command: impl Into<String>,
+    error: impl Into<String>,
+) -> RpcOutputRecord {
+    RpcOutputRecord::Response(RpcResponse::failure(id, command, error))
+}
+
+async fn run_prompt(
+    agent: &mut AgentSession,
+    queue: &AgentQueueHandle,
+    prompt: String,
+    id: Option<String>,
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    commands: &mut mpsc::Receiver<WorkerRequest>,
+    events: &broadcast::Sender<RpcOutputRecord>,
+    pending: &PendingInteractions,
+    interaction_ids: &InteractionIdAllocator,
+) {
+    let (interaction_client, interaction_receiver) =
+        InteractionClient::channel_with_allocator(interaction_ids.clone());
+    agent.set_interaction_client(interaction_client);
+    let interaction_task = tokio::spawn(forward_interactions(
+        interaction_receiver,
+        events.clone(),
+        Arc::clone(pending),
+    ));
+    {
+        let mut state = mutex_lock(pending);
+        state.closed = false;
+        state.requests.clear();
+    }
+
+    let mut response = Some(response);
+    let prompt_id = id.clone();
+    let mut sink = |event: AgentEvent| -> Result<()> {
+        if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
+            send_response(
+                response.take().expect("response checked as present"),
+                RpcResponse::success(
+                    prompt_id.clone(),
+                    "prompt",
+                    Some(json!({ "disposition": "started" })),
+                ),
+            );
+        }
+        emit(events, event)
+    };
+
+    let result = {
+        let prompt_future = agent.prompt(prompt, &mut sink);
+        tokio::pin!(prompt_future);
+        let mut commands_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut prompt_future => break result,
+                request = commands.recv(), if commands_open => {
+                    let Some(request) = request else {
+                        commands_open = false;
+                        queue.abort();
+                        continue;
+                    };
+                    match request.record {
+                        RpcInputRecord::InteractionResponse(message) => {
+                            resolve_interaction(message, pending, events);
+                            let _ = request.response.send(Ok(None));
+                        }
+                        RpcInputRecord::Command(command) => {
+                            handle_running_command(request, command, queue, pending, events);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    drop(sink);
+    agent.clear_interaction_client();
+    interaction_task.abort();
+    close_pending_interactions(pending, events);
+
+    if let Some(response) = response.take() {
+        match result {
+            Ok(()) => send_response(
+                response,
+                RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
+            ),
+            Err(error) => send_failure(response, id, "prompt", format!("{error:#}")),
+        }
+    }
+}
+
+fn handle_running_command(
+    request: WorkerRequest,
+    command: RpcCommand,
+    queue: &AgentQueueHandle,
+    pending: &PendingInteractions,
+    events: &broadcast::Sender<RpcOutputRecord>,
+) {
+    let WorkerRequest { response, .. } = request;
+    match command {
+        RpcCommand::Prompt {
+            id,
+            message,
+            images,
+            streaming_behavior,
+        } => {
+            if !images.is_empty() {
+                send_failure(response, id, "prompt", "image input is not supported");
+                return;
+            }
+            let behavior = streaming_behavior.map(|behavior| match behavior {
+                StreamingBehavior::Steer => PromptBehavior::Steer,
+                StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
+            });
+            match queue.prompt(message, behavior) {
+                Ok(disposition) => send_response(
+                    response,
+                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
+                ),
+                Err(error) => send_failure(response, id, "prompt", format!("{error:#}")),
+            }
+        }
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                send_failure(response, id, "steer", "image input is not supported");
+                return;
+            }
+            send_response(
+                response,
+                RpcResponse::success(
+                    id,
+                    "steer",
+                    Some(json!({ "disposition": queue.steer(message) })),
+                ),
+            );
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+        } => {
+            if !images.is_empty() {
+                send_failure(response, id, "follow_up", "image input is not supported");
+                return;
+            }
+            send_response(
+                response,
+                RpcResponse::success(
+                    id,
+                    "follow_up",
+                    Some(json!({ "disposition": queue.follow_up(message) })),
+                ),
+            );
+        }
+        RpcCommand::Abort { id } => {
+            close_pending_interactions(pending, events);
+            queue.abort();
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue.wait_for_idle().await;
+                let _ = response.send(Ok(Some(success(id, "abort", None))));
+            });
+        }
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            send_response(
+                response,
+                RpcResponse::success(
+                    id,
+                    "clear_queue",
+                    Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+                ),
+            );
+        }
+        RpcCommand::GetState { id } => send_failure(
+            response,
+            id,
+            "get_state",
+            "get_state is unavailable while a prompt is running",
+        ),
+        RpcCommand::NewSession { id, .. } => send_failure(
+            response,
+            id,
+            "new_session",
+            "new_session is not available through an attached server worker",
+        ),
+        unsupported => send_failure(
+            response,
+            unsupported.id().map(str::to_owned),
+            unsupported.command_name(),
+            "this command is not implemented by the current headless runtime",
+        ),
+    }
+}
