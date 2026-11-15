@@ -67,8 +67,11 @@ pub struct ProviderSpec {
     pub name: &'static str,
     /// `None` means the endpoint is model- or credential-specific in Pi's catalog.
     pub base_url: Option<&'static str>,
+    /// Supported chat APIs in Pi's declaration order. A single API is the default;
+    /// multi-API providers select the API per model or require an explicit choice.
     pub chat_apis: &'static [ChatApi],
-    /// API keys are resolved by the frontend; ambient/OAuth auth remains provider-specific.
+    /// Environment variables used by Pi's API-key discovery, excluding ambient
+    /// credentials and provider OAuth flows.
     pub api_key_env: &'static [&'static str],
     pub classifier_apis: &'static [&'static str],
     pub image_apis: &'static [&'static str],
@@ -127,13 +130,17 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         name: "Anthropic",
         base_url: Some("https://api.anthropic.com"),
         chat_apis: A,
-        api_key_env: &["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
+        api_key_env: &[
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ],
         classifier_apis: &[],
         image_apis: &[],
     },
     ProviderSpec {
         id: "azure",
-        name: "Azure OpenAI",
+        name: "Azure",
         base_url: None,
         chat_apis: AZURE,
         api_key_env: &["AZURE_OPENAI_API_KEY"],
@@ -163,7 +170,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         name: "Cloudflare AI Gateway",
         base_url: None,
         chat_apis: CF_GATEWAY,
-        api_key_env: &[],
+        api_key_env: &["CLOUDFLARE_API_KEY"],
         classifier_apis: &[],
         image_apis: &[],
     },
@@ -172,7 +179,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         name: "Cloudflare Workers AI",
         base_url: None,
         chat_apis: C,
-        api_key_env: &[],
+        api_key_env: &["CLOUDFLARE_API_KEY"],
         classifier_apis: &["cloudflare-workers-ai-system-one"],
         image_apis: &[],
     },
@@ -241,7 +248,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
     },
     ProviderSpec {
         id: "kimi-coding",
-        name: "Kimi for Coding",
+        name: "Kimi For Coding",
         base_url: Some("https://api.kimi.com/coding/v1"),
         chat_apis: C,
         api_key_env: &["KIMI_API_KEY"],
@@ -358,7 +365,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
     },
     ProviderSpec {
         id: "qwen-token-plan",
-        name: "Qwen Token Plan",
+        name: "Qwen Token Plan Team",
         base_url: Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"),
         chat_apis: C,
         api_key_env: &["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
@@ -367,7 +374,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
     },
     ProviderSpec {
         id: "qwen-token-plan-cn",
-        name: "Qwen Token Plan CN",
+        name: "Qwen Token Plan Team CN",
         base_url: Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"),
         chat_apis: C,
         api_key_env: &[
