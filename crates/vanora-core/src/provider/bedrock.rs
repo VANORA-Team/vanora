@@ -779,7 +779,11 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 transformed.push(message.clone());
             }
             Message::ToolResult { id, .. } => {
-                existing_tool_result_ids.insert(id.clone());
+                // Tool calls are normalized before they're sent to Bedrock, so
+                // match results against that same ID. A persisted result may
+                // already carry the normalized ID while its assistant call
+                // still carries the original provider ID.
+                existing_tool_result_ids.insert(normalize_tool_call_id(id));
                 transformed.push(message.clone());
             }
             Message::User(_) | Message::UserWithImages { .. } => {
@@ -813,7 +817,7 @@ fn close_pending_tool_calls(
     }
 
     for call in pending_tool_calls.iter() {
-        if !existing_tool_result_ids.contains(&call.id) {
+        if !existing_tool_result_ids.contains(&normalize_tool_call_id(&call.id)) {
             output.push(Message::ToolResult {
                 id: call.id.clone(),
                 content: "No result provided".to_owned(),
