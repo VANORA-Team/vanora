@@ -59,7 +59,15 @@ impl GoogleGenAiProvider {
         {
             bail!("Google Generative AI request was aborted");
         }
-        let contents = google_contents(messages, &self.model)?;
+        let model_record = find_model("google-generative-ai", &self.model);
+        let supports_images = model_record.as_ref().is_none_or(|model| {
+            model
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+        let contents = google_contents(messages, &self.model, supports_images)?;
         let mut config = Map::new();
         if !system.is_empty() {
             config.insert(
@@ -1260,7 +1268,7 @@ fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
 /// signatures, cross-model thought filtering, and model-specific tool ID
 /// replay. The Rust Message type carries user images, but tool results remain
 /// text-only, so this conversion preserves the available content.
-fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
+fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
     let include_tool_ids = requires_tool_call_id(model);
@@ -1295,18 +1303,29 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
-                let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                let image_parts = if supports_images {
+                    images.len()
+                } else {
+                    usize::from(!images.is_empty())
+                };
+                let mut parts = Vec::with_capacity(image_parts + usize::from(!text.is_empty()));
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
                 }
-                parts.extend(images.iter().map(|image| {
-                    json!({
-                        "inlineData": {
-                            "mimeType": image.mime_type,
-                            "data": image.data
-                        }
-                    })
-                }));
+                if supports_images {
+                    parts.extend(images.iter().map(|image| {
+                        json!({
+                            "inlineData": {
+                                "mimeType": image.mime_type,
+                                "data": image.data
+                            }
+                        })
+                    }));
+                } else if !images.is_empty() {
+                    parts.push(json!({
+                        "text": "(image omitted: model does not support images)"
+                    }));
+                }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "user", "parts": parts}));
                 }
