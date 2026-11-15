@@ -5,6 +5,7 @@
 //! conversation open until the user closes the screen.
 
 use std::{
+    collections::VecDeque,
     env,
     io::{self, Write},
     path::PathBuf,
@@ -12,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -23,8 +24,12 @@ use crossterm::{
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 use vanora_core::{
-    AgentEvent, AgentSession, CancellationToken, ProviderApi, ProviderKind, RunConfig,
-    all_providers,
+    AgentEvent, AgentSession, CancellationToken, PermissionMode, ProviderApi, ProviderKind,
+    RunConfig, all_providers,
+    interaction::{
+        InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
+        InteractionResponse, PermissionDecision,
+    },
 };
 
 #[derive(Debug, Parser)]
@@ -62,6 +67,10 @@ struct Args {
     #[arg(long)]
     api_key: Option<String>,
 
+    /// Tool permission policy.
+    #[arg(long, value_enum, default_value_t = PermissionModeArg::Ask)]
+    permission_mode: PermissionModeArg,
+
     /// Resume a session stored under the current project's .vanora directory.
     #[arg(long)]
     resume: Option<vanora_core::SessionId>,
@@ -75,10 +84,30 @@ struct Args {
     prompt: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum PermissionModeArg {
+    Allow,
+    #[default]
+    Ask,
+    ReadOnly,
+}
+
+impl From<PermissionModeArg> for PermissionMode {
+    fn from(mode: PermissionModeArg) -> Self {
+        match mode {
+            PermissionModeArg::Allow => Self::Allow,
+            PermissionModeArg::Ask => Self::Ask,
+            PermissionModeArg::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunState {
     Editing,
     Running,
+    AwaitingInteraction,
     Cancelling,
     Unavailable,
 }
@@ -93,7 +122,10 @@ struct SessionSettings {
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
     tool_dir: PathBuf,
+    agent_user_dir: PathBuf,
+    agent_project_dir: PathBuf,
     store: vanora_core::SessionStore,
+    permission_mode: PermissionModeArg,
 }
 
 impl SessionSettings {
@@ -107,6 +139,9 @@ impl SessionSettings {
             google_cloud_project: self.google_cloud_project.clone(),
             google_cloud_location: self.google_cloud_location.clone(),
             tool_dir: self.tool_dir.clone(),
+            agent_user_dir: self.agent_user_dir.clone(),
+            agent_project_dir: self.agent_project_dir.clone(),
+            permission_mode: self.permission_mode.into(),
         }
     }
 
@@ -117,6 +152,7 @@ impl SessionSettings {
 
 enum UiEvent {
     Agent(AgentEvent),
+    Interaction(InteractionRequest),
     Interrupted,
     PromptFinished {
         error: Option<String>,
@@ -146,6 +182,10 @@ struct App {
     status: String,
     state: RunState,
     scroll_from_bottom: usize,
+    pending_interactions: VecDeque<InteractionRequest>,
+    interaction_input: String,
+    interaction_cursor: usize,
+    interaction_choice: usize,
 }
 
 struct Tab {
@@ -155,12 +195,13 @@ struct Tab {
     prompt_tx: mpsc::UnboundedSender<String>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     worker: Option<JoinHandle<Result<()>>>,
+    interaction_worker: Option<JoinHandle<()>>,
 }
 
 impl Tab {
     fn new(
         id: usize,
-        session: AgentSession,
+        mut session: AgentSession,
         settings: SessionSettings,
         provider: ProviderKind,
         api: Option<ProviderApi>,
@@ -168,11 +209,24 @@ impl Tab {
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = session.session_id().map(|id| id.to_string());
+        let (interaction_client, interaction_receiver) = InteractionClient::channel();
+        session.set_interaction_client(interaction_client.clone());
         let app = App::new(provider, api, model, String::new(), session_id);
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let interaction_worker = tokio::spawn(forward_interactions(
+            id,
+            interaction_receiver,
+            event_tx.clone(),
+        ));
         let worker = tokio::spawn(run_session_worker(
-            id, session, settings, prompt_rx, cancel_rx, event_tx,
+            id,
+            session,
+            settings,
+            interaction_client,
+            prompt_rx,
+            cancel_rx,
+            event_tx,
         ));
         Self {
             id,
@@ -181,6 +235,7 @@ impl Tab {
             prompt_tx,
             cancel_tx,
             worker: Some(worker),
+            interaction_worker: Some(interaction_worker),
         }
     }
 }
@@ -206,6 +261,10 @@ impl App {
             status: "Enter to send · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             state: RunState::Editing,
             scroll_from_bottom: 0,
+            pending_interactions: VecDeque::new(),
+            interaction_input: String::new(),
+            interaction_cursor: 0,
+            interaction_choice: 0,
         }
     }
 
@@ -285,11 +344,27 @@ impl App {
     fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::Interaction(request) => {
+                if matches!(
+                    self.state,
+                    RunState::Running | RunState::AwaitingInteraction
+                ) {
+                    let was_empty = self.pending_interactions.is_empty();
+                    self.pending_interactions.push_back(request);
+                    if was_empty {
+                        self.reset_interaction_input();
+                        self.update_interaction_status();
+                    }
+                } else {
+                    deny_or_drop_interaction(request);
+                }
+            }
             UiEvent::PromptFinished {
                 error,
                 previous_session_id,
                 session_id,
             } => {
+                self.abandon_interactions();
                 self.prompt.clear();
                 self.cursor = 0;
                 self.state = RunState::Editing;
@@ -317,6 +392,7 @@ impl App {
                 };
             }
             UiEvent::Interrupted => {
+                self.abandon_interactions();
                 self.state = RunState::Editing;
                 self.status = "Interrupted · enter another prompt".to_owned();
             }
@@ -324,6 +400,7 @@ impl App {
                 message,
                 previous_session_id,
             } => {
+                self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
                     sanitize_terminal_text(&message)
@@ -334,6 +411,52 @@ impl App {
                 self.status = "Session unavailable · press Esc or q to close".to_owned();
             }
         }
+    }
+
+    fn reset_interaction_input(&mut self) {
+        self.interaction_input.clear();
+        self.interaction_cursor = 0;
+        self.interaction_choice = 0;
+    }
+
+    fn current_interaction(&self) -> Option<&InteractionRequest> {
+        self.pending_interactions.front()
+    }
+
+    fn update_interaction_status(&mut self) {
+        self.state = RunState::AwaitingInteraction;
+        self.status = match self.current_interaction().map(InteractionRequest::kind) {
+            Some(InteractionKind::Question { .. }) => "Answer the agent's question".to_owned(),
+            Some(InteractionKind::Permission { tool_name, .. }) => {
+                format!("Permission required: {}", sanitize_single_line(tool_name))
+            }
+            None => "Interaction required".to_owned(),
+        };
+    }
+
+    fn respond_to_interaction(&mut self, response: InteractionResponse) {
+        if let Some(request) = self.pending_interactions.pop_front() {
+            if let Err(error) = request.respond(response) {
+                self.transcript.push_str(&format!(
+                    "\n[interaction error] {}\n",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                ));
+            }
+        }
+        self.reset_interaction_input();
+        if self.pending_interactions.is_empty() {
+            self.state = RunState::Running;
+            self.status = "Continuing agent…".to_owned();
+        } else {
+            self.update_interaction_status();
+        }
+    }
+
+    fn abandon_interactions(&mut self) {
+        while let Some(request) = self.pending_interactions.pop_front() {
+            deny_or_drop_interaction(request);
+        }
+        self.reset_interaction_input();
     }
 
     fn follow_output(&mut self) {
@@ -393,6 +516,55 @@ impl App {
             self.prompt.replace_range(start..end, "");
         }
     }
+
+    fn insert_interaction_char(&mut self, ch: char) {
+        let byte = self
+            .interaction_input
+            .char_indices()
+            .nth(self.interaction_cursor)
+            .map(|(byte, _)| byte)
+            .unwrap_or(self.interaction_input.len());
+        self.interaction_input.insert(byte, ch);
+        self.interaction_cursor += 1;
+    }
+
+    fn delete_interaction_before_cursor(&mut self) {
+        if self.interaction_cursor == 0 {
+            return;
+        }
+        let start = self
+            .interaction_input
+            .char_indices()
+            .nth(self.interaction_cursor - 1)
+            .map(|(i, _)| i);
+        let end = self
+            .interaction_input
+            .char_indices()
+            .nth(self.interaction_cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.interaction_input.len());
+        if let Some(start) = start {
+            self.interaction_input.replace_range(start..end, "");
+            self.interaction_cursor -= 1;
+        }
+    }
+
+    fn delete_interaction_at_cursor(&mut self) {
+        let start = self
+            .interaction_input
+            .char_indices()
+            .nth(self.interaction_cursor)
+            .map(|(i, _)| i);
+        let end = self
+            .interaction_input
+            .char_indices()
+            .nth(self.interaction_cursor + 1)
+            .map(|(i, _)| i)
+            .unwrap_or(self.interaction_input.len());
+        if let Some(start) = start {
+            self.interaction_input.replace_range(start..end, "");
+        }
+    }
 }
 
 struct TerminalSession;
@@ -427,6 +599,7 @@ async fn main() -> Result<()> {
     let provider = provider_name.parse::<ProviderKind>()?;
     validate_provider_api(provider, args.api)?;
     let store = vanora_core::SessionStore::project(&args.tool_dir);
+    let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
     let settings = SessionSettings {
         provider,
         api: args.api,
@@ -440,13 +613,25 @@ async fn main() -> Result<()> {
         google_cloud_location: args
             .google_cloud_location
             .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok()),
-        tool_dir: args.tool_dir,
+        tool_dir: args.tool_dir.clone(),
+        agent_user_dir: user_agent_dir()?,
+        agent_project_dir: project_agent_dir,
         store: store.clone(),
+        permission_mode: args.permission_mode,
     };
     let _terminal = TerminalSession::enter()?;
-    let session = match args.resume {
-        Some(id) => AgentSession::resume(settings.run_config(), store.clone(), id)?,
-        None => AgentSession::create(settings.run_config(), store.clone())?,
+    let (session, resumed_transcript) = match args.resume {
+        Some(id) => {
+            let transcript = transcript_from_session(&store, id)?;
+            (
+                AgentSession::resume(settings.run_config(), store.clone(), id)?,
+                Some(transcript),
+            )
+        }
+        None => (
+            AgentSession::create(settings.run_config(), store.clone())?,
+            None,
+        ),
     };
     let prompt = args.prompt.join(" ");
     let display_api = args.api.or_else(|| {
@@ -465,13 +650,22 @@ async fn main() -> Result<()> {
         args.model.clone(),
         event_tx.clone(),
     )];
+    if let Some(transcript) = resumed_transcript {
+        tabs[0].app.transcript.insert_str(0, &transcript);
+    }
     tabs[0].app.prompt = prompt;
     tabs[0].app.cursor = tabs[0].app.prompt.chars().count();
     let mut active_tab = 0usize;
     let mut next_tab_id = 2usize;
     let mut ticker = time::interval(Duration::from_millis(50));
+    let mut deferred_events = VecDeque::new();
 
     loop {
+        while let Some((tab_id, event)) = deferred_events.pop_front() {
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.app.handle_worker_event(event);
+            }
+        }
         while let Ok((tab_id, event)) = event_rx.try_recv() {
             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
                 tab.app.handle_worker_event(event);
@@ -542,10 +736,14 @@ async fn main() -> Result<()> {
                             if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
+                                tabs[active_tab].app.abandon_interactions();
                                 tabs[active_tab].app.state = RunState::Cancelling;
                                 tabs[active_tab].app.status =
                                     "Interrupting current request…".to_owned();
                             }
+                        }
+                        Action::Respond(response) => {
+                            tabs[active_tab].app.respond_to_interaction(response);
                         }
                         Action::NewTab => {
                             let session = settings.create_session()?;
@@ -563,11 +761,39 @@ async fn main() -> Result<()> {
                         }
                         Action::CloseTab => {
                             if tabs.len() == 1 {
-                                break;
+                                match settings.create_session() {
+                                    Ok(session) => {
+                                        let tab = tabs.remove(active_tab);
+                                        shutdown_tab(tab, &mut event_rx, &mut deferred_events)
+                                            .await;
+                                        tabs.push(Tab::new(
+                                            next_tab_id,
+                                            session,
+                                            settings.clone(),
+                                            provider,
+                                            display_api,
+                                            args.model.clone(),
+                                            event_tx.clone(),
+                                        ));
+                                        next_tab_id += 1;
+                                        active_tab = 0;
+                                    }
+                                    Err(error) => {
+                                        let message =
+                                            format!("Cannot open replacement session: {error:#}");
+                                        tabs[active_tab].app.transcript.push_str(&format!(
+                                            "\n[tab not closed] {}\n",
+                                            sanitize_terminal_text(&message)
+                                        ));
+                                        tabs[active_tab].app.status =
+                                            "Could not open a replacement session".to_owned();
+                                    }
+                                }
+                            } else {
+                                let tab = tabs.remove(active_tab);
+                                shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
+                                active_tab = active_tab.min(tabs.len() - 1);
                             }
-                            let tab = tabs.remove(active_tab);
-                            shutdown_tab(tab).await;
-                            active_tab = active_tab.min(tabs.len() - 1);
                         }
                         Action::NextTab => active_tab = (active_tab + 1) % tabs.len(),
                         Action::PreviousTab => {
@@ -576,9 +802,21 @@ async fn main() -> Result<()> {
                         Action::None => {}
                     }
                 }
-                Event::Paste(text) if tabs[active_tab].app.state == RunState::Editing => {
+                Event::Paste(text)
+                    if tabs[active_tab].app.state == RunState::Editing
+                        || (tabs[active_tab].app.state == RunState::AwaitingInteraction
+                            && tabs[active_tab].app.current_interaction().is_some_and(
+                                |request| {
+                                    matches!(request.kind(), InteractionKind::Question { .. })
+                                },
+                            )) =>
+                {
                     for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        tabs[active_tab].app.insert_char(ch);
+                        if tabs[active_tab].app.state == RunState::Editing {
+                            tabs[active_tab].app.insert_char(ch);
+                        } else {
+                            tabs[active_tab].app.insert_interaction_char(ch);
+                        }
                     }
                 }
                 _ => {}
@@ -598,7 +836,7 @@ async fn main() -> Result<()> {
     }
 
     for tab in tabs {
-        shutdown_tab(tab).await;
+        shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
     Ok(())
 }
@@ -615,12 +853,251 @@ fn tab_title(prompt: &str, id: usize) -> String {
     }
 }
 
-async fn shutdown_tab(tab: Tab) {
+fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
+    if tabs.is_empty() {
+        return String::new();
+    }
+    let width = width.max(1);
+    let selected = active_tab.min(tabs.len() - 1);
+    let mut labels = tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let marker = match tab.app.current_interaction().map(InteractionRequest::kind) {
+                Some(InteractionKind::Question { .. }) => "?",
+                Some(InteractionKind::Permission { .. }) => "!",
+                None => "",
+            };
+            if index == selected {
+                format!("[{}{marker}]", tab.title)
+            } else {
+                format!(" {}{marker} ", tab.title)
+            }
+        })
+        .collect::<Vec<_>>();
+    if display_width(&labels[selected]) > width {
+        let title = &tabs[selected].title;
+        labels[selected] = if title.is_empty() {
+            clip_width(&labels[selected], width)
+        } else {
+            clip_width(title, width)
+        };
+    }
+
+    let mut first = selected;
+    let mut last = selected;
+    loop {
+        let left_count = selected - first;
+        let right_count = last - selected;
+        let prefer_left = left_count <= right_count;
+        let candidates = if prefer_left {
+            [
+                first.checked_sub(1).map(|index| (index, last)),
+                (last + 1 < tabs.len()).then_some((first, last + 1)),
+            ]
+        } else {
+            [
+                (last + 1 < tabs.len()).then_some((first, last + 1)),
+                first.checked_sub(1).map(|index| (index, last)),
+            ]
+        };
+        let mut added = false;
+        for candidate in candidates.into_iter().flatten() {
+            if display_width(&compose_tab_window(&labels, candidate.0, candidate.1)) <= width {
+                first = candidate.0;
+                last = candidate.1;
+                added = true;
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    compose_tab_window(&labels, first, last)
+}
+
+fn compose_tab_window(labels: &[String], first: usize, last: usize) -> String {
+    let mut visible = Vec::with_capacity(last - first + 3);
+    if first > 0 {
+        visible.push("…".to_owned());
+    }
+    visible.extend(labels[first..=last].iter().cloned());
+    if last + 1 < labels.len() {
+        visible.push("…".to_owned());
+    }
+    visible.join(" ")
+}
+
+fn transcript_from_session(
+    store: &vanora_core::SessionStore,
+    id: vanora_core::SessionId,
+) -> Result<String> {
+    let snapshot = store.load(id)?;
+    let mut transcript = String::new();
+    let mut tool_names = std::collections::HashMap::new();
+    for entry in snapshot.active_branch()? {
+        if entry.kind != "message" {
+            continue;
+        }
+        let Some(kind) = entry.data.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let payload = entry.data.get("payload");
+        match kind {
+            "user" => {
+                if let Some(prompt) = payload.and_then(serde_json::Value::as_str) {
+                    transcript.push_str(&format!("> {}\n\n", sanitize_terminal_text(prompt)));
+                }
+            }
+            "assistant" => {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
+                    if !text.is_empty() {
+                        transcript.push_str(&sanitize_terminal_text(text));
+                        if !text.ends_with('\n') {
+                            transcript.push('\n');
+                        }
+                    }
+                }
+                if let Some(calls) = payload
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for call in calls {
+                        let id = call
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let name = call
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("tool");
+                        tool_names.insert(id.to_owned(), name.to_owned());
+                        let input = call
+                            .get("input")
+                            .and_then(|input| serde_json::to_string(input).ok())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        transcript.push_str(&format!(
+                            "[tool call] {} {}\n",
+                            sanitize_terminal_text(name),
+                            sanitize_terminal_text(&input)
+                        ));
+                    }
+                }
+                if payload
+                    .get("stop_reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("aborted")
+                {
+                    transcript.push_str("[interrupted]\n");
+                }
+                transcript.push('\n');
+            }
+            "tool_result" => {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                let is_error = payload
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if is_error {
+                    let id = payload
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let name = tool_names.get(id).map(String::as_str).unwrap_or("tool");
+                    let content = payload
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    transcript.push_str(&format!(
+                        "[tool error: {}] {}\n",
+                        sanitize_terminal_text(name),
+                        sanitize_terminal_text(content)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(transcript)
+}
+
+fn user_agent_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .map(|home| home.join(".vanora").join("agents"))
+        .context("cannot locate the home directory for user subagent definitions")
+}
+
+async fn shutdown_tab(
+    tab: Tab,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+) {
+    let mut tab = tab;
+    let tab_id = tab.id;
     tab.cancel_tx.send_replace(CancelCommand::Shutdown);
+    tab.app.abandon_interactions();
     drop(tab.prompt_tx);
     drop(tab.cancel_tx);
     if let Some(worker) = tab.worker {
         let _ = worker.await;
+    }
+    if let Some(interaction_worker) = tab.interaction_worker {
+        let _ = interaction_worker.await;
+    }
+
+    let mut deferred = VecDeque::new();
+    while let Some((event_tab_id, event)) = deferred_events.pop_front() {
+        if event_tab_id == tab_id {
+            reject_shutdown_event(event);
+        } else {
+            deferred.push_back((event_tab_id, event));
+        }
+    }
+    *deferred_events = deferred;
+
+    while let Ok((event_tab_id, event)) = event_rx.try_recv() {
+        if event_tab_id == tab_id {
+            reject_shutdown_event(event);
+        } else {
+            deferred_events.push_back((event_tab_id, event));
+        }
+    }
+}
+
+fn reject_shutdown_event(event: UiEvent) {
+    if let UiEvent::Interaction(request) = event {
+        deny_or_drop_interaction(request);
+    }
+}
+
+fn deny_or_drop_interaction(request: InteractionRequest) {
+    if matches!(request.kind(), InteractionKind::Permission { .. }) {
+        let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
+    }
+    // Dropping a question request wakes the agent with a closed response channel.
+}
+
+async fn forward_interactions(
+    tab_id: usize,
+    mut receiver: InteractionReceiver,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    while let Some(request) = receiver.recv().await {
+        if event_tx
+            .send((tab_id, UiEvent::Interaction(request)))
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -628,6 +1105,7 @@ async fn run_session_worker(
     tab_id: usize,
     mut session: AgentSession,
     settings: SessionSettings,
+    interaction_client: InteractionClient,
     mut prompt_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -663,6 +1141,9 @@ async fn run_session_worker(
                         }
                         CancelCommand::Shutdown => {
                             cancellation.cancel();
+                            // Let the agent observe cancellation and persist its aborted turn
+                            // before the tab drops the session.
+                            let _ = prompt_future.as_mut().await;
                             return Ok(());
                         }
                         CancelCommand::Idle => {}
@@ -670,6 +1151,19 @@ async fn run_session_worker(
                 }
             }
         };
+        if !user_cancelled && cancel_rx.has_changed().unwrap_or(false) {
+            match *cancel_rx.borrow_and_update() {
+                CancelCommand::User => {
+                    cancellation.cancel();
+                    user_cancelled = true;
+                }
+                CancelCommand::Shutdown => {
+                    cancellation.cancel();
+                    return Ok(());
+                }
+                CancelCommand::Idle => {}
+            }
+        }
         let outcome = if user_cancelled {
             let _ = prompt_future.as_mut().await;
             PromptOutcome::Interrupted
@@ -695,7 +1189,13 @@ async fn run_session_worker(
             PromptOutcome::Finished(Err(error)) => {
                 let message = format!("{error:#}");
                 let previous_session_id = session.session_id().map(|id| id.to_string());
-                let id = reset_session(tab_id, &mut session, &settings, &event_tx)?;
+                let id = reset_session(
+                    tab_id,
+                    &mut session,
+                    &settings,
+                    &interaction_client,
+                    &event_tx,
+                )?;
                 event_tx
                     .send((
                         tab_id,
@@ -726,12 +1226,15 @@ fn reset_session(
     tab_id: usize,
     session: &mut AgentSession,
     settings: &SessionSettings,
+    interaction_client: &InteractionClient,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<Option<String>> {
     let previous_session_id = session.session_id().map(|id| id.to_string());
     match settings.create_session() {
         Ok(fresh) => {
             let id = fresh.session_id().map(|id| id.to_string());
+            let mut fresh = fresh;
+            fresh.set_interaction_client(interaction_client.clone());
             *session = fresh;
             Ok(id)
         }
@@ -753,6 +1256,7 @@ enum Action {
     None,
     Submit(String),
     Cancel,
+    Respond(InteractionResponse),
     NewTab,
     CloseTab,
     NextTab,
@@ -773,7 +1277,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
 
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match app.state {
-            RunState::Running => Action::Cancel,
+            RunState::Running | RunState::AwaitingInteraction => Action::Cancel,
             RunState::Cancelling => Action::None,
             _ => Action::Quit,
         };
@@ -846,6 +1350,123 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             _ => Action::None,
         },
+        RunState::AwaitingInteraction => {
+            let kind = app.current_interaction().map(InteractionRequest::kind);
+            match kind {
+                Some(InteractionKind::Question { choices, .. }) => match key.code {
+                    KeyCode::Esc => Action::Cancel,
+                    KeyCode::Enter => {
+                        let answer = if app.interaction_input.trim().is_empty() {
+                            choices
+                                .get(app.interaction_choice)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            app.interaction_input.trim().to_owned()
+                        };
+                        if answer.is_empty() {
+                            app.status = "Type an answer or select a choice".to_owned();
+                            Action::None
+                        } else {
+                            Action::Respond(InteractionResponse::Answer(answer))
+                        }
+                    }
+                    KeyCode::Up if !choices.is_empty() => {
+                        app.interaction_choice = app.interaction_choice.saturating_sub(1);
+                        Action::None
+                    }
+                    KeyCode::Down if !choices.is_empty() => {
+                        app.interaction_choice =
+                            (app.interaction_choice + 1).min(choices.len() - 1);
+                        Action::None
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.interaction_input.clear();
+                        app.interaction_cursor = 0;
+                        Action::None
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.insert_interaction_char(ch);
+                        Action::None
+                    }
+                    KeyCode::Backspace => {
+                        app.delete_interaction_before_cursor();
+                        Action::None
+                    }
+                    KeyCode::Delete => {
+                        app.delete_interaction_at_cursor();
+                        Action::None
+                    }
+                    KeyCode::Left => {
+                        app.interaction_cursor = app.interaction_cursor.saturating_sub(1);
+                        Action::None
+                    }
+                    KeyCode::Right => {
+                        app.interaction_cursor =
+                            (app.interaction_cursor + 1).min(app.interaction_input.chars().count());
+                        Action::None
+                    }
+                    KeyCode::Home => {
+                        app.interaction_cursor = 0;
+                        Action::None
+                    }
+                    KeyCode::End => {
+                        app.interaction_cursor = app.interaction_input.chars().count();
+                        Action::None
+                    }
+                    KeyCode::PageUp => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                        Action::None
+                    }
+                    KeyCode::PageDown => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                        Action::None
+                    }
+                    _ => Action::None,
+                },
+                Some(InteractionKind::Permission { .. }) => {
+                    let selected = match key.code {
+                        KeyCode::Char('a') | KeyCode::Char('1') => Some(0),
+                        KeyCode::Char('s') | KeyCode::Char('2') => Some(1),
+                        KeyCode::Char('d') | KeyCode::Char('3') => Some(2),
+                        KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
+                        KeyCode::Down => Some((app.interaction_choice + 1).min(2)),
+                        _ => None,
+                    };
+                    if let Some(choice) = selected {
+                        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                            app.interaction_choice = choice;
+                            return Action::None;
+                        }
+                        return Action::Respond(InteractionResponse::Permission(match choice {
+                            0 => PermissionDecision::AllowOnce,
+                            1 => PermissionDecision::AllowSession,
+                            _ => PermissionDecision::Deny,
+                        }));
+                    }
+                    match key.code {
+                        KeyCode::Enter => Action::Respond(InteractionResponse::Permission(
+                            match app.interaction_choice {
+                                0 => PermissionDecision::AllowOnce,
+                                1 => PermissionDecision::AllowSession,
+                                _ => PermissionDecision::Deny,
+                            },
+                        )),
+                        KeyCode::Esc => Action::Cancel,
+                        KeyCode::PageUp => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                            Action::None
+                        }
+                        KeyCode::PageDown => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                            Action::None
+                        }
+                        _ => Action::None,
+                    }
+                }
+                None => Action::None,
+            }
+        }
         RunState::Cancelling => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => Action::Quit,
             KeyCode::PageUp => {
@@ -859,7 +1480,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             _ => Action::None,
         },
         RunState::Unavailable => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::Quit,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::CloseTab,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
@@ -893,18 +1514,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         MoveTo(0, 0),
         Print(clip_width(&header, safe_width))
     )?;
-    let tab_strip = tabs
-        .iter()
-        .enumerate()
-        .map(|(index, tab)| {
-            if index == active_tab {
-                format!("[{}]", tab.title)
-            } else {
-                format!(" {} ", tab.title)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let tab_strip = render_tab_strip(tabs, active_tab, safe_width);
     queue!(
         stdout,
         MoveTo(0, 1),
@@ -913,7 +1523,47 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         Print("─".repeat(safe_width))
     )?;
 
-    let lines = wrap_text(&app.transcript, safe_width);
+    let mut display_text = app.transcript.clone();
+    if let Some(request) = app.current_interaction() {
+        display_text.push_str("\n── Agent interaction ──\n");
+        match request.kind() {
+            InteractionKind::Question { question, choices } => {
+                display_text.push_str(&sanitize_terminal_text(question));
+                display_text.push('\n');
+                for (index, choice) in choices.iter().enumerate() {
+                    let marker = if index == app.interaction_choice {
+                        "›"
+                    } else {
+                        " "
+                    };
+                    display_text.push_str(&format!(
+                        " {marker} {}. {}\n",
+                        index + 1,
+                        sanitize_terminal_text(choice)
+                    ));
+                }
+                display_text.push_str("Type a custom answer or use ↑/↓ and Enter.\n");
+            }
+            InteractionKind::Permission { tool_name, input } => {
+                let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
+                display_text.push_str(&format!(
+                    "Allow tool {} with input:\n{}\n",
+                    sanitize_terminal_text(tool_name),
+                    sanitize_terminal_text(&input)
+                ));
+                for (index, choice) in ["Allow once", "Allow session", "Deny"].iter().enumerate() {
+                    let marker = if index == app.interaction_choice {
+                        "›"
+                    } else {
+                        " "
+                    };
+                    display_text.push_str(&format!(" {marker} {}\n", choice));
+                }
+                display_text.push_str("Press a/s/d or ↑/↓ and Enter.\n");
+            }
+        }
+    }
+    let lines = wrap_text(&display_text, safe_width);
     let end = lines.len().saturating_sub(app.scroll_from_bottom);
     let start = end.saturating_sub(output_rows);
     for (row, line) in lines[start..end].iter().enumerate() {
@@ -928,11 +1578,33 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     }
 
     let status_row = safe_height.saturating_sub(2);
+    let pending_other_tabs = tabs
+        .iter()
+        .enumerate()
+        .filter(|(index, tab)| *index != active_tab && tab.app.current_interaction().is_some())
+        .map(|(_, tab)| {
+            let kind = match tab.app.current_interaction().map(InteractionRequest::kind) {
+                Some(InteractionKind::Question { .. }) => "ask",
+                Some(InteractionKind::Permission { .. }) => "permission",
+                None => "reply",
+            };
+            format!("Tab {} ({kind})", tab.id)
+        })
+        .collect::<Vec<_>>();
+    let status = if pending_other_tabs.is_empty() {
+        format!(" {}", app.status)
+    } else {
+        format!(
+            " Reply needed: {} · Ctrl+Tab to switch · {}",
+            pending_other_tabs.join(", "),
+            app.status
+        )
+    };
     queue!(
         stdout,
         MoveTo(0, status_row),
         Clear(ClearType::CurrentLine),
-        Print(clip_width(&format!(" {}", app.status), safe_width))
+        Print(clip_width(&status, safe_width))
     )?;
 
     let input_row = safe_height.saturating_sub(1);
@@ -955,6 +1627,38 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
                     input_row
                 )
             )?;
+        }
+        RunState::AwaitingInteraction => {
+            match app.current_interaction().map(InteractionRequest::kind) {
+                Some(InteractionKind::Question { .. }) => {
+                    let label = "? ";
+                    let input_width = safe_width.saturating_sub(display_width(label)).max(1);
+                    let input = sanitize_single_line(&app.interaction_input);
+                    let (visible, cursor_col) =
+                        visible_input(&input, app.interaction_cursor, input_width);
+                    queue!(
+                        stdout,
+                        MoveTo(0, input_row),
+                        Print(label),
+                        Print(visible),
+                        MoveTo(
+                            display_width(label)
+                                .saturating_add(cursor_col)
+                                .min(safe_width.saturating_sub(1))
+                                as u16,
+                            input_row
+                        )
+                    )?;
+                }
+                Some(InteractionKind::Permission { .. }) => {
+                    queue!(
+                        stdout,
+                        MoveTo(0, input_row),
+                        Print(" a Allow once · s Allow session · d Deny · Esc cancel ")
+                    )?;
+                }
+                None => {}
+            }
         }
         _ => {
             queue!(

@@ -6,12 +6,19 @@ mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
 mod classifier_openai_decisions;
 mod classifier_typesafe;
+pub mod goal;
 pub mod images;
+pub mod interaction;
 mod model;
+pub mod model_catalog;
 mod provider;
+pub mod subagent_request;
+pub mod subagent_runtime;
+pub mod subagents;
 pub mod tools;
 
 use std::path::PathBuf;
+use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
 use anyhow::{Context, Result};
@@ -25,8 +32,63 @@ pub use classifier::{
     ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
     ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage, ClassifierUsageCost,
 };
+pub use goal::{Goal, GoalState, GoalStatus};
+pub use interaction::{
+    InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse, PermissionDecision,
+};
+pub use model_catalog::{
+    ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
+    ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
+};
 pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
+pub use subagent_request::{
+    ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
+};
+pub use subagent_runtime::{
+    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult,
+    execute_subagent_invocation,
+};
+pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
 pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
+
+/// Policy used to decide whether tools that can change external state may run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Run tools without prompting.
+    #[default]
+    Allow,
+    /// Prompt before each side-effecting tool, unless allowed for this session.
+    Ask,
+    /// Allow inspection tools and reject tools that can change external state.
+    ReadOnly,
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::ReadOnly => "read-only",
+        })
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "read-only" | "readonly" | "read_only" => Ok(Self::ReadOnly),
+            _ => Err(format!(
+                "unknown permission mode {value:?}; expected allow, ask, or read-only"
+            )),
+        }
+    }
+}
 
 /// Classify structured state through the built-in native classifier API selected by `model.api`.
 pub async fn classify(
@@ -85,6 +147,57 @@ pub struct RunConfig {
     /// Google Cloud location used by Google Vertex when using ADC.
     pub google_cloud_location: Option<String>,
     pub tool_dir: PathBuf,
+    /// User-wide Markdown subagent definitions (typically `~/.vanora/agents`).
+    pub agent_user_dir: PathBuf,
+    /// Project Markdown subagent definitions (typically `<tool_dir>/.vanora/agents`).
+    pub agent_project_dir: PathBuf,
+    /// Policy for tools that may produce side effects.
+    pub permission_mode: PermissionMode,
+}
+
+/// Provider and discovery settings inherited by native child agents.
+#[derive(Clone)]
+pub(crate) struct SubagentConfig {
+    pub provider: ProviderKind,
+    pub api: Option<ProviderApi>,
+    pub model: String,
+    pub api_key: String,
+    pub base_url: Option<String>,
+    pub google_cloud_project: Option<String>,
+    pub google_cloud_location: Option<String>,
+    pub agent_user_dir: PathBuf,
+    pub agent_project_dir: PathBuf,
+}
+
+impl SubagentConfig {
+    fn from_run_config(config: &RunConfig) -> Self {
+        Self {
+            provider: config.provider,
+            api: config.api,
+            model: config.model.clone(),
+            api_key: config.api_key.clone(),
+            base_url: config.base_url.clone(),
+            google_cloud_project: config.google_cloud_project.clone(),
+            google_cloud_location: config.google_cloud_location.clone(),
+            agent_user_dir: config.agent_user_dir.clone(),
+            agent_project_dir: config.agent_project_dir.clone(),
+        }
+    }
+
+    pub(crate) fn provider_client(
+        &self,
+        model_override: Option<&str>,
+    ) -> Result<provider::ProviderClient> {
+        provider::ProviderClient::new(
+            self.provider,
+            self.api,
+            model_override.unwrap_or(&self.model),
+            self.api_key.clone(),
+            self.base_url.clone(),
+            self.google_cloud_project.clone(),
+            self.google_cloud_location.clone(),
+        )
+    }
 }
 
 /// Structured lifecycle and output events emitted by the headless agent runtime.
@@ -176,6 +289,11 @@ pub struct AgentSession {
     tool_dir: PathBuf,
     messages: Vec<model::Message>,
     persistence: Option<Persistence>,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    goal: GoalState,
+    session_allowed_tools: std::collections::HashSet<String>,
+    subagent_config: SubagentConfig,
 }
 
 struct Persistence {
@@ -192,20 +310,18 @@ impl AgentSession {
                 config.tool_dir.display()
             )
         })?;
-        let provider = provider::ProviderClient::new(
-            config.provider,
-            config.api,
-            &config.model,
-            config.api_key,
-            config.base_url,
-            config.google_cloud_project,
-            config.google_cloud_location,
-        )?;
+        let subagent_config = SubagentConfig::from_run_config(&config);
+        let provider = subagent_config.provider_client(None)?;
         Ok(Self {
             provider,
             tool_dir,
             messages: Vec::new(),
             persistence: None,
+            permission_mode: config.permission_mode,
+            interaction: None,
+            goal: GoalState::default(),
+            session_allowed_tools: std::collections::HashSet::new(),
+            subagent_config,
         })
     }
 
@@ -228,18 +344,26 @@ impl AgentSession {
     pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
         let mut messages = Vec::new();
+        let mut goal = GoalState::default();
         for entry in snapshot.active_branch()? {
-            if entry.kind != "message" {
-                anyhow::bail!("unsupported persisted session entry kind {:?}", entry.kind);
+            match entry.kind.as_str() {
+                "message" => {
+                    messages.push(serde_json::from_value(entry.data.clone()).with_context(
+                        || format!("decode persisted conversation entry {}", entry.id),
+                    )?)
+                }
+                "goal_state" => {
+                    goal = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted goal state entry {}", entry.id)
+                    })?;
+                }
+                kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
-            messages
-                .push(serde_json::from_value(entry.data.clone()).with_context(|| {
-                    format!("decode persisted conversation entry {}", entry.id)
-                })?);
         }
 
         let mut session = Self::new(config)?;
         session.messages = messages;
+        session.goal = goal;
         session.persistence = Some(Persistence { store, id });
         Ok(session)
     }
@@ -248,6 +372,24 @@ impl AgentSession {
     /// with a session store.
     pub fn session_id(&self) -> Option<SessionId> {
         self.persistence.as_ref().map(|persistence| persistence.id)
+    }
+
+    /// Attach a frontend that can answer `ask` and permission requests.
+    /// Without one, those requests fail closed and are returned to the model
+    /// as tool errors.
+    pub fn set_interaction_client(&mut self, client: InteractionClient) {
+        self.interaction = Some(client);
+    }
+
+    /// Detach the interaction frontend. Any subsequent user or permission
+    /// request fails closed.
+    pub fn clear_interaction_client(&mut self) {
+        self.interaction = None;
+    }
+
+    /// Return the serializable current goal state.
+    pub fn goal_state(&self) -> &GoalState {
+        &self.goal
     }
 
     /// Submit one prompt while retaining prior turns in this conversation.
@@ -277,7 +419,13 @@ impl AgentSession {
             tool_dir,
             messages,
             persistence,
+            permission_mode,
+            interaction,
+            goal,
+            session_allowed_tools,
+            subagent_config,
         } = self;
+        let persistence = persistence.as_ref();
         let mut persist = |message: &model::Message| -> Result<()> {
             if let Some(persistence) = persistence {
                 let data = serde_json::to_value(message)?;
@@ -285,13 +433,31 @@ impl AgentSession {
             }
             Ok(())
         };
+        let mut persist_goal = |goal: &GoalState| -> Result<()> {
+            if let Some(persistence) = persistence {
+                persistence.store.append(
+                    persistence.id,
+                    "goal_state",
+                    serde_json::to_value(goal)?,
+                )?;
+            }
+            Ok(())
+        };
         let result = agent::run_prompt(
             provider,
             messages,
             tool_dir,
+            *permission_mode,
+            interaction.as_ref(),
+            session_allowed_tools,
+            goal,
+            subagent_config,
             prompt,
             cancellation,
+            agent::SYSTEM_PROMPT,
+            None,
             &mut persist,
+            &mut persist_goal,
             sink,
         )
         .await;

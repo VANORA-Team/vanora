@@ -1,11 +1,12 @@
 //! Headless agent loop shared by every frontend.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Result, bail};
 
 use crate::{
-    AgentEvent, CancellationToken,
+    AgentEvent, CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig,
     model::{Message, ToolCall},
     provider::ProviderClient,
     tools,
@@ -13,21 +14,29 @@ use crate::{
 
 const MAX_TURNS: usize = 64;
 
-const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory.";
+pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for substantial multi-step work: set it, update progress, and complete it when finished. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     tool_dir: &Path,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    subagent_config: &SubagentConfig,
     prompt: String,
     cancellation: &CancellationToken,
+    system_prompt: &str,
+    allowed_tools: Option<&HashSet<String>>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
-    let tool_specs = tools::definitions();
+    let tool_specs = tools::definitions_for(allowed_tools)?;
     append_message(messages, Message::User(prompt), persist)?;
     for turn in 1..=MAX_TURNS {
         if cancellation.is_cancelled() {
@@ -48,7 +57,7 @@ where
                 _ = cancellation.cancelled() => None,
                 result = provider.complete(
                     messages.as_slice(),
-                    SYSTEM_PROMPT,
+                    system_prompt,
                     &tool_specs,
                     &mut on_text,
                 ) => Some(result?),
@@ -113,12 +122,23 @@ where
                 name: call.name.clone(),
                 input: call.input.clone(),
             })?;
+            let previous_goal = goal.clone();
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
-                result = tools::execute(call, tool_dir) => Some(result),
+                result = tools::execute(
+                    call,
+                    tool_dir,
+                    permission_mode,
+                    interaction,
+                    session_allowed_tools,
+                    goal,
+                    subagent_config,
+                    cancellation,
+                    allowed_tools,
+                ) => Some(result),
             };
-            let Some(result) = result else {
+            let Some(mut result) = result else {
                 finish_cancelled_tool_batch(
                     messages,
                     &completion.tool_calls,
@@ -129,6 +149,17 @@ where
                 )?;
                 return Ok(true);
             };
+
+            // Goal state is independent session data rather than conversation
+            // text. Roll back an in-memory update if the durable append fails,
+            // then report the failure to the model as the tool result.
+            if call.name == "goal" && *goal != previous_goal {
+                if let Err(error) = persist_goal(goal) {
+                    *goal = previous_goal;
+                    result.content = format!("tool error: could not persist goal state: {error:#}");
+                    result.is_error = true;
+                }
+            }
 
             sink(AgentEvent::ToolCallEnd {
                 id: call.id.clone(),

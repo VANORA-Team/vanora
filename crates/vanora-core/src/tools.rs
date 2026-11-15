@@ -1,9 +1,14 @@
 //! Fixed built-in tool set used by the headless agent runtime.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,12 +16,20 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{fs, process::Command, time::timeout};
 
-use crate::model::{ToolCall, ToolSpec};
+use crate::{
+    AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
+    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig,
+    model::{ToolCall, ToolSpec},
+    subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
+    subagent_runtime::execute_subagent_invocation,
+    subagents::{SubagentDefinition, discover_agents},
+};
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_READ_LINES: usize = 2_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
 /// Result returned to the model after a built-in tool call.
 pub(crate) struct ToolResult {
@@ -46,15 +59,95 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             description: "Create or overwrite a text file in the working directory. Its parent directory must already exist.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
         },
+        ToolSpec {
+            name: "ask",
+            description: "Ask the user a question and wait for their answer. Optionally provide choices.",
+            input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "goal",
+            description: "Set, update, complete, or inspect the current session goal.",
+            input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["set","update","complete","get"]},"title":{"type":"string"},"description":{"type":["string","null"]},"progress":{"type":"string"},"summary":{"type":["string","null"]}},"required":["action"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "subagent",
+            description: "List configured subagents, or run one agent on a task, multiple agents in parallel, or a sequential chain. List agents first when their IDs are unknown. Project-defined agents require user confirmation before execution. Child agents use their definition's tools and instructions and cannot start further subagents.",
+            input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list"]},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"chain":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"agentScope":{"type":"string","enum":["user","project","both"]}},"oneOf":[{"required":["action"],"properties":{"action":{"const":"list"}}},{"required":["agent","task"],"not":{"required":["action"]}},{"required":["tasks"],"not":{"required":["action"]}},{"required":["chain"],"not":{"required":["action"]}}],"additionalProperties":false}),
+        },
     ]
 }
 
-pub(crate) async fn execute(call: &ToolCall, root: &Path) -> ToolResult {
+pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
+    let definitions = definitions();
+    let Some(allowed_tools) = allowed_tools else {
+        return Ok(definitions);
+    };
+
+    for name in allowed_tools {
+        if name == "subagent" {
+            bail!("child agents cannot invoke the subagent tool recursively");
+        }
+        if !definitions.iter().any(|tool| tool.name == name) {
+            bail!("subagent definition names an unsupported tool {name:?}");
+        }
+    }
+
+    Ok(definitions
+        .into_iter()
+        .filter(|tool| allowed_tools.contains(tool.name))
+        .collect())
+}
+
+pub(crate) async fn execute(
+    call: &ToolCall,
+    root: &Path,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    subagent_config: &SubagentConfig,
+    cancellation: &CancellationToken,
+    allowed_tools: Option<&HashSet<String>>,
+) -> ToolResult {
+    if let Some(allowed_tools) = allowed_tools
+        && !allowed_tools.contains(&call.name)
+    {
+        return error_result(format!(
+            "tool error: subagent definition does not allow tool {:?}",
+            call.name
+        ));
+    }
+
+    if let Err(error) = authorize(call, permission_mode, interaction, session_allowed_tools).await {
+        return error_result(format!("tool permission error: {error:#}"));
+    }
+
     let result = match call.name.as_str() {
         "read" => read_file(&call.input, root).await,
         "write" => write_file(&call.input, root).await,
         "edit" => edit_file(&call.input, root).await,
         "bash" => run_shell(&call.input, root).await,
+        "ask" => ask_user(&call.input, interaction).await,
+        "goal" => goal.execute(&call.input),
+        "subagent" => {
+            return match Box::pin(run_subagents(
+                &call.input,
+                root,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => ToolResult {
+                    content: limit_output(content),
+                    is_error,
+                },
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
         name => Err(anyhow::anyhow!("unknown tool: {name}")),
     };
     match result {
@@ -62,10 +155,453 @@ pub(crate) async fn execute(call: &ToolCall, root: &Path) -> ToolResult {
             content: limit_output(content),
             is_error: false,
         },
-        Err(error) => ToolResult {
-            content: limit_output(format!("tool error: {error:#}")),
-            is_error: true,
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    }
+}
+
+async fn authorize(
+    call: &ToolCall,
+    mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+) -> Result<()> {
+    if !is_side_effecting(call) || mode == PermissionMode::Allow {
+        return Ok(());
+    }
+
+    if mode == PermissionMode::ReadOnly {
+        bail!(
+            "tool {:?} is disabled in read-only permission mode",
+            call.name
+        );
+    }
+
+    if session_allowed_tools.contains(&call.name) {
+        return Ok(());
+    }
+
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "tool {:?} requires permission, but no interaction frontend is connected",
+            call.name
+        )
+    })?;
+    let response = interaction
+        .request(InteractionKind::Permission {
+            tool_name: call.name.clone(),
+            input: call.input.clone(),
+        })
+        .await
+        .context("permission request failed; refusing to run the tool")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.insert(call.name.clone());
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied permission to run tool {:?}", call.name)
+        }
+        InteractionResponse::Answer(_) => {
+            bail!(
+                "permission request for tool {:?} received an answer",
+                call.name
+            )
+        }
+    }
+}
+
+fn is_side_effecting(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "bash" | "edit" | "write" | "spawn_subagent" => true,
+        "subagent" => call.input.get("action").and_then(Value::as_str) != Some("list"),
+        _ => false,
+    }
+}
+
+async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Result<String> {
+    let question = string_arg(input, "question")?;
+    let choices = match input.get("choices") {
+        None => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("ask tool choices must contain only strings")
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => bail!("ask tool field \"choices\" must be an array of strings"),
+    };
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!("ask tool requires an interaction frontend, but none is connected")
+    })?;
+    match interaction
+        .request(InteractionKind::Question {
+            question: question.to_owned(),
+            choices,
+        })
+        .await
+        .context("user question failed; no answer was assumed")?
+    {
+        InteractionResponse::Answer(answer) => Ok(answer),
+        InteractionResponse::Permission(_) => {
+            bail!("question request received a permission decision")
+        }
+    }
+}
+
+async fn run_subagents(
+    input: &Value,
+    root: &Path,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    config: &SubagentConfig,
+    cancellation: &CancellationToken,
+) -> Result<(String, bool)> {
+    if input.get("action").and_then(Value::as_str) == Some("list") {
+        return list_subagents(input, config);
+    }
+
+    let parsed = parse_subagent_invocation(input)?;
+    let definitions = discover_agents(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        parsed.agent_scope,
+    )?
+    .into_iter()
+    .map(|definition| (definition.id.clone(), definition))
+    .collect::<BTreeMap<_, _>>();
+
+    let project_agent_names = if parsed.agent_scope == AgentScope::User {
+        HashSet::new()
+    } else {
+        discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::Project,
+        )?
+        .into_iter()
+        .map(|definition| definition.id)
+        .collect::<HashSet<_>>()
+    };
+    let tasks = invocation_tasks(&parsed.invocation);
+    for task in &tasks {
+        if !definitions.contains_key(&task.agent) {
+            bail!(
+                "subagent {:?} was not found in the selected {:?} agent scope",
+                task.agent,
+                parsed.agent_scope
+            );
+        }
+    }
+
+    let requested_project_agents = tasks
+        .iter()
+        .filter(|task| project_agent_names.contains(&task.agent))
+        .map(|task| task.agent.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if !requested_project_agents.is_empty() {
+        confirm_project_agents(
+            &requested_project_agents,
+            input,
+            interaction,
+            session_allowed_tools,
+        )
+        .await?;
+    }
+
+    let config = config.clone();
+    let root = root.to_path_buf();
+    let interaction = interaction.cloned();
+    let cancellation = cancellation.clone();
+    let is_chain = matches!(&parsed.invocation, SubagentInvocation::Chain(_));
+    let chain_failed = Arc::new(AtomicBool::new(false));
+    let results = execute_subagent_invocation(&parsed.invocation, |task| {
+        let definition = definitions.get(&task.agent).cloned();
+        let config = config.clone();
+        let root = root.clone();
+        let interaction = interaction.clone();
+        let cancellation = cancellation.clone();
+        let chain_failed = chain_failed.clone();
+        async move {
+            if is_chain && chain_failed.load(Ordering::Acquire) {
+                bail!("not run because an earlier chained subagent failed");
+            }
+            let definition = definition
+                .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
+            let result = run_one_subagent(
+                task,
+                definition,
+                &root,
+                &config,
+                permission_mode,
+                interaction.as_ref(),
+                &cancellation,
+            )
+            .await;
+            if is_chain && result.is_err() {
+                chain_failed.store(true, Ordering::Release);
+            }
+            result
+        }
+    })
+    .await?;
+
+    let mut any_error = false;
+    let mut output = format!("Subagent results ({} task(s)):\n", results.len());
+    for (index, result) in results.into_iter().enumerate() {
+        output.push_str(&format!("\n{}. {}", index + 1, result.agent));
+        if let Some(cwd) = result.cwd {
+            output.push_str(&format!(" [cwd: {}]", cwd.display()));
+        }
+        match result.result {
+            Ok(text) => {
+                output.push_str("\n");
+                output.push_str(&text);
+            }
+            Err(error) => {
+                any_error = true;
+                output.push_str(" failed:\n");
+                output.push_str(&error);
+            }
+        }
+        output.push('\n');
+    }
+
+    Ok((output, any_error))
+}
+
+fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, bool)> {
+    let scope = match input.get("agentScope") {
+        None => AgentScope::User,
+        Some(Value::String(scope)) => match scope.as_str() {
+            "user" => AgentScope::User,
+            "project" => AgentScope::Project,
+            "both" => AgentScope::Both,
+            _ => bail!("`agentScope` must be `user`, `project`, or `both`"),
         },
+        Some(_) => bail!("`agentScope` must be a string"),
+    };
+    if let Some(object) = input.as_object()
+        && let Some(field) = object
+            .keys()
+            .find(|field| !["action", "agentScope"].contains(&field.as_str()))
+    {
+        bail!("unknown subagent listing field {field:?}");
+    }
+
+    let definitions = discover_agents(&config.agent_user_dir, &config.agent_project_dir, scope)?;
+    let scope_name = match scope {
+        AgentScope::User => "user",
+        AgentScope::Project => "project",
+        AgentScope::Both => "user and project",
+    };
+    if definitions.is_empty() {
+        return Ok((format!("No {scope_name} subagents are configured."), false));
+    }
+
+    let project_ids = if scope == AgentScope::Both {
+        discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::Project,
+        )?
+        .into_iter()
+        .map(|definition| definition.id)
+        .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    let mut output = format!("Configured {scope_name} subagents:");
+    for definition in definitions {
+        let source = if scope == AgentScope::Project || project_ids.contains(&definition.id) {
+            "project"
+        } else {
+            "user"
+        };
+        output.push_str(&format!(
+            "\n- `{}` ({source}): {}",
+            definition.id, definition.description
+        ));
+    }
+    if scope != AgentScope::User {
+        output.push_str("\nProject agents will require your confirmation before they run.");
+    }
+    Ok((output, false))
+}
+
+fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
+    match invocation {
+        SubagentInvocation::Single(task) => vec![task],
+        SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
+            tasks.iter().collect()
+        }
+    }
+}
+
+async fn confirm_project_agents(
+    names: &std::collections::BTreeSet<String>,
+    input: &Value,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+) -> Result<()> {
+    let ungranted_names = names
+        .iter()
+        .filter(|name| !session_allowed_tools.contains(&project_subagent_grant_key(name)))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    if ungranted_names.is_empty() {
+        return Ok(());
+    }
+
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "project-defined subagents require explicit user confirmation, but no interaction frontend is connected"
+        )
+    })?;
+    let invocation = input.clone();
+    let response = interaction
+        .request(InteractionKind::Permission {
+            tool_name: "project subagent".to_owned(),
+            input: json!({"agents": ungranted_names, "invocation": invocation}),
+        })
+        .await
+        .context("project subagent confirmation failed; refusing to run project definitions")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.extend(
+                ungranted_names
+                    .iter()
+                    .map(|name| project_subagent_grant_key(name)),
+            );
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied execution of project-defined subagents")
+        }
+        InteractionResponse::Answer(_) => {
+            bail!("project subagent confirmation received an answer instead of a permission")
+        }
+    }
+}
+
+fn project_subagent_grant_key(agent_id: &str) -> String {
+    format!("{PROJECT_SUBAGENT_GRANT_PREFIX}{agent_id}")
+}
+
+async fn run_one_subagent(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    parent_root: &Path,
+    config: &SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    if cancellation.is_cancelled() {
+        bail!("subagent execution cancelled before start");
+    }
+    let child_root = resolve_subagent_cwd(parent_root, task.cwd.as_deref())?;
+    let allowed_tools = if definition.tools.is_empty() {
+        definitions()
+            .into_iter()
+            .filter(|tool| tool.name != "subagent")
+            .map(|tool| tool.name.to_owned())
+            .collect::<HashSet<_>>()
+    } else {
+        definition.tools.iter().cloned().collect::<HashSet<_>>()
+    };
+    // Validate the definition before making a provider request. This also
+    // rejects `subagent`, which is deliberately unavailable inside children.
+    definitions_for(Some(&allowed_tools))?;
+    let provider = config.provider_client(definition.model.as_deref())?;
+    let system_prompt = format!(
+        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
+        crate::agent::SYSTEM_PROMPT,
+        definition.name,
+        definition.description,
+    );
+    let system_prompt = if definition.instructions.is_empty() {
+        system_prompt
+    } else {
+        format!(
+            "{system_prompt}\n\nAdditional instructions:\n{}",
+            definition.instructions
+        )
+    };
+
+    let mut messages = Vec::new();
+    let mut child_goal = GoalState::default();
+    let mut session_allowed_tools = HashSet::new();
+    let mut no_persist_message = |_message: &crate::model::Message| Ok(());
+    let mut no_persist_goal = |_goal: &GoalState| Ok(());
+    let mut sink = |_event| Ok(());
+    let cancelled = crate::agent::run_prompt(
+        &provider,
+        &mut messages,
+        &child_root,
+        permission_mode,
+        interaction,
+        &mut session_allowed_tools,
+        &mut child_goal,
+        config,
+        task.task,
+        cancellation,
+        &system_prompt,
+        Some(&allowed_tools),
+        &mut no_persist_message,
+        &mut no_persist_goal,
+        &mut sink,
+    )
+    .await?;
+    if cancelled || cancellation.is_cancelled() {
+        bail!("subagent execution cancelled");
+    }
+
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            crate::model::Message::Assistant {
+                text, tool_calls, ..
+            } if tool_calls.is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .context("subagent completed without a final assistant response")
+}
+
+fn resolve_subagent_cwd(parent_root: &Path, requested: Option<&Path>) -> Result<PathBuf> {
+    let candidate = match requested {
+        None => parent_root.to_path_buf(),
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => parent_root.join(path),
+    };
+    let canonical = candidate
+        .canonicalize()
+        .with_context(|| format!("resolve subagent cwd {}", candidate.display()))?;
+    if !canonical.starts_with(parent_root) {
+        bail!(
+            "subagent cwd {} escapes the configured tool directory {}",
+            canonical.display(),
+            parent_root.display()
+        );
+    }
+    if !canonical.is_dir() {
+        bail!("subagent cwd {} is not a directory", canonical.display());
+    }
+    Ok(canonical)
+}
+
+fn error_result(message: String) -> ToolResult {
+    ToolResult {
+        content: limit_output(message),
+        is_error: true,
     }
 }
 

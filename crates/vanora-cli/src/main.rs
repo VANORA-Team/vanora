@@ -2,15 +2,18 @@
 
 use std::{
     env,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::PathBuf,
     process::ExitCode,
+    thread,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use vanora_core::{
-    AgentEvent, AgentSession, ProviderApi, ProviderKind, RunConfig, SessionId, SessionStore,
+    AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
+    InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
+    SessionId, SessionStore,
 };
 
 #[derive(Debug, Parser)]
@@ -39,6 +42,10 @@ struct Args {
     /// Native chat API to use when a provider exposes more than one.
     #[arg(long)]
     api: Option<ProviderApi>,
+
+    /// Side-effect permission policy (allow, ask, or read-only).
+    #[arg(long, default_value = "ask")]
+    permission_mode: PermissionMode,
 
     /// Provider credential. Falls back to the provider-specific environment variable.
     #[arg(long)]
@@ -103,6 +110,10 @@ async fn run_cli() -> Result<()> {
     let google_cloud_location = args
         .google_cloud_location
         .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok());
+    let project_root = args
+        .tool_dir
+        .canonicalize()
+        .with_context(|| format!("resolve tool directory {}", args.tool_dir.display()))?;
     let config = RunConfig {
         provider,
         api: args.api,
@@ -112,6 +123,9 @@ async fn run_cli() -> Result<()> {
         google_cloud_project,
         google_cloud_location,
         tool_dir: args.tool_dir,
+        agent_user_dir: user_agent_dir()?,
+        agent_project_dir: project_root.join(".vanora/agents"),
+        permission_mode: args.permission_mode,
     };
     let mut agent = if args.no_session {
         AgentSession::new(config)?
@@ -119,6 +133,13 @@ async fn run_cli() -> Result<()> {
         AgentSession::resume(config, session_store, id)?
     } else {
         AgentSession::create(config, session_store)?
+    };
+    let interaction_worker = if io::stdin().is_terminal() {
+        let (client, receiver) = InteractionClient::channel();
+        agent.set_interaction_client(client);
+        Some(spawn_interaction_worker(receiver))
+    } else {
+        None
     };
     if let Some(id) = agent.session_id() {
         eprintln!("session: {id}");
@@ -143,7 +164,112 @@ async fn run_cli() -> Result<()> {
         }
         Ok(())
     };
-    agent.prompt(prompt, &mut sink).await
+    let result = agent.prompt(prompt, &mut sink).await;
+    drop(agent);
+    if let Some(worker) = interaction_worker {
+        if worker.join().is_err() && result.is_ok() {
+            bail!("interaction worker exited unexpectedly");
+        }
+    }
+    result
+}
+
+fn user_agent_dir() -> Result<PathBuf> {
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .context("cannot locate the home directory for user subagent definitions")?;
+    Ok(PathBuf::from(home).join(".vanora/agents"))
+}
+
+fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("vanora: cannot start interaction handler: {error}");
+                return;
+            }
+        };
+        let stdin = io::stdin();
+        let mut input = String::new();
+        while let Some(request) = runtime.block_on(receiver.recv()) {
+            let response = match request.kind() {
+                InteractionKind::Question { question, choices } => {
+                    eprintln!("\nQuestion: {}", sanitize_terminal_text(question));
+                    for (index, choice) in choices.iter().enumerate() {
+                        eprintln!("  {}. {}", index + 1, sanitize_terminal_text(choice));
+                    }
+                    eprint!("Answer: ");
+                    if io::stderr().flush().is_err() {
+                        break;
+                    }
+                    input.clear();
+                    match stdin.lock().read_line(&mut input) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let answer = input.trim_end_matches(['\r', '\n']).to_owned();
+                            let answer = answer
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|choice| choice.checked_sub(1))
+                                .and_then(|choice| choices.get(choice))
+                                .cloned()
+                                .unwrap_or(answer);
+                            InteractionResponse::Answer(answer)
+                        }
+                    }
+                }
+                InteractionKind::Permission {
+                    tool_name,
+                    input: tool_input,
+                } => {
+                    eprintln!(
+                        "\nPermission request: {}",
+                        sanitize_terminal_text(tool_name)
+                    );
+                    eprintln!("Input: {tool_input}");
+                    eprint!("[a]llow once, [s]ession, [d]eny: ");
+                    if io::stderr().flush().is_err() {
+                        break;
+                    }
+                    input.clear();
+                    match stdin.lock().read_line(&mut input) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let decision = match input.trim().to_ascii_lowercase().as_str() {
+                                "a" | "allow" | "allow-once" | "once" | "1" => {
+                                    PermissionDecision::AllowOnce
+                                }
+                                "s" | "session" | "allow-session" | "2" => {
+                                    PermissionDecision::AllowSession
+                                }
+                                _ => PermissionDecision::Deny,
+                            };
+                            InteractionResponse::Permission(decision)
+                        }
+                    }
+                }
+            };
+            if let Err(error) = request.respond(response) {
+                eprintln!("vanora: could not deliver interaction response: {error:#}");
+            }
+        }
+    })
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '\n' || !ch.is_control() {
+                ch
+            } else {
+                '�'
+            }
+        })
+        .collect()
 }
 
 fn read_prompt(arguments: Vec<String>) -> Result<String> {
