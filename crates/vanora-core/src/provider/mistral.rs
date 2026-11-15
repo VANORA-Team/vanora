@@ -11,8 +11,6 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::openai_chat_usage;
-
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
 
@@ -72,7 +70,7 @@ impl MistralProvider {
                         continue;
                     }
 
-                    let mut assistant = json!({"role": "assistant", "prefix": false});
+                    let mut assistant = json!({"role": "assistant"});
                     if !content_parts.is_empty() {
                         assistant["content"] = Value::Array(content_parts);
                     }
@@ -88,8 +86,7 @@ impl MistralProvider {
                                         "function": {
                                             "name": call.name,
                                             "arguments": call.input.to_string()
-                                        },
-                                        "index": 0
+                                        }
                                     })
                                 })
                                 .collect(),
@@ -195,6 +192,10 @@ impl MistralProvider {
                     Value::String(fragment) => push_text(fragment, &mut text, on_text)?,
                     Value::Array(chunks) => {
                         for chunk in chunks {
+                            if let Some(fragment) = chunk.as_str() {
+                                push_text(fragment, &mut text, on_text)?;
+                                continue;
+                            }
                             match chunk.get("type").and_then(Value::as_str) {
                                 Some("text") => {
                                     if let Some(fragment) =
@@ -229,8 +230,9 @@ impl MistralProvider {
             Some("length" | "model_length") => "length",
             Some("tool_calls") => "toolUse",
             Some("error") => bail!("Provider stopped with: error (server error)"),
-            Some(other) => bail!("Provider stopped with: {other}"),
-            None => bail!("Mistral stream ended without a finish reason"),
+            // pi-ai's Mistral adapter defaults missing and unrecognized finish
+            // reasons to `stop`.
+            Some(_) | None => "stop",
         };
 
         let tool_calls = tool_calls
@@ -307,48 +309,29 @@ fn mistral_frame_data(frame: &str) -> Option<String> {
 
 fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     let object = value.as_object()?;
-    let prompt_tokens = object
+    let input_tokens = object
         .get("prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let mut usage = openai_chat_usage(value)?;
-    let cached_tokens = [
-        object
-            .get("prompt_tokens_details")
-            .and_then(|details| details.get("cached_tokens")),
-        object
-            .get("promptTokensDetails")
-            .and_then(|details| details.get("cachedTokens")),
-        object
-            .get("prompt_token_details")
-            .and_then(|details| details.get("cached_tokens")),
-        object
-            .get("promptTokenDetails")
-            .and_then(|details| details.get("cachedTokens")),
-        object.get("num_cached_tokens"),
-        object.get("numCachedTokens"),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(Value::as_u64)
-    .unwrap_or_default()
-    .min(prompt_tokens);
-    usage.input_tokens = prompt_tokens.saturating_sub(cached_tokens);
-    usage.cache_read_tokens = cached_tokens;
-    usage.cache_write_tokens = 0;
-    let reported_total_tokens = object
+    let output_tokens = object
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let total_tokens = object
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    usage.total_tokens = if reported_total_tokens > 0 {
-        reported_total_tokens
-    } else {
-        usage
-            .input_tokens
-            .saturating_add(usage.output_tokens)
-            .saturating_add(usage.cache_read_tokens)
-    };
-    Some(usage)
+    Some(ProviderUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: if total_tokens > 0 {
+            total_tokens
+        } else {
+            input_tokens.saturating_add(output_tokens)
+        },
+    })
 }
 
 fn mistral_endpoint(base_url: &str) -> Result<reqwest::Url> {
@@ -377,7 +360,8 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
     let prefix = chars.by_ref().take(limit).collect::<String>();
     if chars.next().is_some() {
-        format!("{prefix}…")
+        let truncated_chars = text.chars().count().saturating_sub(limit);
+        format!("{prefix}... [truncated {truncated_chars} chars]")
     } else {
         prefix
     }
@@ -400,7 +384,7 @@ fn tool_result_text(content: &str, is_error: bool) -> String {
     if trimmed.is_empty() {
         format!("{prefix}(no tool output)")
     } else {
-        format!("{prefix}{content}")
+        format!("{prefix}{trimmed}")
     }
 }
 
@@ -518,16 +502,22 @@ impl StreamedToolCall {
     }
 }
 
-/// Match Pi's `parseJsonWithRepair` for malformed string literals in streamed tool arguments.
+/// Parse streamed arguments with Pi's malformed-string repair.
 fn parse_tool_input(raw: &str) -> Result<Value> {
     match serde_json::from_str(raw) {
         Ok(value) => Ok(value),
-        Err(original_error) => {
+        Err(_) => {
             let repaired = repair_json_strings(raw);
-            if repaired == raw {
-                return Err(original_error.into());
+            if repaired != raw
+                && let Ok(value) = serde_json::from_str(&repaired)
+            {
+                return Ok(value);
             }
-            serde_json::from_str(&repaired).map_err(Into::into)
+            // Pi first salvages partial JSON, then falls back to an empty
+            // object. This adapter follows that safe fallback when repair
+            // cannot produce valid JSON; the agent discards calls from
+            // length-truncated responses.
+            Ok(json!({}))
         }
     }
 }
