@@ -2,8 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -15,7 +14,6 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{
-    fs,
     io::{AsyncReadExt, BufReader},
     process::Command,
     time::timeout,
@@ -28,6 +26,7 @@ use crate::{
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::execute_subagent_invocation,
     subagents::{SubagentDefinition, discover_agents},
+    tool_fs::ToolWorkspace,
 };
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -108,6 +107,7 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
 pub(crate) async fn execute(
     call: &ToolCall,
     root: &Path,
+    workspace: &ToolWorkspace,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -130,9 +130,9 @@ pub(crate) async fn execute(
     }
 
     let result = match call.name.as_str() {
-        "read" => read_file(&call.input, root).await,
-        "write" => write_file(&call.input, root).await,
-        "edit" => edit_file(&call.input, root).await,
+        "read" => read_file(&call.input, workspace).await,
+        "write" => write_file(&call.input, workspace).await,
+        "edit" => edit_file(&call.input, workspace).await,
         "bash" => run_shell(&call.input, root).await,
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
@@ -140,6 +140,7 @@ pub(crate) async fn execute(
             return match Box::pin(run_subagents(
                 &call.input,
                 root,
+                workspace,
                 permission_mode,
                 interaction,
                 session_allowed_tools,
@@ -263,6 +264,7 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
 async fn run_subagents(
     input: &Value,
     root: &Path,
+    workspace: &ToolWorkspace,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -323,6 +325,7 @@ async fn run_subagents(
 
     let config = config.clone();
     let root = root.to_path_buf();
+    let workspace = workspace.clone();
     let interaction = interaction.cloned();
     let cancellation = cancellation.clone();
     let is_chain = matches!(&parsed.invocation, SubagentInvocation::Chain(_));
@@ -331,6 +334,7 @@ async fn run_subagents(
         let definition = definitions.get(&task.agent).cloned();
         let config = config.clone();
         let root = root.clone();
+        let workspace = workspace.clone();
         let interaction = interaction.clone();
         let cancellation = cancellation.clone();
         let chain_failed = chain_failed.clone();
@@ -344,6 +348,7 @@ async fn run_subagents(
                 task,
                 definition,
                 &root,
+                &workspace,
                 &config,
                 permission_mode,
                 interaction.as_ref(),
@@ -506,6 +511,7 @@ async fn run_one_subagent(
     task: SubagentTask,
     definition: SubagentDefinition,
     parent_root: &Path,
+    workspace: &ToolWorkspace,
     config: &SubagentConfig,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -549,10 +555,12 @@ async fn run_one_subagent(
     let mut no_persist_message = |_message: &crate::model::Message| Ok(());
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
     let mut sink = |_event| Ok(());
+    let child_workspace = workspace.scoped_to(&child_root).await?;
     let cancelled = crate::agent::run_prompt(
         &provider,
         &mut messages,
         &child_root,
+        &child_workspace,
         permission_mode,
         interaction,
         &mut session_allowed_tools,
@@ -612,25 +620,24 @@ fn error_result(message: String) -> ToolResult {
     }
 }
 
-async fn read_file(input: &Value, root: &Path) -> Result<String> {
-    let path = existing_path(root, string_arg(input, "path")?)?;
+async fn read_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
+    let path_arg = string_arg(input, "path")?;
+    let path = workspace
+        .file_system
+        .resolve_existing(&workspace.root, path_arg)
+        .await?;
     let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1);
     let start_line = offset - 1;
     let limit = integer_arg(input, "limit")?;
     let end_line = limit.map_or(u64::MAX, |limit| start_line.saturating_add(limit));
 
-    let file = fs::File::open(&path)
+    let file = workspace
+        .file_system
+        .open_read(&path)
         .await
-        .with_context(|| format!("open {} as UTF-8 text", path.display()))?;
-    let metadata = file
-        .metadata()
-        .await
-        .with_context(|| format!("inspect {}", path.display()))?;
-    let file_size = metadata.len();
-    // Don't chase bytes appended after opening a nonempty file. Pseudo-files often report size
-    // zero, so those are read through EOF.
-    let mut remaining = (metadata.is_file() && file_size > 0).then_some(file_size);
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+        .with_context(|| format!("open {} as UTF-8 text", path.as_str()))?;
+    let mut remaining = file.size_at_open;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.reader);
     let mut buffer = vec![0; 64 * 1024];
     let mut selection = ReadSelection::new(start_line, end_line);
     loop {
@@ -643,7 +650,7 @@ async fn read_file(input: &Value, root: &Path) -> Result<String> {
         let bytes_read = reader
             .read(&mut buffer[..read_capacity])
             .await
-            .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
+            .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
         if bytes_read == 0 {
             break;
         }
@@ -667,7 +674,7 @@ async fn read_file(input: &Value, root: &Path) -> Result<String> {
             "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
             format_size(truncation.first_line_bytes),
             format_size(MAX_READ_OUTPUT_BYTES),
-            string_arg(input, "path")?,
+            path_arg,
             MAX_READ_OUTPUT_BYTES,
         ));
     }
@@ -1065,23 +1072,33 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
     (output, truncation)
 }
 
-async fn write_file(input: &Value, root: &Path) -> Result<String> {
+async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     let path_arg = string_arg(input, "path")?;
-    let path = writable_path_for_write(root, path_arg).await?;
+    let path = workspace
+        .file_system
+        .resolve_for_write(&workspace.root, path_arg)
+        .await?;
     let content = string_arg(input, "content")?;
-    fs::write(&path, content)
+    workspace
+        .file_system
+        .write(&path, content.as_bytes().to_vec())
         .await
-        .with_context(|| format!("write {}", path.display()))?;
+        .with_context(|| format!("write {}", path.as_str()))?;
     Ok(format!("Successfully wrote to {path_arg}"))
 }
 
-async fn edit_file(input: &Value, root: &Path) -> Result<String> {
-    let path = existing_path(root, string_arg(input, "path")?)?;
+async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     let path_arg = string_arg(input, "path")?;
+    let path = workspace
+        .file_system
+        .resolve_existing(&workspace.root, path_arg)
+        .await?;
     let edits = parse_edit_replacements(input)?;
-    let mut content = fs::read_to_string(&path)
+    let mut content = workspace
+        .file_system
+        .read_text(&path)
         .await
-        .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
+        .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
 
     let mut replacements = Vec::with_capacity(edits.len());
     for (edit_index, (old_text, new_text)) in edits.iter().enumerate() {
@@ -1143,10 +1160,15 @@ async fn edit_file(input: &Value, root: &Path) -> Result<String> {
         }
         bail!("No changes made to {path_arg}. The replacements produced identical content.");
     }
-    fs::write(&path, content)
+    workspace
+        .file_system
+        .write(&path, content.into_bytes())
         .await
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(format!("Edited {}.", display_path(root, &path)))
+        .with_context(|| format!("write {}", path.as_str()))?;
+    Ok(format!(
+        "Edited {}.",
+        workspace.file_system.display_path(&workspace.root, &path)
+    ))
 }
 
 fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
@@ -1254,130 +1276,6 @@ fn shell_command(command: &str) -> Command {
     let mut process = Command::new("powershell");
     process.arg("-NoProfile").arg("-Command").arg(command);
     process
-}
-
-fn existing_path(root: &Path, raw_path: &str) -> Result<PathBuf> {
-    let candidate = resolve_path(root, raw_path);
-    let canonical = candidate
-        .canonicalize()
-        .with_context(|| format!("resolve {}", candidate.display()))?;
-    if !canonical.starts_with(root) {
-        bail!("path escapes the working directory: {raw_path}");
-    }
-    Ok(canonical)
-}
-
-fn writable_path(root: &Path, raw_path: &str) -> Result<PathBuf> {
-    let candidate = resolve_path(root, raw_path);
-    let parent = candidate
-        .parent()
-        .context("file path has no parent directory")?;
-    let canonical_parent = parent
-        .canonicalize()
-        .with_context(|| format!("resolve parent directory {}", parent.display()))?;
-    if !canonical_parent.starts_with(root) {
-        bail!("path escapes the working directory: {raw_path}");
-    }
-    let file_name = candidate
-        .file_name()
-        .context("file path has no file name")?;
-    let target = canonical_parent.join(file_name);
-    match std::fs::symlink_metadata(&target) {
-        Ok(_) => {
-            let canonical_target = target
-                .canonicalize()
-                .with_context(|| format!("resolve {}", target.display()))?;
-            if !canonical_target.starts_with(root) {
-                bail!("path escapes the working directory: {raw_path}");
-            }
-            Ok(canonical_target)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", target.display())),
-    }
-}
-
-async fn writable_path_for_write(root: &Path, raw_path: &str) -> Result<PathBuf> {
-    let candidate = normalize_absolute_path(&resolve_path(root, raw_path));
-    if !candidate.starts_with(root) {
-        bail!("path escapes the working directory: {raw_path}");
-    }
-    let parent = candidate
-        .parent()
-        .context("file path has no parent directory")?;
-    let mut existing_ancestor = parent;
-    while !existing_ancestor.exists() {
-        existing_ancestor = existing_ancestor
-            .parent()
-            .context("file path has no existing parent directory")?;
-    }
-    let canonical_ancestor = existing_ancestor
-        .canonicalize()
-        .with_context(|| format!("resolve parent directory {}", existing_ancestor.display()))?;
-    if !canonical_ancestor.starts_with(root) {
-        bail!("path escapes the working directory: {raw_path}");
-    }
-
-    fs::create_dir_all(parent)
-        .await
-        .with_context(|| format!("create parent directory {}", parent.display()))?;
-    let canonical_parent = fs::canonicalize(parent)
-        .await
-        .with_context(|| format!("resolve parent directory {}", parent.display()))?;
-    if !canonical_parent.starts_with(root) {
-        bail!("path escapes the working directory: {raw_path}");
-    }
-    let file_name = candidate
-        .file_name()
-        .context("file path has no file name")?;
-    let target = canonical_parent.join(file_name);
-    match fs::symlink_metadata(&target).await {
-        Ok(_) => {
-            let canonical_target = fs::canonicalize(&target)
-                .await
-                .with_context(|| format!("resolve {}", target.display()))?;
-            if !canonical_target.starts_with(root) {
-                bail!("path escapes the working directory: {raw_path}");
-            }
-            Ok(canonical_target)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", target.display())),
-    }
-}
-
-fn normalize_absolute_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !path.is_absolute() {
-                    normalized.push(component.as_os_str());
-                }
-            }
-        }
-    }
-    normalized
-}
-
-fn resolve_path(root: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        root.join(path)
-    }
-}
-
-fn display_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }
 
 fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {

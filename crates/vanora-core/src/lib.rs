@@ -15,6 +15,7 @@ mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
 pub mod subagents;
+mod tool_fs;
 pub mod tools;
 
 use std::collections::VecDeque;
@@ -52,6 +53,10 @@ pub use subagent_runtime::{
     execute_subagent_invocation,
 };
 pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
+pub use tool_fs::{
+    LocalToolFileSystem, ToolFileSystem, ToolFileSystemFuture, ToolPath, ToolReadFile,
+    ToolWorkspace,
+};
 pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
 
 /// Whether a prompt submitted during an active run should interrupt at the
@@ -553,6 +558,7 @@ impl Default for CancellationToken {
 pub struct AgentSession {
     provider: provider::ProviderClient,
     tool_dir: PathBuf,
+    tool_workspace: ToolWorkspace,
     messages: Vec<model::Message>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
@@ -577,11 +583,13 @@ impl AgentSession {
                 config.tool_dir.display()
             )
         })?;
+        let tool_workspace = ToolWorkspace::local(&tool_dir)?;
         let subagent_config = SubagentConfig::from_run_config(&config);
         let provider = subagent_config.provider_client(None)?;
         Ok(Self {
             provider,
             tool_dir,
+            tool_workspace,
             messages: Vec::new(),
             persistence: None,
             permission_mode: config.permission_mode,
@@ -655,6 +663,15 @@ impl AgentSession {
         self.interaction = None;
     }
 
+    /// Replace the filesystem used by the built-in read, write, and edit tools.
+    ///
+    /// The configured tool directory is still used as the process working
+    /// directory for bash and as the parent scope for native subagents. The
+    /// supplied workspace must refer to the same logical working directory.
+    pub fn set_tool_workspace(&mut self, workspace: ToolWorkspace) {
+        self.tool_workspace = workspace;
+    }
+
     /// Return the serializable current goal state.
     pub fn goal_state(&self) -> &GoalState {
         &self.goal
@@ -710,6 +727,7 @@ impl AgentSession {
             let Self {
                 provider,
                 tool_dir,
+                tool_workspace,
                 messages,
                 persistence,
                 permission_mode,
@@ -744,6 +762,7 @@ impl AgentSession {
                     provider,
                     messages,
                     tool_dir,
+                    tool_workspace,
                     *permission_mode,
                     interaction.as_ref(),
                     session_allowed_tools,
