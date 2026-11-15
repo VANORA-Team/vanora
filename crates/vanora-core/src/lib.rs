@@ -49,7 +49,7 @@ pub use model_catalog::{
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
 };
 pub use provider::{
-    ProviderApi, ProviderKind, ProviderSpec, all_providers, read_pi_credential_token,
+    ProviderApi, ProviderKind, ProviderSpec, all_providers, resolve_pi_credential_token,
 };
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,

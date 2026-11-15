@@ -37,7 +37,7 @@ use crate::{
 };
 
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
-pub use credentials::read_pi_credential_token;
+pub use credentials::resolve_pi_credential_token;
 
 pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()

@@ -5,35 +5,34 @@
 
 use std::{
     env, fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use reqwest::Client;
 use serde_json::Value;
+use tokio::time::{Instant, sleep};
 
 const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
+const AUTH_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(60);
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Read the active credential token for a provider from Pi's `auth.json`.
+/// Resolve the active credential token for a provider from Pi's `auth.json`.
 ///
 /// API-key entries support literal keys and environment-variable templates.
-/// OAuth entries yield their access token while it remains outside Pi's
-/// five-minute refresh window. Refresh itself is provider-specific and is
-/// handled separately from reading the credential file.
-pub fn read_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
+/// Pi Codex OAuth entries are refreshed using Pi's token endpoint and the
+/// rotated credential is written back to the same auth file.
+pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
     let path = pi_auth_path()?;
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Pi credentials at {}", path.display()));
-        }
+    let Some(data) = read_auth_data(&path)? else {
+        return Ok(None);
     };
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-    let data: Value = serde_json::from_str(contents)
-        .with_context(|| format!("parse Pi credentials at {}", path.display()))?;
     let credentials = data
         .as_object()
         .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
@@ -60,7 +59,7 @@ pub fn read_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
                 .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
         }
         "oauth" => {
-            credential
+            let refresh = credential
                 .get("refresh")
                 .and_then(Value::as_str)
                 .filter(|refresh| !refresh.is_empty())
@@ -85,14 +84,213 @@ pub fn read_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
                 .context("read system clock for Pi OAuth credential")?
                 .as_millis();
             if expires <= now.saturating_add(OAUTH_REFRESH_WINDOW_MS) {
-                bail!(
-                    "Pi OAuth credential for provider {provider_id:?} needs refresh; provider refresh is not wired yet"
-                );
+                if provider_id != "openai-codex" {
+                    bail!(
+                        "Pi OAuth credential for provider {provider_id:?} needs provider-specific refresh"
+                    );
+                }
+                return refresh_codex_credential(&path, refresh).await.map(Some);
             }
             Ok(Some(access.to_owned()))
         }
         other => bail!("unsupported Pi credential type {other:?} for provider {provider_id:?}"),
     }
+}
+
+fn read_auth_data(path: &Path) -> Result<Option<Value>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read Pi credentials at {}", path.display()));
+        }
+    };
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+    let data: Value = serde_json::from_str(contents)
+        .with_context(|| format!("parse Pi credentials at {}", path.display()))?;
+    Ok(Some(data))
+}
+
+async fn refresh_codex_credential(path: &Path, observed_refresh_token: &str) -> Result<String> {
+    let _lock = AuthFileLock::acquire(path).await?;
+    let mut data = read_auth_data(path)?
+        .with_context(|| format!("Pi credentials disappeared at {}", path.display()))?;
+    let credentials = data
+        .as_object_mut()
+        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+    let credential = credentials
+        .get_mut("openai-codex")
+        .and_then(Value::as_object_mut)
+        .context("Pi Codex credential must be a JSON object")?;
+    let current_access = credential
+        .get("access")
+        .and_then(Value::as_str)
+        .filter(|access| !access.is_empty())
+        .context("Pi Codex OAuth credential has no access token")?;
+    let current_refresh = credential
+        .get("refresh")
+        .and_then(Value::as_str)
+        .filter(|refresh| !refresh.is_empty())
+        .context("Pi Codex OAuth credential has no refresh token")?;
+    let expires = credential
+        .get("expires")
+        .and_then(Value::as_u64)
+        .context("Pi Codex OAuth credential has invalid expiry")? as u128;
+    let now = now_millis()?;
+
+    // Another Vanora or Pi process may have refreshed while this process waited
+    // for the auth file lock. Reuse that access token instead of rotating twice.
+    if current_refresh != observed_refresh_token
+        || expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS)
+    {
+        return Ok(current_access.to_owned());
+    }
+
+    let refreshed = request_codex_token_refresh(current_refresh).await?;
+    credential.insert("access".to_owned(), Value::String(refreshed.access.clone()));
+    credential.insert("refresh".to_owned(), Value::String(refreshed.refresh));
+    credential.insert("expires".to_owned(), Value::from(refreshed.expires));
+
+    let serialized =
+        serde_json::to_string_pretty(&data).context("serialize refreshed Pi credentials")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("open Pi credentials for update at {}", path.display()))?;
+    file.write_all(serialized.as_bytes())
+        .with_context(|| format!("write refreshed Pi credentials at {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("sync refreshed Pi credentials at {}", path.display()))?;
+    Ok(refreshed.access)
+}
+
+struct RefreshedToken {
+    access: String,
+    refresh: String,
+    expires: u64,
+}
+
+async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedToken> {
+    let client = Client::builder()
+        .timeout(TOKEN_REQUEST_TIMEOUT)
+        .build()
+        .context("create HTTP client for Pi Codex token refresh")?;
+    let response = client
+        .post(CODEX_TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", CODEX_CLIENT_ID),
+        ])
+        .send()
+        .await
+        .context("request Pi Codex OAuth token refresh")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("Pi Codex OAuth token refresh failed with HTTP status {status}");
+    }
+    let payload: Value = response
+        .json()
+        .await
+        .context("parse Pi Codex OAuth token refresh response")?;
+    let access = payload
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .context("Pi Codex OAuth refresh response has no access token")?;
+    let refresh = payload
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .context("Pi Codex OAuth refresh response has no refresh token")?;
+    let expires_in = payload
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .context("Pi Codex OAuth refresh response has invalid expiry")?;
+    let expires = now_millis()?
+        .saturating_add((expires_in * 1000.0).round() as u128)
+        .try_into()
+        .context("Pi Codex OAuth refresh expiry is out of range")?;
+    Ok(RefreshedToken {
+        access: access.to_owned(),
+        refresh: refresh.to_owned(),
+        expires,
+    })
+}
+
+fn now_millis() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("read system clock for Pi OAuth credential")?
+        .as_millis())
+}
+
+struct AuthFileLock {
+    path: PathBuf,
+}
+
+impl AuthFileLock {
+    async fn acquire(auth_path: &Path) -> Result<Self> {
+        let mut lock_name = auth_path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let path = PathBuf::from(lock_name);
+        let deadline = Instant::now() + AUTH_LOCK_WAIT_LIMIT;
+
+        loop {
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if lock_is_stale(&path) {
+                        match fs::remove_dir_all(&path) {
+                            Ok(()) => continue,
+                            Err(remove_error)
+                                if remove_error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                continue;
+                            }
+                            Err(remove_error) => {
+                                return Err(remove_error).with_context(|| {
+                                    format!("remove stale Pi credential lock at {}", path.display())
+                                });
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for Pi credential lock at {}",
+                            path.display()
+                        );
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("acquire Pi credential lock at {}", path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > AUTH_LOCK_STALE_AFTER)
 }
 
 fn pi_auth_path() -> Result<PathBuf> {

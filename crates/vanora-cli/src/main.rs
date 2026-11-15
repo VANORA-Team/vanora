@@ -144,7 +144,7 @@ async fn run_agent(args: Args) -> Result<()> {
         Some(read_prompt(args.prompt)?)
     };
     let session_store = SessionStore::project(&args.runtime.tool_dir);
-    let config = build_run_config(&args.runtime)?;
+    let config = build_run_config(&args.runtime).await?;
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config)?
     } else if let Some(id) = args.runtime.session {
@@ -216,7 +216,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     vanora_server::validate_owner_token(&owner_token)?;
 
     let store = SessionStore::project(&args.runtime.tool_dir);
-    let config = build_run_config(&args.runtime)?;
+    let config = build_run_config(&args.runtime).await?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
@@ -242,7 +242,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     vanora_server::serve(listener, sessions, owner_token).await
 }
 
-fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
+async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     let provider_name = args
         .provider
         .clone()
@@ -251,7 +251,7 @@ fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     let provider = provider_name.parse::<ProviderKind>()?;
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
-    } else if let Some(api_key) = vanora_core::read_pi_credential_token(provider.id())? {
+    } else if let Some(api_key) = vanora_core::resolve_pi_credential_token(provider.id()).await? {
         api_key
     } else {
         provider
