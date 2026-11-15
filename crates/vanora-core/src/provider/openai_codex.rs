@@ -52,7 +52,6 @@ use crate::{
 
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const CODEX_REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 const CODEX_PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const CODEX_WEBSOCKET_CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
@@ -1286,7 +1285,8 @@ fn codex_request_headers(
     if websocket {
         headers.remove("accept");
         headers.remove("content-type");
-        insert_codex_header(&mut headers, "openai-beta", CODEX_WEBSOCKET_BETA)?;
+        // Pi removes OpenAI-Beta from the final WebSocket handshake headers.
+        headers.remove("openai-beta");
         if let Some(session_id) = session_id {
             insert_codex_header(&mut headers, "session-id", session_id)?;
             insert_codex_header(&mut headers, "x-client-request-id", session_id)?;
