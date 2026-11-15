@@ -1,6 +1,9 @@
 //! OpenAI Chat Completions API streaming adapter.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
@@ -10,12 +13,11 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderRequestOptions, ProviderUsage, StandardUserAgent,
-    ToolChoice, UserAgentMode,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
-
-use super::stream_sse;
 
 /// Native adapter for providers that implement OpenAI Chat Completions.
 ///
@@ -197,6 +199,22 @@ impl OpenAiCompletionsProvider {
             }
         }
 
+        let call_context = ProviderCallContext {
+            provider: self.provider.clone(),
+            api: "openai-completions".to_owned(),
+            model: self.model.clone(),
+        };
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("OpenAI Chat Completions request was aborted");
+        }
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut request_body, &call_context).await?;
+        }
+
         let api_key = options
             .api_key
             .as_ref()
@@ -224,35 +242,38 @@ impl OpenAiCompletionsProvider {
             self.compat.as_ref(),
             api_key,
         )?;
-        let mut request = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .headers(headers)
-            .body(
-                serde_json::to_vec(&request_body)
-                    .context("encode OpenAI Chat Completions request")?,
-            );
-        if let Some(timeout_ms) = options.timeout_ms {
-            request = request.timeout(Duration::from_millis(timeout_ms));
+        let body =
+            serde_json::to_vec(&request_body).context("encode OpenAI Chat Completions request")?;
+        let response = send_completions_request(
+            &self.client,
+            &format!("{}/chat/completions", self.base_url),
+            &headers,
+            &body,
+            options,
+        )
+        .await?;
+        let response = check_completions_response(response, options.signal.as_ref()).await?;
+        if let Some(hook) = options.on_response.as_ref() {
+            let metadata = response.metadata();
+            hook(&metadata, &call_context).await?;
         }
-        let response = request
-            .send()
-            .await
-            .context("send OpenAI Chat Completions request")?;
-        let response = check_completions_response(response).await?;
 
         let mut text = String::new();
         let mut streamed_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
+        let mut event_stream = CompletionsSseReader::new(response);
+        while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
-                return Ok(());
+                continue;
             }
 
-            let payload: Value = serde_json::from_str(event)
+            let payload: Value = serde_json::from_str(&event)
                 .context("parse OpenAI Chat Completions stream chunk")?;
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                hook(&payload, &call_context).await?;
+            }
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                 bail!(
                     "OpenAI Chat Completions stream error: {}",
@@ -275,7 +296,7 @@ impl OpenAiCompletionsProvider {
                 .and_then(Value::as_array)
                 .and_then(|choices| choices.first())
             else {
-                return Ok(());
+                continue;
             };
 
             if let Some(reason) = choice
@@ -294,7 +315,7 @@ impl OpenAiCompletionsProvider {
             }
 
             let Some(delta) = choice.get("delta") else {
-                return Ok(());
+                continue;
             };
             if let Some(content) = delta.get("content") {
                 match content {
@@ -313,9 +334,14 @@ impl OpenAiCompletionsProvider {
                     merge_tool_delta(&mut streamed_calls, tool_delta)?;
                 }
             }
-            Ok(())
-        })
-        .await?;
+        }
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("OpenAI Chat Completions request was aborted");
+        }
 
         let raw_reason = finish_reason
             .as_deref()
@@ -346,6 +372,395 @@ impl OpenAiCompletionsProvider {
             response_id,
         })
     }
+}
+
+const OPENAI_SDK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
+
+enum CompletionsResponse {
+    Reqwest(Response),
+    Injected(ProviderHttpResponse),
+}
+
+impl CompletionsResponse {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Reqwest(response) => response.status().as_u16(),
+            Self::Injected(response) => response.metadata.status,
+        }
+    }
+
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+            Self::Injected(response) => ProviderResponse {
+                status: response.metadata.status,
+                headers: response
+                    .metadata
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+            },
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Reqwest(response) => response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            Self::Injected(response) => response
+                .metadata
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    async fn next_chunk(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<Vec<u8>>> {
+        let next = async {
+            match self {
+                Self::Reqwest(response) => response
+                    .chunk()
+                    .await
+                    .context("read OpenAI Chat Completions stream")
+                    .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+                Self::Injected(response) => response
+                    .body
+                    .next_chunk()
+                    .await
+                    .transpose()
+                    .context("read injected OpenAI Chat Completions stream"),
+            }
+        };
+        match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
+                chunk = next => chunk,
+            },
+            None => next.await,
+        }
+    }
+}
+
+async fn send_completions_request(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    options: &ProviderRequestOptions,
+) -> Result<CompletionsResponse> {
+    let max_retries = options.max_retries.unwrap_or_default();
+    let timeout = options
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(OPENAI_SDK_DEFAULT_TIMEOUT);
+    let timeout_ms = options
+        .timeout_ms
+        .unwrap_or(OPENAI_SDK_DEFAULT_TIMEOUT.as_millis() as u64);
+    let mut retry_index = 0;
+
+    loop {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("OpenAI Chat Completions request was aborted");
+        }
+
+        let (attempt, retryable_send_error) = if let Some(transport) =
+            options.http_transport.as_ref()
+        {
+            let mut wire_headers = std::collections::BTreeMap::new();
+            for (name, value) in headers {
+                wire_headers.insert(
+                    name.as_str().to_owned(),
+                    value
+                        .to_str()
+                        .with_context(|| format!("invalid OpenAI Chat Completions header {name}"))?
+                        .to_owned(),
+                );
+            }
+            let request = ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: url.to_owned(),
+                headers: wire_headers,
+                body: Some(body.to_vec()),
+                timeout_ms: Some(timeout_ms),
+            };
+            let send = transport.send(request);
+            let send_result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
+                    result = tokio::time::timeout(timeout, send) => match result {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
+                    },
+                },
+                None => match tokio::time::timeout(timeout, send).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
+                },
+            };
+            (send_result.map(CompletionsResponse::Injected), true)
+        } else {
+            let send = client
+                .post(url)
+                .headers(headers.clone())
+                .body(body.to_vec())
+                .timeout(timeout)
+                .send();
+            let send_result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
+                    result = send => result,
+                },
+                None => send.await,
+            };
+            let retryable = match send_result.as_ref() {
+                Err(error) => !error.is_builder(),
+                Ok(_) => false,
+            };
+            (
+                send_result
+                    .context("send OpenAI Chat Completions request")
+                    .map(CompletionsResponse::Reqwest),
+                retryable,
+            )
+        };
+
+        match attempt {
+            Ok(response) => {
+                if is_retryable_completions_response(&response) && retry_index < max_retries {
+                    let delay = completions_retry_delay(&response, retry_index, options)?;
+                    retry_index += 1;
+                    sleep_completions_retry(delay, options.signal.as_ref()).await?;
+                    continue;
+                }
+                return Ok(response);
+            }
+            Err(error) if retryable_send_error && retry_index < max_retries => {
+                let delay = completions_backoff_delay(retry_index);
+                retry_index += 1;
+                sleep_completions_retry(delay, options.signal.as_ref()).await?;
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_retryable_completions_response(response: &CompletionsResponse) -> bool {
+    match response.header("x-should-retry").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => matches!(response.status(), 408 | 409 | 429) || response.status() >= 500,
+    }
+}
+
+fn completions_retry_delay(
+    response: &CompletionsResponse,
+    retry_index: u32,
+    options: &ProviderRequestOptions,
+) -> Result<Duration> {
+    let requested_ms = response
+        .header("retry-after-ms")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .or_else(|| {
+            response.header("retry-after").and_then(|value| {
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| seconds.is_finite())
+                    .map(|seconds| seconds * 1000.0)
+                    .or_else(|| parse_http_retry_date_ms(&value))
+            })
+        });
+    if let Some(requested_ms) = requested_ms {
+        let max_delay_ms = options
+            .max_retry_delay_ms
+            .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
+        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+            bail!(
+                "server requested {}s retry delay (max: {}s)",
+                (requested_ms / 1000.0).ceil() as u64,
+                max_delay_ms.div_ceil(1000)
+            );
+        }
+        return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
+    }
+    Ok(completions_backoff_delay(retry_index))
+}
+
+fn completions_backoff_delay(retry_index: u32) -> Duration {
+    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
+    let clock_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
+    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
+}
+
+fn parse_http_retry_date_ms(value: &str) -> Option<f64> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1_i64,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut time_parts = parts.next()?.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    if parts.next()? != "GMT"
+        || time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+async fn sleep_completions_retry(
+    duration: Duration,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<()> {
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
+            _ = tokio::time::sleep(duration) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }
+    }
+}
+
+struct CompletionsSseReader {
+    response: CompletionsResponse,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl CompletionsSseReader {
+    fn new(response: CompletionsResponse) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
+        loop {
+            if let Some((frame_end, delimiter_len)) = find_sse_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(data) = completions_sse_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(data));
+                }
+                continue;
+            }
+            if self.finished {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
+                self.buffer.clear();
+                return Ok(completions_sse_frame_data(&frame));
+            }
+            match self.response.next_chunk(signal).await? {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => self.finished = true,
+            }
+        }
+    }
+}
+
+fn find_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            return Some((index, 4));
+        }
+        if buffer.get(index..index + 2) == Some(b"\n\n") {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn completions_sse_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
 }
 
 fn has_nonempty_auth_header(options: &ProviderRequestOptions) -> bool {
@@ -803,12 +1218,22 @@ fn finish_tool_call(call: StreamedToolCall) -> Result<ToolCall> {
     })
 }
 
-async fn check_completions_response(response: Response) -> Result<Response> {
-    if response.status().is_success() {
+async fn check_completions_response(
+    mut response: CompletionsResponse,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<CompletionsResponse> {
+    if (200..300).contains(&response.status()) {
         return Ok(response);
     }
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.next_chunk(signal).await? {
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let status = reqwest::StatusCode::from_u16(status)
+        .map(|status| status.to_string())
+        .unwrap_or_else(|_| status.to_string());
     let detail = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| {
