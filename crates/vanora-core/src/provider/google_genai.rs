@@ -723,7 +723,13 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 fn default_retry_delay(retry_index: u32) -> Duration {
-    Duration::from_millis(500_u64.saturating_mul(1_u64 << retry_index.min(4)))
+    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
+    let clock_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
+    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
 }
 
 async fn sleep_before_retry(
