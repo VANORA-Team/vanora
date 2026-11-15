@@ -1,9 +1,11 @@
 //! Native streaming API adapters and the built-in provider registry.
 
 mod anthropic;
+mod azure_responses;
 mod catalog;
 mod completions;
 mod google_genai;
+mod mistral;
 mod openai;
 
 use std::str::FromStr;
@@ -15,9 +17,11 @@ use crate::{
     model::{Completion, Message, ToolSpec},
     provider::{
         anthropic::AnthropicProvider,
+        azure_responses::AzureOpenAiResponsesProvider,
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
         google_genai::GoogleGenAiProvider,
+        mistral::MistralProvider,
         openai::OpenAiProvider,
     },
 };
@@ -60,8 +64,10 @@ impl FromStr for ProviderKind {
 pub(crate) enum ProviderClient {
     OpenAiResponses(OpenAiProvider),
     OpenAiCompletions(OpenAiCompletionsProvider),
+    AzureResponses(AzureOpenAiResponsesProvider),
     Anthropic(AnthropicProvider),
     GoogleGenAi(GoogleGenAiProvider),
+    Mistral(MistralProvider),
 }
 
 impl ProviderClient {
@@ -109,6 +115,14 @@ impl ProviderClient {
                 base_url,
                 api_key,
             }),
+            ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
+                client,
+                model: model.to_owned(),
+                deployment_name: model.to_owned(),
+                base_url,
+                api_version: "v1".to_owned(),
+                api_key,
+            }),
             ChatApi::AnthropicMessages => Self::Anthropic(AnthropicProvider {
                 client,
                 model: model.to_owned(),
@@ -116,6 +130,12 @@ impl ProviderClient {
                 api_key,
             }),
             ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
+                client,
+                model: model.to_owned(),
+                base_url,
+                api_key,
+            }),
+            ChatApi::MistralConversations => Self::Mistral(MistralProvider {
                 client,
                 model: model.to_owned(),
                 base_url,
@@ -143,8 +163,12 @@ impl ProviderClient {
             Self::OpenAiCompletions(provider) => {
                 provider.complete(model, system, tools, on_text).await
             }
+            Self::AzureResponses(provider) => {
+                provider.complete(model, system, tools, on_text).await
+            }
             Self::Anthropic(provider) => provider.complete(model, system, tools, on_text).await,
             Self::GoogleGenAi(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
         }
     }
 }
@@ -154,11 +178,11 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
         ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses => Some("https://api.openai.com/v1"),
         ChatApi::AnthropicMessages => Some("https://api.anthropic.com"),
         ChatApi::GoogleGenerativeAi => Some("https://generativelanguage.googleapis.com/v1beta"),
+        ChatApi::MistralConversations => Some("https://api.mistral.ai"),
         ChatApi::AzureOpenAiResponses
         | ChatApi::OpenAiCodexResponses
         | ChatApi::BedrockConverseStream
         | ChatApi::GoogleVertex
-        | ChatApi::MistralConversations
         | ChatApi::PiMessages => None,
     }
 }
