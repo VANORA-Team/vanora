@@ -1918,8 +1918,7 @@ fn merge_tool_delta(
             custom
                 .and_then(|custom| custom.get("name"))
                 .and_then(Value::as_str)
-        })
-        .filter(|name| !name.is_empty());
+        });
 
     let by_index = index.and_then(|index| calls.iter().position(|call| call.index == Some(index)));
     let by_id = id.and_then(|id| calls.iter().position(|call| call.id == id));
