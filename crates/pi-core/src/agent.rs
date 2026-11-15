@@ -15,13 +15,14 @@ pub(crate) async fn run_prompt<F>(
     messages: &mut Vec<Message>,
     tool_dir: &Path,
     prompt: String,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
     sink: &mut F,
 ) -> Result<()>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     let tool_specs = tools::definitions();
-    messages.push(Message::User(prompt));
+    append_message(messages, Message::User(prompt), persist)?;
     for turn in 1..=MAX_TURNS {
         sink(AgentEvent::TurnStart { turn })?;
         let mut on_text = |text: &str| {
@@ -39,10 +40,14 @@ where
             .await?;
         drop(on_text);
         let call_count = completion.tool_calls.len();
-        messages.push(Message::Assistant {
-            text: completion.text,
-            tool_calls: completion.tool_calls.clone(),
-        });
+        append_message(
+            messages,
+            Message::Assistant {
+                text: completion.text,
+                tool_calls: completion.tool_calls.clone(),
+            },
+            persist,
+        )?;
         if call_count == 0 {
             sink(AgentEvent::TurnEnd {
                 turn,
@@ -63,11 +68,15 @@ where
                 content: result.content.clone(),
                 is_error: result.is_error,
             })?;
-            messages.push(Message::ToolResult {
-                id: call.id.clone(),
-                content: result.content,
-                is_error: result.is_error,
-            });
+            append_message(
+                messages,
+                Message::ToolResult {
+                    id: call.id.clone(),
+                    content: result.content,
+                    is_error: result.is_error,
+                },
+                persist,
+            )?;
         }
         sink(AgentEvent::TurnEnd {
             turn,
@@ -75,4 +84,14 @@ where
         })?;
     }
     bail!("agent exceeded the {MAX_TURNS} turn limit")
+}
+
+fn append_message(
+    messages: &mut Vec<Message>,
+    message: Message,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<()> {
+    persist(&message)?;
+    messages.push(message);
+    Ok(())
 }

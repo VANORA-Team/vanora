@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
+pub use pi_session::{SessionId, SessionMetadata, SessionStore};
 pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
 
 /// Runtime inputs used to start a headless agent session.
@@ -62,6 +63,12 @@ pub struct AgentSession {
     provider: provider::ProviderClient,
     tool_dir: PathBuf,
     messages: Vec<model::Message>,
+    persistence: Option<Persistence>,
+}
+
+struct Persistence {
+    store: SessionStore,
+    id: SessionId,
 }
 
 impl AgentSession {
@@ -84,7 +91,49 @@ impl AgentSession {
             provider,
             tool_dir,
             messages: Vec::new(),
+            persistence: None,
         })
+    }
+
+    /// Create a persistent conversation in the supplied Rust Pi session store.
+    /// Provider credentials are never included in session metadata.
+    pub fn create(config: RunConfig, store: SessionStore) -> Result<Self> {
+        let metadata = SessionMetadata::new(serde_json::json!({
+            "provider": config.provider.id(),
+            "api": config.api.map(ProviderApi::as_str),
+            "model": config.model,
+        }));
+        let mut session = Self::new(config)?;
+        let snapshot = store.create(metadata)?;
+        let id = snapshot.id;
+        session.persistence = Some(Persistence { store, id });
+        Ok(session)
+    }
+
+    /// Resume the active branch of a persistent Rust Pi conversation.
+    pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+        let snapshot = store.continue_active(id)?;
+        let mut messages = Vec::new();
+        for entry in snapshot.active_branch()? {
+            if entry.kind != "message" {
+                anyhow::bail!("unsupported persisted session entry kind {:?}", entry.kind);
+            }
+            messages
+                .push(serde_json::from_value(entry.data.clone()).with_context(|| {
+                    format!("decode persisted conversation entry {}", entry.id)
+                })?);
+        }
+
+        let mut session = Self::new(config)?;
+        session.messages = messages;
+        session.persistence = Some(Persistence { store, id });
+        Ok(session)
+    }
+
+    /// Return this conversation's persistent ID, if it was created or resumed
+    /// with a session store.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.persistence.as_ref().map(|persistence| persistence.id)
     }
 
     /// Submit one prompt while retaining prior turns in this conversation.
@@ -93,14 +142,21 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         sink(AgentEvent::AgentStart)?;
-        let result = agent::run_prompt(
-            &self.provider,
-            &mut self.messages,
-            &self.tool_dir,
-            prompt,
-            sink,
-        )
-        .await;
+        let Self {
+            provider,
+            tool_dir,
+            messages,
+            persistence,
+        } = self;
+        let mut persist = |message: &model::Message| -> Result<()> {
+            if let Some(persistence) = persistence {
+                let data = serde_json::to_value(message)?;
+                persistence.store.append(persistence.id, "message", data)?;
+            }
+            Ok(())
+        };
+        let result =
+            agent::run_prompt(provider, messages, tool_dir, prompt, &mut persist, sink).await;
         match result {
             Ok(()) => sink(AgentEvent::AgentEnd),
             Err(error) => {

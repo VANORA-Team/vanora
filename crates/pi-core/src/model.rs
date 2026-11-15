@@ -1,8 +1,10 @@
 //! Provider-independent conversation records exchanged by the agent loop.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Message {
     User(String),
     Assistant {
@@ -16,7 +18,7 @@ pub(crate) enum Message {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ToolCall {
     pub id: String,
     pub name: String,
