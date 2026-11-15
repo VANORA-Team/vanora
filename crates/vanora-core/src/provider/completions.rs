@@ -1520,6 +1520,13 @@ fn completions_headers(
     messages: &[Message],
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
+    let host = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let is_opencode = matches!(provider, "opencode" | "opencode-go")
+        || host == "opencode.ai"
+        || host.ends_with(".opencode.ai");
     insert_completions_header(
         &mut headers,
         USER_AGENT.as_str(),
@@ -1536,10 +1543,6 @@ fn completions_headers(
     }
 
     if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
-        let host = reqwest::Url::parse(base_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
         if provider == "openrouter" || host.ends_with("openrouter.ai") {
             insert_completions_header(&mut headers, "HTTP-Referer", &attribution.url)?;
             insert_completions_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
@@ -1561,14 +1564,28 @@ fn completions_headers(
                 .map(|first| first.to_uppercase().chain(chars).collect::<String>())
                 .unwrap_or_default();
             insert_completions_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
-        } else if provider == "opencode" || host == "opencode.ai" || host.ends_with(".opencode.ai")
-        {
+        } else if is_opencode {
             insert_completions_header(&mut headers, "x-opencode-client", &attribution.name)?;
         }
     }
 
     for (name, value) in model_headers {
         headers.insert(name.clone(), value.clone());
+    }
+
+    // Pi's OpenCode provider wrapper adds this routing header for both
+    // OpenCode APIs. A request-level override takes precedence, including an
+    // explicit removal; otherwise the session ID replaces any model default.
+    let has_opencode_session_override = options.headers.as_ref().is_some_and(|overrides| {
+        overrides
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+    });
+    if is_opencode
+        && !has_opencode_session_override
+        && let Some(session_id) = options.session_id.as_deref()
+    {
+        insert_completions_header(&mut headers, "x-opencode-session", session_id)?;
     }
 
     if provider == "github-copilot" {
