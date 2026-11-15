@@ -278,6 +278,7 @@ impl ProviderClient {
                     .context("create Anthropic client")?;
                 Self::Anthropic(AnthropicProvider {
                     client,
+                    provider: kind.id().to_owned(),
                     model: model.to_owned(),
                     base_url: base_url.expect("Anthropic has a registered endpoint"),
                     api_key,
@@ -298,6 +299,7 @@ impl ProviderClient {
                     .context("create Google Generative AI client")?;
                 Self::GoogleGenAi(GoogleGenAiProvider {
                     client,
+                    provider: kind.id().to_owned(),
                     model: model.to_owned(),
                     base_url: base_url.expect("Google Generative AI has a default endpoint"),
                     api_key,
@@ -311,6 +313,7 @@ impl ProviderClient {
                 Self::GoogleVertex(GoogleVertexProvider::new(
                     client,
                     model_headers.clone(),
+                    kind.id().to_owned(),
                     model.to_owned(),
                     api_key,
                     base_url,

@@ -42,6 +42,7 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// project/location resource path.
 pub(crate) struct GoogleVertexProvider {
     pub client: Client,
+    pub provider: String,
     pub model_headers: reqwest::header::HeaderMap,
     pub model: String,
     pub api_key: String,
@@ -55,6 +56,7 @@ impl GoogleVertexProvider {
     pub(crate) fn new(
         client: Client,
         model_headers: reqwest::header::HeaderMap,
+        provider: String,
         model: String,
         api_key: String,
         base_url: Option<String>,
@@ -78,6 +80,7 @@ impl GoogleVertexProvider {
         Ok(Self {
             client,
             model_headers,
+            provider,
             model,
             api_key: api_key.unwrap_or_default(),
             base_url,
@@ -164,7 +167,7 @@ impl GoogleVertexProvider {
         // performs one stream request and therefore has no hidden continuation.
         let mut body = Value::Object(body);
         let call_context = ProviderCallContext {
-            provider: "google-vertex".to_owned(),
+            provider: self.provider.clone(),
             api: "google-vertex".to_owned(),
             model: self.model.clone(),
         };

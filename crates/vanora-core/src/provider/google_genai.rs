@@ -31,6 +31,7 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Native Google Generative AI REST adapter.
 pub(crate) struct GoogleGenAiProvider {
     pub client: Client,
+    pub provider: String,
     pub model: String,
     /// API root, usually `https://generativelanguage.googleapis.com/v1beta`.
     pub base_url: String,
@@ -114,7 +115,7 @@ impl GoogleGenAiProvider {
         // or continuation behavior is needed here.
         let mut body = Value::Object(body);
         let call_context = ProviderCallContext {
-            provider: "google-generative-ai".to_owned(),
+            provider: self.provider.clone(),
             api: "google-generative-ai".to_owned(),
             model: self.model.clone(),
         };

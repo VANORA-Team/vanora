@@ -32,6 +32,7 @@ const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
 
 pub(crate) struct AnthropicProvider {
     pub client: Client,
+    pub provider: String,
     pub model: String,
     pub base_url: String,
     pub api_key: String,
@@ -148,7 +149,7 @@ impl AnthropicProvider {
         }
 
         let call_context = ProviderCallContext {
-            provider: anthropic_provider_id(&self.base_url).to_owned(),
+            provider: self.provider.clone(),
             api: "anthropic-messages".to_owned(),
             model: self.model.clone(),
         };
@@ -770,22 +771,6 @@ fn anthropic_session_affinity<'a>(
         },
         session_id,
     ))
-}
-
-fn anthropic_provider_id(base_url: &str) -> &str {
-    let host = reqwest::Url::parse(base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    if host.contains("openrouter.ai") {
-        "openrouter"
-    } else if host == "integrate.api.nvidia.com" {
-        "nvidia"
-    } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
-        "opencode"
-    } else {
-        "anthropic"
-    }
 }
 
 fn anthropic_identity_headers(
