@@ -14,10 +14,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
+use google_cloud_auth::credentials::{
+    AccessTokenCredentials, Builder as AdcBuilder,
+    service_account::Builder as ServiceAccountBuilder,
+};
 use reqwest::{Client, Url};
 use serde_json::{Map, Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use crate::{
     GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ProviderResponse,
@@ -52,7 +55,7 @@ pub(crate) struct GoogleVertexProvider {
     pub base_url: Option<String>,
     pub project: Option<String>,
     pub location: Option<String>,
-    adc: Arc<OnceCell<AccessTokenCredentials>>,
+    adc: Arc<Mutex<HashMap<Option<String>, AccessTokenCredentials>>>,
 }
 
 impl GoogleVertexProvider {
@@ -89,7 +92,7 @@ impl GoogleVertexProvider {
             base_url,
             project,
             location,
-            adc: Arc::new(OnceCell::new()),
+            adc: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -217,14 +220,7 @@ impl GoogleVertexProvider {
         let endpoint =
             self.stream_endpoint(api_key.is_some(), project.as_deref(), location.as_deref())?;
         let access_token = if api_key.is_none() {
-            let credentials = self
-                .adc
-                .get_or_try_init(|| async {
-                    Builder::default()
-                        .build_access_token_credentials()
-                        .context("load Google Application Default Credentials")
-                })
-                .await?;
+            let credentials = self.adc_credentials(options).await?;
             let token = if let Some(signal) = options.signal.as_ref() {
                 tokio::select! {
                     biased;
@@ -360,6 +356,18 @@ impl GoogleVertexProvider {
             }
         }
 
+        // The reader can already be marked finished after a terminal event or
+        // EOF, in which case its next call returns without polling the signal.
+        // Pi checks cancellation after consuming the stream before accepting
+        // the final stop reason.
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Google Vertex request was aborted");
+        }
+
         let reason = finish_reason
             .as_deref()
             .context("Google Vertex AI stream ended without a finish reason")?;
@@ -445,6 +453,47 @@ impl GoogleVertexProvider {
         url.query_pairs_mut().append_pair("alt", "sse");
         Ok(url)
     }
+
+    async fn adc_credentials(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> Result<AccessTokenCredentials> {
+        // Pi passes GOOGLE_APPLICATION_CREDENTIALS from its provider-scoped
+        // environment into GoogleAuth's keyFilename option. The Rust ADC
+        // builder only reads process environment, so load that explicit
+        // service-account file directly and cache credentials by path.
+        let explicit_path = options
+            .env
+            .as_ref()
+            .and_then(|env| env.get("GOOGLE_APPLICATION_CREDENTIALS"))
+            .and_then(|path| request_option_value(Some(path)));
+        if let Some(credentials) = self.adc.lock().await.get(&explicit_path).cloned() {
+            return Ok(credentials);
+        }
+
+        let credentials = build_vertex_adc(explicit_path.as_deref())?;
+        let mut cache = self.adc.lock().await;
+        Ok(cache.entry(explicit_path).or_insert(credentials).clone())
+    }
+}
+
+fn build_vertex_adc(path: Option<&str>) -> Result<AccessTokenCredentials> {
+    let Some(path) = path else {
+        return AdcBuilder::default()
+            .build_access_token_credentials()
+            .context("load Google Application Default Credentials");
+    };
+
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read Google service account credentials file {path:?}"))?;
+    let credentials: Value =
+        serde_json::from_str(&contents).context("parse Google service account credentials file")?;
+    if credentials.get("type").and_then(Value::as_str) != Some("service_account") {
+        bail!("Google Vertex credentials file must contain a service_account key");
+    }
+    ServiceAccountBuilder::new(credentials)
+        .build_access_token_credentials()
+        .context("build Google service account credentials")
 }
 
 fn validate_vertex_options(options: &ProviderRequestOptions, tools: &[ToolSpec]) -> Result<()> {
