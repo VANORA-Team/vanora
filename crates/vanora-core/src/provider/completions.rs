@@ -55,20 +55,23 @@ impl OpenAiCompletionsProvider {
                             "image_url": {"url": image.data_url()}
                         })
                     }));
+                    if content.is_empty() {
+                        continue;
+                    }
                     transcript.push(json!({"role": "user", "content": content}));
                 }
                 Message::Assistant {
                     text, tool_calls, ..
                 } => {
                     // Chat Completions accepts null assistant content when the
-                    // message consists only of tool calls. Empty assistant
-                    // records with neither text nor calls are transcript noise.
-                    if text.is_empty() && tool_calls.is_empty() {
+                    // message consists only of tool calls. Pi filters blank
+                    // assistant text and drops records with neither text nor calls.
+                    if text.trim().is_empty() && tool_calls.is_empty() {
                         continue;
                     }
                     let mut assistant = json!({
                         "role": "assistant",
-                        "content": if text.is_empty() { Value::Null } else { json!(text) }
+                        "content": if text.trim().is_empty() { Value::Null } else { json!(text) }
                     });
                     if !tool_calls.is_empty() {
                         assistant["tool_calls"] = Value::Array(
@@ -93,7 +96,11 @@ impl OpenAiCompletionsProvider {
                     transcript.push(json!({
                         "role": "tool",
                         "tool_call_id": id,
-                        "content": content
+                        "content": if content.trim().is_empty() {
+                            "(no tool output)"
+                        } else {
+                            content.as_str()
+                        }
                     }));
                 }
             }
@@ -155,7 +162,11 @@ impl OpenAiCompletionsProvider {
                 usage = Some(reported_usage);
             }
             if response_id.is_none() {
-                response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                response_id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
             }
 
             let Some(choice) = payload
@@ -397,7 +408,13 @@ fn provider_error_message(error: &Value) -> String {
 }
 
 fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
-    let prompt_tokens = value.get("prompt_tokens")?.as_u64()?;
+    // Pi keeps a usage record whenever a provider sends a usage object, even
+    // when an OpenAI-compatible endpoint omits individual token fields.
+    let value = value.as_object()?;
+    let prompt_tokens = value
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     let output_tokens = value
         .get("completion_tokens")
         .and_then(Value::as_u64)
