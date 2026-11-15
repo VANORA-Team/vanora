@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::model_catalog::{
     RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
-    parse_remote_model_catalog_cache, personalize_openrouter_catalog,
+    merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
     replace_dynamic_provider_models,
 };
 use vanora_core::{
@@ -396,19 +396,36 @@ async fn refresh_runtime_model_catalog(
                 .unwrap_or_default()
         }
     };
+    let TypedProviderCatalog {
+        models: remote_models,
+        images,
+        classifiers,
+        raw_typed_models,
+    } = catalog;
     let models = if provider_id == "openrouter" {
-        match personalize_openrouter_catalog(catalog.clone(), credential, base_url, None).await {
+        let unpersonalized_models = merge_provider_models(provider_id, &remote_models);
+        let personalization_catalog = TypedProviderCatalog {
+            models: unpersonalized_models.clone(),
+            images,
+            classifiers,
+            raw_typed_models,
+        };
+        match personalize_openrouter_catalog(personalization_catalog, credential, base_url, None)
+            .await
+        {
             Ok(personalized) => personalized.models,
             Err(error) => {
                 eprintln!(
                     "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
                 );
-                catalog.models
+                unpersonalized_models
             }
         }
     } else {
-        catalog.models
+        remote_models
     };
+    // This is a metadata overlay only. `find_model` can still fall back to bundled static
+    // records, so OpenRouter personalization does not reject an explicitly supplied model ID.
     replace_dynamic_provider_models(provider_id, models);
 }
 
