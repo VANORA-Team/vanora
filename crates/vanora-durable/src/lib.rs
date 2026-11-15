@@ -16,7 +16,7 @@ pub use types::{
     ContextEdit, ContextEditAction, ConversationId, ConversationOwner, ConversationParent,
     ConversationRecord, DurableTaskId, EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy,
     ROOT_CONVERSATION_ID, ReplayWake, SubmissionCreate, SubmissionId, SubmissionKind,
-    SubmissionRecord, SubmissionSettlement, SubmissionStatus, TaskCreate, TaskOutcome,
+    SubmissionRecord, SubmissionSettlement, SubmissionStatus, TaskCreate, TaskOptions, TaskOutcome,
     TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
 };
 

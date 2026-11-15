@@ -571,7 +571,6 @@ impl DurableStore {
             for child in &children {
                 if child.owner != Some(id)
                     || child.conversation_id != task.conversation_id
-                    || child.background
                     || child.state.status() != TaskStatus::Pending
                 {
                     bail!("task phase created an invalid owned child task");

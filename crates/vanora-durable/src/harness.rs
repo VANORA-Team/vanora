@@ -16,7 +16,7 @@ use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord, TaskCreate,
-    TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -157,7 +157,7 @@ impl TaskRuntime {
         &self,
         kind: &str,
         input: Value,
-        abandon_on_restart: bool,
+        options: TaskOptions,
     ) -> Result<TaskRecord> {
         let mut effects = self.lock_effects()?;
         self.ensure_active()?;
@@ -178,10 +178,10 @@ impl TaskRuntime {
                 wake: None,
             },
             owner: Some(self.task_id),
-            background: false,
+            background: options.background,
             abort_requested: false,
             abort_reason: None,
-            abandon_on_restart: Some(abandon_on_restart),
+            abandon_on_restart: Some(options.abandon_on_restart),
             started_at_ms: None,
             ended_at_ms: None,
             restarts: 0,
@@ -214,6 +214,46 @@ impl TaskRuntime {
         };
         effects.entries.push(entry.clone());
         Ok(entry)
+    }
+
+    /// Read a task in this task's conversation.
+    pub fn get_task(&self, id: DurableTaskId) -> Result<Option<TaskRecord>> {
+        self.ensure_active()?;
+        let current = self.task()?;
+        let Some(task) = self.store.task(id)? else {
+            return Ok(None);
+        };
+        if task.conversation_id != current.conversation_id {
+            bail!("Durable task {id} belongs to another conversation");
+        }
+        Ok(Some(task))
+    }
+
+    /// Return live tasks directly owned by this task, in creation order.
+    pub fn owned_tasks(&self) -> Result<Vec<TaskRecord>> {
+        self.ensure_active()?;
+        let current = self.task()?;
+        Ok(self
+            .store
+            .tasks(Some(current.conversation_id))?
+            .into_iter()
+            .filter(|task| task.owner == Some(self.task_id) && !task.state.is_terminal())
+            .collect())
+    }
+
+    /// Read terminal outcomes in the same order as the requested task IDs.
+    pub fn outcomes(&self, ids: &[DurableTaskId]) -> Result<Vec<TaskOutcome>> {
+        let mut outcomes = Vec::with_capacity(ids.len());
+        for id in ids {
+            let task = self
+                .get_task(*id)?
+                .with_context(|| format!("Durable task {id} does not exist"))?;
+            let TaskState::Terminal { outcome } = task.state else {
+                bail!("Durable task {id} has not settled");
+            };
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
     }
 
     fn take_effects(&self) -> Result<PhaseEffects> {

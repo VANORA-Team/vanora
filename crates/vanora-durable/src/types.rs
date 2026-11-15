@@ -344,3 +344,13 @@ pub struct TaskCreate {
     pub background: bool,
     pub abandon_on_restart: bool,
 }
+
+/// Scheduling options for a task created by a running Durable task.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TaskOptions {
+    /// Background tasks survive ordinary parent aborts and do not keep the
+    /// parent in `completing` while they remain live.
+    pub background: bool,
+    /// Abort this task with reason `restart` if it remains live after a restart.
+    pub abandon_on_restart: bool,
+}
