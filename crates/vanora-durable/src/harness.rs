@@ -419,6 +419,12 @@ impl Harness {
             if task.state.status() != TaskStatus::Running {
                 return Ok(task.clone());
             }
+            if task.abort_requested
+                && let Some(parked) = self.store.park_aborted_task_for_children(task.id)?
+            {
+                *task = parked;
+                return Ok(task.clone());
+            }
             let active = Arc::new(AtomicBool::new(true));
             let phase_guard = ActivePhase(active.clone());
             let runtime = TaskRuntime {

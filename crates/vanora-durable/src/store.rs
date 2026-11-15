@@ -500,6 +500,43 @@ impl DurableStore {
         self.commit_task_phase(id, next, Vec::new(), Vec::new())
     }
 
+    /// Park an aborted invocation until its ordinary owned children settle.
+    /// The parent resumes as pending and runs its abort handler afterward.
+    pub(crate) fn park_aborted_task_for_children(
+        &self,
+        id: DurableTaskId,
+    ) -> Result<Option<TaskRecord>> {
+        self.transaction(|transaction| {
+            let mut task = load_task(transaction, id)?;
+            if task.state.status() != TaskStatus::Running || !task.abort_requested {
+                return Ok(None);
+            }
+            let children = load_tasks_tx(transaction, Some(task.conversation_id))?
+                .into_iter()
+                .filter(|child| {
+                    child.owner == Some(id) && !child.background && !child.state.is_terminal()
+                })
+                .map(|child| child.id)
+                .collect::<Vec<_>>();
+            if children.is_empty() {
+                return Ok(None);
+            }
+            let checkpoint = task
+                .state
+                .checkpoint()
+                .cloned()
+                .context("running Durable task has no checkpoint")?;
+            task.state = TaskState::Waiting {
+                checkpoint,
+                on: children,
+                policy: JoinPolicy::AllSettled,
+            };
+            let seq = next_seq(transaction)?;
+            update_task(transaction, &task, seq)?;
+            Ok(Some(task))
+        })
+    }
+
     pub(crate) fn commit_task_phase(
         &self,
         id: DurableTaskId,
@@ -582,6 +619,9 @@ impl DurableStore {
             }
             match next {
                 TaskState::Terminal { outcome } => {
+                    if !outcome.is_success() {
+                        cascade_abort_owned_children(transaction, id, None)?;
+                    }
                     task.state = if has_live_children(transaction, id)? {
                         TaskState::Completing { outcome }
                     } else {
@@ -1087,7 +1127,7 @@ fn next_seq(transaction: &Transaction<'_>) -> Result<i64> {
 fn has_live_children(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<bool> {
     transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_id = ?1 AND status <> 'terminal')",
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_id = ?1 AND background = 0 AND status <> 'terminal')",
             [id.get()],
             |row| row.get(0),
         )
@@ -1138,7 +1178,30 @@ fn cascade_abort(
     abort_reason: Option<&str>,
 ) -> Result<usize> {
     let tasks = load_tasks_tx(transaction, None)?;
-    let mut pending = vec![root];
+    cascade_abort_from(transaction, &tasks, vec![root], abort_reason)
+}
+
+fn cascade_abort_owned_children(
+    transaction: &Transaction<'_>,
+    owner: DurableTaskId,
+    abort_reason: Option<&str>,
+) -> Result<usize> {
+    let tasks = load_tasks_tx(transaction, None)?;
+    let children = tasks
+        .iter()
+        .filter(|task| task.owner == Some(owner) && !task.background && !task.state.is_terminal())
+        .map(|task| task.id)
+        .collect();
+    cascade_abort_from(transaction, &tasks, children, abort_reason)
+}
+
+fn cascade_abort_from(
+    transaction: &Transaction<'_>,
+    tasks: &[TaskRecord],
+    roots: Vec<DurableTaskId>,
+    abort_reason: Option<&str>,
+) -> Result<usize> {
+    let mut pending = roots;
     let mut seen = std::collections::HashSet::new();
     let mut changed = 0;
     let seq = next_seq(transaction)?;
