@@ -1521,6 +1521,8 @@ async fn run_prompt(
             }
         }
     };
+    let prompt_succeeded = result.is_ok();
+    let settled_prompt_id = id.clone();
     drop(sink);
     agent.clear_interaction_client();
     interaction_task.abort();
@@ -1535,6 +1537,13 @@ async fn run_prompt(
             Err(error) => send_failure(response, id, "prompt", format!("{error:#}")),
         }
     }
+
+    queue.wait_for_idle().await;
+    let _ = events.send(RpcOutputRecord::Event(json!({
+        "type": "session_settled",
+        "promptId": settled_prompt_id,
+        "success": prompt_succeeded,
+    })));
 }
 
 fn handle_running_command(

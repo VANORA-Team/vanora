@@ -17,6 +17,12 @@
 //! interactive terminal systems, including extension UI request records,
 //! extension errors, custom widgets/status, and TUI-only actions. It also omits
 //! Pi commands outside the core headless operations represented here.
+//!
+//! In server mode, Vanora emits `{"type":"session_settled","promptId":string|null,"success":bool}`
+//! after the current prompt and work accepted into its session queue have
+//! ended and the queue is idle. The lower-level `agent_end` event marks only
+//! the end of one agent pass; retries or queued work may start another pass.
+//! Clients should use `session_settled` to detect when the prompt run is over.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
