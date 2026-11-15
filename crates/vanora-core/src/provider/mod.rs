@@ -400,6 +400,8 @@ impl ProviderClient {
                 "max_tokens",
                 "sampling_params",
                 "tool_choice",
+                "reasoning",
+                "thinking_budgets",
                 "cache_retention",
                 "session_id",
             ],
