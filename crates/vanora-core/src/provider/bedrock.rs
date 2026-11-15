@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,22 +13,32 @@ use aws_sdk_bedrockruntime::{
     config::{Credentials, SharedCredentialsProvider, Token},
     operation::RequestId,
     types::{
-        CachePointBlock, CachePointType, CacheTtl, ContentBlock, ContentBlockDelta,
-        ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock, ImageFormat,
-        ImageSource, InferenceConfiguration, Message as BedrockMessage, StopReason,
-        SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-        ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
+        AnyToolChoice, AutoToolChoice, CachePointBlock, CachePointType, CacheTtl, ContentBlock,
+        ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock,
+        ImageFormat, ImageSource, InferenceConfiguration, Message as BedrockMessage,
+        SpecificToolChoice, StopReason, SystemContentBlock, Tool, ToolChoice as BedrockToolChoice,
+        ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock,
+        ToolResultStatus, ToolSpecification, ToolUseBlock,
     },
 };
-use aws_smithy_runtime_api::client::auth::AuthSchemeId;
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_runtime_api::client::{
+    auth::AuthSchemeId,
+    interceptors::{Intercept, context::BeforeDeserializationInterceptorContextRef},
+    orchestrator::HttpRequest,
+    runtime_components::RuntimeComponents,
+};
+use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::{Blob, Document, Number};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    ProviderUsage,
+    CacheRetention, ClientIdentity, OnResponseHook, ProviderCallContext, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
+    model_catalog::{ModelRecord, find_model},
 };
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
@@ -67,18 +78,35 @@ impl BedrockProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let client = self.client().await?;
-        let cache_prompt = supports_prompt_caching(&self.model);
-        let long_cache_ttl = read_env("VANORA_CACHE_RETENTION").as_deref() == Some("long");
+        let client = if options.api_key.is_some()
+            || options
+                .env
+                .as_ref()
+                .is_some_and(|values| !values.is_empty())
+        {
+            build_client(self, options).await?
+        } else {
+            self.client().await?.clone()
+        };
+        let model_record = find_model("amazon-bedrock", &self.model);
+        let cache_retention = resolve_cache_retention(options);
+        let cache_prompt = cache_retention != CacheRetention::None
+            && supports_prompt_caching(&self.model, model_record.as_ref(), options);
+        let long_cache_ttl = cache_retention == CacheRetention::Long;
+        let inference_config =
+            inference_configuration(&self.model, model_record.as_ref(), options)?;
+        let additional_model_request_fields =
+            additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
         let mut request = client
             .converse_stream()
             .model_id(&self.model)
-            .inference_config(InferenceConfiguration::builder().build());
+            .inference_config(inference_config);
 
         for message in bedrock_messages(messages, cache_prompt, long_cache_ttl)? {
             request = request.messages(message);
@@ -90,14 +118,46 @@ impl BedrockProvider {
                     request.system(SystemContentBlock::CachePoint(cache_point(long_cache_ttl)?));
             }
         }
-        if !tools.is_empty() {
-            request = request.tool_config(build_tool_config(tools)?);
+        if let Some(tool_config) = build_tool_config(tools, options.tool_choice.as_ref())? {
+            request = request.tool_config(tool_config);
+        }
+        if let Some(fields) = additional_model_request_fields {
+            request = request.additional_model_request_fields(fields);
         }
 
-        let mut response = request
+        let response_headers = Arc::new(Mutex::new(None));
+        let mut customized = request.customize();
+        if options.on_response.is_some() {
+            customized =
+                customized.interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
+        }
+        let custom_headers = request_headers(options.headers.as_ref(), options.identity.as_ref());
+        if !custom_headers.is_empty() {
+            customized = customized.map_request(move |mut request: HttpRequest| {
+                for (name, value) in &custom_headers {
+                    if is_reserved_header(name) {
+                        continue;
+                    }
+                    request
+                        .headers_mut()
+                        .try_insert(name.as_str(), value.as_str())
+                        .map_err(anyhow::Error::from)?;
+                }
+                Ok::<_, anyhow::Error>(request)
+            });
+        }
+        let mut response = customized
             .send()
             .await
             .map_err(|error| format_bedrock_error(&error))?;
+        if let Some(hook) = options.on_response.as_ref() {
+            let response = response_headers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .context("Bedrock SDK did not expose response metadata to the response hook")?;
+            invoke_response_hook(hook, &response, &self.model).await?;
+        }
         let response_id = RequestId::request_id(&response).map(str::to_owned);
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
@@ -238,16 +298,21 @@ impl BedrockProvider {
     }
 
     async fn client(&self) -> Result<&Client> {
+        let default_options = ProviderRequestOptions::default();
         self.client
-            .get_or_try_init(|| async { build_client(self).await })
+            .get_or_try_init(|| async { build_client(self, &default_options).await })
             .await
     }
 }
 
-async fn build_client(provider: &BedrockProvider) -> Result<Client> {
-    let configured_profile =
-        nonempty(provider.profile.as_deref()).or_else(|| read_env("AWS_PROFILE"));
-    let (endpoint, region) = resolve_endpoint_and_region(provider, configured_profile.is_some());
+async fn build_client(
+    provider: &BedrockProvider,
+    options: &ProviderRequestOptions,
+) -> Result<Client> {
+    let configured_profile = nonempty(provider.profile.as_deref())
+        .or_else(|| provider_env_value(options, "AWS_PROFILE"));
+    let (endpoint, region) =
+        resolve_endpoint_and_region(provider, configured_profile.is_some(), options);
 
     let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
     if let Some(profile) = configured_profile.as_deref() {
@@ -262,7 +327,7 @@ async fn build_client(provider: &BedrockProvider) -> Result<Client> {
         config = config.endpoint_url(endpoint);
     }
 
-    let skip_auth = read_env("AWS_BEDROCK_SKIP_AUTH").as_deref() == Some("1");
+    let skip_auth = provider_env_value(options, "AWS_BEDROCK_SKIP_AUTH").as_deref() == Some("1");
     if skip_auth {
         let credentials = Credentials::new(
             "dummy-access-key",
@@ -280,14 +345,32 @@ async fn build_client(provider: &BedrockProvider) -> Result<Client> {
             .profile_name(profile)
             .build();
         config = config.credentials_provider(SharedCredentialsProvider::new(credentials));
+    } else if let Some((access_key_id, secret_access_key, session_token)) =
+        configured_bedrock_credentials(options)
+    {
+        let credentials = Credentials::new(
+            access_key_id,
+            secret_access_key,
+            session_token,
+            None,
+            "provider request environment",
+        );
+        config = config.credentials_provider(SharedCredentialsProvider::new(credentials));
     }
     if !skip_auth {
-        if let Some(token) = provider
+        let token = options
             .api_key
-            .as_deref()
-            .and_then(|token| nonempty(Some(token)))
-            .or_else(|| read_env("AWS_BEARER_TOKEN_BEDROCK"))
-        {
+            .as_ref()
+            .map(|key| key.expose_secret())
+            .and_then(|key| nonempty(Some(key)))
+            .or_else(|| {
+                provider
+                    .api_key
+                    .as_deref()
+                    .and_then(|key| nonempty(Some(key)))
+            })
+            .or_else(|| provider_env_value(options, "AWS_BEARER_TOKEN_BEDROCK"));
+        if let Some(token) = token {
             config = config
                 .bearer_token(Token::new(token, None))
                 .auth_scheme_preference([AuthSchemeId::from("httpBearerAuth")]);
@@ -300,12 +383,13 @@ async fn build_client(provider: &BedrockProvider) -> Result<Client> {
 fn resolve_endpoint_and_region(
     provider: &BedrockProvider,
     has_profile: bool,
+    options: &ProviderRequestOptions,
 ) -> (Option<String>, Option<String>) {
     let model_region = region_from_model_arn(&provider.model);
     let configured_region = model_region
         .or_else(|| nonempty(provider.region.as_deref()))
-        .or_else(|| read_env("AWS_REGION"))
-        .or_else(|| read_env("AWS_DEFAULT_REGION"));
+        .or_else(|| provider_env_value(options, "AWS_REGION"))
+        .or_else(|| provider_env_value(options, "AWS_DEFAULT_REGION"));
     let endpoint_region = provider
         .endpoint
         .as_deref()
@@ -339,6 +423,15 @@ fn resolve_endpoint_and_region(
             (None, region)
         }
     }
+}
+
+fn configured_bedrock_credentials(
+    options: &ProviderRequestOptions,
+) -> Option<(String, String, Option<String>)> {
+    let access_key_id = provider_env_value(options, "AWS_ACCESS_KEY_ID")?;
+    let secret_access_key = provider_env_value(options, "AWS_SECRET_ACCESS_KEY")?;
+    let session_token = provider_env_value(options, "AWS_SESSION_TOKEN");
+    Some((access_key_id, secret_access_key, session_token))
 }
 
 fn region_from_model_arn(model: &str) -> Option<String> {
@@ -585,24 +678,34 @@ fn cache_point(long_ttl: bool) -> Result<CachePointBlock> {
     builder.build().context("build Bedrock prompt cache point")
 }
 
-fn supports_prompt_caching(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    let normalized = model
-        .chars()
-        .map(|character| {
-            if matches!(character, ' ' | '_' | '.' | ':') {
-                '-'
-            } else {
-                character
-            }
+fn supports_prompt_caching(
+    model_id: &str,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> bool {
+    let candidates = [model_id, model.map_or("", |record| record.name.as_str())]
+        .iter()
+        .filter(|value| !value.is_empty())
+        .flat_map(|value| {
+            let lower = value.to_ascii_lowercase();
+            let normalized = lower
+                .chars()
+                .map(|character| {
+                    if matches!(character, ' ' | '_' | '.' | ':') {
+                        '-'
+                    } else {
+                        character
+                    }
+                })
+                .collect::<String>();
+            [lower, normalized]
         })
-        .collect::<String>();
-    let candidates = [&model, &normalized];
+        .collect::<Vec<_>>();
     let has_claude_reference = candidates
         .iter()
         .any(|candidate| candidate.contains("claude"));
     if !has_claude_reference {
-        return read_env("AWS_BEDROCK_FORCE_CACHE").as_deref() == Some("1");
+        return provider_env_value(options, "AWS_BEDROCK_FORCE_CACHE").as_deref() == Some("1");
     }
 
     candidates.iter().any(|candidate| {
@@ -616,7 +719,13 @@ fn supports_prompt_caching(model: &str) -> bool {
     })
 }
 
-fn build_tool_config(tools: &[ToolSpec]) -> Result<ToolConfiguration> {
+fn build_tool_config(
+    tools: &[ToolSpec],
+    tool_choice: Option<&ToolChoice>,
+) -> Result<Option<ToolConfiguration>> {
+    if tools.is_empty() || tool_choice == Some(&ToolChoice::None) {
+        return Ok(None);
+    }
     let mut config = ToolConfiguration::builder();
     for tool in tools {
         let schema = value_to_document(tool.input_schema.clone());
@@ -628,7 +737,348 @@ fn build_tool_config(tools: &[ToolSpec]) -> Result<ToolConfiguration> {
             .with_context(|| format!("build Bedrock tool {}", tool.name))?;
         config = config.tools(Tool::ToolSpec(specification));
     }
-    config.build().context("build Bedrock tool configuration")
+    if let Some(choice) = tool_choice {
+        let bedrock_choice = match choice {
+            ToolChoice::Auto => BedrockToolChoice::Auto(AutoToolChoice::builder().build()),
+            ToolChoice::None => unreachable!("none tool choice returned before building tools"),
+            ToolChoice::Required => BedrockToolChoice::Any(AnyToolChoice::builder().build()),
+            ToolChoice::Function { name } => BedrockToolChoice::Tool(
+                SpecificToolChoice::builder()
+                    .name(name)
+                    .build()
+                    .context("build Bedrock named tool choice")?,
+            ),
+        };
+        config = config.tool_choice(bedrock_choice);
+    }
+    config
+        .build()
+        .map(Some)
+        .context("build Bedrock tool configuration")
+}
+
+fn request_headers(
+    headers: Option<&crate::ProviderHeaders>,
+    identity: Option<&ClientIdentity>,
+) -> BTreeMap<String, String> {
+    let mut merged = BTreeMap::new();
+    merged.insert("user-agent".to_owned(), bedrock_user_agent(identity));
+    for (name, value) in headers.into_iter().flatten() {
+        if let Some(value) = value {
+            merged.insert(name.to_ascii_lowercase(), value.clone());
+        }
+    }
+    merged
+}
+
+fn bedrock_user_agent(identity: Option<&ClientIdentity>) -> String {
+    let version = identity
+        .and_then(|identity| identity.version.as_deref())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Standard(crate::StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(crate::StandardUserAgent::Detailed)) | None => {
+            format!("vanora/{version}")
+        }
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+    }
+}
+
+fn is_reserved_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-amz-") || matches!(name.as_str(), "authorization" | "host")
+}
+
+#[derive(Debug)]
+struct BedrockResponseCapture(Arc<Mutex<Option<ProviderResponse>>>);
+
+impl Intercept for BedrockResponseCapture {
+    fn name(&self) -> &'static str {
+        "vanora-bedrock-response-capture"
+    }
+
+    fn read_after_transmit(
+        &self,
+        context: &aws_smithy_runtime_api::client::interceptors::context::BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(raw_response) = context.response() {
+            let metadata = ProviderResponse {
+                status: raw_response.status().as_u16(),
+                headers: raw_response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+            };
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metadata);
+        }
+        Ok(())
+    }
+}
+
+async fn invoke_response_hook(
+    hook: &OnResponseHook,
+    response: &ProviderResponse,
+    model: &str,
+) -> Result<()> {
+    let context = ProviderCallContext {
+        provider: "amazon-bedrock".to_owned(),
+        api: "bedrock-converse-stream".to_owned(),
+        model: model.to_owned(),
+    };
+    hook(response, &context).await
+}
+
+fn inference_configuration(
+    model_id: &str,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> Result<InferenceConfiguration> {
+    let max_tokens = options
+        .max_tokens
+        .map(|value| i32::try_from(value).context("Bedrock max_tokens exceeds the SDK's i32 limit"))
+        .transpose()?
+        .or_else(|| {
+            model
+                .filter(|_| is_anthropic_claude_model(model_id, model))
+                .and_then(|record| i32::try_from(record.max_output_tokens).ok())
+        });
+    let temperature = options
+        .temperature
+        .map(|value| {
+            if !value.is_finite() {
+                bail!("Bedrock temperature must be a finite number");
+            }
+            let value = value as f32;
+            if !value.is_finite() {
+                bail!("Bedrock temperature is outside the supported numeric range");
+            }
+            Ok(value)
+        })
+        .transpose()?;
+
+    Ok(InferenceConfiguration::builder()
+        .set_max_tokens(max_tokens)
+        .set_temperature(temperature)
+        .build())
+}
+
+fn additional_model_request_fields(
+    model_id: &str,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> Result<Option<Document>> {
+    let Some(reasoning) = options.reasoning else {
+        return Ok(None);
+    };
+
+    let model_name = model.map(|record| record.name.as_str()).unwrap_or(model_id);
+    let is_claude = is_anthropic_claude_model(model_id, model);
+    let is_gpt_oss = model_matches(model_id, model_name, "gpt-oss");
+    let is_gpt = model_matches(model_id, model_name, "gpt-");
+    let supports_reasoning = model
+        .map(|record| record.capabilities.reasoning)
+        .unwrap_or(is_claude || is_gpt_oss || is_gpt);
+    if !supports_reasoning {
+        bail!("Bedrock model {model_id:?} does not advertise reasoning support");
+    }
+
+    let fields = if is_claude {
+        if supports_adaptive_thinking(model_id, model_name) {
+            let mut thinking = json!({"type": "adaptive"});
+            if !is_govcloud_target(model_id, options) {
+                thinking["display"] = Value::String("summarized".to_owned());
+            }
+            json!({
+                "thinking": thinking,
+                "output_config": {"effort": map_thinking_effort(model, reasoning, model_id)},
+            })
+        } else {
+            let level = match reasoning {
+                ThinkingLevel::Xhigh | ThinkingLevel::Max => ThinkingLevel::High,
+                level => level,
+            };
+            let budget = thinking_budget(level, options);
+            let mut result = json!({
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                    "display": "summarized",
+                },
+            });
+            result["anthropic_beta"] = json!(["interleaved-thinking-2025-05-14"]);
+            result
+        }
+    } else if is_gpt_oss {
+        json!({"reasoning_effort": map_gpt_oss_effort(reasoning)})
+    } else if is_gpt {
+        json!({"reasoning": {"effort": map_gpt_effort(model, reasoning)}})
+    } else {
+        bail!("Bedrock model {model_id:?} has no reasoning request-field mapping");
+    };
+
+    Ok(Some(value_to_document(fields)))
+}
+
+fn thinking_budget(level: ThinkingLevel, options: &ProviderRequestOptions) -> u32 {
+    let custom = options
+        .thinking_budgets
+        .as_ref()
+        .and_then(|budgets| match level {
+            ThinkingLevel::Minimal => budgets.minimal,
+            ThinkingLevel::Low => budgets.low,
+            ThinkingLevel::Medium => budgets.medium,
+            ThinkingLevel::High => budgets.high,
+            ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
+        });
+    custom.unwrap_or(match level {
+        ThinkingLevel::Minimal => 1_024,
+        ThinkingLevel::Low => 2_048,
+        ThinkingLevel::Medium => 8_192,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16_384,
+    })
+}
+
+fn map_thinking_effort(
+    model: Option<&ModelRecord>,
+    level: ThinkingLevel,
+    model_id: &str,
+) -> String {
+    if level == ThinkingLevel::Xhigh && supports_native_xhigh_effort(model_id, model) {
+        return "xhigh".to_owned();
+    }
+    if let Some(mapped) = model
+        .and_then(|record| record.thinking_level_map.as_ref())
+        .and_then(|mapping| mapping.get(thinking_level_name(level)))
+        .and_then(Option::as_deref)
+    {
+        return mapped.to_owned();
+    }
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
+        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high".to_owned(),
+    }
+}
+
+fn map_gpt_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> String {
+    if let Some(mapped) = model
+        .and_then(|record| record.thinking_level_map.as_ref())
+        .and_then(|mapping| mapping.get(thinking_level_name(level)))
+        .and_then(Option::as_deref)
+    {
+        return mapped.to_owned();
+    }
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
+        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::High => "high".to_owned(),
+        ThinkingLevel::Xhigh => "xhigh".to_owned(),
+        ThinkingLevel::Max => "max".to_owned(),
+    }
+}
+
+fn map_gpt_oss_effort(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
+    }
+}
+
+fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn model_matches(model_id: &str, model_name: &str, needle: &str) -> bool {
+    [model_id, model_name].iter().any(|value| {
+        value
+            .to_ascii_lowercase()
+            .chars()
+            .map(|character| {
+                if matches!(character, ' ' | '_' | '.' | ':') {
+                    '-'
+                } else {
+                    character
+                }
+            })
+            .collect::<String>()
+            .contains(needle)
+    })
+}
+
+fn is_anthropic_claude_model(model_id: &str, model: Option<&ModelRecord>) -> bool {
+    model_matches(
+        model_id,
+        model.map_or("", |record| record.name.as_str()),
+        "claude",
+    )
+}
+
+fn supports_adaptive_thinking(model_id: &str, model_name: &str) -> bool {
+    [
+        "opus-4-6",
+        "opus-4-7",
+        "opus-4-8",
+        "opus-5",
+        "sonnet-4-6",
+        "sonnet-5",
+        "haiku-5",
+        "fable-5",
+    ]
+    .iter()
+    .any(|pattern| model_matches(model_id, model_name, pattern))
+}
+
+fn supports_native_xhigh_effort(model_id: &str, model: Option<&ModelRecord>) -> bool {
+    let model_name = model.map_or("", |record| record.name.as_str());
+    [
+        "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
+    ]
+    .iter()
+    .any(|pattern| model_matches(model_id, model_name, pattern))
+}
+
+fn is_govcloud_target(model_id: &str, options: &ProviderRequestOptions) -> bool {
+    let configured_region = provider_env_value(options, "AWS_REGION")
+        .or_else(|| provider_env_value(options, "AWS_DEFAULT_REGION"));
+    configured_region
+        .as_deref()
+        .is_some_and(|region| region.to_ascii_lowercase().starts_with("us-gov-"))
+        || model_id.to_ascii_lowercase().starts_with("us-gov.")
+        || model_id.to_ascii_lowercase().starts_with("arn:aws-us-gov:")
+}
+
+fn resolve_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
+    options.cache_retention.unwrap_or_else(|| {
+        if provider_env_value(options, "VANORA_CACHE_RETENTION").as_deref() == Some("long") {
+            CacheRetention::Long
+        } else {
+            CacheRetention::Short
+        }
+    })
+}
+
+fn provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|values| values.get(name))
+        .cloned()
+        .and_then(|value| nonempty(Some(&value)))
+        .or_else(|| read_env(name))
 }
 
 fn value_to_document(value: Value) -> Document {
