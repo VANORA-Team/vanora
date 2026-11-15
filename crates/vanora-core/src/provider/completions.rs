@@ -1,13 +1,17 @@
 //! OpenAI Chat Completions API streaming adapter.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Response};
+use reqwest::{
+    Client, Response,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderUsage,
+    ClientIdentity, ProviderRequestOptions, ProviderUsage, StandardUserAgent, ToolChoice,
+    UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -30,6 +34,7 @@ impl OpenAiCompletionsProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -133,11 +138,52 @@ impl OpenAiCompletionsProvider {
             request_body["tools"] = Value::Array(tool_definitions);
         }
 
-        let response = self
+        if let Some(temperature) = options.temperature {
+            if !temperature.is_finite() {
+                bail!("OpenAI Chat Completions temperature must be a finite number");
+            }
+            request_body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = options.max_tokens.filter(|value| *value > 0) {
+            // Pi chooses the legacy field for these known OpenAI-compatible
+            // endpoints. Explicit per-model compat overrides still require
+            // model metadata that is not passed into this adapter.
+            let field = if uses_legacy_max_tokens_field(&self.base_url) {
+                "max_tokens"
+            } else {
+                "max_completion_tokens"
+            };
+            request_body[field] = json!(max_tokens);
+        }
+        if let Some(tool_choice) = &options.tool_choice {
+            request_body["tool_choice"] = completions_tool_choice(tool_choice);
+        }
+        if let Some(sampling_params) = &options.sampling_params {
+            // Pi applies arbitrary request sampling values last, so they can
+            // intentionally override the named fields above.
+            for (name, value) in sampling_params {
+                request_body[name] = value.clone();
+            }
+        }
+
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map_or(self.api_key.as_str(), |value| value.expose_secret());
+        let headers =
+            completions_headers(&self.base_url, options.identity.as_ref(), options, api_key)?;
+        let mut request = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
-            .json(&request_body)
+            .headers(headers)
+            .body(
+                serde_json::to_vec(&request_body)
+                    .context("encode OpenAI Chat Completions request")?,
+            );
+        if let Some(timeout_ms) = options.timeout_ms {
+            request = request.timeout(Duration::from_millis(timeout_ms));
+        }
+        let response = request
             .send()
             .await
             .context("send OpenAI Chat Completions request")?;
@@ -247,6 +293,134 @@ impl OpenAiCompletionsProvider {
             stop_reason: Some(reason.to_owned()),
             response_id,
         })
+    }
+}
+
+fn completions_tool_choice(choice: &ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Function { name } => json!({
+            "type": "function",
+            "function": {"name": name}
+        }),
+    }
+}
+
+fn uses_legacy_max_tokens_field(base_url: &str) -> bool {
+    let base_url = base_url.to_ascii_lowercase();
+    [
+        "chutes.ai",
+        "deepseek.com",
+        "api.moonshot.",
+        "gateway.ai.cloudflare.com",
+        "api.together.ai",
+        "api.together.xyz",
+        "integrate.api.nvidia.com",
+        "api.ant-ling.com",
+        "api.z.ai",
+        "open.bigmodel.cn",
+    ]
+    .iter()
+    .any(|host| base_url.contains(host))
+}
+
+fn completions_headers(
+    base_url: &str,
+    identity: Option<&ClientIdentity>,
+    options: &ProviderRequestOptions,
+    api_key: &str,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_completions_header(
+        &mut headers,
+        USER_AGENT.as_str(),
+        &format_user_agent(identity),
+    )?;
+    insert_completions_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
+    insert_completions_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
+    if !api_key.is_empty() {
+        insert_completions_header(
+            &mut headers,
+            AUTHORIZATION.as_str(),
+            &format!("Bearer {api_key}"),
+        )?;
+    }
+
+    if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        if host.ends_with("openrouter.ai") {
+            insert_completions_header(&mut headers, "HTTP-Referer", &attribution.url)?;
+            insert_completions_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
+            if let Some(categories) = attribution
+                .categories
+                .as_ref()
+                .filter(|values| !values.is_empty())
+            {
+                insert_completions_header(
+                    &mut headers,
+                    "X-OpenRouter-Categories",
+                    &categories.join(","),
+                )?;
+            }
+        } else if host == "integrate.api.nvidia.com" {
+            let mut chars = attribution.name.chars();
+            let origin = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            insert_completions_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+        } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+            insert_completions_header(&mut headers, "x-opencode-client", &attribution.name)?;
+        }
+    }
+
+    // Caller headers have final precedence and a null value removes a default,
+    // including the generated authorization and identity headers.
+    if let Some(overrides) = &options.headers {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid OpenAI Chat Completions header name {name:?}"))?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(value).with_context(|| {
+                    format!("invalid value for OpenAI Chat Completions header {name}")
+                })?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_completions_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid OpenAI Chat Completions header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for OpenAI Chat Completions header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn format_user_agent(identity: Option<&ClientIdentity>) -> String {
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => {
+            let version = identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!(
+                "vanora/{version} ({}; rust; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
     }
 }
 
