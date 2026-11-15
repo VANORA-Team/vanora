@@ -38,6 +38,11 @@ use tokio_tungstenite::{
     },
 };
 
+use crate::tool_sampling::{
+    GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
+    get_grammar_tool_input, resolve_grammar_constrained_sampling,
+    resolve_grammar_tool_input_properties,
+};
 use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, StandardUserAgent,
@@ -157,9 +162,21 @@ impl OpenAiCodexResponsesProvider {
         // The per-call credential must still identify a ChatGPT account. A
         // generic OpenAI API key is not valid for the Codex backend.
         let account_id = extract_account_id(api_key)?;
-        let input = codex_input(messages)?;
-        let supports_strict_mode = crate::model_catalog::find_model("openai-codex", &self.model)
-            .and_then(|record| record.compat)
+        let model_compat = crate::model_catalog::find_model("openai-codex", &self.model)
+            .and_then(|record| record.compat);
+        let supports_openai_grammar_tools = model_compat
+            .as_ref()
+            .and_then(|compat| {
+                compat
+                    .get("supportsOpenAIGrammarTools")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        let grammar_tool_input_properties =
+            resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let input = codex_input(messages, &grammar_tool_input_properties)?;
+        let supports_strict_mode = model_compat
+            .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
         let tool_definitions = tools
@@ -170,6 +187,20 @@ impl OpenAiCodexResponsesProvider {
                     supports_strict_mode,
                     Value::Null,
                 )?;
+                if let Some(grammar) =
+                    resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
+                {
+                    return Ok(json!({
+                        "type": "custom",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "format": {
+                            "type": "grammar",
+                            "syntax": grammar.syntax,
+                            "definition": grammar.definition
+                        }
+                    }));
+                }
                 let mut definition = json!({
                     "type": "function",
                     "name": tool.name,
@@ -251,6 +282,7 @@ impl OpenAiCodexResponsesProvider {
             request_body,
             api_key,
             &account_id,
+            &grammar_tool_input_properties,
             prompt_cache_key.as_deref(),
             prompt_cache_key.is_some() && transport_uses_cached_context,
             messages.len(),
@@ -268,6 +300,7 @@ impl OpenAiCodexResponsesProvider {
         request_body: Value,
         api_key: &str,
         account_id: &str,
+        grammar_tool_input_properties: &BTreeMap<String, String>,
         session_id: Option<&str>,
         allow_continuation: bool,
         assistant_message_index: usize,
@@ -286,6 +319,7 @@ impl OpenAiCodexResponsesProvider {
                     &request_body,
                     api_key,
                     account_id,
+                    grammar_tool_input_properties,
                     session_id,
                     model_headers,
                     options,
@@ -301,6 +335,7 @@ impl OpenAiCodexResponsesProvider {
                     &request_body,
                     api_key,
                     account_id,
+                    grammar_tool_input_properties,
                     session_id,
                     allow_continuation,
                     assistant_message_index,
@@ -327,6 +362,7 @@ impl OpenAiCodexResponsesProvider {
                             &request_body,
                             api_key,
                             account_id,
+                            grammar_tool_input_properties,
                             session_id,
                             model_headers,
                             options,
@@ -343,6 +379,7 @@ impl OpenAiCodexResponsesProvider {
             &request_body,
             api_key,
             account_id,
+            grammar_tool_input_properties,
             session_id,
             model_headers,
             options,
@@ -358,6 +395,7 @@ impl OpenAiCodexResponsesProvider {
         full_body: &Value,
         api_key: &str,
         account_id: &str,
+        grammar_tool_input_properties: &BTreeMap<String, String>,
         session_id: Option<&str>,
         allow_continuation: bool,
         assistant_message_index: usize,
@@ -464,7 +502,7 @@ impl OpenAiCodexResponsesProvider {
             });
         }
 
-        let mut accumulator = CodexStreamAccumulator::default();
+        let mut accumulator = CodexStreamAccumulator::new(grammar_tool_input_properties.clone());
         let mut saw_event = false;
         loop {
             let next = match state.socket.as_mut() {
@@ -634,7 +672,11 @@ impl OpenAiCodexResponsesProvider {
                 });
             }
         };
-        let response_items = assistant_response_items(&completion, assistant_message_index);
+        let response_items = assistant_response_items(
+            &completion,
+            assistant_message_index,
+            grammar_tool_input_properties,
+        );
         state.continuation = if allow_continuation {
             completion
                 .response_id
@@ -658,6 +700,7 @@ impl OpenAiCodexResponsesProvider {
         request_body: &Value,
         api_key: &str,
         account_id: &str,
+        grammar_tool_input_properties: &BTreeMap<String, String>,
         session_id: Option<&str>,
         model_headers: &HeaderMap,
         options: &ProviderRequestOptions,
@@ -763,7 +806,8 @@ impl OpenAiCodexResponsesProvider {
             }
 
             let mut reader = CodexSseReader::new(response);
-            let mut accumulator = CodexStreamAccumulator::default();
+            let mut accumulator =
+                CodexStreamAccumulator::new(grammar_tool_input_properties.clone());
             while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
                     continue;
@@ -1463,13 +1507,32 @@ struct CodexStreamAccumulator {
     text_delta_indexes: BTreeSet<usize>,
     text_callback_indexes: BTreeSet<usize>,
     calls: BTreeMap<usize, ToolCall>,
+    partial_calls: BTreeMap<usize, CodexPartialToolCall>,
+    grammar_tool_input_properties: BTreeMap<String, String>,
     saw_terminal_response: bool,
     usage: Option<crate::ProviderUsage>,
     stop_reason: Option<String>,
     response_id: Option<String>,
 }
 
+#[derive(Default)]
+struct CodexPartialToolCall {
+    call_id: String,
+    item_id: String,
+    name: String,
+    arguments: String,
+    is_custom: bool,
+    grammar_input: Option<GrammarToolInputBuffer>,
+}
+
 impl CodexStreamAccumulator {
+    fn new(grammar_tool_input_properties: BTreeMap<String, String>) -> Self {
+        Self {
+            grammar_tool_input_properties,
+            ..Self::default()
+        }
+    }
+
     fn consume<F>(&mut self, payload: Value, on_text: &mut F) -> Result<()>
     where
         F: FnMut(&str) -> Result<()>,
@@ -1481,6 +1544,93 @@ impl CodexStreamAccumulator {
                     .and_then(|response| response.get("id"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+            }
+            Some("response.output_item.added") => {
+                if let Some(item) = payload.get("item")
+                    && matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("function_call" | "custom_tool_call")
+                    )
+                {
+                    let index = output_index(&payload)?;
+                    codex_merge_partial_tool_call(
+                        self.partial_calls.entry(index).or_default(),
+                        item,
+                        &self.grammar_tool_input_properties,
+                    )?;
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                let index = output_index(&payload)?;
+                let delta = payload
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .context("Codex Responses tool argument delta is missing delta")?;
+                if let Some(partial) = self.partial_calls.get_mut(&index)
+                    && !partial.is_custom
+                {
+                    partial.arguments.push_str(delta);
+                }
+            }
+            Some("response.function_call_arguments.done") => {
+                let index = output_index(&payload)?;
+                let arguments = payload
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .context("Codex Responses completed tool arguments are missing")?;
+                if let Some(partial) = self.partial_calls.get_mut(&index)
+                    && !partial.is_custom
+                {
+                    partial.arguments = arguments.to_owned();
+                }
+            }
+            Some("response.custom_tool_call_input.delta") => {
+                let index = output_index(&payload)?;
+                if let Some(partial) = self
+                    .partial_calls
+                    .get_mut(&index)
+                    .filter(|partial| partial.is_custom && !partial.name.is_empty())
+                {
+                    let delta = payload
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .context("Codex Responses custom tool input delta is missing delta")?;
+                    let input_property = self
+                        .grammar_tool_input_properties
+                        .get(&partial.name)
+                        .map(String::as_str)
+                        .unwrap_or("input");
+                    let buffer = partial.grammar_input.get_or_insert_default();
+                    if let Some(json_delta) =
+                        append_grammar_tool_input_json_delta(buffer, input_property, delta)?
+                    {
+                        partial.arguments.push_str(&json_delta);
+                    }
+                }
+            }
+            Some("response.custom_tool_call_input.done") => {
+                let index = output_index(&payload)?;
+                if let Some(partial) = self
+                    .partial_calls
+                    .get_mut(&index)
+                    .filter(|partial| partial.is_custom && !partial.name.is_empty())
+                {
+                    let final_input = payload
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .context("Codex Responses completed custom tool input is missing")?;
+                    let input_property = self
+                        .grammar_tool_input_properties
+                        .get(&partial.name)
+                        .map(String::as_str)
+                        .unwrap_or("input");
+                    let buffer = partial.grammar_input.get_or_insert_default();
+                    if let Some(json_delta) =
+                        close_grammar_tool_input_json(buffer, input_property, Some(final_input))?
+                    {
+                        partial.arguments.push_str(&json_delta);
+                    }
+                }
             }
             Some("response.output_text.delta") | Some("response.refusal.delta") => {
                 if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
@@ -1496,8 +1646,16 @@ impl CodexStreamAccumulator {
                 let index = output_index(&payload)?;
                 if let Some(item) = payload.get("item") {
                     match item.get("type").and_then(Value::as_str) {
-                        Some("function_call") => {
-                            self.calls.insert(index, response_tool_call(item)?);
+                        Some("function_call" | "custom_tool_call") => {
+                            let partial = self.partial_calls.remove(&index);
+                            self.calls.insert(
+                                index,
+                                response_tool_call(
+                                    item,
+                                    partial.as_ref(),
+                                    &self.grammar_tool_input_properties,
+                                )?,
+                            );
                         }
                         Some("message") => {
                             let final_text = response_message_text(item);
@@ -1521,8 +1679,16 @@ impl CodexStreamAccumulator {
                 if let Some(output) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in output.iter().enumerate() {
                         match item.get("type").and_then(Value::as_str) {
-                            Some("function_call") => {
-                                self.calls.insert(index, response_tool_call(item)?);
+                            Some("function_call" | "custom_tool_call") => {
+                                let partial = self.partial_calls.remove(&index);
+                                self.calls.insert(
+                                    index,
+                                    response_tool_call(
+                                        item,
+                                        partial.as_ref(),
+                                        &self.grammar_tool_input_properties,
+                                    )?,
+                                );
                             }
                             Some("message") => {
                                 let final_text = response_message_text(item);
@@ -1563,6 +1729,18 @@ impl CodexStreamAccumulator {
     fn finish(self) -> Result<Completion> {
         if !self.saw_terminal_response {
             bail!("OpenAI Codex Responses stream ended before a terminal response event");
+        }
+        if self.stop_reason.as_deref() == Some("toolUse")
+            && let Some((index, partial)) = self.partial_calls.first_key_value()
+        {
+            bail!(
+                "OpenAI Codex Responses stream completed with an unfinished tool call: {} at output index {index}",
+                if partial.name.is_empty() {
+                    "<unknown>"
+                } else {
+                    &partial.name
+                }
+            );
         }
         Ok(Completion {
             text: self.text_by_index.into_values().collect(),
@@ -1632,7 +1810,11 @@ fn cached_websocket_body(full_body: &Value, continuation: &CodexContinuation) ->
     Some(body)
 }
 
-fn assistant_response_items(completion: &Completion, message_index: usize) -> Vec<Value> {
+fn assistant_response_items(
+    completion: &Completion,
+    message_index: usize,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Vec<Value> {
     let message = Message::Assistant {
         text: completion.text.clone(),
         tool_calls: completion.tool_calls.clone(),
@@ -1640,7 +1822,13 @@ fn assistant_response_items(completion: &Completion, message_index: usize) -> Ve
         stop_reason: completion.stop_reason.clone(),
         response_id: completion.response_id.clone(),
     };
-    codex_input_message(message_index, &message).unwrap_or_default()
+    codex_input_message(
+        message_index,
+        &message,
+        grammar_tool_input_properties,
+        &BTreeSet::new(),
+    )
+    .unwrap_or_default()
 }
 
 fn clear_websocket_session(state: &mut CodexWebSocketState) {
@@ -1812,15 +2000,45 @@ fn decode_base64_url(input: &str) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn codex_input(messages: &[Message]) -> Result<Vec<Value>> {
+fn codex_input(
+    messages: &[Message],
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<Vec<Value>> {
+    let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
     let mut input = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
-        input.extend(codex_input_message(message_index, message)?);
+        input.extend(codex_input_message(
+            message_index,
+            message,
+            grammar_tool_input_properties,
+            &grammar_call_ids,
+        )?);
     }
     Ok(input)
 }
 
-fn codex_input_message(message_index: usize, message: &Message) -> Result<Vec<Value>> {
+fn codex_grammar_call_ids(
+    messages: &[Message],
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => Some(tool_calls),
+            _ => None,
+        })
+        .flatten()
+        .filter(|call| grammar_tool_input_properties.contains_key(&call.name))
+        .map(|call| split_tool_call_id(&call.id).0.to_owned())
+        .collect()
+}
+
+fn codex_input_message(
+    message_index: usize,
+    message: &Message,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+    grammar_call_ids: &BTreeSet<String>,
+) -> Result<Vec<Value>> {
     let mut input = Vec::new();
     match message {
         Message::User(content) => input.push(json!({
@@ -1859,24 +2077,44 @@ fn codex_input_message(message_index: usize, message: &Message) -> Result<Vec<Va
             }
             for call in tool_calls {
                 let (call_id, item_id) = split_tool_call_id(&call.id);
-                let mut item = json!({
-                    "type": "function_call",
-                    "call_id": normalize_call_id(call_id),
-                    "name": call.name,
-                    "arguments": call.input.to_string()
-                });
-                if let Some(item_id) = item_id {
-                    item["id"] = json!(normalize_item_id(item_id));
+                if let Some(input_property) = grammar_tool_input_properties.get(&call.name) {
+                    let raw_input =
+                        get_grammar_tool_input(&call.name, &call.input, input_property)?;
+                    let mut item = json!({
+                        "type": "custom_tool_call",
+                        "call_id": normalize_call_id(call_id),
+                        "name": call.name,
+                        "input": raw_input
+                    });
+                    if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
+                        item["id"] = json!(item_id);
+                    }
+                    input.push(item);
+                } else {
+                    let mut item = json!({
+                        "type": "function_call",
+                        "call_id": normalize_call_id(call_id),
+                        "name": call.name,
+                        "arguments": call.input.to_string()
+                    });
+                    if let Some(item_id) = item_id.filter(|id| id.starts_with("fc_")) {
+                        item["id"] = json!(normalize_item_id(item_id));
+                    }
+                    input.push(item);
                 }
-                input.push(item);
             }
         }
         Message::ToolResult { id, content, .. } => {
             let (call_id, _) = split_tool_call_id(id);
+            let item_type = if grammar_call_ids.contains(call_id) {
+                "custom_tool_call_output"
+            } else {
+                "function_call_output"
+            };
             input.push(json!({
-                "type": "function_call_output",
+                "type": item_type,
                 "call_id": normalize_call_id(call_id),
-                "output": content
+                "output": if content.trim().is_empty() { "(no tool output)" } else { content }
             }));
         }
     }
@@ -2007,26 +2245,162 @@ fn codex_responses_usage(value: &Value) -> Option<crate::ProviderUsage> {
     Some(usage)
 }
 
-fn response_tool_call(item: &Value) -> Result<ToolCall> {
+fn codex_merge_partial_tool_call(
+    partial: &mut CodexPartialToolCall,
+    item: &Value,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(value) = item.get("call_id").and_then(Value::as_str) {
+        partial.call_id = value.to_owned();
+    }
+    if let Some(value) = item.get("id").and_then(Value::as_str) {
+        partial.item_id = value.to_owned();
+    }
+    if let Some(value) = item.get("name").and_then(Value::as_str) {
+        partial.name = value.to_owned();
+    }
+    match item.get("type").and_then(Value::as_str) {
+        Some("custom_tool_call") => {
+            partial.is_custom = true;
+            if partial.grammar_input.is_none() {
+                let input_property = grammar_tool_input_properties
+                    .get(&partial.name)
+                    .map(String::as_str)
+                    .unwrap_or("input");
+                let initial_input = match item.get("input") {
+                    Some(Value::String(input)) => input.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        bail!("Codex Responses custom tool input must be a string, got {other}")
+                    }
+                };
+                let mut buffer = GrammarToolInputBuffer::default();
+                if let Some(json_delta) = append_grammar_tool_input_json_delta(
+                    &mut buffer,
+                    input_property,
+                    initial_input,
+                )? {
+                    partial.arguments.push_str(&json_delta);
+                }
+                partial.grammar_input = Some(buffer);
+            }
+        }
+        Some("function_call") => {
+            if let Some(value) = item.get("arguments").and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                partial.arguments = value.to_owned();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn response_tool_call(
+    item: &Value,
+    partial: Option<&CodexPartialToolCall>,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<ToolCall> {
+    let is_custom = item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
+        || partial.is_some_and(|partial| partial.is_custom);
     let call_id = item
         .get("call_id")
         .and_then(Value::as_str)
-        .context("Codex function call is missing call_id")?;
+        .filter(|call_id| !call_id.is_empty())
+        .or_else(|| {
+            partial
+                .map(|partial| partial.call_id.as_str())
+                .filter(|id| !id.is_empty())
+        })
+        .with_context(|| {
+            if is_custom {
+                "Codex custom tool call is missing call_id"
+            } else {
+                "Codex function call is missing call_id"
+            }
+        })?;
     let name = item
         .get("name")
         .and_then(Value::as_str)
-        .context("Codex function call is missing name")?;
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            partial
+                .map(|partial| partial.name.as_str())
+                .filter(|name| !name.is_empty())
+        })
+        .with_context(|| {
+            if is_custom {
+                "Codex custom tool call is missing name"
+            } else {
+                "Codex function call is missing name"
+            }
+        })?;
+    if is_custom {
+        let input_property = grammar_tool_input_properties
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("input");
+        let final_input = match item.get("input") {
+            Some(Value::String(input)) => Some(input.as_str()),
+            Some(Value::Null) | None => None,
+            Some(other) => bail!("Codex Responses custom tool input must be a string, got {other}"),
+        };
+        let mut buffer = partial
+            .and_then(|partial| partial.grammar_input.clone())
+            .unwrap_or_default();
+        let mut serialized_arguments = partial
+            .map(|partial| partial.arguments.clone())
+            .unwrap_or_default();
+        if let Some(json_delta) =
+            close_grammar_tool_input_json(&mut buffer, input_property, final_input)?
+        {
+            serialized_arguments.push_str(&json_delta);
+        }
+        let input = if serialized_arguments.is_empty() {
+            json!({(input_property): buffer.input()})
+        } else {
+            serde_json::from_str(&serialized_arguments)
+                .context("parse streamed Codex Responses custom tool input")?
+        };
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                partial
+                    .map(|partial| partial.item_id.as_str())
+                    .filter(|id| !id.is_empty())
+            });
+        let id = item_id.map_or_else(
+            || call_id.to_owned(),
+            |item_id| format!("{call_id}|{item_id}"),
+        );
+        return Ok(ToolCall {
+            id,
+            name: name.to_owned(),
+            input,
+        });
+    }
     let arguments = item
         .get("arguments")
-        .context("Codex function call is missing arguments")?;
+        .filter(|arguments| !arguments.is_null());
     let input = match arguments {
-        Value::String(arguments) if arguments.trim().is_empty() => json!({}),
-        Value::String(arguments) => {
+        Some(Value::String(arguments)) if !arguments.trim().is_empty() => {
             serde_json::from_str(arguments).context("parse Codex Responses tool arguments")?
         }
-        Value::Object(_) | Value::Array(_) => arguments.clone(),
-        Value::Null => json!({}),
-        other => bail!("unsupported Codex function call arguments: {other}"),
+        Some(Value::Object(_) | Value::Array(_)) => arguments.expect("matched Some").clone(),
+        Some(Value::String(_)) | Some(Value::Null) | None => {
+            if let Some(arguments) = partial.map(|partial| partial.arguments.as_str())
+                && !arguments.is_empty()
+            {
+                serde_json::from_str(arguments)
+                    .context("parse streamed Codex Responses tool arguments")?
+            } else {
+                json!({})
+            }
+        }
+        Some(other) => bail!("unsupported Codex Responses tool arguments: {other}"),
     };
     let id = match item.get("id").and_then(Value::as_str) {
         Some(item_id) if !item_id.is_empty() => {

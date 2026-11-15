@@ -1170,15 +1170,16 @@ fn anthropic_resolve_tool_schema(
     disable_preferred: bool,
 ) -> Result<(Value, bool, bool)> {
     let non_strict_schema = anthropic_tool_schema(&tool.input_schema);
-    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling else {
+    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling.as_ref()
+    else {
         return Ok((non_strict_schema, false, false));
     };
-    let is_preferred = strict == StrictSampling::Prefer;
+    let is_preferred = *strict == StrictSampling::Prefer;
     if is_preferred && disable_preferred {
         return Ok((non_strict_schema, false, false));
     }
     if !supports_strict_tools {
-        if strict == StrictSampling::Require {
+        if *strict == StrictSampling::Require {
             bail!(
                 "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
                 tool.name

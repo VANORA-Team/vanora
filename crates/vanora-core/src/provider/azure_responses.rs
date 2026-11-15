@@ -17,6 +17,11 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 
+use crate::tool_sampling::{
+    GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
+    get_grammar_tool_input, resolve_grammar_constrained_sampling,
+    resolve_grammar_tool_input_properties,
+};
 use crate::{
     ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
@@ -57,6 +62,17 @@ impl AzureOpenAiResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let supports_openai_grammar_tools = crate::model_catalog::find_model("azure", &self.model)
+            .and_then(|record| record.compat)
+            .and_then(|compat| {
+                compat
+                    .get("supportsOpenAIGrammarTools")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        let grammar_tool_input_properties =
+            resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let grammar_call_ids = grammar_call_ids(messages, &grammar_tool_input_properties);
         let mut input = Vec::with_capacity(messages.len() + 1);
         if !system.is_empty() {
             input.push(json!({"role": "system", "content": system}));
@@ -102,22 +118,43 @@ impl AzureOpenAiResponsesProvider {
                     }
                     for call in tool_calls {
                         let (call_id, item_id) = split_responses_tool_call_id(&call.id);
-                        let mut item = json!({
-                            "type": "function_call",
-                            "call_id": normalize_responses_id(call_id),
-                            "name": call.name,
-                            "arguments": call.input.to_string()
-                        });
-                        if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
-                            item["id"] = json!(normalize_responses_item_id(item_id));
+                        if let Some(input_property) = grammar_tool_input_properties.get(&call.name)
+                        {
+                            let raw_input =
+                                get_grammar_tool_input(&call.name, &call.input, input_property)?;
+                            let mut item = json!({
+                                "type": "custom_tool_call",
+                                "call_id": normalize_responses_id(call_id),
+                                "name": call.name,
+                                "input": raw_input
+                            });
+                            if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
+                                item["id"] = json!(item_id);
+                            }
+                            input.push(item);
+                        } else {
+                            let mut item = json!({
+                                "type": "function_call",
+                                "call_id": normalize_responses_id(call_id),
+                                "name": call.name,
+                                "arguments": call.input.to_string()
+                            });
+                            if let Some(item_id) = item_id.filter(|id| id.starts_with("fc_")) {
+                                item["id"] = json!(normalize_responses_item_id(item_id));
+                            }
+                            input.push(item);
                         }
-                        input.push(item);
                     }
                 }
                 Message::ToolResult { id, content, .. } => {
                     let (call_id, _) = split_responses_tool_call_id(id);
+                    let item_type = if grammar_call_ids.contains(call_id) {
+                        "custom_tool_call_output"
+                    } else {
+                        "function_call_output"
+                    };
                     input.push(json!({
-                        "type": "function_call_output",
+                        "type": item_type,
                         "call_id": normalize_responses_id(call_id),
                         "output": if content.trim().is_empty() {
                             "(no tool output)"
@@ -129,13 +166,29 @@ impl AzureOpenAiResponsesProvider {
             }
         }
 
-        let supports_strict_mode = crate::model_catalog::find_model("azure", &self.model)
-            .and_then(|record| record.compat)
+        let model_compat =
+            crate::model_catalog::find_model("azure", &self.model).and_then(|record| record.compat);
+        let supports_strict_mode = model_compat
+            .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
         let tool_definitions = tools
             .iter()
             .map(|tool| {
+                if let Some(grammar) =
+                    resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
+                {
+                    return Ok(json!({
+                        "type": "custom",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "format": {
+                            "type": "grammar",
+                            "syntax": grammar.syntax,
+                            "definition": grammar.definition
+                        }
+                    }));
+                }
                 let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
                     tool,
                     supports_strict_mode,
@@ -236,10 +289,17 @@ impl AzureOpenAiResponsesProvider {
                     }
                     Some("response.output_item.added") => {
                         if let Some(item) = payload.get("item")
-                            && item.get("type").and_then(Value::as_str) == Some("function_call")
+                            && matches!(
+                                item.get("type").and_then(Value::as_str),
+                                Some("function_call" | "custom_tool_call")
+                            )
                         {
                             let index = event_index(&payload)?;
-                            merge_partial_tool_call(partial_calls.entry(index).or_default(), item);
+                            merge_partial_tool_call(
+                                partial_calls.entry(index).or_default(),
+                                item,
+                                &grammar_tool_input_properties,
+                            )?;
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
@@ -258,11 +318,11 @@ impl AzureOpenAiResponsesProvider {
                             .get("delta")
                             .and_then(Value::as_str)
                             .context("Azure Responses tool argument delta is missing delta")?;
-                        partial_calls
-                            .entry(index)
-                            .or_default()
-                            .arguments
-                            .push_str(delta);
+                        if let Some(partial) = partial_calls.get_mut(&index)
+                            && !partial.is_custom
+                        {
+                            partial.arguments.push_str(delta);
+                        }
                     }
                     Some("response.function_call_arguments.done") => {
                         let index = event_index(&payload)?;
@@ -270,16 +330,71 @@ impl AzureOpenAiResponsesProvider {
                             .get("arguments")
                             .and_then(Value::as_str)
                             .context("Azure Responses completed tool arguments are missing")?;
-                        partial_calls.entry(index).or_default().arguments = arguments.to_owned();
+                        if let Some(partial) = partial_calls.get_mut(&index)
+                            && !partial.is_custom
+                        {
+                            partial.arguments = arguments.to_owned();
+                        }
+                    }
+                    Some("response.custom_tool_call_input.delta") => {
+                        let index = event_index(&payload)?;
+                        if let Some(partial) = partial_calls
+                            .get_mut(&index)
+                            .filter(|partial| partial.is_custom && !partial.name.is_empty())
+                        {
+                            let delta = payload.get("delta").and_then(Value::as_str).context(
+                                "Azure Responses custom tool input delta is missing delta",
+                            )?;
+                            let input_property = grammar_tool_input_properties
+                                .get(&partial.name)
+                                .map(String::as_str)
+                                .unwrap_or("input");
+                            let buffer = partial.grammar_input.get_or_insert_default();
+                            if let Some(json_delta) =
+                                append_grammar_tool_input_json_delta(buffer, input_property, delta)?
+                            {
+                                partial.arguments.push_str(&json_delta);
+                            }
+                        }
+                    }
+                    Some("response.custom_tool_call_input.done") => {
+                        let index = event_index(&payload)?;
+                        if let Some(partial) = partial_calls
+                            .get_mut(&index)
+                            .filter(|partial| partial.is_custom && !partial.name.is_empty())
+                        {
+                            let final_input =
+                                payload.get("input").and_then(Value::as_str).context(
+                                    "Azure Responses completed custom tool input is missing",
+                                )?;
+                            let input_property = grammar_tool_input_properties
+                                .get(&partial.name)
+                                .map(String::as_str)
+                                .unwrap_or("input");
+                            let buffer = partial.grammar_input.get_or_insert_default();
+                            if let Some(json_delta) = close_grammar_tool_input_json(
+                                buffer,
+                                input_property,
+                                Some(final_input),
+                            )? {
+                                partial.arguments.push_str(&json_delta);
+                            }
+                        }
                     }
                     Some("response.output_item.done") => {
                         let index = event_index(&payload)?;
                         if let Some(item) = payload.get("item") {
                             match item.get("type").and_then(Value::as_str) {
-                                Some("function_call") => {
+                                Some("function_call" | "custom_tool_call") => {
                                     let partial = partial_calls.remove(&index);
-                                    calls
-                                        .insert(index, response_tool_call(item, partial.as_ref())?);
+                                    calls.insert(
+                                        index,
+                                        response_tool_call(
+                                            item,
+                                            partial.as_ref(),
+                                            &grammar_tool_input_properties,
+                                        )?,
+                                    );
                                 }
                                 Some("message") => {
                                     set_final_text(
@@ -312,11 +427,15 @@ impl AzureOpenAiResponsesProvider {
                         if let Some(output) = response.get("output").and_then(Value::as_array) {
                             for (index, item) in output.iter().enumerate() {
                                 match item.get("type").and_then(Value::as_str) {
-                                    Some("function_call") => {
+                                    Some("function_call" | "custom_tool_call") => {
                                         let partial = partial_calls.remove(&index);
                                         calls.insert(
                                             index,
-                                            response_tool_call(item, partial.as_ref())?,
+                                            response_tool_call(
+                                                item,
+                                                partial.as_ref(),
+                                                &grammar_tool_input_properties,
+                                            )?,
                                         );
                                     }
                                     Some("message") => {
@@ -1244,6 +1363,8 @@ struct PartialToolCall {
     item_id: String,
     name: String,
     arguments: String,
+    is_custom: bool,
+    grammar_input: Option<GrammarToolInputBuffer>,
 }
 
 fn event_index(payload: &Value) -> Result<usize> {
@@ -1254,7 +1375,11 @@ fn event_index(payload: &Value) -> Result<usize> {
         .context("Azure Responses event is missing a valid output_index")
 }
 
-fn merge_partial_tool_call(partial: &mut PartialToolCall, item: &Value) {
+fn merge_partial_tool_call(
+    partial: &mut PartialToolCall,
+    item: &Value,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<()> {
     if let Some(value) = item.get("call_id").and_then(Value::as_str) {
         partial.call_id = value.to_owned();
     }
@@ -1264,14 +1389,51 @@ fn merge_partial_tool_call(partial: &mut PartialToolCall, item: &Value) {
     if let Some(value) = item.get("name").and_then(Value::as_str) {
         partial.name = value.to_owned();
     }
-    if let Some(value) = item.get("arguments").and_then(Value::as_str)
-        && !value.is_empty()
-    {
-        partial.arguments = value.to_owned();
+    match item.get("type").and_then(Value::as_str) {
+        Some("custom_tool_call") => {
+            partial.is_custom = true;
+            if partial.grammar_input.is_none() {
+                let input_property = grammar_tool_input_properties
+                    .get(&partial.name)
+                    .map(String::as_str)
+                    .unwrap_or("input");
+                let initial_input = match item.get("input") {
+                    Some(Value::String(input)) => input.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        bail!("Azure Responses custom tool input must be a string, got {other}")
+                    }
+                };
+                let mut buffer = GrammarToolInputBuffer::default();
+                if let Some(json_delta) = append_grammar_tool_input_json_delta(
+                    &mut buffer,
+                    input_property,
+                    initial_input,
+                )? {
+                    partial.arguments.push_str(&json_delta);
+                }
+                partial.grammar_input = Some(buffer);
+            }
+        }
+        Some("function_call") => {
+            if let Some(value) = item.get("arguments").and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                partial.arguments = value.to_owned();
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
-fn response_tool_call(item: &Value, partial: Option<&PartialToolCall>) -> Result<ToolCall> {
+fn response_tool_call(
+    item: &Value,
+    partial: Option<&PartialToolCall>,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<ToolCall> {
+    let is_custom = item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
+        || partial.is_some_and(|partial| partial.is_custom);
     let call_id = item
         .get("call_id")
         .and_then(Value::as_str)
@@ -1281,7 +1443,13 @@ fn response_tool_call(item: &Value, partial: Option<&PartialToolCall>) -> Result
                 .map(|call| call.call_id.as_str())
                 .filter(|id| !id.is_empty())
         })
-        .context("Azure Responses function call is missing call_id")?;
+        .with_context(|| {
+            if is_custom {
+                "Azure Responses custom tool call is missing call_id"
+            } else {
+                "Azure Responses function call is missing call_id"
+            }
+        })?;
     let name = item
         .get("name")
         .and_then(Value::as_str)
@@ -1291,7 +1459,59 @@ fn response_tool_call(item: &Value, partial: Option<&PartialToolCall>) -> Result
                 .map(|call| call.name.as_str())
                 .filter(|name| !name.is_empty())
         })
-        .context("Azure Responses function call is missing name")?;
+        .with_context(|| {
+            if is_custom {
+                "Azure Responses custom tool call is missing name"
+            } else {
+                "Azure Responses function call is missing name"
+            }
+        })?;
+    if is_custom {
+        let input_property = grammar_tool_input_properties
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("input");
+        let final_input = match item.get("input") {
+            Some(Value::String(input)) => Some(input.as_str()),
+            Some(Value::Null) | None => None,
+            Some(other) => bail!("Azure Responses custom tool input must be a string, got {other}"),
+        };
+        let mut buffer = partial
+            .and_then(|partial| partial.grammar_input.clone())
+            .unwrap_or_default();
+        let mut serialized_arguments = partial
+            .map(|partial| partial.arguments.clone())
+            .unwrap_or_default();
+        if let Some(json_delta) =
+            close_grammar_tool_input_json(&mut buffer, input_property, final_input)?
+        {
+            serialized_arguments.push_str(&json_delta);
+        }
+        let input = if serialized_arguments.is_empty() {
+            json!({(input_property): buffer.input()})
+        } else {
+            serde_json::from_str(&serialized_arguments)
+                .context("parse streamed Azure Responses custom tool input")?
+        };
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                partial
+                    .map(|partial| partial.item_id.as_str())
+                    .filter(|id| !id.is_empty())
+            });
+        let id = item_id.map_or_else(
+            || call_id.to_owned(),
+            |item_id| format!("{call_id}|{item_id}"),
+        );
+        return Ok(ToolCall {
+            id,
+            name: name.to_owned(),
+            input,
+        });
+    }
     let arguments = item
         .get("arguments")
         .filter(|arguments| !arguments.is_null());
@@ -1371,6 +1591,22 @@ fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {
     let mut parts = id.split('|');
     let call_id = parts.next().unwrap_or(id);
     (call_id, parts.next())
+}
+
+fn grammar_call_ids(
+    messages: &[Message],
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => Some(tool_calls),
+            _ => None,
+        })
+        .flatten()
+        .filter(|call| grammar_tool_input_properties.contains_key(&call.name))
+        .map(|call| split_responses_tool_call_id(&call.id).0.to_owned())
+        .collect()
 }
 
 fn normalize_responses_id(id: &str) -> String {

@@ -900,6 +900,10 @@ fn build_tool_config(
                     }
                 }
             }
+            Some(ConstrainedSampling::Grammar { .. }) => {
+                // Bedrock does not expose OpenAI's custom grammar tool format.
+                (tool.input_schema.clone(), false, false)
+            }
             None => (tool.input_schema.clone(), false, false),
         };
         has_preferred_strict_tools |= strict && is_preferred;
