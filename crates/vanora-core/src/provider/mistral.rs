@@ -6,7 +6,10 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 use super::{openai_chat_usage, stream_sse};
 
@@ -35,6 +38,7 @@ impl MistralProvider {
     {
         let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
+        let mut tool_names = HashMap::<String, String>::new();
         if !system.is_empty() {
             chat_messages.push(json!({"role": "system", "content": system}));
         }
@@ -63,6 +67,7 @@ impl MistralProvider {
                             tool_calls
                                 .iter()
                                 .map(|call| {
+                                    tool_names.insert(call.id.clone(), call.name.clone());
                                     json!({
                                         "id": normalize_id.normalize(&call.id),
                                         "type": "function",
@@ -83,11 +88,15 @@ impl MistralProvider {
                     content,
                     is_error,
                 } => {
-                    chat_messages.push(json!({
+                    let mut tool_result = json!({
                         "role": "tool",
                         "tool_call_id": normalize_id.normalize(id),
                         "content": [{"type": "text", "text": tool_result_text(content, *is_error)}]
-                    }));
+                    });
+                    if let Some(name) = tool_names.get(id) {
+                        tool_result["name"] = json!(name);
+                    }
+                    chat_messages.push(tool_result);
                 }
             }
         }
@@ -141,11 +150,15 @@ impl MistralProvider {
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                 bail!("Mistral streaming error: {error}");
             }
-            if let Some(reported_usage) = payload.get("usage").and_then(openai_chat_usage) {
+            if let Some(reported_usage) = payload.get("usage").and_then(mistral_usage) {
                 usage = Some(reported_usage);
             }
             if response_id.is_none() {
-                response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                response_id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
             }
             let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
                 bail!("Invalid Mistral streaming event: missing choices array");
@@ -197,14 +210,14 @@ impl MistralProvider {
         })
         .await?;
 
-        match finish_reason.as_deref() {
-            Some("stop") => {}
-            Some("length" | "model_length") => {}
-            Some("tool_calls") => {}
+        let stop_reason = match finish_reason.as_deref() {
+            Some("stop") => "stop",
+            Some("length" | "model_length") => "length",
+            Some("tool_calls") => "toolUse",
             Some("error") => bail!("Provider stopped with: error (server error)"),
             Some(other) => bail!("Provider stopped with: {other}"),
             None => bail!("Mistral stream ended without a finish reason"),
-        }
+        };
 
         let tool_calls = tool_calls
             .into_iter()
@@ -214,10 +227,56 @@ impl MistralProvider {
             text,
             tool_calls,
             usage,
-            stop_reason: finish_reason,
+            stop_reason: Some(stop_reason.to_owned()),
             response_id,
         })
     }
+}
+
+fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
+    let object = value.as_object()?;
+    let prompt_tokens = object
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let mut usage = openai_chat_usage(value)?;
+    let cached_tokens = [
+        object
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens")),
+        object
+            .get("promptTokensDetails")
+            .and_then(|details| details.get("cachedTokens")),
+        object
+            .get("prompt_token_details")
+            .and_then(|details| details.get("cached_tokens")),
+        object
+            .get("promptTokenDetails")
+            .and_then(|details| details.get("cachedTokens")),
+        object.get("num_cached_tokens"),
+        object.get("numCachedTokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_u64)
+    .unwrap_or_default()
+    .min(prompt_tokens);
+    usage.input_tokens = prompt_tokens.saturating_sub(cached_tokens);
+    usage.cache_read_tokens = cached_tokens;
+    usage.cache_write_tokens = 0;
+    let reported_total_tokens = object
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    usage.total_tokens = if reported_total_tokens > 0 {
+        reported_total_tokens
+    } else {
+        usage
+            .input_tokens
+            .saturating_add(usage.output_tokens)
+            .saturating_add(usage.cache_read_tokens)
+    };
+    Some(usage)
 }
 
 fn mistral_endpoint(base_url: &str) -> Result<reqwest::Url> {
