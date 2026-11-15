@@ -1,7 +1,8 @@
 //! OpenAI's structured Decisions API classifier adapter.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -110,13 +111,20 @@ async fn classify_request(
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                let message = format!("{LABEL} API request failed: {error}");
+                let message = if error.is_timeout() {
+                    options
+                        .timeout
+                        .map(|timeout| format!("Request timed out after {}ms", timeout.as_millis()))
+                        .unwrap_or_else(|| format!("{LABEL} API request failed: {error}"))
+                } else {
+                    format!("{LABEL} API request failed: {error}")
+                };
                 // Pi's shared retry helper retries timeout errors, while ordinary fetch/network
                 // errors have no provider status and are returned immediately.
                 if retry_index >= max_retries || error.is_builder() || !error.is_timeout() {
                     return Err(message);
                 }
-                pause_before_retry(retry_index, None, options.max_retry_delay)
+                pause_before_retry(retry_index, None, options.max_retry_delay, &message)
                     .await
                     .map_err(|error| format!("{error}. {message}"))?;
                 retry_index += 1;
@@ -140,7 +148,10 @@ async fn classify_request(
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body_text = response.text().await.unwrap_or_default();
+        let body_text = response
+            .text()
+            .await
+            .map_err(|error| format!("read {LABEL} API error response: {error}"))?;
 
         if status == StatusCode::GATEWAY_TIMEOUT {
             return Err(format!(
@@ -157,9 +168,14 @@ async fn classify_request(
         if retry_index >= max_retries || !retryable {
             return Err(message);
         }
-        pause_before_retry(retry_index, retry_after, options.max_retry_delay)
-            .await
-            .map_err(|error| format!("{error}. {message}"))?;
+        let provider_error_message = format!("{LABEL} returned {status}");
+        pause_before_retry(
+            retry_index,
+            retry_after,
+            options.max_retry_delay,
+            &provider_error_message,
+        )
+        .await?;
         retry_index += 1;
     }
 }
@@ -560,19 +576,34 @@ async fn pause_before_retry(
     retry_index: u32,
     retry_after: Option<Duration>,
     max_retry_delay: Option<Duration>,
+    provider_error_message: &str,
 ) -> Result<(), String> {
     let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
-    let delay = retry_after.unwrap_or_else(|| {
-        let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
-        Duration::from_secs_f64(seconds.min(8.0))
-    });
-    if !max_delay.is_zero() && delay > max_delay {
-        return Err(format!(
-            "Server requested {}s retry delay (max: {}s)",
-            delay.as_secs_f64().ceil(),
-            max_delay.as_secs_f64().ceil()
-        ));
-    }
+    let delay = match retry_after {
+        Some(delay) => {
+            if !max_delay.is_zero() && delay > max_delay {
+                return Err(format!(
+                    "Server requested {}s retry delay (max: {}s). {provider_error_message}",
+                    delay.as_secs_f64().ceil(),
+                    max_delay.as_secs_f64().ceil()
+                ));
+            }
+            delay
+        }
+        None => {
+            let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
+            // Pi applies up to 25% downward jitter to exponential backoff.
+            let mut hasher = RandomState::new().build_hasher();
+            retry_index.hash(&mut hasher);
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .hash(&mut hasher);
+            let jitter = hasher.finish() as f64 / u64::MAX as f64;
+            Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
+        }
+    };
     tokio::time::sleep(delay).await;
     Ok(())
 }
