@@ -236,6 +236,7 @@ enum UiEvent {
     RemoteHistoryLoaded(String),
     RemoteHistoryFailed(String),
     RemotePassEnded,
+    RemotePromptSucceeded,
     RemoteTurnInterrupted,
     RemotePromptFailed(String),
     RemoteProtocolError(String),
@@ -249,6 +250,29 @@ enum UiInteractionRequest {
 struct RemoteInteractionReply {
     id: u64,
     response: RpcInteractionResponse,
+}
+
+#[derive(Default)]
+struct ActiveRemotePrompt {
+    id: Option<String>,
+    error: Option<String>,
+    cancelled: bool,
+    agent_started: bool,
+    failure_reported: bool,
+}
+
+impl ActiveRemotePrompt {
+    fn begin(&mut self, id: String) {
+        self.id = Some(id);
+        self.error = None;
+        self.cancelled = false;
+        self.agent_started = false;
+        self.failure_reported = false;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl UiInteractionRequest {
@@ -614,10 +638,16 @@ impl App {
                 self.follow_output();
             }
             UiEvent::RemotePassEnded => {
-                // `agent_end` closes one pass, but queued work may start another
-                // pass and the protocol has no separate settled event.
+                // `agent_end` closes one pass, but queued work may start another.
                 self.state = RunState::Running;
-                self.status = "Pass ended · protocol has no settled event".to_owned();
+                self.status = "Pass ended · awaiting session settlement".to_owned();
+            }
+            UiEvent::RemotePromptSucceeded => {
+                self.abandon_interactions();
+                self.prompt.clear();
+                self.cursor = 0;
+                self.state = RunState::Editing;
+                self.status = "Completed · enter another prompt".to_owned();
             }
             UiEvent::RemoteTurnInterrupted => {
                 self.abandon_interactions();
@@ -1516,7 +1546,7 @@ async fn run_remote_session_worker(
         }))
         .await?;
     let mut next_command_id = 1_u64;
-    let mut active_prompt_id = None;
+    let mut active_prompt = ActiveRemotePrompt::default();
     let mut interactions_open = true;
     let mut history_loaded = false;
 
@@ -1550,7 +1580,7 @@ async fn run_remote_session_worker(
                 };
                 let id = format!("t{tab_id}-{}", next_command_id);
                 next_command_id += 1;
-                active_prompt_id = Some(id.clone());
+                active_prompt.begin(id.clone());
                 writer.send_record(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some(id),
                     message: prompt,
@@ -1611,7 +1641,7 @@ async fn run_remote_session_worker(
                     record => handle_remote_record(
                         tab_id,
                         record,
-                        &mut active_prompt_id,
+                        &mut active_prompt,
                         &event_tx,
                     )?,
                 }
@@ -1732,22 +1762,27 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> String {
 fn handle_remote_record(
     tab_id: usize,
     record: RpcOutputRecord,
-    active_prompt_id: &mut Option<String>,
+    active_prompt: &mut ActiveRemotePrompt,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
     match record {
         RpcOutputRecord::Response(response) => {
             if response.command == "prompt"
-                && response.id.as_ref() == active_prompt_id.as_ref()
+                && response.id.as_ref() == active_prompt.id.as_ref()
                 && !response.success
             {
-                *active_prompt_id = None;
                 let message = response.error.unwrap_or_else(|| {
                     "server rejected the prompt without an error message".into()
                 });
-                event_tx
-                    .send((tab_id, UiEvent::RemotePromptFailed(message)))
-                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                active_prompt.error = Some(message.clone());
+                if !active_prompt.agent_started {
+                    // A rejected command may not produce a settled event. Report
+                    // the refusal now, but keep its id until settlement if one follows.
+                    active_prompt.failure_reported = true;
+                    event_tx
+                        .send((tab_id, UiEvent::RemotePromptFailed(message)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
             } else if !response.success {
                 let message = format!(
                     "server rejected {}: {}",
@@ -1789,6 +1824,102 @@ fn handle_remote_record(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
+            if event_type == "session_settled" {
+                let Some(prompt_id_value) = event.get("promptId") else {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(
+                                "session_settled event is missing promptId".to_owned(),
+                            ),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    return Ok(());
+                };
+                let prompt_id = prompt_id_value.as_str();
+                if !prompt_id_value.is_null() && prompt_id.is_none() {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(
+                                "session_settled promptId must be a string or null".to_owned(),
+                            ),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    return Ok(());
+                }
+                let Some(success) = event.get("success").and_then(serde_json::Value::as_bool)
+                else {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(
+                                "session_settled event is missing a boolean success".to_owned(),
+                            ),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    return Ok(());
+                };
+                if let Some(active_id) = active_prompt.id.as_deref() {
+                    if prompt_id != Some(active_id) {
+                        event_tx
+                            .send((
+                                tab_id,
+                                UiEvent::RemoteProtocolError(format!(
+                                    "session_settled prompt {prompt_id:?} does not match active prompt {active_id:?}"
+                                )),
+                            ))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        return Ok(());
+                    }
+                } else if !active_prompt.agent_started {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(format!(
+                                "received session_settled for prompt {prompt_id:?} without an active remote run"
+                            )),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    return Ok(());
+                }
+
+                let event_error = event
+                    .get("error")
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+                    })
+                    .or_else(|| event.get("message").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned);
+                let error = event_error.or_else(|| active_prompt.error.clone());
+                let was_cancelled = active_prompt.cancelled;
+                let failure_reported = active_prompt.failure_reported;
+                active_prompt.clear();
+                if failure_reported {
+                    return Ok(());
+                }
+                if success {
+                    event_tx
+                        .send((tab_id, UiEvent::RemotePromptSucceeded))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else if was_cancelled && error.is_none() {
+                    event_tx
+                        .send((tab_id, UiEvent::RemoteTurnInterrupted))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemotePromptFailed(error.unwrap_or_else(|| {
+                                "remote session settled unsuccessfully".to_owned()
+                            })),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                return Ok(());
+            }
             if event_type == "server_resync_required" {
                 let dropped = event
                     .get("droppedEvents")
@@ -1807,22 +1938,27 @@ fn handle_remote_record(
 
             match serde_json::from_value::<AgentEvent>(event) {
                 Ok(AgentEvent::AgentEnd) => {
+                    active_prompt.agent_started = true;
                     event_tx
                         .send((tab_id, UiEvent::Agent(AgentEvent::AgentEnd)))
                         .and_then(|()| event_tx.send((tab_id, UiEvent::RemotePassEnded)))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 }
                 Ok(AgentEvent::AgentCancelled) => {
-                    *active_prompt_id = None;
+                    active_prompt.agent_started = true;
+                    active_prompt.cancelled = true;
                     event_tx
                         .send((tab_id, UiEvent::Agent(AgentEvent::AgentCancelled)))
-                        .and_then(|()| event_tx.send((tab_id, UiEvent::RemoteTurnInterrupted)))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 }
                 Ok(AgentEvent::AgentError { message }) => {
-                    *active_prompt_id = None;
+                    active_prompt.agent_started = true;
+                    active_prompt.error = Some(message);
+                }
+                Ok(AgentEvent::AgentStart) => {
+                    active_prompt.agent_started = true;
                     event_tx
-                        .send((tab_id, UiEvent::RemotePromptFailed(message)))
+                        .send((tab_id, UiEvent::Agent(AgentEvent::AgentStart)))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 }
                 Ok(event) => event_tx
