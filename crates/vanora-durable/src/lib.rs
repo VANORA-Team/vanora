@@ -8,7 +8,9 @@ mod harness;
 mod store;
 mod types;
 
-pub use harness::{Harness, RunSummary, TaskDefinition, TaskFuture, TaskRegistry, TaskRuntime};
+pub use harness::{
+    BlockedTask, Harness, RunSummary, TaskDefinition, TaskFuture, TaskRegistry, TaskRuntime,
+};
 pub use store::DurableStore;
 pub use types::{
     ContextEdit, ContextEditAction, ConversationId, ConversationOwner, ConversationParent,

@@ -433,24 +433,28 @@ impl DurableStore {
         })
     }
 
-    /// Atomically reserve the oldest pending task for one in-memory invocation.
-    pub fn claim_next_task(&self) -> Result<Option<TaskRecord>> {
+    /// Atomically claim one pending task and persist any prepared migration.
+    pub(crate) fn claim_task(
+        &self,
+        expected: &TaskRecord,
+        version: u32,
+        input: Value,
+        checkpoint: Value,
+    ) -> Result<Option<TaskRecord>> {
         self.transaction(|transaction| {
-            let record = transaction
-                .query_row(
-                    "SELECT record FROM tasks WHERE status = 'pending' ORDER BY id LIMIT 1",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let Some(record) = record else {
+            let mut task = load_task(transaction, expected.id)?;
+            if task != *expected || task.state.status() != TaskStatus::Pending {
                 return Ok(None);
+            }
+            if version == 0 || version < task.version {
+                bail!("Durable task migration cannot lower or clear its version");
+            }
+            let wake = match &task.state {
+                TaskState::Pending { wake, .. } => wake.clone(),
+                _ => return Ok(None),
             };
-            let mut task: TaskRecord = decode(&record)?;
-            let (checkpoint, wake) = match task.state {
-                TaskState::Pending { checkpoint, wake } => (checkpoint, wake),
-                _ => bail!("pending task row contains a non-pending state"),
-            };
+            task.version = version;
+            task.input = input;
             task.state = TaskState::Running { checkpoint, wake };
             task.started_at_ms.get_or_insert_with(now_ms);
             let seq = next_seq(transaction)?;

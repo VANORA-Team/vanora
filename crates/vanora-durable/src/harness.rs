@@ -38,6 +38,20 @@ pub trait TaskDefinition: Send + Sync + 'static {
     /// checkpoint and starts the next phase without releasing the task slot.
     fn run<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a>;
 
+    /// Migrate an older task record before its next invocation.
+    ///
+    /// Migrations should be pure and return `Ok(None)` when this definition cannot
+    /// migrate the stored version. The migration runs before the task is claimed,
+    /// and its result is persisted atomically with the transition to `Running`.
+    fn migrate(
+        &self,
+        _input: &Value,
+        _checkpoint: &Value,
+        _from_version: u32,
+    ) -> Result<Option<(Value, Value)>> {
+        Ok(None)
+    }
+
     /// Handle a durable abort mark in a fresh phase invocation.
     fn abort<'a>(&'a self, task: &'a TaskRecord, _runtime: &'a TaskRuntime) -> TaskFuture<'a> {
         Box::pin(async move {
@@ -223,13 +237,28 @@ impl TaskRuntime {
     }
 }
 
+/// A pending task that could not be reserved by this scheduler pass.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockedTask {
+    pub id: DurableTaskId,
+    pub kind: String,
+    pub reason: String,
+}
+
 /// Small result summary for one `run_until_idle` scheduler pass.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RunSummary {
     pub claimed: usize,
     pub completed: usize,
     pub failed: usize,
     pub parked: usize,
+    pub blocked: Vec<BlockedTask>,
+}
+
+struct PreparedTask {
+    version: u32,
+    input: Value,
+    checkpoint: Value,
 }
 
 /// Durable task scheduler over a single-owner SQLite store.
@@ -342,16 +371,55 @@ impl Harness {
             bail!("Durable scheduler parallelism must be positive");
         }
         let mut summary = RunSummary::default();
+        let mut blocked = HashMap::new();
         let mut workers = JoinSet::new();
         loop {
             self.store.wake_ready_tasks(now_ms())?;
             while workers.len() < max_parallelism {
-                let Some(task) = self.store.claim_next_task()? else {
+                let pending = self
+                    .store
+                    .tasks(None)?
+                    .into_iter()
+                    .filter(|task| matches!(&task.state, TaskState::Pending { .. }))
+                    .collect::<Vec<_>>();
+                let mut claimed = false;
+                for candidate in pending {
+                    if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
+                        continue;
+                    }
+                    blocked.remove(&candidate.id);
+                    let prepared = match self.prepare_task(&candidate) {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            blocked.insert(
+                                candidate.id,
+                                BlockedTask {
+                                    id: candidate.id,
+                                    kind: candidate.kind,
+                                    reason,
+                                },
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(task) = self.store.claim_task(
+                        &candidate,
+                        prepared.version,
+                        prepared.input,
+                        prepared.checkpoint,
+                    )?
+                    else {
+                        continue;
+                    };
+                    summary.claimed += 1;
+                    let harness = self.clone();
+                    workers.spawn(async move { harness.run_claimed(task).await });
+                    claimed = true;
                     break;
-                };
-                summary.claimed += 1;
-                let harness = self.clone();
-                workers.spawn(async move { harness.run_claimed(task).await });
+                }
+                if !claimed {
+                    break;
+                }
             }
             let Some(result) = workers.join_next().await else {
                 break;
@@ -376,7 +444,58 @@ impl Harness {
                 }
             }
         }
+        summary.blocked = blocked.into_values().collect();
+        summary.blocked.sort_by_key(|task| task.id);
         Ok(summary)
+    }
+
+    fn prepare_task(&self, task: &TaskRecord) -> std::result::Result<PreparedTask, String> {
+        let checkpoint = task
+            .state
+            .checkpoint()
+            .cloned()
+            .ok_or_else(|| "pending task has no checkpoint".to_owned())?;
+        let original = PreparedTask {
+            version: task.version,
+            input: task.input.clone(),
+            checkpoint: checkpoint.clone(),
+        };
+        let Some(definition) = self.registry.get(&task.kind) else {
+            return if task.abort_requested {
+                Ok(original)
+            } else {
+                Err("task definition is not registered".to_owned())
+            };
+        };
+        if definition.version() == task.version {
+            return Ok(original);
+        }
+        if definition.version() < task.version {
+            return if task.abort_requested {
+                Ok(original)
+            } else {
+                Err(format!(
+                    "registered task version {} is older than stored version {}",
+                    definition.version(),
+                    task.version
+                ))
+            };
+        }
+        match definition.migrate(&task.input, &checkpoint, task.version) {
+            Ok(Some((input, checkpoint))) => Ok(PreparedTask {
+                version: definition.version(),
+                input,
+                checkpoint,
+            }),
+            Ok(None) if task.abort_requested => Ok(original),
+            Ok(None) => Err(format!(
+                "task definition has no migration from version {} to {}",
+                task.version,
+                definition.version()
+            )),
+            Err(_error) if task.abort_requested => Ok(original),
+            Err(error) => Err(format!("task migration failed: {error:#}")),
+        }
     }
 
     async fn run_claimed(&self, mut task: TaskRecord) -> Result<TaskRecord> {
