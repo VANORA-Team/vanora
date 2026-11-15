@@ -2,6 +2,10 @@
 
 mod agent;
 pub mod classifier;
+mod classifier_cloudflare_system_one;
+mod classifier_llama_cpp;
+mod classifier_openai_decisions;
+mod classifier_typesafe;
 pub mod images;
 mod model;
 mod provider;
@@ -18,10 +22,42 @@ pub use classifier::{
     ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,
     ClassifierImage, ClassifierImageInput, ClassifierInputModality, ClassifierModel,
     ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
-    ClassifierScoreQuestion, ClassifierStopReason,
+    ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage, ClassifierUsageCost,
 };
 pub use pi_session::{SessionId, SessionMetadata, SessionStore};
 pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
+
+/// Classify structured state through the built-in native classifier API selected by `model.api`.
+pub async fn classify(
+    model: &ClassifierModel,
+    context: &ClassifierContext,
+    options: &ClassifierOptions,
+) -> ClassifierResult {
+    use classifier::ClassifierApi;
+
+    match model.api {
+        ClassifierApi::TypesafeSystemOne => {
+            classifier_typesafe::TypesafeSystemOneClassifier
+                .classify(model, context, options)
+                .await
+        }
+        ClassifierApi::CloudflareWorkersAiSystemOne => {
+            classifier_cloudflare_system_one::CloudflareWorkersAiSystemOneClassifier
+                .classify(model, context, options)
+                .await
+        }
+        ClassifierApi::LlamaCppClassify => {
+            classifier_llama_cpp::LlamaCppClassifier
+                .classify(model, context, options)
+                .await
+        }
+        ClassifierApi::OpenAiDecisions => {
+            classifier_openai_decisions::OpenAiDecisionsClassifier
+                .classify(model, context, options)
+                .await
+        }
+    }
+}
 
 /// Token counts reported by a provider for one model response.
 /// `input_tokens` excludes the separately reported cache counts; `total_tokens`

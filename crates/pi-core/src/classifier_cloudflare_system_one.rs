@@ -1,0 +1,633 @@
+//! Cloudflare Workers AI's REST envelope for System One classifiers.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use reqwest::{Client, StatusCode, Url, header::HeaderMap};
+use serde_json::{Map, Value, json};
+
+use crate::classifier::{
+    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
+    ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
+    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, parse_usage,
+};
+
+const LABEL: &str = "Cloudflare Workers AI";
+const ACCOUNT_ID_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
+const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Classifies System One models through Cloudflare's account-scoped `/ai/run` endpoint.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloudflareWorkersAiSystemOneClassifier;
+
+impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
+    fn classify<'a>(
+        &'a self,
+        model: &'a ClassifierModel,
+        context: &'a ClassifierContext,
+        options: &'a ClassifierOptions,
+    ) -> crate::classifier::ClassifierFuture<'a> {
+        Box::pin(async move {
+            let mut result = empty_result(model);
+            match classify_request(model, context, options).await {
+                Ok((answers, usage)) => {
+                    result.answers = answers;
+                    result.usage = usage;
+                }
+                Err(error) => {
+                    result.stop_reason = ClassifierStopReason::Error;
+                    result.error_message = Some(error.message);
+                    result.usage = error.usage;
+                }
+            }
+            result
+        })
+    }
+}
+
+struct ClassifierError {
+    message: String,
+    usage: Option<ClassifierUsage>,
+}
+
+impl ClassifierError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            usage: None,
+        }
+    }
+
+    fn with_usage(message: impl Into<String>, usage: Option<ClassifierUsage>) -> Self {
+        Self {
+            message: message.into(),
+            usage,
+        }
+    }
+}
+
+async fn classify_request(
+    model: &ClassifierModel,
+    context: &ClassifierContext,
+    options: &ClassifierOptions,
+) -> Result<(BTreeMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+    if model.api != ClassifierApi::CloudflareWorkersAiSystemOne {
+        return Err(ClassifierError::new(format!(
+            "Unsupported classifier API: {}",
+            model.api.as_str()
+        )));
+    }
+    let api_key = options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            ClassifierError::new(format!("No API key for provider: {}", model.provider))
+        })?;
+
+    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
+    let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
+    let endpoint = endpoint(&model.base_url, options)?;
+    let client = Client::builder()
+        .build()
+        .map_err(|error| ClassifierError::new(format!("build {LABEL} HTTP client: {error}")))?;
+
+    let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+    let mut retry_index = 0;
+    let response_body = loop {
+        let mut request = client
+            .post(endpoint.clone())
+            .headers(headers.clone())
+            .json(&payload);
+        if let Some(timeout) = options.timeout {
+            request = request.timeout(timeout);
+        }
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                if retry_index >= max_retries || error.is_builder() {
+                    return Err(ClassifierError::new(error.to_string()));
+                }
+                pause_before_retry(retry_index, None, options.max_retry_delay, None)
+                    .await
+                    .map_err(ClassifierError::new)?;
+                retry_index += 1;
+                continue;
+            }
+        };
+
+        if response.status().is_success() {
+            let body_text = response
+                .text()
+                .await
+                .map_err(|error| ClassifierError::new(format!("read {LABEL} response: {error}")))?;
+            break serde_json::from_str::<Value>(&body_text).map_err(|error| {
+                ClassifierError::new(format!("parse {LABEL} response: {error}"))
+            })?;
+        }
+
+        let status = response.status();
+        let retry_after = retry_after(&response.headers());
+        let retry_override = response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|value| value.to_str().ok());
+        let retry_override = retry_override.map(str::to_owned);
+        let body_text = response.text().await.unwrap_or_default().trim().to_owned();
+        let message = format_http_error(status, &body_text);
+        if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
+            return Err(ClassifierError::new(message));
+        }
+        pause_before_retry(
+            retry_index,
+            retry_after,
+            options.max_retry_delay,
+            Some(&message),
+        )
+        .await
+        .map_err(ClassifierError::new)?;
+        retry_index += 1;
+    };
+
+    let inner = unwrap_cloudflare_response(&response_body)?;
+    let usage = parse_usage(inner.get("usage"), model);
+    let answers = inner
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            ClassifierError::with_usage(
+                format!("{LABEL} returned an unexpected response"),
+                usage.clone(),
+            )
+        })?;
+    let answers = parse_answers(answers, context)
+        .map_err(|message| ClassifierError::with_usage(message, usage.clone()))?;
+    Ok((answers, usage))
+}
+
+fn empty_result(model: &ClassifierModel) -> ClassifierResult {
+    ClassifierResult {
+        api: model.api,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        answers: BTreeMap::new(),
+        usage: None,
+        stop_reason: ClassifierStopReason::Stop,
+        error_message: None,
+        timestamp: now_ms(),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+fn endpoint(base_url: &str, options: &ClassifierOptions) -> Result<Url, ClassifierError> {
+    let mut resolved_base = base_url.trim_end_matches('/').to_owned();
+    if resolved_base.contains(ACCOUNT_ID_PLACEHOLDER) {
+        let account_id = options
+            .env
+            .get("CLOUDFLARE_ACCOUNT_ID")
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                ClassifierError::new(
+                    "Cloudflare Workers AI requires CLOUDFLARE_ACCOUNT_ID in provider env or a resolved account URL",
+                )
+            })?;
+        resolved_base = resolved_base.replace(ACCOUNT_ID_PLACEHOLDER, &account_id);
+    }
+    if resolved_base.contains("{CLOUDFLARE_") {
+        return Err(ClassifierError::new(
+            "Cloudflare Workers AI base URL contains an unresolved Cloudflare account placeholder",
+        ));
+    }
+
+    let base = Url::parse(&format!("{resolved_base}/"))
+        .map_err(|error| ClassifierError::new(format!("invalid {LABEL} base URL: {error}")))?;
+    if base.scheme() != "http" && base.scheme() != "https" {
+        return Err(ClassifierError::new(format!(
+            "{LABEL} base URL must use http or https"
+        )));
+    }
+    base.join("run")
+        .map_err(|error| ClassifierError::new(format!("invalid {LABEL} endpoint: {error}")))
+}
+
+fn make_headers(
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+    api_key: &str,
+    image_opt_in: bool,
+) -> Result<HeaderMap, ClassifierError> {
+    let mut headers = HeaderMap::new();
+    insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
+    insert_header(&mut headers, "content-type", "application/json")?;
+    for (name, value) in &model.headers {
+        insert_header(&mut headers, name, value)?;
+    }
+    if image_opt_in {
+        insert_header(&mut headers, "TypeSafe-Danger-Zone-Images", "true")?;
+    }
+    // These caller overrides match pi-ai's header merge order.
+    for (name, value) in &options.headers {
+        if let Some(value) = value {
+            insert_header(&mut headers, name, value)?;
+        } else {
+            let name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                    ClassifierError::new(format!("invalid request header name: {error}"))
+                })?;
+            headers.remove(name);
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(), ClassifierError> {
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|error| ClassifierError::new(format!("invalid request header name: {error}")))?;
+    let value = reqwest::header::HeaderValue::from_str(value).map_err(|error| {
+        ClassifierError::new(format!("invalid value for request header {name}: {error}"))
+    })?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn make_payload(
+    model: &ClassifierModel,
+    context: &ClassifierContext,
+) -> Result<(Value, bool), ClassifierError> {
+    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
+        return Err(ClassifierError::new(format!(
+            "{LABEL} does not support image input for {}",
+            model.id
+        )));
+    }
+
+    let (detected_image_input, detected_opt_in) = detected_image_compat(model);
+    let compat = model.compat.as_ref();
+    let image_input = compat
+        .and_then(|compat| compat.image_input)
+        .unwrap_or(detected_image_input);
+    let send_image_opt_in = !context.images.is_empty()
+        && compat
+            .and_then(|compat| compat.send_image_opt_in_header)
+            .unwrap_or(detected_opt_in);
+
+    let mut input = Map::new();
+    input.insert("questions".to_owned(), wire_questions(&context.questions)?);
+    let state = Value::Object(context.state.clone());
+    if context.images.is_empty() {
+        input.insert("state".to_owned(), state);
+    } else {
+        match image_input {
+            ClassifierImageInput::Assets => {
+                let mut assets = Map::new();
+                let mut image_refs = Vec::with_capacity(context.images.len() + 1);
+                for (index, image) in context.images.iter().enumerate() {
+                    let format = asset_image_format(&image.mime_type, &model.id)?;
+                    let name = format!("<image-{}>", index + 1);
+                    assets.insert(
+                        name.clone(),
+                        json!({
+                            "type": "image",
+                            "format": format,
+                            "data_base64": image.data,
+                        }),
+                    );
+                    image_refs.push(Value::String(name));
+                }
+                image_refs.push(state);
+                input.insert("state".to_owned(), Value::Array(image_refs));
+                input.insert("assets".to_owned(), Value::Object(assets));
+            }
+            ClassifierImageInput::Images => {
+                if context.images.len() > 4 {
+                    return Err(ClassifierError::new(format!(
+                        "{LABEL} accepts at most 4 images for {}, got {}",
+                        model.id,
+                        context.images.len()
+                    )));
+                }
+                let images = context
+                    .images
+                    .iter()
+                    .map(|image| {
+                        validate_data_url_image(&image.mime_type, &model.id)?;
+                        Ok(Value::String(format!(
+                            "data:{};base64,{}",
+                            image.mime_type, image.data
+                        )))
+                    })
+                    .collect::<Result<Vec<_>, ClassifierError>>()?;
+                input.insert("state".to_owned(), state);
+                input.insert("images".to_owned(), Value::Array(images));
+            }
+            ClassifierImageInput::StateImageUrls => {
+                let mut state_parts = Vec::with_capacity(context.images.len() + 1);
+                for image in &context.images {
+                    state_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", image.mime_type, image.data)
+                        }
+                    }));
+                }
+                state_parts.push(state);
+                input.insert("state".to_owned(), Value::Array(state_parts));
+            }
+        }
+    }
+
+    Ok((
+        json!({
+            "model": model.id,
+            "input": Value::Object(input),
+        }),
+        send_image_opt_in,
+    ))
+}
+
+fn detected_image_compat(model: &ClassifierModel) -> (ClassifierImageInput, bool) {
+    if model.id.starts_with("@cf/cloudflare/clef") {
+        (ClassifierImageInput::Images, false)
+    } else {
+        (ClassifierImageInput::Assets, false)
+    }
+}
+
+fn asset_image_format(mime_type: &str, model_id: &str) -> Result<&'static str, ClassifierError> {
+    match mime_type {
+        "image/png" => Ok("png"),
+        "image/jpeg" => Ok("jpeg"),
+        _ => Err(ClassifierError::new(format!(
+            "{LABEL} accepts PNG and JPEG images for {model_id}, got {mime_type}"
+        ))),
+    }
+}
+
+fn validate_data_url_image(mime_type: &str, model_id: &str) -> Result<(), ClassifierError> {
+    match mime_type {
+        "image/png" | "image/jpeg" | "image/webp" => Ok(()),
+        _ => Err(ClassifierError::new(format!(
+            "{LABEL} accepts PNG, JPEG, and WebP images for {model_id}, got {mime_type}"
+        ))),
+    }
+}
+
+fn wire_questions(
+    questions: &BTreeMap<String, ClassifierQuestion>,
+) -> Result<Value, ClassifierError> {
+    let mut wire_questions = Map::new();
+    for (id, question) in questions {
+        let mut value = serde_json::to_value(question).map_err(|error| {
+            ClassifierError::new(format!("serialize {LABEL} question {id}: {error}"))
+        })?;
+        if matches!(question, ClassifierQuestion::Bool { .. }) {
+            value["type"] = Value::String("noul".to_owned());
+        }
+        wire_questions.insert(id.clone(), value);
+    }
+    Ok(Value::Object(wire_questions))
+}
+
+fn unwrap_cloudflare_response(body: &Value) -> Result<&Map<String, Value>, ClassifierError> {
+    let body = body
+        .as_object()
+        .ok_or_else(|| ClassifierError::new(format!("{LABEL} returned an unexpected response")))?;
+    if body.get("success") == Some(&Value::Bool(false)) {
+        return Err(ClassifierError::new(cloudflare_error_message(
+            body.get("errors"),
+        )));
+    }
+    let result = body
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ClassifierError::new(format!("{LABEL} returned an unexpected response")))?;
+    // Clef returns the classifier output directly inside Cloudflare's REST envelope.
+    if result.contains_key("answers") {
+        return Ok(result);
+    }
+    // TypeSafe models add a run record around the System One output.
+    if result.get("state").and_then(Value::as_str) != Some("Completed") {
+        return Err(ClassifierError::new(format!(
+            "{LABEL} run did not complete (state: {})",
+            js_string(result.get("state"))
+        )));
+    }
+    result
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ClassifierError::new(format!("{LABEL} returned an unexpected response")))
+}
+
+fn cloudflare_error_message(errors: Option<&Value>) -> String {
+    let messages = errors
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|error| {
+            error
+                .as_object()?
+                .get("message")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    if messages.is_empty() {
+        format!("{LABEL} request failed")
+    } else {
+        format!("{LABEL} error: {}", messages.join("; "))
+    }
+}
+
+fn js_string(value: Option<&Value>) -> String {
+    match value {
+        None => "undefined".to_owned(),
+        Some(Value::Null) => "null".to_owned(),
+        Some(Value::Bool(value)) => value.to_string(),
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::Null => String::new(),
+                _ => js_string(Some(value)),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".to_owned(),
+    }
+}
+
+fn parse_answers(
+    response_answers: &Map<String, Value>,
+    context: &ClassifierContext,
+) -> Result<BTreeMap<String, ClassifierAnswer>, String> {
+    let mut answers = BTreeMap::new();
+    for (id, question) in &context.questions {
+        let answer = response_answers
+            .get(id)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{LABEL} did not return an answer for {id}"))?;
+        let answer_type = answer.get("type").and_then(Value::as_str);
+        let parsed = match question {
+            ClassifierQuestion::Bool { .. } => {
+                if answer_type != Some("noul") {
+                    return Err(format!("{LABEL} did not return a bool answer for {id}"));
+                }
+                ClassifierAnswer::Bool {
+                    probability: required_number(
+                        answer.get("noul"),
+                        &format!("probability for {id}"),
+                    )?,
+                }
+            }
+            ClassifierQuestion::Choice { .. } => {
+                if answer_type != Some("choice") {
+                    return Err(format!("{LABEL} did not return a choice answer for {id}"));
+                }
+                let choice = answer
+                    .get("choice")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{LABEL} returned an invalid choice for {id}"))?;
+                let probabilities = answer
+                    .get("probabilities")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| format!("{LABEL} returned invalid probabilities for {id}"))?
+                    .iter()
+                    .map(|(key, value)| {
+                        Ok((
+                            key.clone(),
+                            required_number(Some(value), &format!("probability for {id}.{key}"))?,
+                        ))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                ClassifierAnswer::Choice {
+                    choice: choice.to_owned(),
+                    probabilities,
+                    confidence: required_number(
+                        answer.get("confidence"),
+                        &format!("confidence for {id}"),
+                    )?,
+                }
+            }
+            ClassifierQuestion::Score { .. } => {
+                if answer_type != Some("score") {
+                    return Err(format!("{LABEL} did not return a score answer for {id}"));
+                }
+                ClassifierAnswer::Score {
+                    score: required_number(answer.get("score"), &format!("score for {id}"))?,
+                    confidence: required_number(
+                        answer.get("confidence"),
+                        &format!("confidence for {id}"),
+                    )?,
+                }
+            }
+        };
+        answers.insert(id.clone(), parsed);
+    }
+    Ok(answers)
+}
+
+fn required_number(value: Option<&Value>, field: &str) -> Result<f64, String> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("{LABEL} returned an invalid {field}"))
+}
+
+fn is_retryable(status: StatusCode, override_value: Option<&str>) -> bool {
+    match override_value {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            status == StatusCode::REQUEST_TIMEOUT
+                || status == StatusCode::CONFLICT
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+        }
+    }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(millis) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_nonnegative_f64)
+    {
+        return Some(Duration::from_secs_f64(
+            (millis / 1000.0).min(u64::MAX as f64 - 1.0),
+        ));
+    }
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_nonnegative_f64)
+        .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
+}
+
+fn parse_nonnegative_f64(value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn pause_before_retry(
+    retry_index: u32,
+    retry_after: Option<Duration>,
+    max_retry_delay: Option<Duration>,
+    provider_error_message: Option<&str>,
+) -> impl std::future::Future<Output = Result<(), String>> + Send {
+    async move {
+        let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
+        let delay = retry_after.unwrap_or_else(|| {
+            let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
+            Duration::from_secs_f64(seconds.min(8.0))
+        });
+        if !max_delay.is_zero() && delay > max_delay {
+            let suffix = provider_error_message
+                .map(|message| format!(". {message}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Server requested {}s retry delay (max: {}s){suffix}",
+                delay.as_secs_f64().ceil(),
+                max_delay.as_secs_f64().ceil()
+            ));
+        }
+        tokio::time::sleep(delay).await;
+        Ok(())
+    }
+}
+
+fn format_http_error(status: StatusCode, body: &str) -> String {
+    let body = truncate_error_body(body, 4000);
+    if body.is_empty() {
+        format!(
+            "{LABEL} error ({}): {LABEL} returned {status}",
+            status.as_u16()
+        )
+    } else {
+        format!("{LABEL} error ({}): {body}", status.as_u16())
+    }
+}
+
+fn truncate_error_body(body: &str, max_chars: usize) -> String {
+    let mut chars = body.chars();
+    let prefix = chars.by_ref().take(max_chars).collect::<String>();
+    let rest = chars.count();
+    if rest == 0 {
+        prefix
+    } else {
+        format!("{prefix}... [truncated {rest} chars]")
+    }
+}

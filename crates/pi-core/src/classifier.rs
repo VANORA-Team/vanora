@@ -5,8 +5,6 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::ProviderUsage;
-
 /// A classifier API supported by Pi's current built-in provider catalog.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -80,6 +78,30 @@ pub struct ClassifierCostTier {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+}
+
+/// Token usage and catalog-derived cost for one classifier response.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierUsage {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total_tokens: f64,
+    pub cost: ClassifierUsageCost,
+}
+
+/// Per-request cost calculated from the selected classifier model's catalog rates.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierUsageCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+    pub total_from_provider: bool,
 }
 
 /// Catalog description for a structured classifier model.
@@ -199,9 +221,9 @@ pub struct ClassifierResult {
     pub provider: String,
     pub model: String,
     pub answers: BTreeMap<String, ClassifierAnswer>,
-    /// Provider-reported token counts, when available.
+    /// Provider-reported token counts with cost estimated from the model catalog, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<ProviderUsage>,
+    pub usage: Option<ClassifierUsage>,
     pub stop_reason: ClassifierStopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -215,7 +237,9 @@ pub struct ClassifierOptions {
     /// Explicit API key. Provider configuration may supply one when this is absent.
     pub api_key: Option<String>,
     /// Header overrides applied after model-specific default headers.
-    pub headers: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, Option<String>>,
+    /// Provider-scoped environment values, which take precedence over the process environment.
+    pub env: BTreeMap<String, String>,
     /// Maximum time to spend on one attempt.
     pub timeout: Option<Duration>,
     /// Maximum number of retries after the initial request.
@@ -226,7 +250,7 @@ pub struct ClassifierOptions {
     pub temperature: Option<f64>,
 }
 
-/// Boxed asynchronous classifier result future, kept object-safe for later provider dispatch.
+/// Boxed asynchronous classifier result future, kept object-safe for API dispatch.
 pub type ClassifierFuture<'a> = Pin<Box<dyn Future<Output = ClassifierResult> + Send + 'a>>;
 
 /// An asynchronous implementation of one or more classifier APIs.
@@ -238,4 +262,61 @@ pub trait ClassifierProvider: Send + Sync {
         context: &'a ClassifierContext,
         options: &'a ClassifierOptions,
     ) -> ClassifierFuture<'a>;
+}
+
+/// Parse the native classifier usage shape and estimate cost using the same
+/// input-token tier selection as Pi's model catalog.
+pub(crate) fn parse_usage(
+    value: Option<&Value>,
+    model: &ClassifierModel,
+) -> Option<ClassifierUsage> {
+    let usage = value?.as_object()?;
+    if !usage.contains_key("input_tokens") && !usage.contains_key("output_tokens") {
+        return None;
+    }
+    let input = token_count(usage.get("input_tokens"));
+    let output = token_count(usage.get("output_tokens"));
+    let cache_read = 0.0;
+    let cache_write = 0.0;
+    let input_tokens = input + cache_read + cache_write;
+    let mut rates = (
+        model.cost.input,
+        model.cost.output,
+        model.cost.cache_read,
+        model.cost.cache_write,
+    );
+    let mut matched_threshold = -1.0;
+    for tier in &model.cost.tiers {
+        let threshold = tier.input_tokens_above as f64;
+        if input_tokens > threshold && threshold > matched_threshold {
+            rates = (tier.input, tier.output, tier.cache_read, tier.cache_write);
+            matched_threshold = threshold;
+        }
+    }
+    let cost_input = rates.0 / 1_000_000.0 * input;
+    let cost_output = rates.1 / 1_000_000.0 * output;
+    let cost_cache_read = rates.2 / 1_000_000.0 * cache_read;
+    let cost_cache_write = rates.3 / 1_000_000.0 * cache_write;
+    Some(ClassifierUsage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total_tokens: input + output,
+        cost: ClassifierUsageCost {
+            input: cost_input,
+            output: cost_output,
+            cache_read: cost_cache_read,
+            cache_write: cost_cache_write,
+            total: cost_input + cost_output + cost_cache_read + cost_cache_write,
+            total_from_provider: false,
+        },
+    })
+}
+
+fn token_count(value: Option<&Value>) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_default()
 }
