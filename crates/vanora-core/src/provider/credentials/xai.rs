@@ -1,0 +1,83 @@
+//! Refresh Pi's xAI subscription credential.
+
+use anyhow::{Context, Result, bail};
+use reqwest::Client;
+use serde_json::Value;
+use std::time::Duration;
+
+use super::RefreshedToken;
+
+const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
+const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
+const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3600.0;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
+    let client = Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("create HTTP client for Pi xAI token refresh")?;
+    let response = client
+        .post(TOKEN_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT_ID),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .context("request Pi xAI OAuth token refresh")?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .with_context(|| format!("xAI OAuth returned invalid JSON (HTTP {status})"))?;
+    if !status.is_success() {
+        let error = body.get("error").and_then(Value::as_str);
+        let description = body.get("error_description").and_then(Value::as_str);
+        let detail = [error, description]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(": ");
+        bail!(
+            "xAI OAuth token refresh failed (HTTP {status}){}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
+    }
+    let access = require_string(&body, "access_token")?;
+    let refresh = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| refresh_token.to_owned());
+    let expires_in = match body.get("expires_in") {
+        None => DEFAULT_TOKEN_LIFETIME_SECONDS,
+        Some(value) => value
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .context("Invalid xAI OAuth response field: expires_in")?,
+    };
+    let expires = super::now_millis()?
+        .saturating_add((expires_in * 1000.0).round() as u128)
+        .saturating_sub(EXPIRY_SKEW_MS)
+        .try_into()
+        .context("xAI OAuth refresh expiry is out of range")?;
+    Ok(RefreshedToken::new(access, refresh, expires))
+}
+
+fn require_string(payload: &Value, field: &str) -> Result<String> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .with_context(|| format!("Invalid xAI OAuth response field: {field}"))
+}

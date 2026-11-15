@@ -7,15 +7,21 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
+mod anthropic;
+mod github_copilot;
+mod kimi_coding;
+mod meta;
 mod openai_chatgpt;
+mod xai;
 
 const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;
@@ -24,13 +30,13 @@ const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const AUTH_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Resolve the active credential token for a provider from Pi's `auth.json`.
 ///
 /// API-key entries support literal keys and environment-variable templates.
-/// Pi OpenAI ChatGPT and Codex OAuth entries are refreshed with their
-/// provider-specific token endpoints and rotated credentials are written back
-/// to the same auth file.
+/// Pi OAuth entries are refreshed with their provider-specific token endpoints
+/// and rotated credentials are written back to the same auth file.
 pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
     let path = pi_auth_path()?;
     let Some(data) = read_auth_data(&path)? else {
@@ -62,13 +68,6 @@ pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<Str
                 .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
         }
         "oauth" => {
-            let refresh = credential
-                .get("refresh")
-                .and_then(Value::as_str)
-                .filter(|refresh| !refresh.is_empty())
-                .with_context(|| {
-                    format!("Pi OAuth credential for provider {provider_id:?} has no refresh token")
-                })?;
             let access = credential
                 .get("access")
                 .and_then(Value::as_str)
@@ -82,31 +81,38 @@ pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<Str
                 .with_context(|| {
                     format!("Pi OAuth credential for provider {provider_id:?} has invalid expiry")
                 })? as u128;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("read system clock for Pi OAuth credential")?
-                .as_millis();
+            let now = now_millis()?;
             if expires <= now.saturating_add(OAUTH_REFRESH_WINDOW_MS) {
-                match provider_id {
-                    "openai-codex" => {
-                        return refresh_codex_credential(&path, refresh).await.map(Some);
-                    }
-                    "openai" => {
-                        let client_id = credential
+                // OpenRouter's OAuth exchange produces a long-lived key and Pi's
+                // refresh implementation returns that credential unchanged.
+                if provider_id == "openrouter" {
+                    return Ok(Some(access.to_owned()));
+                }
+                let refresh = credential
+                    .get("refresh")
+                    .and_then(Value::as_str)
+                    .filter(|refresh| !refresh.is_empty())
+                    .with_context(|| {
+                        format!(
+                            "Pi OAuth credential for provider {provider_id:?} has no refresh token"
+                        )
+                    })?;
+                let client_id = if provider_id == "openai" {
+                    Some(
+                        credential
                             .get("clientId")
                             .and_then(Value::as_str)
                             .filter(|client_id| !client_id.trim().is_empty())
                             .context(
                                 "Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT",
-                            )?;
-                        return refresh_openai_chatgpt_credential(&path, refresh, client_id)
-                            .await
-                            .map(Some);
-                    }
-                    _ => bail!(
-                        "Pi OAuth credential for provider {provider_id:?} needs provider-specific refresh"
-                    ),
-                }
+                            )?,
+                    )
+                } else {
+                    None
+                };
+                return refresh_provider_credential(&path, provider_id, refresh, client_id)
+                    .await
+                    .map(Some);
             }
             Ok(Some(access.to_owned()))
         }
@@ -129,10 +135,11 @@ fn read_auth_data(path: &Path) -> Result<Option<Value>> {
     Ok(Some(data))
 }
 
-async fn refresh_openai_chatgpt_credential(
+async fn refresh_provider_credential(
     path: &Path,
+    provider_id: &str,
     observed_refresh_token: &str,
-    observed_client_id: &str,
+    observed_client_id: Option<&str>,
 ) -> Result<String> {
     let _lock = AuthFileLock::acquire(path).await?;
     let mut data = read_auth_data(path)?
@@ -141,124 +148,199 @@ async fn refresh_openai_chatgpt_credential(
         .as_object_mut()
         .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
     let credential = credentials
-        .get_mut("openai")
+        .get_mut(provider_id)
         .and_then(Value::as_object_mut)
-        .context("Pi OpenAI credential must be a JSON object")?;
+        .with_context(|| {
+            format!("Pi credential for provider {provider_id:?} must be a JSON object")
+        })?;
     let current_access = credential
         .get("access")
         .and_then(Value::as_str)
         .filter(|access| !access.is_empty())
-        .context("Pi OpenAI OAuth credential has no access token")?;
+        .with_context(|| {
+            format!("Pi OAuth credential for provider {provider_id:?} has no access token")
+        })?;
     let current_refresh = credential
         .get("refresh")
         .and_then(Value::as_str)
         .filter(|refresh| !refresh.is_empty())
-        .context("Pi OpenAI OAuth credential has no refresh token")?;
+        .with_context(|| {
+            format!("Pi OAuth credential for provider {provider_id:?} has no refresh token")
+        })?;
+    let expires = credential
+        .get("expires")
+        .and_then(Value::as_u64)
+        .with_context(|| {
+            format!("Pi OAuth credential for provider {provider_id:?} has invalid expiry")
+        })? as u128;
+    let now = now_millis()?;
     let current_client_id = credential
         .get("clientId")
         .and_then(Value::as_str)
-        .filter(|client_id| !client_id.trim().is_empty())
-        .context("Pi OpenAI OAuth credential has no issued client ID")?
-        .to_owned();
-    let expires = credential
-        .get("expires")
-        .and_then(Value::as_u64)
-        .context("Pi OpenAI OAuth credential has invalid expiry")? as u128;
-    let now = now_millis()?;
-
-    // Pi or another Vanora process may rotate the token while we wait for the
-    // file lock. Reuse its current token instead of rotating the old token.
-    if current_refresh != observed_refresh_token
-        || current_client_id != observed_client_id
-        || expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS)
-    {
-        return Ok(current_access.to_owned());
-    }
-
-    let refreshed = openai_chatgpt::request_refresh(current_refresh, &current_client_id).await?;
-    credential.insert("access".to_owned(), Value::String(refreshed.access.clone()));
-    credential.insert("refresh".to_owned(), Value::String(refreshed.refresh));
-    credential.insert("expires".to_owned(), Value::from(refreshed.expires));
-    credential.insert("clientId".to_owned(), Value::String(current_client_id));
-    credential.insert(
-        "scopes".to_owned(),
-        Value::Array(refreshed.scopes.into_iter().map(Value::String).collect()),
-    );
-
-    let serialized =
-        serde_json::to_string_pretty(&data).context("serialize refreshed Pi credentials")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .with_context(|| format!("open Pi credentials for update at {}", path.display()))?;
-    file.write_all(serialized.as_bytes())
-        .with_context(|| format!("write refreshed Pi credentials at {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("sync refreshed Pi credentials at {}", path.display()))?;
-    Ok(refreshed.access)
-}
-
-async fn refresh_codex_credential(path: &Path, observed_refresh_token: &str) -> Result<String> {
-    let _lock = AuthFileLock::acquire(path).await?;
-    let mut data = read_auth_data(path)?
-        .with_context(|| format!("Pi credentials disappeared at {}", path.display()))?;
-    let credentials = data
-        .as_object_mut()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
-    let credential = credentials
-        .get_mut("openai-codex")
-        .and_then(Value::as_object_mut)
-        .context("Pi Codex credential must be a JSON object")?;
-    let current_access = credential
-        .get("access")
-        .and_then(Value::as_str)
-        .filter(|access| !access.is_empty())
-        .context("Pi Codex OAuth credential has no access token")?;
-    let current_refresh = credential
-        .get("refresh")
-        .and_then(Value::as_str)
-        .filter(|refresh| !refresh.is_empty())
-        .context("Pi Codex OAuth credential has no refresh token")?;
-    let expires = credential
-        .get("expires")
-        .and_then(Value::as_u64)
-        .context("Pi Codex OAuth credential has invalid expiry")? as u128;
-    let now = now_millis()?;
+        .filter(|client_id| !client_id.trim().is_empty());
 
     // Another Vanora or Pi process may have refreshed while this process waited
     // for the auth file lock. Reuse that access token instead of rotating twice.
     if current_refresh != observed_refresh_token
+        || observed_client_id.is_some_and(|observed| current_client_id != Some(observed))
         || expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS)
     {
         return Ok(current_access.to_owned());
     }
 
-    let refreshed = request_codex_token_refresh(current_refresh).await?;
-    let account_id = super::openai_codex::extract_account_id(&refreshed.access)?;
-    credential.insert("access".to_owned(), Value::String(refreshed.access.clone()));
-    credential.insert("refresh".to_owned(), Value::String(refreshed.refresh));
-    credential.insert("expires".to_owned(), Value::from(refreshed.expires));
-    credential.insert("accountId".to_owned(), Value::String(account_id));
-
-    let serialized =
-        serde_json::to_string_pretty(&data).context("serialize refreshed Pi credentials")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .with_context(|| format!("open Pi credentials for update at {}", path.display()))?;
-    file.write_all(serialized.as_bytes())
-        .with_context(|| format!("write refreshed Pi credentials at {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("sync refreshed Pi credentials at {}", path.display()))?;
-    Ok(refreshed.access)
+    let refreshed = tokio::time::timeout(
+        TOKEN_REQUEST_TIMEOUT,
+        request_provider_refresh(provider_id, current_refresh, credential),
+    )
+    .await
+    .context("Pi OAuth token refresh exceeded the 15-second refresh timeout")??;
+    let access = refreshed.access.clone();
+    apply_refreshed_token(credential, refreshed);
+    write_auth_data_atomically(path, &data)?;
+    Ok(access)
 }
 
-struct RefreshedToken {
-    access: String,
-    refresh: String,
-    expires: u64,
+async fn request_provider_refresh(
+    provider_id: &str,
+    refresh_token: &str,
+    credential: &Map<String, Value>,
+) -> Result<RefreshedToken> {
+    match provider_id {
+        "anthropic" => anthropic::request_refresh(refresh_token).await,
+        "github-copilot" => github_copilot::request_refresh(refresh_token, credential).await,
+        "kimi-coding" => kimi_coding::request_refresh(refresh_token).await,
+        "meta" => meta::request_refresh(refresh_token).await,
+        "openai" => {
+            let client_id = credential
+                .get("clientId")
+                .and_then(Value::as_str)
+                .filter(|client_id| !client_id.trim().is_empty())
+                .context("Pi OpenAI OAuth credential has no issued client ID")?;
+            let refreshed = openai_chatgpt::request_refresh(refresh_token, client_id).await?;
+            let mut token =
+                RefreshedToken::new(refreshed.access, refreshed.refresh, refreshed.expires);
+            token.fields.insert(
+                "scopes".to_owned(),
+                Value::Array(refreshed.scopes.into_iter().map(Value::String).collect()),
+            );
+            Ok(token)
+        }
+        "openai-codex" => {
+            let refreshed = request_codex_token_refresh(refresh_token).await?;
+            let account_id = super::openai_codex::extract_account_id(&refreshed.access)?;
+            let mut token =
+                RefreshedToken::new(refreshed.access, refreshed.refresh, refreshed.expires);
+            token
+                .fields
+                .insert("accountId".to_owned(), Value::String(account_id));
+            Ok(token)
+        }
+        "xai" => xai::request_refresh(refresh_token).await,
+        other => bail!("Pi OAuth credential for provider {other:?} has no refresh adapter"),
+    }
+}
+
+fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: RefreshedToken) {
+    credential.insert("access".to_owned(), Value::String(refreshed.access));
+    if let Some(refresh) = refreshed.refresh {
+        credential.insert("refresh".to_owned(), Value::String(refresh));
+    }
+    credential.insert("expires".to_owned(), Value::from(refreshed.expires));
+    credential.extend(refreshed.fields);
+}
+
+fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
+    let serialized =
+        serde_json::to_vec_pretty(data).context("serialize refreshed Pi credentials")?;
+    let parent = path
+        .parent()
+        .context("Pi auth file has no parent directory")?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Pi auth file has an invalid file name")?;
+    let mut file = None;
+    let mut temporary_path = PathBuf::new();
+    for _ in 0..16 {
+        let sequence = AUTH_TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        temporary_path = parent.join(format!(
+            ".{file_name}.vanora-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary_path) {
+            Ok(created) => {
+                file = Some(created);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "create temporary Pi credentials at {}",
+                        temporary_path.display()
+                    )
+                });
+            }
+        }
+    }
+    let mut file = file.context("could not allocate a temporary Pi credentials file")?;
+    let write_result = file
+        .write_all(&serialized)
+        .and_then(|()| file.sync_all())
+        .with_context(|| {
+            format!(
+                "write refreshed Pi credentials at {}",
+                temporary_path.display()
+            )
+        });
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary_path, path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error).with_context(|| format!("replace Pi credentials at {}", path.display()));
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("sync Pi credentials directory {}", parent.display()))?;
+    Ok(())
+}
+
+pub(super) struct RefreshedToken {
+    pub(super) access: String,
+    pub(super) refresh: Option<String>,
+    pub(super) expires: u64,
+    pub(super) fields: Map<String, Value>,
+}
+
+impl RefreshedToken {
+    pub(super) fn new(access: String, refresh: String, expires: u64) -> Self {
+        Self {
+            access,
+            refresh: Some(refresh),
+            expires,
+            fields: Map::new(),
+        }
+    }
+
+    pub(super) fn retaining_refresh(access: String, expires: u64) -> Self {
+        Self {
+            access,
+            refresh: None,
+            expires,
+            fields: Map::new(),
+        }
+    }
 }
 
 async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedToken> {
@@ -312,11 +394,11 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
         .saturating_add((expires_in * 1000.0).round() as u128)
         .try_into()
         .context("Pi Codex OAuth refresh expiry is out of range")?;
-    Ok(RefreshedToken {
-        access: access.to_owned(),
-        refresh: refresh.to_owned(),
+    Ok(RefreshedToken::new(
+        access.to_owned(),
+        refresh.to_owned(),
         expires,
-    })
+    ))
 }
 
 fn now_millis() -> Result<u128> {
