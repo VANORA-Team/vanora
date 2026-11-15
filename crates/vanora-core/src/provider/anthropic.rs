@@ -60,13 +60,22 @@ impl AnthropicProvider {
                         tool.name.to_owned()
                     },
                     "description": tool.description,
-                    "input_schema": tool.input_schema
+                    "input_schema": anthropic_tool_schema(&tool.input_schema)
                 })
             })
             .collect::<Vec<_>>();
-        if let (Some(last_tool), Some(cache_control)) =
-            (tool_definitions.last_mut(), &cache_control)
-        {
+        let supports_cache_control_on_tools = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsCacheControlOnTools"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let (Some(last_tool), Some(cache_control)) = (
+            tool_definitions
+                .last_mut()
+                .filter(|_| supports_cache_control_on_tools),
+            &cache_control,
+        ) {
             last_tool["cache_control"] = cache_control.clone();
         }
         let max_tokens = self.max_output_tokens.unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
@@ -390,6 +399,30 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
         }
     }
     result
+}
+
+/// Pi narrows tool schemas to the subset accepted by Anthropic's legacy input_schema format.
+/// Root combinators and other unrelated JSON Schema keywords are intentionally omitted.
+fn anthropic_tool_schema(schema: &Value) -> Value {
+    let mut converted = json!({
+        "type": "object",
+        "properties": schema
+            .get("properties")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        "required": schema
+            .get("required")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    });
+    for key in ["additionalProperties", "$defs", "definitions"] {
+        if let Some(value) = schema.get(key) {
+            converted[key] = value.clone();
+        }
+    }
+    converted
 }
 
 fn prompt_cache_control(compat: Option<&Value>) -> Option<Value> {
