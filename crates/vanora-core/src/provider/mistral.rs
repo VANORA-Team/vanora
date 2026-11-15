@@ -81,29 +81,32 @@ impl MistralProvider {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
                 Message::UserWithImages { text, images } => {
-                    let image_capacity = if supports_images {
-                        images.len()
-                    } else {
-                        usize::from(!images.is_empty())
-                    };
+                    if !supports_images {
+                        if !text.is_empty() {
+                            chat_messages.push(json!({
+                                "role": "user",
+                                "content": [{"type": "text", "text": text}]
+                            }));
+                        } else if !images.is_empty() {
+                            chat_messages.push(json!({
+                                "role": "user",
+                                "content": "(image omitted: model does not support images)"
+                            }));
+                        }
+                        continue;
+                    }
+
                     let mut content =
-                        Vec::with_capacity(image_capacity + usize::from(!text.is_empty()));
+                        Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
                     if !text.is_empty() {
                         content.push(json!({"type": "text", "text": text}));
                     }
-                    if supports_images {
-                        content.extend(images.iter().map(|image| {
-                            json!({
-                                "type": "image_url",
-                                "imageUrl": image.data_url()
-                            })
-                        }));
-                    } else if !images.is_empty() {
-                        content.push(json!({
-                            "type": "text",
-                            "text": "(image omitted: model does not support images)"
-                        }));
-                    }
+                    content.extend(images.iter().map(|image| {
+                        json!({
+                            "type": "image_url",
+                            "imageUrl": image.data_url()
+                        })
+                    }));
                     if !content.is_empty() {
                         chat_messages.push(json!({"role": "user", "content": content}));
                     }
@@ -333,6 +336,16 @@ impl MistralProvider {
                     merge_tool_delta(&mut tool_calls, tool_delta)?;
                 }
             }
+        }
+
+        // Pi checks cancellation after consuming the stream, including when a complete
+        // response (or [DONE]) was already buffered and therefore required no further read.
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Request was aborted");
         }
 
         let stop_reason = match finish_reason.as_deref() {
