@@ -15,6 +15,7 @@ use clap::{Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::model_catalog::{
     RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
     merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
+    replace_dynamic_provider_classifier_models, replace_dynamic_provider_image_models,
     replace_dynamic_provider_models,
 };
 use vanora_core::{
@@ -316,6 +317,8 @@ async fn refresh_runtime_model_catalog(
     let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
         eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
         replace_dynamic_provider_models(provider_id, Vec::new());
+        replace_dynamic_provider_image_models(provider_id, Vec::new());
+        replace_dynamic_provider_classifier_models(provider_id, Vec::new());
         return;
     };
     let data_dir = PathBuf::from(home).join(".vanora");
@@ -402,31 +405,37 @@ async fn refresh_runtime_model_catalog(
         classifiers,
         raw_typed_models,
     } = catalog;
-    let models = if provider_id == "openrouter" {
+    let (models, image_models, classifier_models) = if provider_id == "openrouter" {
         let unpersonalized_models = merge_provider_models(provider_id, &remote_models);
         let personalization_catalog = TypedProviderCatalog {
             models: unpersonalized_models.clone(),
-            images,
-            classifiers,
+            images: images.clone(),
+            classifiers: classifiers.clone(),
             raw_typed_models,
         };
         match personalize_openrouter_catalog(personalization_catalog, credential, base_url, None)
             .await
         {
-            Ok(personalized) => personalized.models,
+            Ok(personalized) => (
+                personalized.models,
+                personalized.images,
+                personalized.classifiers,
+            ),
             Err(error) => {
                 eprintln!(
                     "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
                 );
-                unpersonalized_models
+                (unpersonalized_models, images, classifiers)
             }
         }
     } else {
-        remote_models
+        (remote_models, images, classifiers)
     };
     // This is a metadata overlay only. `find_model` can still fall back to bundled static
     // records, so OpenRouter personalization does not reject an explicitly supplied model ID.
     replace_dynamic_provider_models(provider_id, models);
+    replace_dynamic_provider_image_models(provider_id, image_models);
+    replace_dynamic_provider_classifier_models(provider_id, classifier_models);
 }
 
 fn persist_model_catalog_store(

@@ -7,6 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
+use crate::classifier::ClassifierModel;
+use crate::images::ImagesModel;
+
 mod discovery;
 mod openrouter;
 pub use discovery::{
@@ -152,6 +155,66 @@ pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>)
     snapshots.insert(provider.to_owned(), by_id.into_values().collect());
 }
 
+/// Publish one provider's already freshness-filtered remote image catalog.
+///
+/// Replacing the provider entry is atomic. Entries from another provider are
+/// ignored, and lookup falls back to no model because this crate currently has
+/// no bundled image model catalog.
+pub fn replace_dynamic_provider_image_models(provider: &str, models: Vec<ImagesModel>) {
+    let mut by_id = BTreeMap::new();
+    for model in models
+        .into_iter()
+        .filter(|model| model.provider == provider)
+    {
+        by_id.insert(model.id.clone(), model);
+    }
+    let snapshots = dynamic_provider_image_snapshots();
+    let mut snapshots = snapshots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+}
+
+/// Find a dynamically discovered image model by its exact provider and ID.
+pub fn find_image_model(provider: &str, id: &str) -> Option<ImagesModel> {
+    dynamic_provider_image_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider)
+        .and_then(|models| models.iter().find(|model| model.id == id))
+        .cloned()
+}
+
+/// Publish one provider's already freshness-filtered remote classifier catalog.
+///
+/// Replacing the provider entry is atomic. Entries from another provider are
+/// ignored, and lookup falls back to no model because this crate currently has
+/// no bundled classifier model catalog.
+pub fn replace_dynamic_provider_classifier_models(provider: &str, models: Vec<ClassifierModel>) {
+    let mut by_id = BTreeMap::new();
+    for model in models
+        .into_iter()
+        .filter(|model| model.provider == provider)
+    {
+        by_id.insert(model.id.clone(), model);
+    }
+    let snapshots = dynamic_provider_classifier_snapshots();
+    let mut snapshots = snapshots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+}
+
+/// Find a dynamically discovered classifier model by its exact provider and ID.
+pub fn find_classifier_model(provider: &str, id: &str) -> Option<ClassifierModel> {
+    dynamic_provider_classifier_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider)
+        .and_then(|models| models.iter().find(|model| model.id == id))
+        .cloned()
+}
+
 /// Find a runtime model record, preferring a newer published remote overlay
 /// over the bundled record with the same provider and model ID.
 pub fn find_model(provider: &str, id: &str) -> Option<ModelRecord> {
@@ -166,6 +229,17 @@ pub fn find_model(provider: &str, id: &str) -> Option<ModelRecord> {
 
 fn dynamic_provider_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ModelRecord>>> {
     static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ModelRecord>>>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn dynamic_provider_image_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ImagesModel>>> {
+    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ImagesModel>>>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn dynamic_provider_classifier_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ClassifierModel>>>
+{
+    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ClassifierModel>>>> = OnceLock::new();
     SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
