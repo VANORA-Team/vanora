@@ -795,9 +795,7 @@ pub(super) fn google_tool_schema(
     tool: &ToolSpec,
     supports_strict_sampling: bool,
 ) -> Result<(Value, bool)> {
-    use crate::constrained_sampling::{
-        ConstrainedSampling, StrictSampling, make_strict_json_schema,
-    };
+    use crate::tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 
     let strict = match tool.constrained_sampling.as_ref() {
         Some(ConstrainedSampling::JsonSchema { strict }) => strict,
