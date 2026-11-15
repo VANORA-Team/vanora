@@ -677,7 +677,7 @@ fn retry_after_delay(
     let Some(retry_after) = retry_after else {
         return Ok(None);
     };
-    if let Some(delay_seconds) = parse_float_prefix(retry_after).filter(|value| value.is_finite()) {
+    if let Some(delay_seconds) = parse_float_prefix(retry_after) {
         let delay = duration_from_seconds(delay_seconds.max(0.0)).unwrap_or(Duration::MAX);
         return validate_retry_delay(delay, max_retry_delay, provider_error).map(Some);
     }
@@ -716,6 +716,16 @@ fn parse_float_prefix(value: &str) -> Option<f64> {
         .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
     {
         end += 1;
+    }
+    if bytes
+        .get(end..)
+        .is_some_and(|remaining| remaining.starts_with(b"Infinity"))
+    {
+        return Some(if bytes.first() == Some(&b'-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
     }
 
     let mut digits = 0;
