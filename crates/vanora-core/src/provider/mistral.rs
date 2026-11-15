@@ -47,6 +47,17 @@ impl MistralProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let model_record = find_model("mistral", &self.model);
+        // Pi decides whether to send image content from the selected model's
+        // declared input modalities. Unknown model IDs have no local modality
+        // metadata, so preserve the existing pass-through behavior for them.
+        let supports_images = model_record.as_ref().is_none_or(|model| {
+            model
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
         let messages = transform_mistral_transcript(messages);
         let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
@@ -60,18 +71,32 @@ impl MistralProvider {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
                 Message::UserWithImages { text, images } => {
+                    let image_capacity = if supports_images {
+                        images.len()
+                    } else {
+                        usize::from(!images.is_empty())
+                    };
                     let mut content =
-                        Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                        Vec::with_capacity(image_capacity + usize::from(!text.is_empty()));
                     if !text.is_empty() {
                         content.push(json!({"type": "text", "text": text}));
                     }
-                    content.extend(images.iter().map(|image| {
-                        json!({
-                            "type": "image_url",
-                            "imageUrl": image.data_url()
-                        })
-                    }));
-                    chat_messages.push(json!({"role": "user", "content": content}));
+                    if supports_images {
+                        content.extend(images.iter().map(|image| {
+                            json!({
+                                "type": "image_url",
+                                "imageUrl": image.data_url()
+                            })
+                        }));
+                    } else if !images.is_empty() {
+                        content.push(json!({
+                            "type": "text",
+                            "text": "(image omitted: model does not support images)"
+                        }));
+                    }
+                    if !content.is_empty() {
+                        chat_messages.push(json!({"role": "user", "content": content}));
+                    }
                 }
                 Message::Assistant {
                     text, tool_calls, ..
@@ -153,7 +178,6 @@ impl MistralProvider {
             request["toolChoice"] = mistral_tool_choice(tool_choice);
         }
 
-        let model_record = find_model("mistral", &self.model);
         apply_mistral_reasoning(&mut request, model_record.as_ref(), options)?;
         if options.cache_retention != Some(CacheRetention::None)
             && let Some(session_id) = options.session_id.as_deref().filter(|id| !id.is_empty())
@@ -242,6 +266,9 @@ impl MistralProvider {
             }
             let payload: Value =
                 serde_json::from_str(&event).context("parse Mistral streaming event")?;
+            let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
+                bail!("Invalid Mistral streaming event");
+            };
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
             }
@@ -258,10 +285,6 @@ impl MistralProvider {
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
-            let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
-                bail!("Invalid Mistral streaming event: missing choices array");
-            };
-
             let Some(choice) = choices.first() else {
                 continue;
             };
@@ -929,13 +952,16 @@ fn mistral_endpoint(base_url: &str) -> Result<reqwest::Url> {
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {
-    let mut chars = text.chars();
-    let prefix = chars.by_ref().take(limit).collect::<String>();
-    if chars.next().is_some() {
-        let truncated_chars = text.chars().count().saturating_sub(limit);
-        format!("{prefix}... [truncated {truncated_chars} chars]")
+    // Pi's truncateErrorText uses JavaScript string length/slice, which count
+    // UTF-16 code units. Decode a sliced surrogate pair lossily because Rust
+    // strings cannot contain an unpaired surrogate.
+    let utf16 = text.encode_utf16().collect::<Vec<_>>();
+    if utf16.len() > limit {
+        let prefix = String::from_utf16_lossy(&utf16[..limit]);
+        let truncated_units = utf16.len().saturating_sub(limit);
+        format!("{prefix}... [truncated {truncated_units} chars]")
     } else {
-        prefix
+        text.to_owned()
     }
 }
 
