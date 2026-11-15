@@ -1666,6 +1666,7 @@ fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
     options
         .session_id
         .as_deref()
+        .filter(|session_id| !session_id.is_empty())
         .map(|session_id| session_id.chars().take(64).collect())
 }
 
