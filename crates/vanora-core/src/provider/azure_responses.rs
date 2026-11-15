@@ -25,7 +25,7 @@ use crate::tool_sampling::{
 use crate::{
     ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -72,12 +72,35 @@ impl AzureOpenAiResponsesProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let grammar_call_ids = grammar_call_ids(messages, &grammar_tool_input_properties);
-        let mut input = Vec::with_capacity(messages.len() + 1);
+        let replay_messages = prepare_azure_responses_messages(messages);
+        let grammar_call_ids = grammar_call_ids(&replay_messages, &grammar_tool_input_properties);
+        let model_record = crate::model_catalog::find_model("azure", &self.model);
+        let model_compat = model_record
+            .as_ref()
+            .and_then(|record| record.compat.clone());
+        let supports_images = model_record.as_ref().is_none_or(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+        let mut input = Vec::with_capacity(replay_messages.len() + 1);
         if !system.is_empty() {
-            input.push(json!({"role": "system", "content": system}));
+            let instruction_role = if self.supports_reasoning
+                && model_compat
+                    .as_ref()
+                    .and_then(|compat| compat.get("supportsDeveloperRole"))
+                    .and_then(Value::as_bool)
+                    != Some(false)
+            {
+                "developer"
+            } else {
+                "system"
+            };
+            input.push(json!({"role": instruction_role, "content": system}));
         }
-        for (message_index, message) in messages.iter().enumerate() {
+        for (message_index, message) in replay_messages.iter().enumerate() {
             match message {
                 Message::User(content) => {
                     input.push(json!({
@@ -91,13 +114,20 @@ impl AzureOpenAiResponsesProvider {
                     if !text.is_empty() {
                         content.push(json!({"type": "input_text", "text": text}));
                     }
-                    content.extend(images.iter().map(|image| {
-                        json!({
-                            "type": "input_image",
-                            "detail": "auto",
-                            "image_url": image.data_url()
-                        })
-                    }));
+                    if supports_images {
+                        content.extend(images.iter().map(|image| {
+                            json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": image.data_url()
+                            })
+                        }));
+                    } else if !images.is_empty() {
+                        content.push(json!({
+                            "type": "input_text",
+                            "text": "(image omitted: model does not support images)"
+                        }));
+                    }
                     input.push(json!({"role": "user", "content": content}));
                 }
                 Message::Assistant {
@@ -166,8 +196,6 @@ impl AzureOpenAiResponsesProvider {
             }
         }
 
-        let model_compat =
-            crate::model_catalog::find_model("azure", &self.model).and_then(|record| record.compat);
         let supports_strict_mode = model_compat
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
@@ -250,13 +278,13 @@ impl AzureOpenAiResponsesProvider {
             send_azure_responses_request(&self.client, &endpoint, &defaults, &body, options)
                 .await?;
         let metadata = response.metadata();
-        if let Some(hook) = options.on_response.as_ref() {
-            hook(&metadata, &call_context).await?;
-        }
         if !(200..300).contains(&response.status()) {
             let status = response.status();
             let response_body = response.read_all_body(options.signal.as_ref()).await?;
             bail!("provider returned HTTP {status}: {response_body}");
+        }
+        if let Some(hook) = options.on_response.as_ref() {
+            hook(&metadata, &call_context).await?;
         }
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
@@ -411,10 +439,6 @@ impl AzureOpenAiResponsesProvider {
                         }
                     }
                     Some("response.completed") | Some("response.incomplete") => {
-                        let event_type = payload
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .expect("matched terminal response event");
                         let response = payload
                             .get("response")
                             .context("Azure Responses terminal event is missing its response")?;
@@ -422,7 +446,7 @@ impl AzureOpenAiResponsesProvider {
                             response_id = Some(id.to_owned());
                         }
                         if let Some(raw_usage) = response.get("usage") {
-                            usage = openai_responses_usage(raw_usage);
+                            usage = Some(azure_responses_usage(raw_usage));
                         }
                         if let Some(output) = response.get("output").and_then(Value::as_array) {
                             for (index, item) in output.iter().enumerate() {
@@ -461,44 +485,51 @@ impl AzureOpenAiResponsesProvider {
                             .get("incomplete_details")
                             .and_then(|details| details.get("reason"))
                             .and_then(Value::as_str);
-                        let status = status.unwrap_or(if event_type == "response.incomplete" {
-                            "incomplete"
-                        } else {
-                            "completed"
-                        });
                         stop_reason = Some(match status {
-                            "completed" => "stop".to_owned(),
-                            "incomplete" if incomplete_reason == Some("max_output_tokens") => {
+                            None | Some("completed") => "stop".to_owned(),
+                            Some("incomplete")
+                                if incomplete_reason == Some("max_output_tokens") =>
+                            {
                                 "length".to_owned()
                             }
-                            "incomplete" => bail!(
-                                "Azure OpenAI Responses response incomplete: {}",
-                                incomplete_reason.unwrap_or("provider did not include a reason")
-                            ),
-                            "failed" | "cancelled" => bail!(
-                                "Azure OpenAI Responses {status}: {}",
-                                response_error(response)
-                            ),
-                            "in_progress" | "queued" => "stop".to_owned(),
-                            other => bail!("unknown Azure OpenAI Responses status {other:?}"),
+                            Some("incomplete") => match incomplete_reason {
+                                Some(reason) => bail!("Response incomplete: {reason}"),
+                                None => bail!("Response incomplete without a provider reason"),
+                            },
+                            // Pi maps terminal failures without a response.failed event to a
+                            // generic error and does not retain provider details here.
+                            Some("failed" | "cancelled") => {
+                                bail!("An unknown error occurred")
+                            }
+                            Some("in_progress" | "queued") => "stop".to_owned(),
+                            Some(other) => {
+                                bail!("unknown Azure OpenAI Responses status {other:?}")
+                            }
                         });
-                        if stop_reason.as_deref() == Some("stop") && !calls.is_empty() {
+                        if stop_reason.as_deref() == Some("stop")
+                            && (!calls.is_empty() || !partial_calls.is_empty())
+                        {
                             stop_reason = Some("toolUse".to_owned());
                         }
                         terminal = true;
                     }
-                    Some("response.failed") | Some("response.cancelled") => {
+                    Some("response.failed") => {
                         let response = payload.get("response").unwrap_or(&payload);
-                        bail!(
-                            "Azure OpenAI Responses {}: {}",
-                            payload["type"].as_str().unwrap_or("failed"),
-                            response_error(response)
-                        );
+                        bail!("{}", response_error(response));
                     }
+                    // Pi does not treat response.cancelled as a terminal event.
+                    Some("response.cancelled") => {}
                     Some("error") => {
                         bail!(
-                            "Azure OpenAI Responses stream error: {}",
-                            response_error(&payload)
+                            "Error Code {}: {}",
+                            payload
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("undefined"),
+                            payload
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("undefined")
                         );
                     }
                     _ => {}
@@ -522,7 +553,9 @@ impl AzureOpenAiResponsesProvider {
         if !terminal {
             bail!("Azure OpenAI Responses stream ended before a terminal response event");
         }
-        if let Some((index, partial)) = partial_calls.first_key_value() {
+        if stop_reason.as_deref() == Some("toolUse")
+            && let Some((index, partial)) = partial_calls.first_key_value()
+        {
             bail!(
                 "Azure OpenAI Responses stream completed with an unfinished function call: {} at output index {index}",
                 if partial.name.is_empty() {
@@ -540,6 +573,86 @@ impl AzureOpenAiResponsesProvider {
             response_id,
         })
     }
+}
+
+/// Apply the transcript repair rules Pi's Responses converter can express with
+/// the current provider-neutral Message type. Rich provider identity, thinking
+/// signatures, and multimodal tool results still require the structured Pi
+/// transcript representation.
+fn prepare_azure_responses_messages(messages: &[Message]) -> Vec<Message> {
+    fn close_pending_tool_calls(
+        result: &mut Vec<Message>,
+        pending_tool_calls: &mut Vec<ToolCall>,
+        existing_tool_result_ids: &mut BTreeSet<String>,
+    ) {
+        if !pending_tool_calls.is_empty() {
+            for call in pending_tool_calls.iter() {
+                if !existing_tool_result_ids.contains(&call.id) {
+                    result.push(Message::ToolResult {
+                        id: call.id.clone(),
+                        content: "No result provided".to_owned(),
+                        is_error: true,
+                    });
+                }
+            }
+            pending_tool_calls.clear();
+            existing_tool_result_ids.clear();
+        }
+    }
+
+    let mut result = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls = Vec::<ToolCall>::new();
+    let mut existing_tool_result_ids = BTreeSet::<String>::new();
+
+    for message in messages {
+        match message {
+            Message::Assistant {
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+                if !tool_calls.is_empty() {
+                    pending_tool_calls.clone_from(tool_calls);
+                    existing_tool_result_ids.clear();
+                }
+                result.push(message.clone());
+            }
+            Message::UserWithImages { text, images } if text.is_empty() && images.is_empty() => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                result.push(message.clone());
+            }
+            Message::ToolResult { id, .. } => {
+                existing_tool_result_ids.insert(id.clone());
+                result.push(message.clone());
+            }
+        }
+    }
+
+    close_pending_tool_calls(
+        &mut result,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    result
 }
 
 enum AzureResponsesResponse {
@@ -1159,15 +1272,37 @@ fn apply_azure_generation_options(
         request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
     }
 
+    let reasoning_summary = options
+        .reasoning_summary
+        .as_deref()
+        .filter(|summary| !summary.is_empty());
     if supports_reasoning {
-        if let Some(requested) = options.reasoning {
-            let effort = clamp_azure_reasoning(requested, thinking_level_map)?;
-            let key = thinking_level_key(effort);
-            let wire_effort = thinking_level_map
-                .and_then(|mapping| mapping.get(key))
-                .and_then(Option::as_deref)
-                .unwrap_or(key);
-            request_body["reasoning"] = json!({"effort": wire_effort, "summary": "auto"});
+        if let Some(summary) = reasoning_summary
+            && !matches!(summary, "auto" | "concise" | "detailed")
+        {
+            bail!("unsupported Azure OpenAI Responses reasoning summary {summary:?}");
+        }
+        let requested_reasoning = options
+            .reasoning
+            .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
+        if let Some(requested) = requested_reasoning {
+            let wire_effort = if options.reasoning.is_none() {
+                // Pi uses the literal medium effort when a summary alone enables
+                // reasoning; it does not resolve this fallback through the model map.
+                "medium".to_owned()
+            } else {
+                let effort = clamp_azure_reasoning(requested, thinking_level_map)?;
+                let key = thinking_level_key(effort);
+                thinking_level_map
+                    .and_then(|mapping| mapping.get(key))
+                    .and_then(Option::as_deref)
+                    .unwrap_or(key)
+                    .to_owned()
+            };
+            request_body["reasoning"] = json!({
+                "effort": wire_effort,
+                "summary": reasoning_summary.unwrap_or("auto")
+            });
             request_body["include"] = json!(["reasoning.encrypted_content"]);
         } else if !matches!(
             thinking_level_map.and_then(|mapping| mapping.get("off")),
@@ -1565,6 +1700,39 @@ fn response_message_text(item: &Value) -> String {
         .collect()
 }
 
+fn azure_responses_usage(value: &Value) -> ProviderUsage {
+    let reported_input_tokens = value
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output_tokens = value
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let cache_read_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let cache_write_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    ProviderUsage {
+        input_tokens: reported_input_tokens
+            .saturating_sub(cache_read_tokens)
+            .saturating_sub(cache_write_tokens),
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens: value
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    }
+}
+
 fn set_final_text<F>(
     index: usize,
     final_text: String,
@@ -1637,19 +1805,29 @@ fn normalize_responses_item_id(id: &str) -> String {
 }
 
 fn response_error(response: &Value) -> String {
-    let error = response.get("error").unwrap_or(response);
-    if let Some(message) = error.as_str() {
-        return message.to_owned();
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        let object = error.as_object();
+        let code = object
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty())
+            .unwrap_or("unknown");
+        let message = object
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .unwrap_or("no message");
+        return format!("{code}: {message}");
     }
-    if let Some(object) = error.as_object() {
-        let code = object.get("code").and_then(Value::as_str);
-        let message = object.get("message").and_then(Value::as_str);
-        return match (code, message) {
-            (Some(code), Some(message)) => format!("{code}: {message}"),
-            (Some(code), None) => code.to_owned(),
-            (None, Some(message)) => message.to_owned(),
-            (None, None) => error.to_string(),
-        };
+
+    if let Some(reason) = response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+    {
+        return format!("incomplete: {reason}");
     }
-    error.to_string()
+
+    "Unknown error (no error details in response)".to_owned()
 }
