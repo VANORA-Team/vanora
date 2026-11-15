@@ -4,7 +4,7 @@
 //! the ChatGPT backend route, a bearer token containing the ChatGPT account
 //! claim, and Codex-specific request headers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
@@ -81,13 +81,16 @@ impl OpenAiCodexResponsesProvider {
             .header("originator", "pi")
             .header("OpenAI-Beta", "responses=experimental")
             .header("accept", "text/event-stream")
+            .header("content-type", "application/json")
             .json(&request_body)
             .send()
             .await
             .context("send OpenAI Codex Responses request")?;
         let response = check_response(response).await?;
 
-        let mut text = String::new();
+        let mut text_by_index = BTreeMap::<usize, String>::new();
+        let mut text_delta_indexes = BTreeSet::<usize>::new();
+        let mut text_callback_indexes = BTreeSet::<usize>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut saw_terminal_response = false;
         let mut usage = None;
@@ -100,20 +103,42 @@ impl OpenAiCodexResponsesProvider {
             let payload: Value =
                 serde_json::from_str(event).context("parse OpenAI Codex Responses stream event")?;
             match payload.get("type").and_then(Value::as_str) {
+                Some("response.created") => {
+                    response_id = payload
+                        .get("response")
+                        .and_then(|response| response.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
                 Some("response.output_text.delta") | Some("response.refusal.delta") => {
                     if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
                         if !delta.is_empty() {
-                            text.push_str(delta);
+                            let index = output_index(&payload)?;
+                            text_by_index.entry(index).or_default().push_str(delta);
+                            text_delta_indexes.insert(index);
                             on_text(delta)?;
                         }
                     }
                 }
                 Some("response.output_item.done") => {
                     let index = output_index(&payload)?;
-                    if let Some(item) = payload.get("item").filter(|item| {
-                        item.get("type").and_then(Value::as_str) == Some("function_call")
-                    }) {
-                        calls.insert(index, response_tool_call(item)?);
+                    if let Some(item) = payload.get("item") {
+                        match item.get("type").and_then(Value::as_str) {
+                            Some("function_call") => {
+                                calls.insert(index, response_tool_call(item)?);
+                            }
+                            Some("message") => {
+                                let final_text = response_message_text(item);
+                                if !text_delta_indexes.contains(&index)
+                                    && text_callback_indexes.insert(index)
+                                    && !final_text.is_empty()
+                                {
+                                    on_text(&final_text)?;
+                                }
+                                text_by_index.insert(index, final_text);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Some("response.done")
@@ -125,26 +150,39 @@ impl OpenAiCodexResponsesProvider {
                     validate_terminal_response(&payload, response)?;
                     if let Some(output) = response.get("output").and_then(Value::as_array) {
                         for (index, item) in output.iter().enumerate() {
-                            if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                                calls.insert(index, response_tool_call(item)?);
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("function_call") => {
+                                    calls.insert(index, response_tool_call(item)?);
+                                }
+                                Some("message") => {
+                                    let final_text = response_message_text(item);
+                                    if !text_delta_indexes.contains(&index)
+                                        && text_callback_indexes.insert(index)
+                                        && !final_text.is_empty()
+                                    {
+                                        on_text(&final_text)?;
+                                    }
+                                    text_by_index.insert(index, final_text);
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    usage = response.get("usage").and_then(openai_responses_usage);
-                    stop_reason = Some(if calls.is_empty() {
-                        response
-                            .get("incomplete_details")
-                            .and_then(|details| details.get("reason"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("stop")
-                            .to_owned()
+                    usage = response.get("usage").and_then(codex_responses_usage);
+                    let status = response.get("status").and_then(Value::as_str);
+                    let incomplete_reason = response
+                        .get("incomplete_details")
+                        .and_then(|details| details.get("reason"))
+                        .and_then(Value::as_str);
+                    let mapped_reason = map_terminal_stop_reason(status, incomplete_reason)?;
+                    stop_reason = Some(if mapped_reason == "stop" && !calls.is_empty() {
+                        "toolUse".to_owned()
                     } else {
-                        "tool_use".to_owned()
+                        mapped_reason.to_owned()
                     });
-                    response_id = response
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    if let Some(id) = response.get("id").and_then(Value::as_str) {
+                        response_id = Some(id.to_owned());
+                    }
                     saw_terminal_response = true;
                 }
                 Some("response.failed") => {
@@ -159,6 +197,16 @@ impl OpenAiCodexResponsesProvider {
                         .and_then(Value::as_str)
                         .unwrap_or("no message");
                     bail!("OpenAI Codex response failed ({code}): {message}");
+                }
+                Some("response.cancelled") => {
+                    let response = payload.get("response").unwrap_or(&payload);
+                    bail!(
+                        "OpenAI Codex response was cancelled: {}",
+                        response
+                            .get("error")
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| "no error details".to_owned())
+                    );
                 }
                 Some("error") => {
                     let nested = payload.get("error").filter(|value| value.is_object());
@@ -191,6 +239,7 @@ impl OpenAiCodexResponsesProvider {
         if !saw_terminal_response {
             bail!("OpenAI Codex Responses stream ended before a terminal response event");
         }
+        let text = text_by_index.into_values().collect();
         Ok(Completion {
             text,
             tool_calls: calls.into_values().collect(),
@@ -318,7 +367,7 @@ fn codex_input(messages: &[Message]) -> Result<Vec<Value>> {
                     let (call_id, item_id) = split_tool_call_id(&call.id);
                     let mut item = json!({
                         "type": "function_call",
-                        "call_id": call_id,
+                        "call_id": normalize_call_id(call_id),
                         "name": call.name,
                         "arguments": call.input.to_string()
                     });
@@ -332,7 +381,7 @@ fn codex_input(messages: &[Message]) -> Result<Vec<Value>> {
                 let (call_id, _) = split_tool_call_id(id);
                 input.push(json!({
                     "type": "function_call_output",
-                    "call_id": call_id,
+                    "call_id": normalize_call_id(call_id),
                     "output": content
                 }));
             }
@@ -360,11 +409,27 @@ fn normalize_item_id(id: &str) -> String {
         })
         .take(64)
         .collect::<String>();
+    let id = id.trim_end_matches('_');
     if id.starts_with("fc_") {
-        id
+        id.to_owned()
     } else {
         format!("fc_{id}").chars().take(64).collect()
     }
+}
+
+fn normalize_call_id(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect::<String>()
+        .trim_end_matches('_')
+        .to_owned()
 }
 
 fn output_index(payload: &Value) -> Result<usize> {
@@ -404,6 +469,51 @@ fn validate_terminal_response(event: &Value, response: &Value) -> Result<()> {
     }
 }
 
+fn map_terminal_stop_reason(
+    status: Option<&str>,
+    incomplete_reason: Option<&str>,
+) -> Result<&'static str> {
+    match status {
+        Some("completed" | "queued" | "in_progress") | None => Ok("stop"),
+        Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok("length"),
+        Some("incomplete") => bail!(
+            "OpenAI Codex response was incomplete{}",
+            incomplete_reason
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default()
+        ),
+        Some("failed" | "cancelled") => {
+            bail!("OpenAI Codex response ended with status {status:?}")
+        }
+        Some(other) => bail!("unknown OpenAI Codex response status {other:?}"),
+    }
+}
+
+fn codex_responses_usage(value: &Value) -> Option<crate::ProviderUsage> {
+    let mut usage = openai_responses_usage(value)?;
+    let input_tokens = value.get("input_tokens")?.as_u64()?;
+    let details = value.get("input_tokens_details");
+    let cache_read_tokens = details
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if let Some(cache_write_tokens) = details
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            details
+                .and_then(|details| details.get("cache_creation_tokens"))
+                .and_then(Value::as_u64)
+        })
+    {
+        usage.cache_write_tokens = cache_write_tokens;
+        usage.input_tokens = input_tokens
+            .saturating_sub(cache_read_tokens)
+            .saturating_sub(cache_write_tokens);
+    }
+    Some(usage)
+}
+
 fn response_tool_call(item: &Value) -> Result<ToolCall> {
     let call_id = item
         .get("call_id")
@@ -417,6 +527,7 @@ fn response_tool_call(item: &Value) -> Result<ToolCall> {
         .get("arguments")
         .context("Codex function call is missing arguments")?;
     let input = match arguments {
+        Value::String(arguments) if arguments.trim().is_empty() => json!({}),
         Value::String(arguments) => {
             serde_json::from_str(arguments).context("parse Codex Responses tool arguments")?
         }
@@ -435,4 +546,19 @@ fn response_tool_call(item: &Value) -> Result<ToolCall> {
         name: name.to_owned(),
         input,
     })
+}
+
+fn response_message_text(item: &Value) -> String {
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            block
+                .get("text")
+                .or_else(|| block.get("refusal"))
+                .and_then(Value::as_str)
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }
