@@ -9,10 +9,11 @@ use aws_sdk_bedrockruntime::{
     config::{Credentials, SharedCredentialsProvider, Token},
     operation::RequestId,
     types::{
-        ContentBlock, ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput,
-        InferenceConfiguration, Message as BedrockMessage, StopReason, SystemContentBlock, Tool,
-        ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock,
-        ToolResultStatus, ToolSpecification, ToolUseBlock,
+        CachePointBlock, CachePointType, CacheTtl, ContentBlock, ContentBlockDelta,
+        ContentBlockStart, ConversationRole, ConverseStreamOutput, InferenceConfiguration,
+        Message as BedrockMessage, StopReason, SystemContentBlock, Tool, ToolConfiguration,
+        ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus,
+        ToolSpecification, ToolUseBlock,
     },
 };
 use aws_smithy_runtime_api::client::auth::AuthSchemeId;
@@ -68,16 +69,22 @@ impl BedrockProvider {
         F: FnMut(&str) -> Result<()>,
     {
         let client = self.client().await?;
+        let cache_prompt = supports_prompt_caching(&self.model);
+        let long_cache_ttl = read_env("VANORA_CACHE_RETENTION").as_deref() == Some("long");
         let mut request = client
             .converse_stream()
             .model_id(&self.model)
             .inference_config(InferenceConfiguration::builder().build());
 
-        for message in bedrock_messages(messages)? {
+        for message in bedrock_messages(messages, cache_prompt, long_cache_ttl)? {
             request = request.messages(message);
         }
         if !system.is_empty() {
             request = request.system(SystemContentBlock::Text(system.to_owned()));
+            if cache_prompt {
+                request =
+                    request.system(SystemContentBlock::CachePoint(cache_point(long_cache_ttl)?));
+            }
         }
         if !tools.is_empty() {
             request = request.tool_config(build_tool_config(tools)?);
@@ -212,7 +219,7 @@ impl BedrockProvider {
             }
         }
 
-        map_stop_reason(stop_reason.as_ref())?;
+        let normalized_stop_reason = map_stop_reason(stop_reason.as_ref())?;
         let tool_calls = tool_calls
             .into_values()
             .map(PartialToolCall::finish)
@@ -221,9 +228,7 @@ impl BedrockProvider {
             text,
             tool_calls,
             usage,
-            stop_reason: stop_reason
-                .as_ref()
-                .map(|reason| reason.as_str().to_owned()),
+            stop_reason: Some(normalized_stop_reason.to_owned()),
             response_id,
         })
     }
@@ -359,7 +364,11 @@ fn standard_endpoint_region(endpoint: &str) -> Option<String> {
     Some(region.to_owned())
 }
 
-fn bedrock_messages(messages: &[Message]) -> Result<Vec<BedrockMessage>> {
+fn bedrock_messages(
+    messages: &[Message],
+    cache_prompt: bool,
+    long_cache_ttl: bool,
+) -> Result<Vec<BedrockMessage>> {
     let mut result = Vec::with_capacity(messages.len());
     let mut index = 0;
     while index < messages.len() {
@@ -433,7 +442,54 @@ fn bedrock_messages(messages: &[Message]) -> Result<Vec<BedrockMessage>> {
             }
         }
     }
+    if cache_prompt
+        && let Some(last_message) = result.last_mut()
+        && matches!(last_message.role(), ConversationRole::User)
+    {
+        last_message
+            .content
+            .push(ContentBlock::CachePoint(cache_point(long_cache_ttl)?));
+    }
     Ok(result)
+}
+
+fn cache_point(long_ttl: bool) -> Result<CachePointBlock> {
+    let mut builder = CachePointBlock::builder().r#type(CachePointType::Default);
+    if long_ttl {
+        builder = builder.ttl(CacheTtl::OneHour);
+    }
+    builder.build().context("build Bedrock prompt cache point")
+}
+
+fn supports_prompt_caching(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let normalized = model
+        .chars()
+        .map(|character| {
+            if matches!(character, ' ' | '_' | '.' | ':') {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let candidates = [&model, &normalized];
+    let has_claude_reference = candidates
+        .iter()
+        .any(|candidate| candidate.contains("claude"));
+    if !has_claude_reference {
+        return read_env("AWS_BEDROCK_FORCE_CACHE").as_deref() == Some("1");
+    }
+
+    candidates.iter().any(|candidate| {
+        candidate.contains("fable-5")
+            || candidate.contains("opus-5")
+            || candidate.contains("sonnet-5")
+            || candidate.contains("haiku-5")
+            || candidate.contains("-4-")
+            || candidate.contains("claude-3-7-sonnet")
+            || candidate.contains("claude-3-5-haiku")
+    })
 }
 
 fn build_tool_config(tools: &[ToolSpec]) -> Result<ToolConfiguration> {
@@ -500,15 +556,11 @@ fn normalize_tool_call_id(id: &str) -> String {
         .collect()
 }
 
-fn map_stop_reason(reason: Option<&StopReason>) -> Result<()> {
+fn map_stop_reason(reason: Option<&StopReason>) -> Result<&'static str> {
     match reason.map(StopReason::as_str) {
-        Some(
-            "end_turn"
-            | "stop_sequence"
-            | "max_tokens"
-            | "model_context_window_exceeded"
-            | "tool_use",
-        ) => Ok(()),
+        Some("end_turn" | "stop_sequence") => Ok("stop"),
+        Some("max_tokens" | "model_context_window_exceeded") => Ok("length"),
+        Some("tool_use") => Ok("toolUse"),
         Some(other) => bail!("Provider stopped with: {other}"),
         None => bail!("Bedrock stream ended without a stop reason"),
     }
