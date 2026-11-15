@@ -14,9 +14,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHeaders, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderResponseBody, ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
+    CacheRetention, ClientIdentity, MistralPromptMode, MistralReasoningEffort, ProviderCallContext,
+    ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderUsage,
+    StandardUserAgent, ThinkingLevel, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
@@ -600,38 +601,52 @@ fn apply_mistral_reasoning(
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
 ) -> Result<()> {
-    let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
-        // Pi clamps reasoning requests to "off" for models that do not advertise
-        // reasoning, so they produce no Mistral-specific reasoning fields.
-        return Ok(());
-    };
-
-    if let Some(level_map) = model.thinking_level_map.as_ref() {
-        let level = options
-            .reasoning
-            .map(|level| clamp_mistral_thinking_level(level, level_map))
-            .unwrap_or("off");
-        let effort = if level != "off" {
-            level_map
-                .get(level)
-                .and_then(Clone::clone)
-                .unwrap_or_else(|| "high".to_owned())
-        } else {
-            // Pi sends a mapped "off" value by default when a model defines one.
-            let Some(effort) = level_map.get(level).and_then(Clone::clone) else {
-                return Ok(());
+    if let Some(model) = model.filter(|model| model.capabilities.reasoning) {
+        if let Some(level_map) = model.thinking_level_map.as_ref() {
+            let level = options
+                .reasoning
+                .map(|level| clamp_mistral_thinking_level(level, level_map))
+                .unwrap_or("off");
+            let effort = if level != "off" {
+                level_map
+                    .get(level)
+                    .and_then(Clone::clone)
+                    .unwrap_or_else(|| "high".to_owned())
+            } else {
+                // Pi sends a mapped "off" value by default when a model defines one.
+                let Some(effort) = level_map.get(level).and_then(Clone::clone) else {
+                    return apply_explicit_mistral_reasoning(request, options);
+                };
+                effort
             };
-            effort
-        };
-        if !matches!(effort.as_str(), "none" | "low" | "medium" | "high" | "max") {
-            bail!(
-                "Mistral model {:?} maps reasoning to unsupported effort {effort:?}",
-                model.id
-            );
+            if !matches!(effort.as_str(), "none" | "low" | "medium" | "high" | "max") {
+                bail!(
+                    "Mistral model {:?} maps reasoning to unsupported effort {effort:?}",
+                    model.id
+                );
+            }
+            request["reasoningEffort"] = json!(effort);
+        } else if options.reasoning.is_some() {
+            request["promptMode"] = json!("reasoning");
         }
-        request["reasoningEffort"] = json!(effort);
-    } else if options.reasoning.is_some() {
-        request["promptMode"] = json!("reasoning");
+    }
+
+    apply_explicit_mistral_reasoning(request, options)?;
+    Ok(())
+}
+
+/// Apply the native Mistral fields after provider-neutral reasoning so explicit
+/// values override an inferred value for that field. The two native fields are
+/// independent and may both be present, as they are in Pi's Mistral payload.
+fn apply_explicit_mistral_reasoning(
+    request: &mut Value,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    if let Some(prompt_mode) = options.mistral_prompt_mode {
+        request["promptMode"] = serde_json::to_value(prompt_mode)?;
+    }
+    if let Some(reasoning_effort) = options.mistral_reasoning_effort {
+        request["reasoningEffort"] = serde_json::to_value(reasoning_effort)?;
     }
     Ok(())
 }

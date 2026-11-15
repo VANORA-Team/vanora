@@ -52,13 +52,14 @@ pub use model_catalog::{
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
-    GoogleThinkingOptions, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook,
-    PreferredTransport, ProviderApi, ProviderBodySender, ProviderCallContext, ProviderEnv,
-    ProviderHeaders, ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderKind, ProviderRequestOptions, ProviderResponse,
-    ProviderResponseBody, ProviderSpec, ProviderTransport, ProviderTransportError, SamplingParams,
-    SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets,
-    ThinkingLevel, ToolChoice, UserAgentMode, all_providers, resolve_pi_credential_token,
+    GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
+    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderApi, ProviderBodySender,
+    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderKind, ProviderRequestOptions,
+    ProviderResponse, ProviderResponseBody, ProviderSpec, ProviderTransport,
+    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
+    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode, all_providers,
+    resolve_pi_credential_token,
 };
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,

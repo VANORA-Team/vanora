@@ -195,6 +195,30 @@ pub enum ThinkingLevel {
     Max,
 }
 
+/// Native `prompt_mode` setting accepted by Mistral Conversations.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MistralPromptMode {
+    /// Enable Mistral's reasoning prompt mode.
+    Reasoning,
+}
+
+/// Native `reasoning_effort` setting accepted by Mistral Conversations.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MistralReasoningEffort {
+    /// Disable model reasoning.
+    None,
+    /// Low reasoning effort.
+    Low,
+    /// Medium reasoning effort.
+    Medium,
+    /// High reasoning effort.
+    High,
+    /// Maximum reasoning effort.
+    Max,
+}
+
 /// Thinking levels accepted by Google's Gemini generation API.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -471,6 +495,11 @@ pub struct ProviderRequestOptions {
     pub tool_choice: Option<ToolChoice>,
     /// Provider-neutral reasoning effort.
     pub reasoning: Option<ThinkingLevel>,
+    /// Mistral-native prompt mode. Overrides the mode inferred from `reasoning`.
+    pub mistral_prompt_mode: Option<MistralPromptMode>,
+    /// Mistral-native reasoning effort, including an explicit `none` value.
+    /// Overrides the effort inferred from `reasoning`.
+    pub mistral_reasoning_effort: Option<MistralReasoningEffort>,
     /// Google-specific enabled/budget/level thinking controls.
     pub google_thinking: Option<GoogleThinkingOptions>,
     /// Custom token budgets for token-based reasoning APIs.
@@ -552,6 +581,8 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("transport", &self.transport)
             .field("tool_choice", &self.tool_choice)
             .field("reasoning", &self.reasoning)
+            .field("mistral_prompt_mode", &self.mistral_prompt_mode)
+            .field("mistral_reasoning_effort", &self.mistral_reasoning_effort)
             .field("google_thinking", &self.google_thinking)
             .field("thinking_budgets", &self.thinking_budgets)
             .field("cache_retention", &self.cache_retention)
@@ -671,6 +702,12 @@ impl ProviderRequestOptions {
         }
         if self.reasoning.is_some() {
             names.push("reasoning");
+        }
+        if self.mistral_prompt_mode.is_some() {
+            names.push("mistral_prompt_mode");
+        }
+        if self.mistral_reasoning_effort.is_some() {
+            names.push("mistral_reasoning_effort");
         }
         if self.google_thinking.is_some() {
             names.push("google_thinking");

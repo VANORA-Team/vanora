@@ -47,12 +47,13 @@ pub use credentials::resolve_pi_credential_token;
 pub use request::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
-    GoogleThinkingOptions, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook,
-    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
-    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
-    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
-    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
+    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderBodySender,
+    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderResponseBody, ProviderTransport, ProviderTransportError, SamplingParams, SecretString,
+    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {
@@ -576,6 +577,8 @@ impl ProviderClient {
                 "max_tokens",
                 "tool_choice",
                 "reasoning",
+                "mistral_prompt_mode",
+                "mistral_reasoning_effort",
                 "cache_retention",
                 "session_id",
             ],
