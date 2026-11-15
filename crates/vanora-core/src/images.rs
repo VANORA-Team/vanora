@@ -830,7 +830,7 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
     // JavaScript's `/^data:([^;]+);base64,(.+)$/` permits a final line
     // terminator because `$` may match immediately before it. The captured
     // base64 data excludes that terminator.
-    let data = ["\n", "\r", "\u{2028}", "\u{2029}"]
+    let data = ["\r\n", "\n", "\r", "\u{2028}", "\u{2029}"]
         .into_iter()
         .find_map(|suffix| data.strip_suffix(suffix))
         .unwrap_or(data);
@@ -900,21 +900,48 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
 
 fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed
-        .as_ref()
-        .and_then(|value| value.get("error"))
-        .filter(|error| {
-            error.is_object() && !error.as_object().is_some_and(serde_json::Map::is_empty)
-        });
-    if let Some(error) = error {
-        // The OpenAI SDK exposes the response's `error` object on APIError.error;
-        // Pi's normalizeProviderError serializes that object and prefixes status.
-        return format!("{status}: {}", truncate_error_body(&error.to_string()));
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    if let Some(error) = error.filter(|error| is_javascript_truthy(error)) {
+        let serialized = error.to_string();
+        let message = error
+            .get("message")
+            .filter(|message| is_javascript_truthy(message))
+            .map_or_else(
+                || serialized.clone(),
+                |message| match message {
+                    Value::String(message) => message.clone(),
+                    other => other.to_string(),
+                },
+            );
+        let sdk_message = format!("{status} {message}");
+
+        // The OpenAI SDK puts `response.error` on APIError.error. Pi keeps the
+        // SDK message when it already contains the JSON body; otherwise it
+        // formats the parsed object as `status: body`.
+        if let Value::Object(object) = error
+            && !object.is_empty()
+        {
+            let truncated = truncate_error_body(&serialized);
+            if !sdk_message.contains(&truncated) {
+                return format!("{status}: {truncated}");
+            }
+        }
+        return sdk_message;
     }
 
     // With no parsed error object, the OpenAI SDK's APIError message is its
     // status plus the standard no-body marker, which Pi preserves verbatim.
     format!("{status} status code (no body)")
+}
+
+fn is_javascript_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }
 
 fn truncate_error_body(body: &str) -> String {
