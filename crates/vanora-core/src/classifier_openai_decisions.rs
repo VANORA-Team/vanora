@@ -33,8 +33,10 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
+            let request_timestamp = now_ms();
             with_signal(options.signal.as_ref(), async {
                 let mut result = empty_result(model);
+                result.timestamp = request_timestamp;
                 match classify_request(model, context, options).await {
                     Ok(body) => {
                         if let Some(object) = body.as_object() {
@@ -61,7 +63,13 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
                 result
             })
             .await
-            .unwrap_or_else(|| aborted_result(model))
+            .unwrap_or_else(|| {
+                let mut result = aborted_result(model);
+                // Pi's adapter catches AbortError and keeps it on the result as an error message.
+                result.timestamp = request_timestamp;
+                result.error_message = Some("Request aborted".to_owned());
+                result
+            })
         })
     }
 }
@@ -111,17 +119,14 @@ async fn classify_request(
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                let message = if error.is_timeout() {
-                    options
-                        .timeout
-                        .map(|timeout| format!("Request timed out after {}ms", timeout.as_millis()))
-                        .unwrap_or_else(|| format!("{LABEL} API request failed: {error}"))
-                } else {
-                    format!("{LABEL} API request failed: {error}")
-                };
+                let timeout_message = options
+                    .timeout
+                    .filter(|_| error.is_timeout())
+                    .map(|timeout| format!("Request timed out after {}ms", timeout.as_millis()));
+                let message = timeout_message.clone().unwrap_or_else(|| error.to_string());
                 // Pi's shared retry helper retries timeout errors, while ordinary fetch/network
                 // errors have no provider status and are returned immediately.
-                if retry_index >= max_retries || error.is_builder() || !error.is_timeout() {
+                if retry_index >= max_retries || error.is_builder() || timeout_message.is_none() {
                     return Err(message);
                 }
                 pause_before_retry(retry_index, None, options.max_retry_delay, &message)
@@ -133,12 +138,28 @@ async fn classify_request(
         };
 
         if response.status().is_success() {
-            let body_text = response
-                .text()
-                .await
-                .map_err(|error| format!("read {LABEL} API response: {error}"))?;
-            return serde_json::from_str::<Value>(&body_text)
-                .map_err(|error| format!("parse {LABEL} API response: {error}"));
+            let body_text = match response.text().await {
+                Ok(body_text) => body_text,
+                Err(error) => {
+                    if let Some(timeout) = options.timeout.filter(|_| error.is_timeout()) {
+                        let message = format!("Request timed out after {}ms", timeout.as_millis());
+                        if retry_index < max_retries {
+                            pause_before_retry(
+                                retry_index,
+                                None,
+                                options.max_retry_delay,
+                                &message,
+                            )
+                            .await?;
+                            retry_index += 1;
+                            continue;
+                        }
+                        return Err(message);
+                    }
+                    return Err(error.to_string());
+                }
+            };
+            return serde_json::from_str::<Value>(&body_text).map_err(|error| error.to_string());
         }
 
         let status = response.status();
@@ -148,10 +169,22 @@ async fn classify_request(
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body_text = response
-            .text()
-            .await
-            .map_err(|error| format!("read {LABEL} API error response: {error}"))?;
+        let body_text = match response.text().await {
+            Ok(body_text) => body_text,
+            Err(error) => {
+                if let Some(timeout) = options.timeout.filter(|_| error.is_timeout()) {
+                    let message = format!("Request timed out after {}ms", timeout.as_millis());
+                    if retry_index < max_retries {
+                        pause_before_retry(retry_index, None, options.max_retry_delay, &message)
+                            .await?;
+                        retry_index += 1;
+                        continue;
+                    }
+                    return Err(message);
+                }
+                return Err(error.to_string());
+            }
+        };
 
         if status == StatusCode::GATEWAY_TIMEOUT {
             return Err(format!(
@@ -212,12 +245,10 @@ fn endpoint(base_url: &str) -> Result<Url, String> {
 }
 
 fn resolve_api_key(model: &ClassifierModel, options: &ClassifierOptions) -> Option<String> {
-    if let Some(api_key) = options
-        .api_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-    {
-        return Some(api_key.to_owned());
+    if let Some(api_key) = options.api_key.as_deref() {
+        // Pi's adapter uses a truthiness check: an empty explicit key fails auth, while a
+        // whitespace-only key is still passed through unchanged.
+        return (!api_key.is_empty()).then(|| api_key.to_owned());
     }
 
     // Match provider env-key resolution for direct classifier calls: request-scoped values win
@@ -227,13 +258,9 @@ fn resolve_api_key(model: &ClassifierModel, options: &ClassifierOptions) -> Opti
         options
             .env
             .get(*name)
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| !value.is_empty())
             .cloned()
-            .or_else(|| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            })
+            .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
     })
 }
 
@@ -243,7 +270,21 @@ fn request_headers(
     api_key: &str,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    for (name, value) in identity_headers(model, options.identity.as_ref()) {
+    let mut identity = identity_headers(model, options.identity.as_ref());
+    let host = Url::parse(&model.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    // Pi's identity helper matches these providers by URL hostname, not substring.
+    if model.provider != "nvidia" && host.as_deref() != Some("integrate.api.nvidia.com") {
+        identity.retain(|name, _| !name.eq_ignore_ascii_case("x-billing-invoke-origin"));
+    }
+    if model.provider != "opencode"
+        && model.provider != "opencode-go"
+        && host.as_deref() != Some("opencode.ai")
+    {
+        identity.retain(|name, _| !name.eq_ignore_ascii_case("x-opencode-client"));
+    }
+    for (name, value) in identity {
         insert_header(&mut headers, &name, &value)?;
     }
     insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
@@ -495,7 +536,21 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 fn parse_finite_f64(value: &str) -> Option<f64> {
-    value.parse::<f64>().ok().filter(|value| value.is_finite())
+    let value = value.trim_start();
+    value
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .find_map(|end| {
+            value[..end]
+                .trim_end()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
 }
 
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
@@ -559,12 +614,20 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
 }
 
 fn truncate_error_body(body: &str) -> String {
-    let mut chars = body.chars();
-    let prefix = chars
-        .by_ref()
-        .take(MAX_ERROR_BODY_CHARS)
-        .collect::<String>();
-    let remaining = chars.count();
+    // Pi measures this cap in JavaScript UTF-16 code units. Rust strings cannot contain an
+    // isolated surrogate, so keep complete Unicode scalars while respecting the same cap.
+    let total_units = body.encode_utf16().count();
+    let mut prefix = String::new();
+    let mut used_units = 0;
+    for character in body.chars() {
+        let units = character.len_utf16();
+        if used_units + units > MAX_ERROR_BODY_CHARS {
+            break;
+        }
+        prefix.push(character);
+        used_units += units;
+    }
+    let remaining = total_units.saturating_sub(used_units);
     if remaining == 0 {
         prefix
     } else {
