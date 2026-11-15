@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,14 +16,18 @@ use anyhow::{Context, Result, bail};
 use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
 use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value, json};
+use tokio::sync::OnceCell;
 
 use crate::{
-    ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
 
-use super::{google_usage, stream_sse};
+use super::{
+    google_genai::{GoogleRequestAuth, GoogleSseReader, response_metadata, send_google_request},
+    google_usage,
+};
 
 const API_VERSION: &str = "v1";
 const VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
@@ -42,7 +47,7 @@ pub(crate) struct GoogleVertexProvider {
     pub base_url: Option<String>,
     pub project: Option<String>,
     pub location: Option<String>,
-    adc: Option<AccessTokenCredentials>,
+    adc: Arc<OnceCell<AccessTokenCredentials>>,
 }
 
 impl GoogleVertexProvider {
@@ -68,26 +73,6 @@ impl GoogleVertexProvider {
         let project = project.filter(|value| !value.trim().is_empty());
         let location = location.filter(|value| !value.trim().is_empty());
 
-        let adc = if api_key.is_none() {
-            if project.is_none() {
-                bail!(
-                    "Vertex AI requires a project ID; set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or configure a project"
-                );
-            }
-            if location.is_none() {
-                bail!(
-                    "Vertex AI requires a location; set GOOGLE_CLOUD_LOCATION or configure a location"
-                );
-            }
-            Some(
-                Builder::default()
-                    .build_access_token_credentials()
-                    .context("load Google Application Default Credentials")?,
-            )
-        } else {
-            None
-        };
-
         Ok(Self {
             client,
             model,
@@ -95,7 +80,7 @@ impl GoogleVertexProvider {
             base_url,
             project,
             location,
-            adc,
+            adc: Arc::new(OnceCell::new()),
         })
     }
 
@@ -110,6 +95,13 @@ impl GoogleVertexProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Google Vertex request was aborted");
+        }
         validate_vertex_options(options, tools)?;
         let model_record = find_model("google-vertex", &self.model);
         let mut body = Map::new();
@@ -163,38 +155,86 @@ impl GoogleVertexProvider {
                     json!({"functionCallingConfig": {"mode": mode}}),
                 );
             }
-        } else if matches!(
-            options.tool_choice.as_ref(),
-            Some(ToolChoice::Function { .. })
-        ) {
-            bail!("Google Vertex does not support selecting a named function with tool_choice");
         }
 
         // Pi disables automatic continuation in the SDK. A direct REST request
         // performs one stream request and therefore has no hidden continuation.
-        let endpoint = self.stream_endpoint()?;
-        let request = self
-            .client
-            .post(endpoint)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&Value::Object(body));
-        let request = if self.api_key.is_empty() {
+        let mut body = Value::Object(body);
+        let call_context = ProviderCallContext {
+            provider: "google-vertex".to_owned(),
+            api: "google-vertex".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut body, &call_context).await?;
+        }
+        let api_key = options.api_key.as_ref().map_or_else(
+            || valid_api_key(&self.api_key),
+            |key| valid_api_key(key.expose_secret()),
+        );
+        let project = self
+            .project
+            .clone()
+            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_PROJECT"))
+            .or_else(|| request_env_value(options, "GCLOUD_PROJECT"));
+        let location = self
+            .location
+            .clone()
+            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_LOCATION"));
+        if api_key.is_none() {
+            project
+                .as_deref()
+                .context("Vertex AI requires a project ID")?;
+            location
+                .as_deref()
+                .context("Vertex AI requires a location")?;
+        }
+        let endpoint =
+            self.stream_endpoint(api_key.is_some(), project.as_deref(), location.as_deref())?;
+        let access_token = if api_key.is_none() {
             let credentials = self
                 .adc
-                .as_ref()
-                .context("Vertex ADC credentials were not initialized")?;
-            let token = credentials
-                .access_token()
-                .await
-                .context("obtain Google Application Default Credentials access token")?;
-            request.bearer_auth(token.token)
+                .get_or_try_init(|| async {
+                    Builder::default()
+                        .build_access_token_credentials()
+                        .context("load Google Application Default Credentials")
+                })
+                .await?;
+            let token = if let Some(signal) = options.signal.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Google Vertex request was aborted"),
+                    token = credentials.access_token() => token,
+                }
+            } else {
+                credentials.access_token().await
+            }
+            .context("obtain Google Application Default Credentials access token")?;
+            Some(token.token)
         } else {
-            request.header("x-goog-api-key", &self.api_key)
+            None
         };
-        let response = request
-            .send()
-            .await
-            .context("send Google Vertex AI request")?;
+        let auth = match (api_key.as_deref(), access_token.as_deref()) {
+            (Some(api_key), _) => GoogleRequestAuth::ApiKey(api_key),
+            (_, Some(token)) => GoogleRequestAuth::Bearer(token),
+            _ => unreachable!("Vertex auth is either an API key or an ADC token"),
+        };
+        let response = send_google_request(
+            &self.client,
+            endpoint,
+            auth,
+            &body,
+            options,
+            self.base_url
+                .as_deref()
+                .unwrap_or("https://aiplatform.googleapis.com"),
+            "Google Vertex AI",
+        )
+        .await?;
+        if let Some(hook) = options.on_response.as_ref() {
+            let metadata = response_metadata(&response);
+            hook(&metadata, &call_context).await?;
+        }
         let response = check_vertex_response(response).await?;
 
         let mut text = String::new();
@@ -203,12 +243,16 @@ impl GoogleVertexProvider {
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
+        let mut stream = GoogleSseReader::new(response);
+        while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
-                return Ok(());
+                continue;
             }
             let payload: Value =
-                serde_json::from_str(event).context("parse Google Vertex AI stream event")?;
+                serde_json::from_str(&event).context("parse Google Vertex AI stream event")?;
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                hook(&payload, &call_context).await?;
+            }
             if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
                 bail!(
                     "Google Vertex AI stream error: {}",
@@ -231,7 +275,7 @@ impl GoogleVertexProvider {
                 .and_then(Value::as_array)
                 .and_then(|candidates| candidates.first())
             else {
-                return Ok(());
+                continue;
             };
 
             if let Some(parts) = candidate
@@ -289,9 +333,7 @@ impl GoogleVertexProvider {
             {
                 finish_reason = Some(reason.to_owned());
             }
-            Ok(())
-        })
-        .await?;
+        }
 
         let reason = finish_reason
             .as_deref()
@@ -331,20 +373,20 @@ impl GoogleVertexProvider {
         })
     }
 
-    fn stream_endpoint(&self) -> Result<Url> {
+    fn stream_endpoint(
+        &self,
+        use_api_key: bool,
+        project: Option<&str>,
+        location: Option<&str>,
+    ) -> Result<Url> {
         let (mut url, include_project_location) = match self.base_url.as_deref() {
             Some(base_url) => (
                 Url::parse(base_url).context("parse Vertex AI base URL")?,
                 false,
             ),
-            None if self.api_key.is_empty() => {
-                self.project
-                    .as_deref()
-                    .context("Vertex AI requires a project ID")?;
-                let location = self
-                    .location
-                    .as_deref()
-                    .context("Vertex AI requires a location")?;
+            None if !use_api_key => {
+                project.context("Vertex AI requires a project ID")?;
+                let location = location.context("Vertex AI requires a location")?;
                 (Url::parse(&vertex_host(location))?, true)
             }
             None => (Url::parse("https://aiplatform.googleapis.com")?, false),
@@ -365,9 +407,9 @@ impl GoogleVertexProvider {
             if include_project_location {
                 segments
                     .push("projects")
-                    .push(self.project.as_deref().expect("validated project"))
+                    .push(project.expect("validated project"))
                     .push("locations")
-                    .push(self.location.as_deref().expect("validated location"));
+                    .push(location.expect("validated location"));
             }
             segments
                 .push("publishers")
@@ -387,29 +429,15 @@ fn validate_vertex_options(options: &ProviderRequestOptions, tools: &[ToolSpec])
     {
         bail!("Google Vertex temperature must be a finite number");
     }
-    if options
-        .sampling_params
-        .as_ref()
-        .is_some_and(|values| !values.is_empty())
+    if !tools.is_empty()
+        && matches!(
+            options.tool_choice.as_ref(),
+            Some(ToolChoice::Function { .. })
+        )
     {
-        bail!("Google Vertex does not support arbitrary sampling_params");
-    }
-    if options
-        .transport
-        .is_some_and(|transport| transport != super::PreferredTransport::Sse)
-    {
-        bail!("Google Vertex only supports the SSE transport");
-    }
-    if matches!(
-        options.tool_choice.as_ref(),
-        Some(ToolChoice::Function { .. })
-    ) {
         bail!(
             "Google Vertex supports tool_choice auto, none, and required, but not named functions"
         );
-    }
-    if options.tool_choice == Some(ToolChoice::Required) && tools.is_empty() {
-        bail!("Google Vertex tool_choice required needs at least one declared tool");
     }
     Ok(())
 }
@@ -431,36 +459,21 @@ fn google_thinking_config(
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
 ) -> Result<Option<Value>> {
-    let has_custom_budgets = options.thinking_budgets.as_ref().is_some_and(|budgets| {
-        budgets.minimal.is_some()
-            || budgets.low.is_some()
-            || budgets.medium.is_some()
-            || budgets.high.is_some()
-    });
     let Some(requested_level) = options.reasoning else {
-        if has_custom_budgets {
-            bail!("Google Vertex thinking_budgets requires an explicit reasoning level");
-        }
         let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
             return Ok(None);
         };
         return disabled_google_thinking_config(model_id, model).map(Some);
     };
 
-    let model = model.context("Google Vertex reasoning requires model capability metadata")?;
-    if !model.capabilities.reasoning {
-        bail!(
-            "Google Vertex model {:?} does not support reasoning",
-            model_id
-        );
-    }
+    let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
+        // Pi silently omits thinkingConfig for models without reasoning support.
+        return Ok(None);
+    };
     let level = clamp_google_thinking_level(model_id, model, requested_level)?;
     let wire_level = resolve_google_thinking_level(model_id, model, level)?;
 
     if uses_google_thinking_level(model_id) {
-        if has_custom_budgets {
-            bail!("Google Vertex thinking_budgets is not supported by models using thinkingLevel");
-        }
         return Ok(Some(json!({
             "includeThoughts": true,
             "thinkingLevel": wire_level.to_ascii_uppercase(),
@@ -717,6 +730,22 @@ fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
 
 fn resolve_api_key(explicit: &str) -> Option<String> {
     valid_api_key(explicit)
+}
+
+fn request_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|env| env.get(name))
+        .cloned()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 fn valid_api_key(value: &str) -> Option<String> {

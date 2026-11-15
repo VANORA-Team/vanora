@@ -5,22 +5,26 @@
 //! client does not need the JavaScript `@google/genai` SDK.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Url};
+use reqwest::{
+    Client, Response, Url,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ProviderRequestOptions, ProviderUsage,
+    ClientIdentity, ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::find_model,
 };
 
-use super::{ThinkingBudgets, ThinkingLevel, ToolChoice, check_response, stream_sse};
+use super::{ThinkingBudgets, ThinkingLevel, ToolChoice, check_response};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,6 +49,13 @@ impl GoogleGenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Google Generative AI request was aborted");
+        }
         let contents = google_contents(messages, &self.model)?;
         let mut body = Map::new();
         body.insert("contents".to_owned(), json!(contents));
@@ -73,8 +84,8 @@ impl GoogleGenAiProvider {
                 Value::Object(generation_config),
             );
         }
-        let function_calling_mode = google_function_calling_mode(options.tool_choice.as_ref())?;
         if !tools.is_empty() {
+            let function_calling_mode = google_function_calling_mode(options.tool_choice.as_ref())?;
             body.insert(
                 "tools".to_owned(),
                 json!([{
@@ -100,18 +111,38 @@ impl GoogleGenAiProvider {
         // The Node SDK's automatic continuation is disabled by Pi. A direct
         // REST request does not do SDK-side continuation, so no extra request
         // or continuation behavior is needed here.
-        let body = Value::Object(body);
+        let mut body = Value::Object(body);
+        let call_context = ProviderCallContext {
+            provider: "google-generative-ai".to_owned(),
+            api: "google-generative-ai".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut body, &call_context).await?;
+        }
         let endpoint = stream_endpoint(&self.base_url, &self.model)?;
-        let response = self
-            .client
-            .post(endpoint)
-            // The Gemini REST stream uses the API-key header and SSE framing.
-            .header("x-goog-api-key", &self.api_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .context("send Google Generative AI request")?;
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|key| key.expose_secret())
+            .unwrap_or(self.api_key.as_str());
+        if api_key.trim().is_empty() {
+            bail!("No API key for provider: google-generative-ai");
+        }
+        let response = send_google_request(
+            &self.client,
+            endpoint,
+            GoogleRequestAuth::ApiKey(api_key),
+            &body,
+            options,
+            &self.base_url,
+            "Google Generative AI",
+        )
+        .await?;
+        if let Some(hook) = options.on_response.as_ref() {
+            let metadata = response_metadata(&response);
+            hook(&metadata, &call_context).await?;
+        }
         let response = check_response(response).await?;
 
         let mut text = String::new();
@@ -120,12 +151,16 @@ impl GoogleGenAiProvider {
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
+        let mut stream = GoogleSseReader::new(response);
+        while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
-                return Ok(());
+                continue;
             }
             let payload: Value =
-                serde_json::from_str(event).context("parse Google Generative AI stream event")?;
+                serde_json::from_str(&event).context("parse Google Generative AI stream event")?;
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                hook(&payload, &call_context).await?;
+            }
             if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
                 bail!(
                     "Google Generative AI stream error: {}",
@@ -148,7 +183,7 @@ impl GoogleGenAiProvider {
                 .and_then(Value::as_array)
                 .and_then(|candidates| candidates.first())
             else {
-                return Ok(());
+                continue;
             };
 
             if let Some(parts) = candidate
@@ -202,9 +237,7 @@ impl GoogleGenAiProvider {
             if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
                 finish_reason = Some(reason.to_owned());
             }
-            Ok(())
-        })
-        .await?;
+        }
 
         let reason = finish_reason
             .as_deref()
@@ -251,6 +284,312 @@ impl GoogleGenAiProvider {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum GoogleRequestAuth<'a> {
+    ApiKey(&'a str),
+    Bearer(&'a str),
+}
+
+pub(super) async fn send_google_request(
+    client: &Client,
+    endpoint: Url,
+    auth: GoogleRequestAuth<'_>,
+    body: &Value,
+    options: &ProviderRequestOptions,
+    base_url: &str,
+    provider_label: &str,
+) -> Result<Response> {
+    let max_retries = options.max_retries.unwrap_or_default();
+    let mut retries = 0_u32;
+    loop {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("{provider_label} request was aborted");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        match auth {
+            GoogleRequestAuth::ApiKey(api_key) => {
+                headers.insert(
+                    HeaderName::from_static("x-goog-api-key"),
+                    HeaderValue::from_str(api_key).context("invalid Google API key header")?,
+                );
+            }
+            GoogleRequestAuth::Bearer(token) => {
+                let authorization = format!("Bearer {token}");
+                headers.insert(
+                    reqwest::header::AUTHORIZATION,
+                    HeaderValue::from_str(&authorization)
+                        .context("invalid Google ADC authorization header")?,
+                );
+            }
+        }
+        for (name, value) in google_identity_headers(base_url, options.identity.as_ref()) {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .context("invalid Google identity header name")?;
+            let value =
+                HeaderValue::from_str(&value).context("invalid Google identity header value")?;
+            headers.insert(name, value);
+        }
+        if let Some(request_headers) = &options.headers {
+            for (name, value) in request_headers {
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid Google request header name {name:?}"))?;
+                let value = HeaderValue::from_str(value.as_deref().unwrap_or(""))
+                    .with_context(|| format!("invalid Google request header value for {name}"))?;
+                headers.insert(name, value);
+            }
+        }
+        let mut request = client.post(endpoint.clone()).json(body).headers(headers);
+        if let Some(timeout_ms) = options.timeout_ms {
+            request = request.timeout(Duration::from_millis(timeout_ms));
+        }
+        let sent = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
+                result = request.send() => result,
+            }
+        } else {
+            request.send().await
+        };
+        match sent {
+            Ok(response) if is_retryable_response(&response) && retries < max_retries => {
+                let delay = retry_delay(&response, retries, options.max_retry_delay_ms)?;
+                retries += 1;
+                drop(response);
+                sleep_before_retry(delay, options.signal.as_ref(), provider_label).await?;
+            }
+            Ok(response) => return Ok(response),
+            Err(error) if retries < max_retries => {
+                let delay = default_retry_delay(retries);
+                if let Some(limit) = options.max_retry_delay_ms.filter(|limit| *limit > 0)
+                    && delay > Duration::from_millis(limit)
+                {
+                    return Err(error).context(format!(
+                        "{provider_label} retry delay exceeds configured maximum"
+                    ));
+                }
+                retries += 1;
+                sleep_before_retry(delay, options.signal.as_ref(), provider_label).await?;
+            }
+            Err(error) => return Err(error).context(format!("send {provider_label} request")),
+        }
+    }
+}
+
+fn is_retryable_response(response: &Response) -> bool {
+    match response
+        .headers()
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            let status = response.status().as_u16();
+            matches!(status, 408 | 409 | 429) || status >= 500
+        }
+    }
+}
+
+fn retry_delay(
+    response: &Response,
+    retry_index: u32,
+    max_retry_delay_ms: Option<u64>,
+) -> Result<Duration> {
+    let server_delay = response
+        .headers()
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .or_else(|| {
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Duration::from_secs)
+        });
+    let delay = server_delay.unwrap_or_else(|| default_retry_delay(retry_index));
+    if let Some(limit) = max_retry_delay_ms.filter(|limit| *limit > 0)
+        && delay > Duration::from_millis(limit)
+    {
+        bail!("Google provider requested a retry delay longer than the configured maximum");
+    }
+    Ok(delay)
+}
+
+fn default_retry_delay(retry_index: u32) -> Duration {
+    Duration::from_millis(500_u64.saturating_mul(1_u64 << retry_index.min(4)))
+}
+
+async fn sleep_before_retry(
+    delay: Duration,
+    signal: Option<&crate::CancellationToken>,
+    provider_label: &str,
+) -> Result<()> {
+    if let Some(signal) = signal {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("{provider_label} request was aborted"),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+        Ok(())
+    }
+}
+
+pub(super) fn google_identity_headers(
+    base_url: &str,
+    identity: Option<&ClientIdentity>,
+) -> BTreeMap<String, String> {
+    let user_agent = match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => {
+            let version = identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!(
+                "vanora/{version} ({}; rust; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
+    };
+    let mut headers = BTreeMap::from([("user-agent".to_owned(), user_agent)]);
+    let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) else {
+        return headers;
+    };
+    let host = Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+        headers.insert("HTTP-Referer".to_owned(), attribution.url.clone());
+        headers.insert("X-OpenRouter-Title".to_owned(), attribution.name.clone());
+        if let Some(categories) = attribution
+            .categories
+            .as_ref()
+            .filter(|values| !values.is_empty())
+        {
+            headers.insert("X-OpenRouter-Categories".to_owned(), categories.join(","));
+        }
+    } else if host == "integrate.api.nvidia.com" {
+        let mut characters = attribution.name.chars();
+        let origin = characters
+            .next()
+            .map(|first| first.to_uppercase().chain(characters).collect::<String>())
+            .unwrap_or_default();
+        headers.insert("X-BILLING-INVOKE-ORIGIN".to_owned(), origin);
+    } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        headers.insert("x-opencode-client".to_owned(), attribution.name.clone());
+    }
+    headers
+}
+
+pub(super) fn response_metadata(response: &Response) -> ProviderResponse {
+    ProviderResponse {
+        status: response.status().as_u16(),
+        headers: response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect(),
+    }
+}
+
+pub(super) struct GoogleSseReader {
+    response: Response,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl GoogleSseReader {
+    pub(super) fn new(response: Response) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    pub(super) async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            if let Some((end, delimiter_len)) = google_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(data) = google_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(data));
+                }
+                continue;
+            }
+            let chunk = if let Some(signal) = signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Google Generative AI request was aborted"),
+                    chunk = self.response.chunk() => chunk.context("read Google Generative AI stream")?,
+                }
+            } else {
+                self.response
+                    .chunk()
+                    .await
+                    .context("read Google Generative AI stream")?
+            };
+            let Some(chunk) = chunk else {
+                self.finished = true;
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = std::mem::take(&mut self.buffer);
+                return Ok(google_frame_data(&String::from_utf8_lossy(&frame)));
+            };
+            self.buffer.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn google_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    (0..buffer.len()).find_map(|index| {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            Some((index, 4))
+        } else if buffer.get(index..index + 2) == Some(b"\n\n") {
+            Some((index, 2))
+        } else {
+            None
+        }
+    })
+}
+
+fn google_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
+}
+
 /// Map Pi's provider-neutral tool selection to Gemini's function-calling mode.
 fn google_function_calling_mode(choice: Option<&ToolChoice>) -> Result<Option<&'static str>> {
     match choice {
@@ -275,9 +614,7 @@ fn google_thinking_config(
         .map(|model| model.capabilities.reasoning)
         .unwrap_or_else(|| infer_google_reasoning_support(model_id));
     if !supports_reasoning {
-        if options.reasoning.is_some() {
-            bail!("Google Generative AI model {model_id:?} does not support reasoning options");
-        }
+        // Pi only adds thinkingConfig when the model advertises reasoning.
         return Ok(None);
     }
 
