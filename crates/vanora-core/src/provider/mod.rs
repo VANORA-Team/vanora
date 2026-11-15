@@ -130,7 +130,17 @@ impl ProviderClient {
             ),
         };
         if api_key.is_empty()
-            && !matches!(api, ChatApi::BedrockConverseStream | ChatApi::GoogleVertex)
+            && !matches!(
+                api,
+                ChatApi::OpenAiResponses
+                    | ChatApi::OpenAiCompletions
+                    | ChatApi::AzureOpenAiResponses
+                    | ChatApi::OpenAiCodexResponses
+                    | ChatApi::BedrockConverseStream
+                    | ChatApi::GoogleVertex
+                    | ChatApi::MistralConversations
+                    | ChatApi::PiMessages
+            )
         {
             bail!("provider API credential is empty");
         }
@@ -172,16 +182,26 @@ impl ProviderClient {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
                 let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
-                let is_chatgpt_sign_in = kind.id() == "openai"
-                    && base_url == "https://api.openai.com/v1"
-                    && !api_key.starts_with("sk-");
+                let client = Client::builder()
+                    .build()
+                    .context("create OpenAI Responses client")?;
                 Self::OpenAiResponses(OpenAiProvider {
                     client,
+                    provider: kind.id().to_owned(),
                     model: model.to_owned(),
                     base_url,
                     api_key,
+                    model_headers: model_headers.clone(),
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
                     supports_max_output_tokens,
-                    is_chatgpt_sign_in,
                 })
             }
             ChatApi::OpenAiCompletions => {
@@ -209,6 +229,12 @@ impl ProviderClient {
                     base_url,
                     api_key,
                     model_headers: model_headers.clone(),
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
                 })
             }
             ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
@@ -303,9 +329,25 @@ impl ProviderClient {
         F: FnMut(&str) -> Result<()>,
     {
         let supported_options: &[&str] = match self {
-            Self::OpenAiResponses(_) => &["temperature", "max_tokens", "tool_choice"],
+            Self::OpenAiResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "on_payload",
+                "on_response",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+            ],
             Self::OpenAiCompletions(_) => &[
                 "api_key",
+                "env",
                 "headers",
                 "identity",
                 "timeout_ms",
@@ -313,6 +355,8 @@ impl ProviderClient {
                 "max_tokens",
                 "sampling_params",
                 "tool_choice",
+                "cache_retention",
+                "session_id",
             ],
             Self::Anthropic(_) => &[
                 "temperature",
@@ -338,13 +382,35 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
+            Self::OpenAiCodexResponses(_) => &[
+                "api_key",
+                "temperature",
+                "tool_choice",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+            ],
             Self::AzureResponses(_) => &[
                 "api_key",
                 "temperature",
                 "max_tokens",
                 "tool_choice",
                 "reasoning",
+                "sampling_params",
                 "session_id",
+            ],
+            Self::Bedrock(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "on_response",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "cache_retention",
             ],
             Self::Mistral(_) => &[
                 "api_key",
@@ -390,14 +456,20 @@ impl ProviderClient {
                     .await
             }
             Self::OpenAiCodexResponses(provider) => {
-                provider.complete(model, system, tools, on_text).await
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
             }
             Self::AzureResponses(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::Bedrock(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::Bedrock(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
             Self::Anthropic(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)

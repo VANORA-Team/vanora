@@ -1,13 +1,20 @@
 //! OpenAI Responses API streaming adapter.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, header::ACCEPT};
+use reqwest::{
+    Client,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderRequestOptions, ProviderUsage, ToolChoice,
+    CacheRetention, ClientIdentity, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -15,11 +22,15 @@ use super::{check_response, stream_sse};
 
 pub(crate) struct OpenAiProvider {
     pub client: Client,
+    pub provider: String,
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub model_headers: HeaderMap,
+    pub compat: Option<Value>,
+    pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    pub supports_reasoning: bool,
     pub supports_max_output_tokens: bool,
-    pub is_chatgpt_sign_in: bool,
 }
 
 impl OpenAiProvider {
@@ -34,24 +45,20 @@ impl OpenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(crate::provider::SecretString::expose_secret)
+            .unwrap_or(&self.api_key);
+        let is_chatgpt_sign_in = self.provider == "openai"
+            && self.base_url == "https://api.openai.com/v1"
+            && !api_key.starts_with("sk-");
         if options
             .temperature
             .is_some_and(|temperature| !temperature.is_finite())
         {
             bail!("OpenAI Responses temperature must be a finite number");
         }
-        if options.temperature.is_some() && self.is_chatgpt_sign_in {
-            bail!("OpenAI Responses ChatGPT sign-in does not support the temperature option");
-        }
-        if options.max_tokens.is_some_and(|max_tokens| max_tokens > 0)
-            && !self.supports_max_output_tokens
-        {
-            bail!("OpenAI Responses model does not support the max_tokens option");
-        }
-        if options.max_tokens.is_some_and(|max_tokens| max_tokens > 0) && self.is_chatgpt_sign_in {
-            bail!("OpenAI Responses ChatGPT sign-in does not support the max_tokens option");
-        }
-
         let messages = prepare_responses_messages(messages);
         let mut input = Vec::with_capacity(messages.len() + 1);
         if !system.is_empty() {
@@ -152,27 +159,76 @@ impl OpenAiProvider {
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
         }
-        if let Some(temperature) = options.temperature {
+        if let Some(temperature) = options.temperature.filter(|_| !is_chatgpt_sign_in) {
             request_body["temperature"] = json!(temperature);
         }
-        if let Some(max_tokens) = options.max_tokens.filter(|max_tokens| *max_tokens > 0) {
+        if let Some(max_tokens) = options
+            .max_tokens
+            .filter(|max_tokens| *max_tokens > 0 && self.supports_max_output_tokens)
+            .filter(|_| !is_chatgpt_sign_in)
+        {
             // Pi clamps this field because Responses rejects values below 16.
             request_body["max_output_tokens"] = json!(max_tokens.max(16));
         }
         if let Some(tool_choice) = &options.tool_choice {
             request_body["tool_choice"] = responses_tool_choice(tool_choice);
         }
+        apply_responses_options(
+            &mut request_body,
+            self.provider.as_str(),
+            self.supports_reasoning,
+            self.thinking_level_map.as_ref(),
+            self.compat.as_ref(),
+            options,
+            is_chatgpt_sign_in,
+        )?;
 
         let endpoint = format!("{}/responses", self.base_url);
-        let response = self
+        let call_context = crate::provider::ProviderCallContext {
+            provider: self.provider.clone(),
+            api: "openai-responses".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(on_payload) = &options.on_payload {
+            on_payload(&mut request_body, &call_context).await?;
+        }
+        let headers = responses_headers(
+            &self.provider,
+            &self.base_url,
+            &self.model_headers,
+            self.compat.as_ref(),
+            options.identity.as_ref(),
+            options,
+            api_key,
+        )?;
+        let mut request = self
             .client
             .post(endpoint)
-            .bearer_auth(&self.api_key)
-            .header(ACCEPT, "text/event-stream")
-            .json(&request_body)
+            .headers(headers)
+            .json(&request_body);
+        if let Some(timeout_ms) = options.timeout_ms {
+            request = request.timeout(Duration::from_millis(timeout_ms));
+        }
+        let response = request
             .send()
             .await
             .context("send OpenAI Responses request")?;
+        if let Some(on_response) = &options.on_response {
+            let response_metadata = ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect(),
+            };
+            on_response(&response_metadata, &call_context).await?;
+        }
         let response = check_response(response).await?;
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
@@ -615,6 +671,326 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("required"),
         ToolChoice::Function { name } => json!({"type": "function", "name": name}),
+    }
+}
+
+fn apply_responses_options(
+    request_body: &mut Value,
+    provider: &str,
+    supports_reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    compat: Option<&Value>,
+    options: &ProviderRequestOptions,
+    is_chatgpt_sign_in: bool,
+) -> Result<()> {
+    let retention = resolve_responses_cache_retention(options);
+    let prompt_cache_key_mode = compat
+        .and_then(|compat| compat.get("promptCacheKeyMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    if retention != CacheRetention::None && prompt_cache_key_mode != "disabled" {
+        if let Some(session_id) = options.session_id.as_deref() {
+            request_body["prompt_cache_key"] = json!(clamp_responses_prompt_cache_key(session_id));
+        }
+    }
+
+    if !is_chatgpt_sign_in {
+        let supports_long_retention = compat
+            .and_then(|compat| compat.get("supportsLongCacheRetention"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let supports_explicit_cache_mode = compat
+            .and_then(|compat| compat.get("supportsExplicitPromptCacheMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if supports_explicit_cache_mode {
+            match retention {
+                CacheRetention::None => {
+                    request_body["prompt_cache_options"] = json!({"mode": "explicit"});
+                }
+                CacheRetention::Long if supports_long_retention => {
+                    request_body["prompt_cache_options"] = json!({"ttl": "30m"});
+                }
+                CacheRetention::Short | CacheRetention::Long => {}
+            }
+        } else if retention == CacheRetention::Long && supports_long_retention {
+            request_body["prompt_cache_retention"] = json!("24h");
+        }
+    }
+
+    if supports_reasoning {
+        let effort = options
+            .reasoning
+            .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map));
+        if let Some(effort) = effort {
+            request_body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+            request_body["include"] = json!(["reasoning.encrypted_content"]);
+        } else if provider != "github-copilot"
+            && !matches!(
+                thinking_level_map.and_then(|map| map.get("off")),
+                Some(None)
+            )
+        {
+            let off = thinking_level_map
+                .and_then(|map| map.get("off"))
+                .and_then(Option::as_deref)
+                .unwrap_or("none");
+            request_body["reasoning"] = json!({"effort": off});
+        }
+        if provider == "xai" {
+            request_body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+    }
+
+    if let Some(sampling_params) = &options.sampling_params {
+        let body = request_body
+            .as_object_mut()
+            .context("OpenAI Responses request payload must be a JSON object")?;
+        for (name, value) in sampling_params {
+            body.insert(name.clone(), value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
+    if let Some(retention) = options.cache_retention {
+        return retention;
+    }
+    let configured = options
+        .env
+        .as_ref()
+        .and_then(|env| env.get("VANORA_CACHE_RETENTION"))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var("VANORA_CACHE_RETENTION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    if configured.as_deref() == Some("none") {
+        return CacheRetention::None;
+    }
+    if configured.as_deref() == Some("long") {
+        return CacheRetention::Long;
+    }
+    let pi_configured = options
+        .env
+        .as_ref()
+        .and_then(|env| env.get("PI_CACHE_RETENTION"))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var("PI_CACHE_RETENTION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    if pi_configured.as_deref() == Some("long") {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
+fn clamp_responses_prompt_cache_key(value: &str) -> String {
+    value.chars().take(64).collect()
+}
+
+fn clamp_responses_reasoning(
+    requested: ThinkingLevel,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<String> {
+    let levels = [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::Xhigh,
+        ThinkingLevel::Max,
+    ];
+    let requested_index = levels.iter().position(|level| *level == requested)?;
+    let is_supported = |level: ThinkingLevel| {
+        let key = responses_thinking_level_key(level);
+        match thinking_level_map.and_then(|map| map.get(key)) {
+            Some(None) => false,
+            Some(Some(_)) => true,
+            None => !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max),
+        }
+    };
+    let level = levels
+        .iter()
+        .skip(requested_index)
+        .copied()
+        .find(|level| is_supported(*level))
+        .or_else(|| {
+            levels[..requested_index]
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| is_supported(*level))
+        })?;
+    let key = responses_thinking_level_key(level);
+    Some(
+        thinking_level_map
+            .and_then(|map| map.get(key))
+            .and_then(Option::as_deref)
+            .unwrap_or(key)
+            .to_owned(),
+    )
+}
+
+fn responses_thinking_level_key(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn responses_headers(
+    provider: &str,
+    base_url: &str,
+    model_headers: &HeaderMap,
+    compat: Option<&Value>,
+    identity: Option<&ClientIdentity>,
+    options: &ProviderRequestOptions,
+    api_key: &str,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_responses_header(
+        &mut headers,
+        USER_AGENT.as_str(),
+        &responses_user_agent(identity),
+    )?;
+    insert_responses_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
+    insert_responses_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
+    if !api_key.is_empty() {
+        insert_responses_header(
+            &mut headers,
+            AUTHORIZATION.as_str(),
+            &format!("Bearer {api_key}"),
+        )?;
+    }
+
+    if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        if provider == "openrouter" || host.ends_with("openrouter.ai") {
+            insert_responses_header(&mut headers, "HTTP-Referer", &attribution.url)?;
+            insert_responses_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
+            if let Some(categories) = attribution
+                .categories
+                .as_ref()
+                .filter(|values| !values.is_empty())
+            {
+                insert_responses_header(
+                    &mut headers,
+                    "X-OpenRouter-Categories",
+                    &categories.join(","),
+                )?;
+            }
+        } else if provider == "nvidia" || host == "integrate.api.nvidia.com" {
+            let mut chars = attribution.name.chars();
+            let origin = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            insert_responses_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+        } else if provider == "opencode" || host == "opencode.ai" || host.ends_with(".opencode.ai")
+        {
+            insert_responses_header(&mut headers, "x-opencode-client", &attribution.name)?;
+        }
+    }
+
+    for (name, value) in model_headers {
+        headers.insert(name.clone(), value.clone());
+    }
+
+    if let Some(session_id) = options.session_id.as_deref()
+        && resolve_responses_cache_retention(options) != CacheRetention::None
+    {
+        let session_affinity_format = compat
+            .and_then(|compat| compat.get("sessionAffinityFormat"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                if provider == "openrouter" || base_url.contains("openrouter.ai") {
+                    "openrouter"
+                } else {
+                    "openai"
+                }
+            });
+        match session_affinity_format {
+            "openrouter" => insert_responses_header(&mut headers, "x-session-id", session_id)?,
+            "openai-nosession" => {
+                insert_responses_header(&mut headers, "x-client-request-id", session_id)?;
+            }
+            _ => {
+                insert_responses_header(&mut headers, "session-id", session_id)?;
+                insert_responses_header(&mut headers, "x-client-request-id", session_id)?;
+            }
+        }
+    }
+
+    if let Some(overrides) = &options.headers {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid OpenAI Responses header name {name:?}"))?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for OpenAI Responses header {name}"))?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+
+    let has_authorization = header_has_nonempty_value(&headers, AUTHORIZATION.as_str());
+    let has_cloudflare_auth = header_has_nonempty_value(&headers, "cf-aig-authorization");
+    if api_key.is_empty() && !has_authorization && has_cloudflare_auth {
+        insert_responses_header(&mut headers, AUTHORIZATION.as_str(), "Bearer unused")?;
+    }
+    if !header_has_nonempty_value(&headers, AUTHORIZATION.as_str()) {
+        bail!("No API key or Authorization header for provider {provider:?}");
+    }
+    Ok(headers)
+}
+
+fn header_has_nonempty_value(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn insert_responses_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid OpenAI Responses header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for OpenAI Responses header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn responses_user_agent(identity: Option<&ClientIdentity>) -> String {
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => {
+            let version = identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!(
+                "vanora/{version} ({}; rust; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
     }
 }
 
