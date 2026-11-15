@@ -32,7 +32,8 @@ use tokio::{
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, PromptBehavior, SessionId,
+    InteractionResponse as CoreInteractionResponse, PromptBehavior, RunConfig, SessionError,
+    SessionId, SessionStore,
 };
 use vanora_protocol::{
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
@@ -136,6 +137,104 @@ impl SessionSupervisor {
     }
 }
 
+/// Persistence-aware manager for all sessions available to one server.
+///
+/// Workers are opened lazily when a client attaches. Every worker resumes the
+/// selected branch from the same project store; newly created sessions inherit
+/// the server's startup provider and tool configuration.
+#[derive(Clone)]
+pub struct SessionManager {
+    supervisor: SessionSupervisor,
+    store: SessionStore,
+    config: Arc<RunConfig>,
+}
+
+impl SessionManager {
+    /// Create a manager over one persistent session store and runtime config.
+    pub fn new(store: SessionStore, config: RunConfig) -> Self {
+        Self {
+            supervisor: SessionSupervisor::default(),
+            store,
+            config: Arc::new(config),
+        }
+    }
+
+    /// Create a new persistent session and start its worker.
+    pub fn create_session(&self) -> Result<SessionHandle> {
+        let agent = AgentSession::create(self.config.as_ref().clone(), self.store.clone())?;
+        self.supervisor.register(agent)
+    }
+
+    /// Resume a known persistent session and start its worker if it is not
+    /// already attached to this server process.
+    pub fn resume_session(&self, session_id: SessionId) -> Result<SessionHandle> {
+        self.attach_session(session_id).map_err(anyhow::Error::new)
+    }
+
+    /// Return persisted session IDs, including sessions whose workers have not
+    /// been opened in this process yet.
+    pub fn session_ids(&self) -> Result<Vec<SessionId>> {
+        Ok(self
+            .store
+            .list_sessions()?
+            .into_iter()
+            .map(|session| session.id)
+            .collect())
+    }
+
+    fn attach_session(
+        &self,
+        session_id: SessionId,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+
+        match self.store.load(session_id) {
+            Ok(_) => {}
+            Err(SessionError::SessionNotFound(_)) => {
+                return Err(SessionAccessError::NotFound(session_id));
+            }
+            Err(error) => return Err(SessionAccessError::Failed(error.into())),
+        }
+
+        let agent =
+            AgentSession::resume(self.config.as_ref().clone(), self.store.clone(), session_id)
+                .map_err(SessionAccessError::Failed)?;
+        match self.supervisor.register(agent) {
+            Ok(session) => Ok(session),
+            Err(error) => self
+                .supervisor
+                .get(session_id)
+                .ok_or(SessionAccessError::Failed(error)),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SessionAccessError {
+    NotFound(SessionId),
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for SessionAccessError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(session_id) => write!(formatter, "session {session_id} does not exist"),
+            Self::Failed(error) => write!(formatter, "could not attach to session: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionAccessError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Failed(error) => Some(error.as_ref()),
+        }
+    }
+}
+
 /// A client attachment to one server-owned session worker.
 #[derive(Clone)]
 pub struct SessionHandle {
@@ -213,7 +312,7 @@ impl SessionHandle {
 
 #[derive(Clone)]
 struct ServerState {
-    supervisor: SessionSupervisor,
+    sessions: SessionManager,
     owner_token: Arc<str>,
 }
 
@@ -225,7 +324,7 @@ struct ServerState {
 /// WebSocket upgrades are rejected; native clients negotiate `vanora.v2`.
 pub async fn serve(
     listener: TcpListener,
-    supervisor: SessionSupervisor,
+    sessions: SessionManager,
     owner_token: String,
 ) -> Result<()> {
     let address = listener
@@ -237,12 +336,12 @@ pub async fn serve(
     validate_owner_token(&owner_token)?;
 
     let state = ServerState {
-        supervisor,
+        sessions,
         owner_token: Arc::from(owner_token),
     };
     let app = Router::new()
         .route("/v2/health", get(health))
-        .route("/v2/sessions", get(list_sessions))
+        .route("/v2/sessions", get(list_sessions).post(create_session))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket))
         .with_state(state);
 
@@ -280,14 +379,30 @@ async fn list_sessions(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let sessions = state
-        .supervisor
+        .sessions
         .session_ids()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter()
         .map(|id| id.to_string())
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "sessions": sessions,
+    })))
+}
+
+async fn create_session(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let session = state
+        .sessions
+        .create_session()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessionId": session.session_id().to_string(),
     })))
 }
 
@@ -315,9 +430,12 @@ async fn session_websocket(
 
     let session_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
     let session = state
-        .supervisor
-        .get(session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .sessions
+        .attach_session(session_id)
+        .map_err(|error| match error {
+            SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
+            SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)

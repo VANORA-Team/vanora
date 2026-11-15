@@ -65,7 +65,7 @@ pub use tool_fs::{
     LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath,
     ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
-pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
+pub use vanora_session::{SessionError, SessionId, SessionMetadata, SessionStore};
 
 /// Whether a prompt submitted during an active run should interrupt at the
 /// next steering boundary or wait until the current work is complete.
@@ -414,6 +414,7 @@ pub struct ProviderUsage {
 }
 
 /// Runtime inputs used to start a headless agent session.
+#[derive(Clone)]
 pub struct RunConfig {
     pub provider: ProviderKind,
     /// Selects the provider-native chat protocol where a provider exposes more than one.

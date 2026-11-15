@@ -220,16 +220,13 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
-    let agent = if let Some(id) = args.runtime.session {
-        AgentSession::resume(config, store, id)?
+    let sessions = vanora_server::SessionManager::new(store, config);
+    let session = if let Some(id) = args.runtime.session {
+        sessions.resume_session(id)?
     } else {
-        AgentSession::create(config, store)?
+        sessions.create_session()?
     };
-    let session_id = agent
-        .session_id()
-        .context("server session was not persisted")?;
-    let supervisor = vanora_server::SessionSupervisor::default();
-    supervisor.register(agent)?;
+    let session_id = session.session_id();
 
     let address = listener
         .local_addr()
@@ -242,7 +239,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
 
-    vanora_server::serve(listener, supervisor, owner_token).await
+    vanora_server::serve(listener, sessions, owner_token).await
 }
 
 fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {

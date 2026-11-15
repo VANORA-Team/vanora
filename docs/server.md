@@ -1,14 +1,17 @@
 # Vanora server mode
 
-`vanora serve` runs the same headless `AgentSession` behind a local HTTP and
-WebSocket API. The server owns the session worker; clients send the existing
-`vanora-protocol` RPC records and receive RPC responses, interaction requests,
-and agent events over one WebSocket connection.
+`vanora serve` runs headless `AgentSession` workers in a long-lived process.
+The current `serve` command exposes them over local HTTP and WebSocket: clients
+send the existing `vanora-protocol` RPC records and receive RPC responses,
+interaction requests, and agent events over one WebSocket connection.
 
-HTTP/WebSocket is the transport provided by `vanora serve`, not a requirement
-of the headless core. `vanora --mode rpc` exposes the same RPC record protocol
-over stdin/stdout for process-based clients. The session supervisor is
-transport-independent, so another transport can attach to its session handles.
+Server mode does not inherently require HTTP. HTTP/WebSocket is the transport
+implemented by the current `vanora serve` command. The session manager and
+handles do not expose HTTP types, so another transport can attach to them; the
+`vanora-server` crate currently packages that manager with its Axum adapter.
+The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for a
+single agent process. It is useful for process-based clients, but it is not a
+second transport for the long-lived multi-session server.
 
 ## Start the server
 
@@ -32,8 +35,15 @@ persistent session and prints its ID.
 | Method | Path | Authentication | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/v2/health` | none | Return health and protocol version. |
-| `GET` | `/v2/sessions` | bearer token | List sessions managed by this server process. |
+| `GET` | `/v2/sessions` | bearer token | List persisted sessions in the project store. |
+| `POST` | `/v2/sessions` | bearer token | Create a persisted session using the server's startup configuration. |
 | `GET` | `/v2/sessions/{session_id}/ws` | bearer token | Upgrade to the session RPC/event stream. |
+
+`GET /v2/sessions` returns `{ "protocolVersion": "...", "sessions": ["..."] }`.
+`POST /v2/sessions` returns `{ "protocolVersion": "...", "sessionId": "..." }`.
+Workers for saved sessions are resumed lazily when a client connects to their
+WebSocket route. New sessions inherit the provider, model, and tool
+configuration supplied when the server starts.
 
 The WebSocket upgrade must request the `vanora.v2` subprotocol. Requests with an
 `Origin` header are rejected. Each WebSocket text frame carries one JSON
@@ -59,6 +69,8 @@ is still pending.
 
 ## Current boundary
 
-This is the owner-only local server slice. One process registers the session it
-creates or resumes at startup. It does not yet provide guest accounts, `view` or
-`full` sharing grants, session creation over HTTP, or remote network access.
+This is the owner-only local server slice. All routes except health require the
+single owner bearer token, and listeners remain loopback-only. It does not yet
+provide guest accounts, `view` or `full` sharing grants, per-user identities,
+or remote network access. Multiple sessions in one process are not multiple
+users: they share one server configuration and one owner credential.
