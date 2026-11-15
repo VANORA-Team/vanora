@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     time::Duration,
 };
@@ -31,6 +31,15 @@ use vanora_core::{
         InteractionResponse, PermissionDecision,
     },
 };
+use vanora_protocol::{
+    InteractionKind as RpcInteractionKind, InteractionRequestMessage,
+    InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
+    InteractionResponseType, PermissionDecision as RpcPermissionDecision, RpcCommand,
+    RpcInputRecord, RpcOutputRecord,
+};
+use vanora_tui::remote::{
+    RemoteServerClient, RemoteSessionConnection, RemoteSessionReader, RemoteSessionWriter,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,9 +52,9 @@ struct Args {
     #[arg(long)]
     provider: Option<String>,
 
-    /// Provider model ID.
+    /// Provider model ID (required for local mode).
     #[arg(long)]
-    model: String,
+    model: Option<String>,
 
     /// Provider API base URL.
     #[arg(long)]
@@ -74,6 +83,22 @@ struct Args {
     /// Resume a session stored under the current project's .vanora directory.
     #[arg(long)]
     resume: Option<vanora_core::SessionId>,
+
+    /// Connect to a Vanora server instead of running a local agent.
+    #[arg(long)]
+    server: Option<String>,
+
+    /// Bearer token for --server. Falls back to VANORA_SERVER_TOKEN.
+    #[arg(long)]
+    server_token: Option<String>,
+
+    /// Attach to this remote session ID instead of choosing from the server list.
+    #[arg(long, conflicts_with = "new_session")]
+    session: Option<String>,
+
+    /// Create a new remote session instead of choosing from the server list.
+    #[arg(long, conflicts_with = "session")]
+    new_session: bool,
 
     /// Working directory exposed to file tools and used for shell commands.
     #[arg(long, default_value = ".")]
@@ -105,6 +130,7 @@ impl From<PermissionModeArg> for PermissionMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunState {
+    Connecting,
     Editing,
     Running,
     AwaitingInteraction,
@@ -150,9 +176,52 @@ impl SessionSettings {
     }
 }
 
+#[derive(Clone)]
+enum SessionMode {
+    Local {
+        settings: SessionSettings,
+        provider: ProviderKind,
+        api: Option<ProviderApi>,
+        model: String,
+    },
+    Remote {
+        client: RemoteServerClient,
+    },
+}
+
+impl SessionMode {
+    async fn create_tab(
+        &self,
+        id: usize,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local {
+                settings,
+                provider,
+                api,
+                model,
+            } => Ok(Tab::new(
+                id,
+                settings.create_session()?,
+                settings.clone(),
+                *provider,
+                *api,
+                model.clone(),
+                event_tx,
+            )),
+            Self::Remote { client } => {
+                let session_id = client.create_session().await?;
+                let connection = client.connect_session(&session_id).await?;
+                Ok(Tab::new_remote(id, connection, event_tx))
+            }
+        }
+    }
+}
+
 enum UiEvent {
     Agent(AgentEvent),
-    Interaction(InteractionRequest),
+    Interaction(UiInteractionRequest),
     Interrupted,
     PromptFinished {
         error: Option<String>,
@@ -163,6 +232,61 @@ enum UiEvent {
         message: String,
         previous_session_id: Option<String>,
     },
+    RemoteInteractionResolved(u64),
+    RemoteHistoryLoaded(String),
+    RemoteHistoryFailed(String),
+    RemotePassEnded,
+    RemoteTurnInterrupted,
+    RemotePromptFailed(String),
+    RemoteProtocolError(String),
+}
+
+enum UiInteractionRequest {
+    Local(InteractionRequest),
+    Remote { id: u64, kind: InteractionKind },
+}
+
+struct RemoteInteractionReply {
+    id: u64,
+    response: RpcInteractionResponse,
+}
+
+impl UiInteractionRequest {
+    fn kind(&self) -> &InteractionKind {
+        match self {
+            Self::Local(request) => request.kind(),
+            Self::Remote { kind, .. } => kind,
+        }
+    }
+
+    fn remote_id(&self) -> Option<u64> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { id, .. } => Some(*id),
+        }
+    }
+
+    fn respond(self, response: InteractionResponse) -> Result<Option<RemoteInteractionReply>> {
+        match self {
+            Self::Local(request) => {
+                request.respond(response)?;
+                Ok(None)
+            }
+            Self::Remote { id, .. } => Ok(Some(RemoteInteractionReply {
+                id,
+                response: match response {
+                    InteractionResponse::Answer(answer) => RpcInteractionResponse::Answer(answer),
+                    InteractionResponse::Permission(decision) => {
+                        RpcInteractionResponse::Permission(match decision {
+                            PermissionDecision::AllowOnce => RpcPermissionDecision::AllowOnce,
+                            PermissionDecision::AllowSession => RpcPermissionDecision::AllowSession,
+                            PermissionDecision::Deny => RpcPermissionDecision::Deny,
+                        })
+                    }
+                },
+            })),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,7 +306,7 @@ struct App {
     status: String,
     state: RunState,
     scroll_from_bottom: usize,
-    pending_interactions: VecDeque<InteractionRequest>,
+    pending_interactions: VecDeque<UiInteractionRequest>,
     interaction_input: String,
     interaction_cursor: usize,
     interaction_choice: usize,
@@ -193,6 +317,7 @@ struct Tab {
     title: String,
     app: App,
     prompt_tx: mpsc::UnboundedSender<String>,
+    remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     worker: Option<JoinHandle<Result<()>>>,
     interaction_worker: Option<JoinHandle<()>>,
@@ -211,7 +336,13 @@ impl Tab {
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
-        let app = App::new(provider, api, model, String::new(), session_id);
+        let app = App::new(
+            provider.name(),
+            api.map(|api| api.to_string()),
+            model,
+            String::new(),
+            session_id,
+        );
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
@@ -233,18 +364,60 @@ impl Tab {
             title: format!("Session {id}"),
             app,
             prompt_tx,
+            remote_interaction_tx: None,
             cancel_tx,
             worker: Some(worker),
             interaction_worker: Some(interaction_worker),
+        }
+    }
+
+    fn new_remote(
+        id: usize,
+        connection: RemoteSessionConnection,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Self {
+        let session_id = connection.session_id().to_owned();
+        let mut app = App::new(
+            "Remote server",
+            None,
+            "server-configured model",
+            String::new(),
+            Some(session_id),
+        );
+        app.state = RunState::Connecting;
+        app.status = "Loading remote session history…".to_owned();
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+        let (remote_interaction_tx, remote_interaction_rx) =
+            mpsc::unbounded_channel::<RemoteInteractionReply>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let (writer, reader) = connection.into_parts();
+        let worker = tokio::spawn(run_remote_session_worker(
+            id,
+            writer,
+            reader,
+            prompt_rx,
+            remote_interaction_rx,
+            cancel_rx,
+            event_tx,
+        ));
+        Self {
+            id,
+            title: format!("Session {id}"),
+            app,
+            prompt_tx,
+            remote_interaction_tx: Some(remote_interaction_tx),
+            cancel_tx,
+            worker: Some(worker),
+            interaction_worker: None,
         }
     }
 }
 
 impl App {
     fn new(
-        provider: ProviderKind,
-        api: Option<ProviderApi>,
-        model: String,
+        provider_label: impl AsRef<str>,
+        api_label: Option<String>,
+        model: impl AsRef<str>,
         prompt: String,
         session_id: Option<String>,
     ) -> Self {
@@ -252,9 +425,9 @@ impl App {
             format!("[session id: {}]\n\n", sanitize_terminal_text(id))
         });
         Self {
-            provider_label: sanitize_single_line(provider.name()),
-            api_label: api.map(|api| api.to_string()),
-            model_label: sanitize_terminal_text(&model),
+            provider_label: sanitize_single_line(provider_label.as_ref()),
+            api_label,
+            model_label: sanitize_terminal_text(model.as_ref()),
             cursor: prompt.chars().count(),
             prompt,
             transcript,
@@ -271,7 +444,10 @@ impl App {
     #[allow(unreachable_patterns)]
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::AgentStart => self.status = "Starting agent…".to_owned(),
+            AgentEvent::AgentStart => {
+                self.state = RunState::Running;
+                self.status = "Starting agent…".to_owned();
+            }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
                 self.transcript.push_str(&sanitize_terminal_text(&text));
@@ -328,7 +504,7 @@ impl App {
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
-                self.status = "Response complete".to_owned();
+                self.status = "Agent pass ended".to_owned();
             }
             AgentEvent::AgentCancelled => {
                 self.transcript.push_str("\n[interrupted]\n");
@@ -348,7 +524,8 @@ impl App {
                 if matches!(
                     self.state,
                     RunState::Running | RunState::AwaitingInteraction
-                ) {
+                ) || (request.remote_id().is_some() && self.state != RunState::Unavailable)
+                {
                     let was_empty = self.pending_interactions.is_empty();
                     self.pending_interactions.push_back(request);
                     if was_empty {
@@ -410,6 +587,61 @@ impl App {
                 self.state = RunState::Unavailable;
                 self.status = "Session unavailable · press Esc or q to close".to_owned();
             }
+            UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
+            UiEvent::RemoteHistoryLoaded(history) => {
+                let insert_at = self
+                    .transcript
+                    .find("\n\n")
+                    .map(|index| index + 2)
+                    .unwrap_or(self.transcript.len());
+                self.transcript.insert_str(insert_at, &history);
+                if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
+                    self.state = RunState::Editing;
+                    self.status =
+                        "Enter to send · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                }
+                self.follow_output();
+            }
+            UiEvent::RemoteHistoryFailed(message) => {
+                self.transcript.push_str(&format!(
+                    "\n[remote history unavailable] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
+                    self.state = RunState::Editing;
+                    self.status = "Remote history unavailable · enter a new prompt".to_owned();
+                }
+                self.follow_output();
+            }
+            UiEvent::RemotePassEnded => {
+                // `agent_end` closes one pass, but queued work may start another
+                // pass and the protocol has no separate settled event.
+                self.state = RunState::Running;
+                self.status = "Pass ended · protocol has no settled event".to_owned();
+            }
+            UiEvent::RemoteTurnInterrupted => {
+                self.abandon_interactions();
+                self.state = RunState::Editing;
+                self.status = "Interrupted · enter another prompt".to_owned();
+            }
+            UiEvent::RemotePromptFailed(message) => {
+                self.abandon_interactions();
+                self.transcript.push_str(&format!(
+                    "\n[remote command failed] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.follow_output();
+                self.state = RunState::Editing;
+                self.status = "Remote request failed · enter another prompt".to_owned();
+            }
+            UiEvent::RemoteProtocolError(message) => {
+                self.transcript.push_str(&format!(
+                    "\n[unsupported remote protocol item] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.follow_output();
+                self.status = "Unsupported remote protocol item".to_owned();
+            }
         }
     }
 
@@ -419,13 +651,13 @@ impl App {
         self.interaction_choice = 0;
     }
 
-    fn current_interaction(&self) -> Option<&InteractionRequest> {
+    fn current_interaction(&self) -> Option<&UiInteractionRequest> {
         self.pending_interactions.front()
     }
 
     fn update_interaction_status(&mut self) {
         self.state = RunState::AwaitingInteraction;
-        self.status = match self.current_interaction().map(InteractionRequest::kind) {
+        self.status = match self.current_interaction().map(UiInteractionRequest::kind) {
             Some(InteractionKind::Question { .. }) => "Answer the agent's question".to_owned(),
             Some(InteractionKind::Permission { tool_name, .. }) => {
                 format!("Permission required: {}", sanitize_single_line(tool_name))
@@ -434,13 +666,20 @@ impl App {
         };
     }
 
-    fn respond_to_interaction(&mut self, response: InteractionResponse) {
+    fn respond_to_interaction(
+        &mut self,
+        response: InteractionResponse,
+    ) -> Option<RemoteInteractionReply> {
+        let mut remote_reply = None;
         if let Some(request) = self.pending_interactions.pop_front() {
-            if let Err(error) = request.respond(response) {
-                self.transcript.push_str(&format!(
-                    "\n[interaction error] {}\n",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                ));
+            match request.respond(response) {
+                Ok(reply) => remote_reply = reply,
+                Err(error) => {
+                    self.transcript.push_str(&format!(
+                        "\n[interaction error] {}\n",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    ));
+                }
             }
         }
         self.reset_interaction_input();
@@ -450,6 +689,7 @@ impl App {
         } else {
             self.update_interaction_status();
         }
+        remote_reply
     }
 
     fn abandon_interactions(&mut self) {
@@ -461,6 +701,27 @@ impl App {
 
     fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
+    }
+
+    fn resolve_remote_interaction(&mut self, id: u64) {
+        let Some(index) = self
+            .pending_interactions
+            .iter()
+            .position(|request| request.remote_id() == Some(id))
+        else {
+            return;
+        };
+        self.pending_interactions.remove(index);
+        if self.pending_interactions.is_empty() {
+            if self.state == RunState::AwaitingInteraction {
+                self.state = RunState::Running;
+                self.status = "Continuing agent…".to_owned();
+            }
+            self.reset_interaction_input();
+        } else if index == 0 {
+            self.reset_interaction_input();
+            self.update_interaction_status();
+        }
     }
 
     fn append_previous_session(&mut self, session_id: Option<String>) {
@@ -592,64 +853,107 @@ impl Drop for TerminalSession {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let provider_name = args
-        .provider
-        .or_else(|| env::var("VANORA_PROVIDER").ok())
-        .context("select a provider with --provider or VANORA_PROVIDER")?;
-    let provider = provider_name.parse::<ProviderKind>()?;
-    validate_provider_api(provider, args.api)?;
-    let store = vanora_core::SessionStore::project(&args.tool_dir);
-    let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
-    let settings = SessionSettings {
-        provider,
-        api: args.api,
-        model: args.model.clone(),
-        api_key: provider_api_key(provider, args.api_key).await?,
-        base_url: args.base_url,
-        google_cloud_project: args
-            .google_cloud_project
-            .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
-            .or_else(|| env::var("GCLOUD_PROJECT").ok()),
-        google_cloud_location: args
-            .google_cloud_location
-            .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok()),
-        tool_dir: args.tool_dir.clone(),
-        agent_user_dir: user_agent_dir()?,
-        agent_project_dir: project_agent_dir,
-        store: store.clone(),
-        permission_mode: args.permission_mode,
+    let prompt = args.prompt.join(" ");
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
+    let (mode, initial_tab, resumed_transcript) = if let Some(server_url) = args.server.as_deref() {
+        if args.provider.is_some()
+            || args.model.is_some()
+            || args.base_url.is_some()
+            || args.google_cloud_project.is_some()
+            || args.google_cloud_location.is_some()
+            || args.api.is_some()
+            || args.api_key.is_some()
+            || args.resume.is_some()
+        {
+            bail!("local provider and --resume options cannot be combined with --server");
+        }
+        let token = args
+            .server_token
+            .clone()
+            .or_else(|| env::var("VANORA_SERVER_TOKEN").ok())
+            .context("provide --server-token or set VANORA_SERVER_TOKEN")?;
+        let client = RemoteServerClient::new(server_url, token)?;
+        let session_id =
+            choose_remote_session(&client, args.session.as_deref(), args.new_session).await?;
+        let connection = client.connect_session(&session_id).await?;
+        (
+            SessionMode::Remote { client },
+            Tab::new_remote(1, connection, event_tx.clone()),
+            None,
+        )
+    } else {
+        if args.server_token.is_some() || args.session.is_some() || args.new_session {
+            bail!("--server-token, --session, and --new-session require --server");
+        }
+        let provider_name = args
+            .provider
+            .clone()
+            .or_else(|| env::var("VANORA_PROVIDER").ok())
+            .context("select a provider with --provider or VANORA_PROVIDER")?;
+        let provider = provider_name.parse::<ProviderKind>()?;
+        validate_provider_api(provider, args.api)?;
+        let model = args
+            .model
+            .clone()
+            .context("provide --model when running a local session")?;
+        let store = vanora_core::SessionStore::project(&args.tool_dir);
+        let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
+        let settings = SessionSettings {
+            provider,
+            api: args.api,
+            model: model.clone(),
+            api_key: provider_api_key(provider, args.api_key.clone()).await?,
+            base_url: args.base_url.clone(),
+            google_cloud_project: args
+                .google_cloud_project
+                .clone()
+                .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
+                .or_else(|| env::var("GCLOUD_PROJECT").ok()),
+            google_cloud_location: args
+                .google_cloud_location
+                .clone()
+                .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok()),
+            tool_dir: args.tool_dir.clone(),
+            agent_user_dir: user_agent_dir()?,
+            agent_project_dir: project_agent_dir,
+            store: store.clone(),
+            permission_mode: args.permission_mode,
+        };
+        let display_api = args.api.or_else(|| {
+            all_providers()
+                .iter()
+                .find(|spec| spec.id == provider.id())
+                .and_then(|spec| spec.chat_apis.first().copied())
+        });
+        let (session, resumed_transcript) = match args.resume {
+            Some(id) => (
+                AgentSession::resume(settings.run_config(), store.clone(), id)?,
+                Some(transcript_from_session(&store, id)?),
+            ),
+            None => (settings.create_session()?, None),
+        };
+        let tab = Tab::new(
+            1,
+            session,
+            settings.clone(),
+            provider,
+            display_api,
+            model.clone(),
+            event_tx.clone(),
+        );
+        (
+            SessionMode::Local {
+                settings,
+                provider,
+                api: display_api,
+                model,
+            },
+            tab,
+            resumed_transcript,
+        )
     };
     let _terminal = TerminalSession::enter()?;
-    let (session, resumed_transcript) = match args.resume {
-        Some(id) => {
-            let transcript = transcript_from_session(&store, id)?;
-            (
-                AgentSession::resume(settings.run_config(), store.clone(), id)?,
-                Some(transcript),
-            )
-        }
-        None => (
-            AgentSession::create(settings.run_config(), store.clone())?,
-            None,
-        ),
-    };
-    let prompt = args.prompt.join(" ");
-    let display_api = args.api.or_else(|| {
-        all_providers()
-            .iter()
-            .find(|spec| spec.id == provider.id())
-            .and_then(|spec| spec.chat_apis.first().copied())
-    });
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
-    let mut tabs = vec![Tab::new(
-        1,
-        session,
-        settings.clone(),
-        provider,
-        display_api,
-        args.model.clone(),
-        event_tx.clone(),
-    )];
+    let mut tabs = vec![initial_tab];
     if let Some(transcript) = resumed_transcript {
         tabs[0].app.transcript.insert_str(0, &transcript);
     }
@@ -743,38 +1047,38 @@ async fn main() -> Result<()> {
                             }
                         }
                         Action::Respond(response) => {
-                            tabs[active_tab].app.respond_to_interaction(response);
+                            if let Some(reply) =
+                                tabs[active_tab].app.respond_to_interaction(response)
+                            {
+                                let delivered = tabs[active_tab]
+                                    .remote_interaction_tx
+                                    .as_ref()
+                                    .is_some_and(|sender| sender.send(reply).is_ok());
+                                if !delivered {
+                                    tabs[active_tab].app.status =
+                                        "Remote interaction channel is unavailable".to_owned();
+                                }
+                            }
                         }
                         Action::NewTab => {
-                            let session = settings.create_session()?;
-                            tabs.push(Tab::new(
-                                next_tab_id,
-                                session,
-                                settings.clone(),
-                                provider,
-                                display_api,
-                                args.model.clone(),
-                                event_tx.clone(),
-                            ));
+                            let tab = mode.create_tab(next_tab_id, event_tx.clone()).await?;
+                            tabs.push(tab);
                             active_tab = tabs.len() - 1;
                             next_tab_id += 1;
                         }
                         Action::CloseTab => {
                             if tabs.len() == 1 {
-                                match settings.create_session() {
-                                    Ok(session) => {
-                                        let tab = tabs.remove(active_tab);
-                                        shutdown_tab(tab, &mut event_rx, &mut deferred_events)
+                                if matches!(&mode, SessionMode::Remote { .. }) {
+                                    let tab = tabs.remove(active_tab);
+                                    shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
+                                    break;
+                                }
+                                match mode.create_tab(next_tab_id, event_tx.clone()).await {
+                                    Ok(replacement) => {
+                                        let old_tab = tabs.remove(active_tab);
+                                        shutdown_tab(old_tab, &mut event_rx, &mut deferred_events)
                                             .await;
-                                        tabs.push(Tab::new(
-                                            next_tab_id,
-                                            session,
-                                            settings.clone(),
-                                            provider,
-                                            display_api,
-                                            args.model.clone(),
-                                            event_tx.clone(),
-                                        ));
+                                        tabs.push(replacement);
                                         next_tab_id += 1;
                                         active_tab = 0;
                                     }
@@ -841,6 +1145,74 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn choose_remote_session(
+    client: &RemoteServerClient,
+    selected_session: Option<&str>,
+    create_new: bool,
+) -> Result<String> {
+    if selected_session.is_some() && create_new {
+        bail!("choose either --session or --new-session");
+    }
+    if let Some(session_id) = selected_session {
+        if session_id.trim().is_empty() {
+            bail!("--session must not be empty");
+        }
+        return Ok(session_id.to_owned());
+    }
+    if create_new {
+        return client.create_session().await;
+    }
+
+    let sessions = client.list_sessions().await?;
+    match sessions.as_slice() {
+        [] => {
+            println!("No remote sessions found; creating one.");
+            client.create_session().await
+        }
+        [session_id] => {
+            println!("Attaching to remote session {session_id}");
+            Ok(session_id.clone())
+        }
+        _ if !io::stdin().is_terminal() => {
+            bail!("the server has multiple sessions; pass --session <ID> or --new-session")
+        }
+        _ => {
+            println!("Remote sessions:");
+            for (index, session_id) in sessions.iter().enumerate() {
+                println!("  {}  {}", index + 1, session_id);
+            }
+            println!("Enter a number or session ID, or n to create a new session.");
+            loop {
+                print!("Session> ");
+                io::stdout()
+                    .flush()
+                    .context("flush remote session prompt")?;
+                let mut choice = String::new();
+                if io::stdin()
+                    .read_line(&mut choice)
+                    .context("read remote session choice")?
+                    == 0
+                {
+                    bail!("no remote session was selected");
+                }
+                let choice = choice.trim();
+                if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
+                    return client.create_session().await;
+                }
+                if let Some(session_id) = sessions.iter().find(|id| id.as_str() == choice) {
+                    return Ok(session_id.clone());
+                }
+                if let Ok(index) = choice.parse::<usize>()
+                    && let Some(session_id) = index.checked_sub(1).and_then(|i| sessions.get(i))
+                {
+                    return Ok(session_id.clone());
+                }
+                println!("Choose one of the listed numbers or IDs, or enter n.");
+            }
+        }
+    }
+}
+
 fn tab_title(prompt: &str, id: usize) -> String {
     let prompt = sanitize_single_line(prompt);
     let title = prompt.chars().take(18).collect::<String>();
@@ -863,7 +1235,11 @@ fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
         .iter()
         .enumerate()
         .map(|(index, tab)| {
-            let marker = match tab.app.current_interaction().map(InteractionRequest::kind) {
+            let marker = match tab
+                .app
+                .current_interaction()
+                .map(UiInteractionRequest::kind)
+            {
                 Some(InteractionKind::Question { .. }) => "?",
                 Some(InteractionKind::Permission { .. }) => "!",
                 None => "",
@@ -945,9 +1321,21 @@ fn transcript_from_session(
         };
         let payload = entry.data.get("payload");
         match kind {
-            "user" => {
-                if let Some(prompt) = payload.and_then(serde_json::Value::as_str) {
-                    transcript.push_str(&format!("> {}\n\n", sanitize_terminal_text(prompt)));
+            "user" | "user_with_images" => {
+                let text = payload.and_then(serde_json::Value::as_str).or_else(|| {
+                    payload
+                        .and_then(|value| value.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                });
+                let has_images = kind == "user_with_images"
+                    && payload
+                        .and_then(|value| value.get("images"))
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|images| !images.is_empty());
+                if text.is_some() || has_images {
+                    let text = text.map(sanitize_terminal_text).unwrap_or_default();
+                    let image_marker = if has_images { " [image]" } else { "" };
+                    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
                 }
             }
             "assistant" => {
@@ -1004,18 +1392,24 @@ fn transcript_from_session(
                     .get("is_error")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let id = payload
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let name = tool_names.get(id).map(String::as_str).unwrap_or("tool");
+                let content = payload
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
                 if is_error {
-                    let id = payload
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let name = tool_names.get(id).map(String::as_str).unwrap_or("tool");
-                    let content = payload
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
                     transcript.push_str(&format!(
                         "[tool error: {}] {}\n",
+                        sanitize_terminal_text(name),
+                        sanitize_terminal_text(content)
+                    ));
+                } else {
+                    transcript.push_str(&format!(
+                        "[tool result: {}] {}\n",
                         sanitize_terminal_text(name),
                         sanitize_terminal_text(content)
                     ));
@@ -1079,11 +1473,13 @@ fn reject_shutdown_event(event: UiEvent) {
     }
 }
 
-fn deny_or_drop_interaction(request: InteractionRequest) {
-    if matches!(request.kind(), InteractionKind::Permission { .. }) {
-        let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
+fn deny_or_drop_interaction(request: UiInteractionRequest) {
+    if let UiInteractionRequest::Local(request) = request {
+        if matches!(request.kind(), InteractionKind::Permission { .. }) {
+            let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
+        }
     }
-    // Dropping a question request wakes the agent with a closed response channel.
+    // Remote interactions are left unresolved when this tab detaches.
 }
 
 async fn forward_interactions(
@@ -1093,12 +1489,359 @@ async fn forward_interactions(
 ) {
     while let Some(request) = receiver.recv().await {
         if event_tx
-            .send((tab_id, UiEvent::Interaction(request)))
+            .send((
+                tab_id,
+                UiEvent::Interaction(UiInteractionRequest::Local(request)),
+            ))
             .is_err()
         {
             break;
         }
     }
+}
+
+async fn run_remote_session_worker(
+    tab_id: usize,
+    mut writer: RemoteSessionWriter,
+    mut reader: RemoteSessionReader,
+    mut prompt_rx: mpsc::UnboundedReceiver<String>,
+    mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    let history_id = format!("t{tab_id}-history");
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+            id: Some(history_id.clone()),
+        }))
+        .await?;
+    let mut next_command_id = 1_u64;
+    let mut active_prompt_id = None;
+    let mut interactions_open = true;
+    let mut history_loaded = false;
+
+    loop {
+        tokio::select! {
+            command = cancel_rx.changed() => {
+                let command = if command.is_ok() {
+                    *cancel_rx.borrow_and_update()
+                } else {
+                    CancelCommand::Shutdown
+                };
+                match command {
+                    CancelCommand::User => {
+                        let id = format!("t{tab_id}-{}", next_command_id);
+                        next_command_id += 1;
+                        writer.send_record(RpcInputRecord::Command(RpcCommand::Abort {
+                            id: Some(id),
+                        })).await?;
+                    }
+                    CancelCommand::Shutdown => {
+                        let _ = writer.close().await;
+                        return Ok(());
+                    }
+                    CancelCommand::Idle => {}
+                }
+            }
+            prompt = prompt_rx.recv(), if history_loaded => {
+                let Some(prompt) = prompt else {
+                    let _ = writer.close().await;
+                    return Ok(());
+                };
+                let id = format!("t{tab_id}-{}", next_command_id);
+                next_command_id += 1;
+                active_prompt_id = Some(id.clone());
+                writer.send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+                    id: Some(id),
+                    message: prompt,
+                    images: Vec::new(),
+                    streaming_behavior: None,
+                })).await?;
+            }
+            response = interaction_rx.recv(), if interactions_open => {
+                match response {
+                    Some(response) => writer.send_record(RpcInputRecord::InteractionResponse(
+                        InteractionResponseMessage {
+                            message_type: InteractionResponseType::Response,
+                            id: response.id,
+                            response: response.response,
+                        },
+                    )).await?,
+                    None => interactions_open = false,
+                }
+            }
+            record = reader.receive_record() => {
+                let record = record
+                    .context("remote server sent an invalid or unsupported protocol record")?;
+                let Some(record) = record else {
+                    bail!("remote session WebSocket closed");
+                };
+                match record {
+                    RpcOutputRecord::Response(response)
+                        if response.command == "get_messages"
+                            && response.id.as_deref() == Some(history_id.as_str()) =>
+                    {
+                        let history = if response.success {
+                            response
+                                .data
+                                .as_ref()
+                                .and_then(|data| data.get("messages"))
+                                .and_then(serde_json::Value::as_array)
+                                .map(|messages| remote_transcript_from_messages(messages))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "server returned an unsupported get_messages response"
+                                    )
+                                })
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "server could not load session history: {}",
+                                response.error.unwrap_or_else(|| "unknown error".into())
+                            ))
+                        };
+                        let history_event = match history {
+                            Ok(history) => UiEvent::RemoteHistoryLoaded(history),
+                            Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
+                        };
+                        event_tx
+                            .send((tab_id, history_event))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        history_loaded = true;
+                    }
+                    record => handle_remote_record(
+                        tab_id,
+                        record,
+                        &mut active_prompt_id,
+                        &event_tx,
+                    )?,
+                }
+            }
+        }
+    }
+}
+
+fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> String {
+    let mut transcript = String::new();
+    let mut tool_names = std::collections::HashMap::new();
+    for message in messages {
+        let Some(kind) = message.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let payload = message.get("payload");
+        match kind {
+            "user" | "user_with_images" => {
+                let text = payload.and_then(serde_json::Value::as_str).or_else(|| {
+                    payload
+                        .and_then(|value| value.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                });
+                let has_images = kind == "user_with_images"
+                    && payload
+                        .and_then(|value| value.get("images"))
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|images| !images.is_empty());
+                if text.is_some() || has_images {
+                    let text = text.map(sanitize_terminal_text).unwrap_or_default();
+                    let image_marker = if has_images { " [image]" } else { "" };
+                    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+                }
+            }
+            "assistant" => {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
+                    if !text.is_empty() {
+                        transcript.push_str(&sanitize_terminal_text(text));
+                        if !text.ends_with('\n') {
+                            transcript.push('\n');
+                        }
+                    }
+                }
+                if let Some(calls) = payload
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for call in calls {
+                        let id = call
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let name = call
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("tool");
+                        tool_names.insert(id.to_owned(), name.to_owned());
+                        let input = call
+                            .get("input")
+                            .and_then(|input| serde_json::to_string(input).ok())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        transcript.push_str(&format!(
+                            "[tool call] {} {}\n",
+                            sanitize_terminal_text(name),
+                            sanitize_terminal_text(&input)
+                        ));
+                    }
+                }
+                if payload
+                    .get("stop_reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("aborted")
+                {
+                    transcript.push_str("[interrupted]\n");
+                }
+                transcript.push('\n');
+            }
+            "tool_result" => {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                let is_error = payload
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let id = payload
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let name = tool_names.get(id).map(String::as_str).unwrap_or("tool");
+                let content = payload
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if is_error {
+                    transcript.push_str(&format!(
+                        "[tool error: {}] {}\n",
+                        sanitize_terminal_text(name),
+                        sanitize_terminal_text(content)
+                    ));
+                } else {
+                    transcript.push_str(&format!(
+                        "[tool result: {}] {}\n",
+                        sanitize_terminal_text(name),
+                        sanitize_terminal_text(content)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    transcript
+}
+
+fn handle_remote_record(
+    tab_id: usize,
+    record: RpcOutputRecord,
+    active_prompt_id: &mut Option<String>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    match record {
+        RpcOutputRecord::Response(response) => {
+            if response.command == "prompt"
+                && response.id.as_ref() == active_prompt_id.as_ref()
+                && !response.success
+            {
+                *active_prompt_id = None;
+                let message = response.error.unwrap_or_else(|| {
+                    "server rejected the prompt without an error message".into()
+                });
+                event_tx
+                    .send((tab_id, UiEvent::RemotePromptFailed(message)))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            } else if !response.success {
+                let message = format!(
+                    "server rejected {}: {}",
+                    response.command,
+                    response.error.unwrap_or_else(|| "unknown error".into())
+                );
+                event_tx
+                    .send((tab_id, UiEvent::RemoteProtocolError(message)))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            }
+        }
+        RpcOutputRecord::InteractionRequest(request) => {
+            let kind = match request.kind {
+                RpcInteractionKind::Question { question, choices } => {
+                    InteractionKind::Question { question, choices }
+                }
+                RpcInteractionKind::Permission { tool_name, input } => {
+                    InteractionKind::Permission { tool_name, input }
+                }
+            };
+            event_tx
+                .send((
+                    tab_id,
+                    UiEvent::Interaction(UiInteractionRequest::Remote {
+                        id: request.id,
+                        kind,
+                    }),
+                ))
+                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+        }
+        RpcOutputRecord::InteractionResolved(resolved) => {
+            event_tx
+                .send((tab_id, UiEvent::RemoteInteractionResolved(resolved.id)))
+                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+        }
+        RpcOutputRecord::Event(event) => {
+            let event_type = event
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            if event_type == "server_resync_required" {
+                let dropped = event
+                    .get("droppedEvents")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                event_tx
+                    .send((
+                        tab_id,
+                        UiEvent::RemoteProtocolError(format!(
+                            "server dropped {dropped} event(s); this TUI cannot resynchronize the transcript"
+                        )),
+                    ))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                return Ok(());
+            }
+
+            match serde_json::from_value::<AgentEvent>(event) {
+                Ok(AgentEvent::AgentEnd) => {
+                    event_tx
+                        .send((tab_id, UiEvent::Agent(AgentEvent::AgentEnd)))
+                        .and_then(|()| event_tx.send((tab_id, UiEvent::RemotePassEnded)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                Ok(AgentEvent::AgentCancelled) => {
+                    *active_prompt_id = None;
+                    event_tx
+                        .send((tab_id, UiEvent::Agent(AgentEvent::AgentCancelled)))
+                        .and_then(|()| event_tx.send((tab_id, UiEvent::RemoteTurnInterrupted)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                Ok(AgentEvent::AgentError { message }) => {
+                    *active_prompt_id = None;
+                    event_tx
+                        .send((tab_id, UiEvent::RemotePromptFailed(message)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                Ok(event) => event_tx
+                    .send((tab_id, UiEvent::Agent(event)))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?,
+                Err(error) => {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(format!(
+                                "unsupported event type {event_type:?}: {error}"
+                            )),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_session_worker(
@@ -1351,7 +2094,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             _ => Action::None,
         },
         RunState::AwaitingInteraction => {
-            let kind = app.current_interaction().map(InteractionRequest::kind);
+            let kind = app.current_interaction().map(UiInteractionRequest::kind);
             match kind {
                 Some(InteractionKind::Question { choices, .. }) => match key.code {
                     KeyCode::Esc => Action::Cancel,
@@ -1479,7 +2222,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             _ => Action::None,
         },
-        RunState::Unavailable => match key.code {
+        RunState::Connecting | RunState::Unavailable => match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::CloseTab,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
@@ -1583,7 +2326,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         .enumerate()
         .filter(|(index, tab)| *index != active_tab && tab.app.current_interaction().is_some())
         .map(|(_, tab)| {
-            let kind = match tab.app.current_interaction().map(InteractionRequest::kind) {
+            let kind = match tab
+                .app
+                .current_interaction()
+                .map(UiInteractionRequest::kind)
+            {
                 Some(InteractionKind::Question { .. }) => "ask",
                 Some(InteractionKind::Permission { .. }) => "permission",
                 None => "reply",
@@ -1629,7 +2376,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             )?;
         }
         RunState::AwaitingInteraction => {
-            match app.current_interaction().map(InteractionRequest::kind) {
+            match app.current_interaction().map(UiInteractionRequest::kind) {
                 Some(InteractionKind::Question { .. }) => {
                     let label = "? ";
                     let input_width = safe_width.saturating_sub(display_width(label)).max(1);
