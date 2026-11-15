@@ -5,7 +5,7 @@
 //! the individual build-time feeds are not guessed or synthesized here.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 mod discovery;
 pub use discovery::{
@@ -126,6 +126,45 @@ pub fn find_static_model(provider: &str, id: &str) -> Option<&'static ModelRecor
     static_models()
         .iter()
         .find(|model| model.provider == provider && model.id == id)
+}
+
+/// Publish one provider's already freshness-filtered remote catalog snapshot.
+///
+/// Replacing a provider entry is atomic: each request sees either the previous
+/// snapshot or the new one, never a partially merged list. The caller is
+/// responsible for applying the Pi `lastModified > localGeneratedAt` rule
+/// before publishing. Static entries remain the fallback whenever a remote
+/// snapshot does not contain a model.
+pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
+    let mut by_id = BTreeMap::new();
+    for model in models
+        .into_iter()
+        .filter(|model| model.provider == provider)
+    {
+        by_id.insert(model.id.clone(), model);
+    }
+    let snapshots = dynamic_provider_snapshots();
+    let mut snapshots = snapshots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+}
+
+/// Find a runtime model record, preferring a newer published remote overlay
+/// over the bundled record with the same provider and model ID.
+pub fn find_model(provider: &str, id: &str) -> Option<ModelRecord> {
+    let dynamic = dynamic_provider_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider)
+        .and_then(|models| models.iter().find(|model| model.id == id))
+        .cloned();
+    dynamic.or_else(|| find_static_model(provider, id).cloned())
+}
+
+fn dynamic_provider_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ModelRecord>>> {
+    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ModelRecord>>>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
 fn build_static_models() -> Vec<ModelRecord> {

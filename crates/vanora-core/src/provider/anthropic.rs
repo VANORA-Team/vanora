@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use crate::{
     ProviderUsage,
     model::{Completion, Message, ToolCall, ToolSpec},
-    model_catalog::find_static_model,
 };
 
 use super::check_response;
@@ -32,6 +31,8 @@ pub(crate) struct AnthropicProvider {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub max_output_tokens: Option<u64>,
+    pub compat: Option<Value>,
 }
 
 impl AnthropicProvider {
@@ -47,7 +48,7 @@ impl AnthropicProvider {
     {
         let is_oauth_token = self.api_key.starts_with("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
-        let cache_control = prompt_cache_control(&self.model);
+        let cache_control = prompt_cache_control(self.compat.as_ref());
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let mut tool_definitions = tools
             .iter()
@@ -68,9 +69,7 @@ impl AnthropicProvider {
         {
             last_tool["cache_control"] = cache_control.clone();
         }
-        let max_tokens = find_static_model("anthropic", &self.model)
-            .map(|model| model.max_output_tokens)
-            .unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
+        let max_tokens = self.max_output_tokens.unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
         let mut request_body = json!({
             "model": self.model,
             "messages": request_messages,
@@ -393,7 +392,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
     result
 }
 
-fn prompt_cache_control(model: &str) -> Option<Value> {
+fn prompt_cache_control(compat: Option<&Value>) -> Option<Value> {
     let vanora_retention = std::env::var("VANORA_CACHE_RETENTION").ok();
     let pi_retention = std::env::var("PI_CACHE_RETENTION").ok();
     if vanora_retention.as_deref() == Some("none") {
@@ -401,8 +400,7 @@ fn prompt_cache_control(model: &str) -> Option<Value> {
     }
     let wants_long_retention =
         vanora_retention.as_deref() == Some("long") || pi_retention.as_deref() == Some("long");
-    let supports_long_retention = find_static_model("anthropic", model)
-        .and_then(|model| model.compat.as_ref())
+    let supports_long_retention = compat
         .and_then(|compat| compat.get("supportsLongCacheRetention"))
         .and_then(Value::as_bool)
         .unwrap_or(true);

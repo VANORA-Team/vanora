@@ -21,7 +21,7 @@ use reqwest::{Client, Response, header::HeaderMap};
 use crate::{
     ProviderUsage,
     model::{Completion, Message, ToolSpec},
-    model_catalog::find_static_model,
+    model_catalog::find_model,
     provider::{
         anthropic::AnthropicProvider,
         azure_responses::AzureOpenAiResponsesProvider,
@@ -96,8 +96,9 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let model_record = find_static_model(kind.id(), model);
+        let model_record = find_model(kind.id(), model);
         let model_api = model_record
+            .as_ref()
             .map(|record| {
                 ChatApi::from_str(&record.api)
                     .with_context(|| format!("model catalog has unknown API {:?}", record.api))
@@ -121,7 +122,7 @@ impl ProviderClient {
             bail!("provider API credential is empty");
         }
         let mut model_headers = HeaderMap::new();
-        if let Some(model_record) = model_record {
+        if let Some(model_record) = model_record.as_ref() {
             for (name, value) in &model_record.headers {
                 let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                     .with_context(|| format!("invalid model header name {name:?}"))?;
@@ -135,6 +136,7 @@ impl ProviderClient {
             .build()
             .context("create HTTP client")?;
         let default_url = model_record
+            .as_ref()
             .and_then(|record| record.base_url.clone())
             .or_else(|| kind.0.base_url.map(str::to_owned))
             .or_else(|| default_base_url(api).map(str::to_owned));
@@ -188,6 +190,8 @@ impl ProviderClient {
                 model: model.to_owned(),
                 base_url: base_url.expect("Anthropic has a registered endpoint"),
                 api_key,
+                max_output_tokens: model_record.as_ref().map(|record| record.max_output_tokens),
+                compat: model_record.and_then(|record| record.compat),
             }),
             ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
                 client,

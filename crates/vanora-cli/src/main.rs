@@ -1,6 +1,7 @@
 //! Headless command-line frontend for the shared Vanora runtime.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
@@ -11,6 +12,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
+use vanora_core::model_catalog::{
+    RemoteCatalogRefreshOptions, RemoteModelCatalogClient, parse_remote_model_catalog_cache,
+    replace_dynamic_provider_models,
+};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
@@ -250,6 +255,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .or_else(|| env::var("VANORA_PROVIDER").ok())
         .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
+    refresh_runtime_model_catalog(provider.id()).await;
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
     } else if let Some(api_key) = vanora_core::resolve_pi_credential_token(provider.id()).await? {
@@ -288,6 +294,100 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         agent_project_dir: project_root.join(".vanora/agents"),
         permission_mode: args.permission_mode,
     })
+}
+
+async fn refresh_runtime_model_catalog(provider_id: &str) {
+    let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
+        eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
+        replace_dynamic_provider_models(provider_id, Vec::new());
+        return;
+    };
+    let data_dir = PathBuf::from(home).join(".vanora");
+    let store_path = data_dir.join("models-store.json");
+    let (mut store, can_persist) = match std::fs::read(&store_path) {
+        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+            Ok(store) => (store, true),
+            Err(error) => {
+                eprintln!(
+                    "vanora: cannot parse model catalog cache {}: {error}",
+                    store_path.display()
+                );
+                (BTreeMap::new(), false)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
+        Err(error) => {
+            eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            );
+            (BTreeMap::new(), false)
+        }
+    };
+    let stored = store.get(provider_id).cloned().and_then(|value| {
+        match parse_remote_model_catalog_cache(provider_id, value) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                eprintln!(
+                    "vanora: ignoring invalid model catalog entry for {provider_id}: {error}"
+                );
+                None
+            }
+        }
+    });
+
+    let result = RemoteModelCatalogClient::default()
+        .refresh_provider(
+            provider_id,
+            stored.as_ref(),
+            RemoteCatalogRefreshOptions::default(),
+        )
+        .await;
+    let models = match result {
+        Ok(refresh) => {
+            if let Some(error) = refresh.error.as_deref() {
+                eprintln!("vanora: model catalog refresh for {provider_id} failed: {error}");
+            }
+            if let Some(cache) = refresh.cache {
+                match serde_json::to_value(cache) {
+                    Ok(cache) => {
+                        store.insert(provider_id.to_owned(), cache);
+                        if can_persist {
+                            if let Err(error) =
+                                persist_model_catalog_store(&data_dir, &store_path, &store)
+                            {
+                                eprintln!("vanora: cannot save model catalog cache: {error}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("vanora: cannot serialize model catalog cache: {error}")
+                    }
+                }
+            }
+            refresh.models
+        }
+        Err(error) => {
+            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+            stored
+                .as_ref()
+                .map(|cache| cache.models_newer_than(0).to_vec())
+                .unwrap_or_default()
+        }
+    };
+    replace_dynamic_provider_models(provider_id, models);
+}
+
+fn persist_model_catalog_store(
+    data_dir: &std::path::Path,
+    store_path: &std::path::Path,
+    store: &BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create model catalog directory {}", data_dir.display()))?;
+    let contents = serde_json::to_vec_pretty(store).context("serialize model catalog cache")?;
+    std::fs::write(store_path, contents)
+        .with_context(|| format!("write model catalog cache {}", store_path.display()))
 }
 
 fn user_agent_dir() -> Result<PathBuf> {
