@@ -31,6 +31,7 @@ impl OpenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let messages = prepare_responses_messages(messages);
         let mut input = Vec::with_capacity(messages.len() + 1);
         if !system.is_empty() {
             input.push(json!({"role": "system", "content": system}));
@@ -55,6 +56,9 @@ impl OpenAiProvider {
                             "image_url": image.data_url(),
                         })
                     }));
+                    if content.is_empty() {
+                        continue;
+                    }
                     input.push(json!({"role": "user", "content": content}));
                 }
                 Message::Assistant {
@@ -303,15 +307,24 @@ impl OpenAiProvider {
                         "in_progress" | "queued" => "stop".to_owned(),
                         other => bail!("unknown OpenAI Responses status {other:?}"),
                     });
-                    if stop_reason.as_deref() == Some("stop") && !calls.is_empty() {
+                    if stop_reason.as_deref() == Some("stop")
+                        && (!calls.is_empty() || !partial_calls.is_empty())
+                    {
                         stop_reason = Some("toolUse".to_owned());
                     }
                     terminal = true;
                 }
                 Some("error") => {
                     bail!(
-                        "OpenAI Responses stream error: {}",
-                        response_error(&payload)
+                        "Error Code {}: {}",
+                        payload
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                        payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no message")
                     );
                 }
                 Some("response.failed") | Some("response.cancelled") => {
@@ -333,7 +346,9 @@ impl OpenAiProvider {
         if !terminal {
             bail!("OpenAI Responses stream ended before a terminal response event");
         }
-        if let Some((index, partial)) = partial_calls.first_key_value() {
+        if stop_reason.as_deref() == Some("toolUse")
+            && let Some((index, partial)) = partial_calls.first_key_value()
+        {
             bail!(
                 "OpenAI Responses stream completed with an unfinished function call: {} at output index {index}",
                 if partial.name.is_empty() {
@@ -352,6 +367,87 @@ impl OpenAiProvider {
             response_id,
         })
     }
+}
+
+/// Apply Pi's transcript repair rules that fit the current message contract.
+/// The richer Pi transform also carries provider identity, multimodal tool output,
+/// and per-message system updates; those need fields that `Message` does not have.
+fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
+    fn close_pending_tool_calls(
+        result: &mut Vec<Message>,
+        pending_tool_calls: &mut Vec<ToolCall>,
+        existing_tool_result_ids: &mut BTreeSet<String>,
+    ) {
+        if !pending_tool_calls.is_empty() {
+            for call in pending_tool_calls.iter() {
+                if !existing_tool_result_ids.contains(&call.id) {
+                    result.push(Message::ToolResult {
+                        id: call.id.clone(),
+                        content: "No result provided".to_owned(),
+                        is_error: true,
+                    });
+                }
+            }
+            pending_tool_calls.clear();
+            existing_tool_result_ids.clear();
+        }
+    }
+
+    let mut result = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls = Vec::<ToolCall>::new();
+    let mut existing_tool_result_ids = BTreeSet::<String>::new();
+
+    for message in messages {
+        match message {
+            Message::Assistant {
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+                if !tool_calls.is_empty() {
+                    pending_tool_calls.clone_from(tool_calls);
+                    existing_tool_result_ids.clear();
+                }
+                result.push(message.clone());
+            }
+            Message::UserWithImages { text, images } if text.is_empty() && images.is_empty() => {
+                // Pi's Responses converter drops a user block list with no content.
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                continue;
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                result.push(message.clone());
+            }
+            Message::ToolResult { id, .. } => {
+                existing_tool_result_ids.insert(id.clone());
+                result.push(message.clone());
+            }
+        }
+    }
+
+    close_pending_tool_calls(
+        &mut result,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    result
 }
 
 #[derive(Default)]
@@ -545,19 +641,28 @@ fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
 }
 
 fn response_error(response: &Value) -> String {
-    let error = response.get("error").unwrap_or(response);
-    if let Some(message) = error.as_str() {
-        return message.to_owned();
+    if let Some(error) = response.get("error") {
+        let object = error.as_object();
+        let code = object
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty())
+            .unwrap_or("unknown");
+        let message = object
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .unwrap_or("no message");
+        return format!("{code}: {message}");
     }
-    if let Some(object) = error.as_object() {
-        let code = object.get("code").and_then(Value::as_str);
-        let message = object.get("message").and_then(Value::as_str);
-        return match (code, message) {
-            (Some(code), Some(message)) => format!("{code}: {message}"),
-            (Some(code), None) => code.to_owned(),
-            (None, Some(message)) => message.to_owned(),
-            (None, None) => error.to_string(),
-        };
+
+    if let Some(reason) = response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+    {
+        return format!("incomplete: {reason}");
     }
-    error.to_string()
+
+    "Unknown error (no error details in response)".to_owned()
 }
