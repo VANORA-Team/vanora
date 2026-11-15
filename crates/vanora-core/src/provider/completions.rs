@@ -45,7 +45,7 @@ impl OpenAiCompletionsProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let transcript_messages = transform_transcript(messages);
+        let transcript_messages = transform_transcript(messages, &self.provider);
         let supports_grammar_tools = self
             .compat
             .as_ref()
@@ -160,7 +160,7 @@ impl OpenAiCompletionsProvider {
                     let mut assistant = json!({
                         "role": "assistant",
                         "content": if text.trim().is_empty() {
-                            if requires_non_null_assistant_content { json!("") } else { Value::Null }
+                            if requires_non_null_assistant_content || requires_assistant_after_tool_result { json!("") } else { Value::Null }
                         } else {
                             json!(text)
                         }
@@ -1798,12 +1798,37 @@ fn format_user_agent(identity: Option<&ClientIdentity>) -> String {
 }
 
 /// Apply Pi's transcript repair rules that fit the current text-only message contract.
-fn transform_transcript(messages: &[Message]) -> Vec<Message> {
+fn transform_transcript(messages: &[Message], provider: &str) -> Vec<Message> {
+    // Pi normalizes Responses API tool-call IDs before replaying them through
+    // Chat Completions. The matching tool-result ID must use the same mapping.
+    let mut normalized_messages = messages.to_vec();
+    let mut normalized_tool_call_ids = HashMap::<String, String>::new();
+    for message in &mut normalized_messages {
+        if let Message::Assistant { tool_calls, .. } = message {
+            for call in tool_calls {
+                let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
+                if normalized_id != call.id {
+                    normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
+                    call.id = normalized_id;
+                }
+            }
+        }
+    }
+    if !normalized_tool_call_ids.is_empty() {
+        for message in &mut normalized_messages {
+            if let Message::ToolResult { id, .. } = message
+                && let Some(normalized_id) = normalized_tool_call_ids.get(id)
+            {
+                *id = normalized_id.clone();
+            }
+        }
+    }
+
     let mut result = Vec::with_capacity(messages.len());
     let mut pending_tool_calls = Vec::<String>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
 
-    for message in messages {
+    for message in &normalized_messages {
         match message {
             Message::Assistant {
                 tool_calls,
@@ -1844,6 +1869,87 @@ fn transform_transcript(messages: &[Message]) -> Vec<Message> {
         &mut existing_tool_result_ids,
     );
     result
+}
+
+fn normalize_completions_tool_call_id(id: &str, provider: &str) -> String {
+    if let Some((call_id, item_id)) = id.split_once('|') {
+        let call_id = sanitize_completions_tool_call_id_part(call_id);
+        let item_id = sanitize_completions_tool_call_id_part(item_id);
+        let combined = if item_id.is_empty() {
+            call_id.clone()
+        } else {
+            format!("{call_id}_{item_id}")
+        };
+        if combined.len() <= 40 {
+            return combined;
+        }
+        let hash = completions_short_hash(id)
+            .chars()
+            .take(8)
+            .collect::<String>();
+        let prefix_length = 40_usize.saturating_sub(hash.len() + 1).max(1);
+        return format!(
+            "{}_{}",
+            call_id.chars().take(prefix_length).collect::<String>(),
+            hash
+        );
+    }
+
+    if provider == "openai" && id.encode_utf16().count() > 40 {
+        // OpenAI tool call IDs are ASCII in practice. Count UTF-16 units to
+        // match Pi's JavaScript slice behavior for valid non-ASCII IDs too.
+        let mut units = Vec::with_capacity(40);
+        for unit in id.encode_utf16().take(40) {
+            units.push(unit);
+        }
+        return String::from_utf16_lossy(&units);
+    }
+    id.to_owned()
+}
+
+fn sanitize_completions_tool_call_id_part(value: &str) -> String {
+    value
+        .encode_utf16()
+        .map(|unit| {
+            let byte = unit as u8;
+            if unit <= 0x7f && (byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn completions_short_hash(input: &str) -> String {
+    let mut h1 = 0xdead_beefu32;
+    let mut h2 = 0x41c6_ce57u32;
+    for unit in input.encode_utf16() {
+        h1 = (h1 ^ u32::from(unit)).wrapping_mul(2_654_435_761);
+        h2 = (h2 ^ u32::from(unit)).wrapping_mul(1_597_334_677);
+    }
+    h1 = (h1 ^ (h1 >> 16)).wrapping_mul(2_246_822_507)
+        ^ (h2 ^ (h2 >> 13)).wrapping_mul(3_266_489_909);
+    h2 = (h2 ^ (h2 >> 16)).wrapping_mul(2_246_822_507)
+        ^ (h1 ^ (h1 >> 13)).wrapping_mul(3_266_489_909);
+    format!("{}{}", completions_base36(h2), completions_base36(h1))
+}
+
+fn completions_base36(mut value: u32) -> String {
+    if value == 0 {
+        return "0".to_owned();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        digits.push(if digit < 10 {
+            char::from(b'0' + digit)
+        } else {
+            char::from(b'a' + digit - 10)
+        });
+        value /= 36;
+    }
+    digits.iter().rev().collect()
 }
 
 fn close_pending_tool_calls(
