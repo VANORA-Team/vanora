@@ -14,9 +14,12 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use serde_json::{Map, Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
-use super::{check_response, google_usage, stream_sse};
+use super::{check_response, stream_sse};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +66,10 @@ impl GoogleGenAiProvider {
                 }]),
             );
         }
+        // ProviderClient currently supplies no generation options or tool-choice
+        // setting, and ToolSpec has no strict-sampling metadata. The SDK adapter
+        // can set temperature/maxOutputTokens, thinkingConfig, and toolConfig;
+        // those controls cannot be reconstructed from this provider call.
 
         // The Node SDK's automatic continuation is disabled by Pi. A direct
         // REST request does not do SDK-side continuation, so no extra request
@@ -72,7 +79,9 @@ impl GoogleGenAiProvider {
         let response = self
             .client
             .post(endpoint)
+            // The Gemini REST stream uses the API-key header and SSE framing.
             .header("x-goog-api-key", &self.api_key)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body)
             .send()
             .await
@@ -92,15 +101,19 @@ impl GoogleGenAiProvider {
             let payload: Value =
                 serde_json::from_str(event).context("parse Google Generative AI stream event")?;
             if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-                bail!("Google Generative AI stream error: {error}");
+                bail!(
+                    "Google Generative AI stream error: {}",
+                    google_error_message(error)
+                );
             }
-            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_usage) {
+            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_genai_usage) {
                 usage = Some(raw_usage);
             }
             if response_id.is_none() {
                 response_id = payload
                     .get("responseId")
                     .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
 
@@ -118,13 +131,12 @@ impl GoogleGenAiProvider {
                 .and_then(Value::as_array)
             {
                 for part in parts {
-                    // Thought parts are deliberately omitted from the visible
-                    // text callback. The current core Completion type has no
-                    // reasoning block or thought-signature slot to preserve.
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    // The core Completion type has no reasoning block or thought-signature
+                    // slot, so thought text is omitted; functionCall is still handled below
+                    // because a thought signature may accompany a tool call part.
+                    if !is_thought && let Some(fragment) = part.get("text").and_then(Value::as_str)
+                    {
                         if !fragment.is_empty() {
                             text.push_str(fragment);
                             on_text(fragment)?;
@@ -171,10 +183,12 @@ impl GoogleGenAiProvider {
         let reason = finish_reason
             .as_deref()
             .context("Google Generative AI stream ended without a finish reason")?;
-        match reason {
-            "STOP" | "MAX_TOKENS" | "CONTINUATION" => {}
+        let stop_reason = match reason {
+            "STOP" => "stop",
+            "MAX_TOKENS" | "CONTINUATION" => "length",
             // These are the error-producing FinishReason values in Pi's
-            // google-shared adapter. Preserve the provider's reason in error.
+            // google-shared adapter. Completion has no error-message field, so
+            // preserve the provider's reason in the returned error.
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"
@@ -192,13 +206,18 @@ impl GoogleGenAiProvider {
             | "TOO_MANY_TOOL_CALLS"
             | "NO_IMAGE" => bail!("Google Generative AI stopped with reason {reason:?}"),
             other => bail!("unknown Google Generative AI finish reason {other:?}"),
-        }
+        };
+        let stop_reason = if stop_reason == "stop" && !calls.is_empty() {
+            "toolUse"
+        } else {
+            stop_reason
+        };
 
         Ok(Completion {
             text,
             tool_calls: calls,
             usage,
-            stop_reason: finish_reason,
+            stop_reason: Some(stop_reason.to_owned()),
             response_id,
         })
     }
@@ -357,6 +376,59 @@ fn fresh_tool_call_id(name: &str) -> String {
         timestamp,
         sequence
     )
+}
+
+fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
+    let value = value.as_object()?;
+    let prompt_tokens = value
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let cached_tokens = value
+        .get("cachedContentTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let candidate_tokens = value
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let thought_tokens = value
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    Some(ProviderUsage {
+        input_tokens: prompt_tokens.saturating_sub(cached_tokens),
+        output_tokens: candidate_tokens.saturating_add(thought_tokens),
+        cache_read_tokens: cached_tokens,
+        cache_write_tokens: 0,
+        total_tokens: value
+            .get("totalTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    })
+}
+
+fn google_error_message(error: &Value) -> String {
+    let error = error.get("error").unwrap_or(error);
+    if let Some(message) = error.as_str() {
+        return message.to_owned();
+    }
+    let Some(object) = error.as_object() else {
+        return error.to_string();
+    };
+    let status = object.get("status").and_then(Value::as_str);
+    let code = object.get("code").and_then(|code| match code {
+        Value::String(value) => Some(value.as_str()),
+        _ => None,
+    });
+    let message = object.get("message").and_then(Value::as_str);
+    let label = status.or(code);
+    match (label, message) {
+        (Some(label), Some(message)) => format!("{label}: {message}"),
+        (Some(label), None) => label.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => error.to_string(),
+    }
 }
 
 const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
