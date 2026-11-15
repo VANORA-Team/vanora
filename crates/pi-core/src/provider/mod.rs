@@ -1,0 +1,253 @@
+//! Native streaming API adapters and the built-in provider registry.
+
+mod anthropic;
+mod catalog;
+mod completions;
+mod google_genai;
+mod openai;
+
+use std::str::FromStr;
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, Response};
+
+use crate::{
+    model::{Completion, Message, ToolSpec},
+    provider::{
+        anthropic::AnthropicProvider,
+        catalog::{ChatApi, get_provider},
+        completions::OpenAiCompletionsProvider,
+        google_genai::GoogleGenAiProvider,
+        openai::OpenAiProvider,
+    },
+};
+
+pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
+
+pub fn all_providers() -> &'static [ProviderSpec] {
+    catalog::providers()
+}
+
+/// A built-in provider selected from the Pi provider registry.
+#[derive(Clone, Copy, Debug)]
+pub struct ProviderKind(&'static ProviderSpec);
+
+impl ProviderKind {
+    pub fn id(self) -> &'static str {
+        self.0.id
+    }
+
+    pub fn name(self) -> &'static str {
+        self.0.name
+    }
+
+    pub fn api_key_env(self) -> &'static [&'static str] {
+        self.0.api_key_env
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let id = value.to_ascii_lowercase();
+        get_provider(&id)
+            .map(Self)
+            .ok_or_else(|| anyhow::anyhow!("unknown Pi provider {value:?}"))
+    }
+}
+
+pub(crate) enum ProviderClient {
+    OpenAiResponses(OpenAiProvider),
+    OpenAiCompletions(OpenAiCompletionsProvider),
+    Anthropic(AnthropicProvider),
+    GoogleGenAi(GoogleGenAiProvider),
+}
+
+impl ProviderClient {
+    pub(crate) fn new(
+        kind: ProviderKind,
+        requested_api: Option<ChatApi>,
+        model: &str,
+        api_key: String,
+        base_url: Option<String>,
+    ) -> Result<Self> {
+        let api = match requested_api {
+            Some(api) if kind.0.chat_apis.contains(&api) => api,
+            Some(api) => bail!("provider {} does not use chat API {api}", kind.id()),
+            None if kind.0.chat_apis.len() == 1 => kind.0.chat_apis[0],
+            None if kind.0.chat_apis.is_empty() => {
+                bail!("provider {} does not expose a chat API", kind.id())
+            }
+            None => bail!(
+                "provider {} exposes multiple chat APIs; select one with --api",
+                kind.id()
+            ),
+        };
+        if api_key.is_empty()
+            && !matches!(api, ChatApi::BedrockConverseStream | ChatApi::GoogleVertex)
+        {
+            bail!("provider API credential is empty");
+        }
+        let client = Client::builder().build().context("create HTTP client")?;
+        let default_url = kind
+            .0
+            .base_url
+            .map(str::to_owned)
+            .or_else(|| default_base_url(api).map(str::to_owned));
+        let base_url = normalize_base_url(base_url.or(default_url), api)?;
+        let provider = match api {
+            ChatApi::OpenAiResponses => Self::OpenAiResponses(OpenAiProvider {
+                client,
+                model: model.to_owned(),
+                base_url,
+                api_key,
+            }),
+            ChatApi::OpenAiCompletions => Self::OpenAiCompletions(OpenAiCompletionsProvider {
+                client,
+                model: model.to_owned(),
+                base_url,
+                api_key,
+            }),
+            ChatApi::AnthropicMessages => Self::Anthropic(AnthropicProvider {
+                client,
+                model: model.to_owned(),
+                base_url,
+                api_key,
+            }),
+            ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
+                client,
+                model: model.to_owned(),
+                base_url,
+                api_key,
+            }),
+            other => bail!("Pi API {other} is registered but its Rust adapter is not wired yet"),
+        };
+        Ok(provider)
+    }
+
+    pub(crate) async fn complete<F>(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        on_text: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        match self {
+            Self::OpenAiResponses(provider) => {
+                provider.complete(model, system, tools, on_text).await
+            }
+            Self::OpenAiCompletions(provider) => {
+                provider.complete(model, system, tools, on_text).await
+            }
+            Self::Anthropic(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::GoogleGenAi(provider) => provider.complete(model, system, tools, on_text).await,
+        }
+    }
+}
+
+fn default_base_url(api: ChatApi) -> Option<&'static str> {
+    match api {
+        ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses => Some("https://api.openai.com/v1"),
+        ChatApi::AnthropicMessages => Some("https://api.anthropic.com"),
+        ChatApi::GoogleGenerativeAi => Some("https://generativelanguage.googleapis.com/v1beta"),
+        ChatApi::AzureOpenAiResponses
+        | ChatApi::OpenAiCodexResponses
+        | ChatApi::BedrockConverseStream
+        | ChatApi::GoogleVertex
+        | ChatApi::MistralConversations
+        | ChatApi::PiMessages => None,
+    }
+}
+
+fn normalize_base_url(base_url: Option<String>, api: ChatApi) -> Result<String> {
+    let value = base_url.ok_or_else(|| {
+        anyhow::anyhow!("API {api} requires a model endpoint; provide it with --base-url")
+    })?;
+    let parsed =
+        reqwest::Url::parse(&value).with_context(|| format!("invalid base URL: {value}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        bail!("base URL must use http or https");
+    }
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+pub(crate) async fn check_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    bail!("provider returned HTTP {status}: {body}")
+}
+
+pub(crate) async fn stream_sse<F>(response: Response, mut on_event: F) -> Result<()>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let mut response = response;
+    let mut decoder = SseDecoder::default();
+    while let Some(chunk) = response.chunk().await.context("read provider stream")? {
+        decoder.push(&chunk, &mut on_event)?;
+    }
+    decoder.finish(&mut on_event)
+}
+
+#[derive(Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+}
+
+impl SseDecoder {
+    fn push<F>(&mut self, bytes: &[u8], on_event: &mut F) -> Result<()>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        self.buffer.extend_from_slice(bytes);
+        while let Some((frame_end, delimiter_len)) = find_frame_end(&self.buffer) {
+            let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+            self.buffer.drain(..delimiter_len);
+            if let Some(data) = frame_data(&String::from_utf8_lossy(&frame)) {
+                on_event(&data)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish<F>(&mut self, on_event: &mut F) -> Result<()>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        if !self.buffer.is_empty() {
+            let frame = String::from_utf8_lossy(&self.buffer);
+            if let Some(data) = frame_data(&frame) {
+                on_event(&data)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            return Some((index, 4));
+        }
+        if buffer.get(index..index + 2) == Some(b"\n\n") {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
+}

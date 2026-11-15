@@ -1,0 +1,411 @@
+//! Google Generative AI (`google-generative-ai`) streaming adapter.
+//!
+//! This adapter talks to the native Gemini `streamGenerateContent` endpoint
+//! directly. It intentionally uses the REST/SSE wire protocol so the Rust
+//! client does not need the JavaScript `@google/genai` SDK.
+
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, Url};
+use serde_json::{Map, Value, json};
+
+use crate::model::{Completion, Message, ToolCall, ToolSpec};
+
+use super::{check_response, stream_sse};
+
+static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Native Google Generative AI REST adapter.
+pub(crate) struct GoogleGenAiProvider {
+    pub client: Client,
+    pub model: String,
+    /// API root, usually `https://generativelanguage.googleapis.com/v1beta`.
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl GoogleGenAiProvider {
+    pub(crate) async fn complete<F>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        on_text: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        let contents = google_contents(messages, &self.model)?;
+        let mut body = Map::new();
+        body.insert("contents".to_owned(), json!(contents));
+        if !system.is_empty() {
+            body.insert(
+                "systemInstruction".to_owned(),
+                json!({"parts": [{"text": system}]}),
+            );
+        }
+        if !tools.is_empty() {
+            body.insert(
+                "tools".to_owned(),
+                json!([{
+                    "functionDeclarations": tools.iter().map(|tool| {
+                        json!({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parametersJsonSchema": rewrite_const_as_enum(&tool.input_schema),
+                        })
+                    }).collect::<Vec<_>>()
+                }]),
+            );
+        }
+
+        // The Node SDK's automatic continuation is disabled by Pi. A direct
+        // REST request does not do SDK-side continuation, so no extra request
+        // or continuation behavior is needed here.
+        let body = Value::Object(body);
+        let endpoint = stream_endpoint(&self.base_url, &self.model)?;
+        let response = self
+            .client
+            .post(endpoint)
+            .header("x-goog-api-key", &self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .context("send Google Generative AI request")?;
+        let response = check_response(response).await?;
+
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        let mut seen_ids = HashMap::<String, ()>::new();
+        let mut finish_reason: Option<String> = None;
+        stream_sse(response, |event| {
+            if event == "[DONE]" {
+                return Ok(());
+            }
+            let payload: Value =
+                serde_json::from_str(event).context("parse Google Generative AI stream event")?;
+            if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
+                bail!("Google Generative AI stream error: {error}");
+            }
+
+            let Some(candidate) = payload
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|candidates| candidates.first())
+            else {
+                return Ok(());
+            };
+
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|content| content.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    // Thought parts are deliberately omitted from the visible
+                    // text callback. The current core Completion type has no
+                    // reasoning block or thought-signature slot to preserve.
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                        if !fragment.is_empty() {
+                            text.push_str(fragment);
+                            on_text(fragment)?;
+                        }
+                    }
+
+                    if let Some(function_call) = part
+                        .get("functionCall")
+                        .filter(|function_call| !function_call.is_null())
+                    {
+                        let name = function_call
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let provided_id = function_call.get("id").and_then(Value::as_str);
+                        let id = match provided_id {
+                            Some(id) if !id.is_empty() && !seen_ids.contains_key(id) => {
+                                id.to_owned()
+                            }
+                            _ => fresh_tool_call_id(name),
+                        };
+                        seen_ids.insert(id.clone(), ());
+                        let input = function_call
+                            .get("args")
+                            .filter(|args| !args.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        calls.push(ToolCall {
+                            id,
+                            name: name.to_owned(),
+                            input,
+                        });
+                    }
+                }
+            }
+
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                finish_reason = Some(reason.to_owned());
+            }
+            Ok(())
+        })
+        .await?;
+
+        let reason = finish_reason
+            .as_deref()
+            .context("Google Generative AI stream ended without a finish reason")?;
+        match reason {
+            "STOP" | "MAX_TOKENS" | "CONTINUATION" => {}
+            // These are the error-producing FinishReason values in Pi's
+            // google-shared adapter. Preserve the provider's reason in error.
+            "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "SAFETY"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION"
+            | "IMAGE_OTHER"
+            | "RECITATION"
+            | "FINISH_REASON_UNSPECIFIED"
+            | "OTHER"
+            | "LANGUAGE"
+            | "MALFORMED_FUNCTION_CALL"
+            | "UNEXPECTED_TOOL_CALL"
+            | "TOO_MANY_TOOL_CALLS"
+            | "NO_IMAGE" => bail!("Google Generative AI stopped with reason {reason:?}"),
+            other => bail!("unknown Google Generative AI finish reason {other:?}"),
+        }
+
+        Ok(Completion {
+            text,
+            tool_calls: calls,
+        })
+    }
+}
+
+/// Construct the streaming endpoint while allowing a configured API root to
+/// include its version prefix (as Pi's Google provider does).
+fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
+    let mut url = Url::parse(base_url.trim_end_matches('/'))
+        .context("parse Google Generative AI base URL")?;
+    let method = format!("{model}:streamGenerateContent");
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Google Generative AI base URL cannot be a base"))?
+        .pop_if_empty()
+        .push("models")
+        .push(&method);
+    url.query_pairs_mut().append_pair("alt", "sse");
+    Ok(url)
+}
+
+/// Convert the simplified core transcript to Gemini Content objects.
+///
+/// Pi's TypeScript adapter also handles multimodal user/tool messages, thought
+/// signatures, cross-model thought filtering, and model-specific tool ID
+/// replay. The Rust Message type currently carries only plain text and tool
+/// results, so this conversion preserves the available text/tool-call data.
+fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
+    let mut contents = Vec::new();
+    let mut tool_names = HashMap::<String, String>::new();
+    let include_tool_ids = requires_tool_call_id(model);
+    let mut normalized_ids = HashMap::<String, String>::new();
+
+    for message in messages {
+        match message {
+            Message::User(content) => {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{"text": content}],
+                }));
+            }
+            Message::Assistant { text, tool_calls } => {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(json!({"text": text}));
+                }
+                for call in tool_calls {
+                    let wire_id = if include_tool_ids {
+                        normalize_tool_call_id(&call.id)
+                    } else {
+                        call.id.clone()
+                    };
+                    normalized_ids.insert(call.id.clone(), wire_id.clone());
+                    tool_names.insert(call.id.clone(), call.name.clone());
+                    let mut function_call = json!({
+                        "name": call.name,
+                        "args": call.input,
+                    });
+                    if include_tool_ids {
+                        function_call["id"] = json!(wire_id);
+                    }
+                    parts.push(json!({"functionCall": function_call}));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "model", "parts": parts}));
+                }
+            }
+            Message::ToolResult {
+                id,
+                content,
+                is_error,
+            } => {
+                let name = tool_names.get(id).with_context(|| {
+                    format!("Google function response {id:?} has no matching function call")
+                })?;
+                let wire_id = normalized_ids.get(id).unwrap_or(id);
+                let mut response = json!({
+                    "name": name,
+                    "response": if *is_error { json!({"error": content}) } else { json!({"output": content}) },
+                });
+                if include_tool_ids {
+                    response["id"] = json!(wire_id);
+                }
+                let function_response = json!({"functionResponse": response});
+
+                // Google requires function responses from the same tool turn
+                // to be sent together as parts of a single user Content.
+                if let Some(last) = contents.last_mut().filter(|last| {
+                    last.get("role").and_then(Value::as_str) == Some("user")
+                        && last
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts
+                                    .iter()
+                                    .any(|part| part.get("functionResponse").is_some())
+                            })
+                }) {
+                    if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
+                        parts.push(function_response);
+                    }
+                } else {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [function_response],
+                    }));
+                }
+            }
+        }
+    }
+    Ok(contents)
+}
+
+fn requires_tool_call_id(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
+        return true;
+    }
+    model
+        .strip_prefix("gemini-live-")
+        .or_else(|| model.strip_prefix("gemini-"))
+        .and_then(|rest| {
+            let digits: String = rest
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect();
+            (!digits.is_empty()).then_some(digits)
+        })
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+}
+
+fn normalize_tool_call_id(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
+}
+
+fn fresh_tool_call_id(name: &str) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let sequence = TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    format!(
+        "{}_{}_{}",
+        normalize_tool_call_id(name),
+        timestamp,
+        sequence
+    )
+}
+
+const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+];
+
+const JSON_SCHEMA_SUBSCHEMAS: &[&str] = &[
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "unevaluatedItems",
+    "contains",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+fn rewrite_const_as_enum(schema: &Value) -> Value {
+    rewrite_schema(schema, false)
+}
+
+fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
+    match schema {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| rewrite_schema(item, false))
+                .collect(),
+        ),
+        Value::Object(object) => {
+            let mut result = Map::new();
+            for (key, value) in object {
+                let rewritten = if JSON_SCHEMA_SUBSCHEMAS.contains(&key.as_str()) {
+                    rewrite_schema(value, false)
+                } else if JSON_SCHEMA_NAME_MAPS.contains(&key.as_str()) {
+                    rewrite_schema(value, true)
+                } else if is_name_map {
+                    rewrite_schema(value, false)
+                } else {
+                    value.clone()
+                };
+                result.insert(key.clone(), rewritten);
+            }
+            if !is_name_map && !result.contains_key("enum") {
+                if let Some(constant @ (Value::String(_) | Value::Number(_))) =
+                    result.remove("const")
+                {
+                    result.insert("enum".to_owned(), Value::Array(vec![constant]));
+                }
+            }
+            Value::Object(result)
+        }
+        other => other.clone(),
+    }
+}

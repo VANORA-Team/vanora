@@ -1,0 +1,37 @@
+//! Provider-independent conversation records exchanged by the agent loop.
+
+use serde_json::Value;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Message {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+}
+
+#[derive(Debug)]
+pub(crate) struct Completion {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+}

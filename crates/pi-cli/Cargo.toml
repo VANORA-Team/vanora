@@ -1,0 +1,16 @@
+[package]
+name = "pi-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "pi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "=4.6.7", features = ["derive"] }
+pi-core = { path = "../pi-core" }
+tokio.workspace = true
+
