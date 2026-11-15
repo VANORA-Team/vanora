@@ -818,11 +818,64 @@ fn unix_time_ms() -> u64 {
 }
 
 fn parse_http_date_ms(value: &str) -> Option<u64> {
-    // HTTP-date's IMF-fixdate form: `Sun, 06 Nov 1994 08:49:37 GMT`.
+    // RFC 9110 requires recipients to accept all three HTTP-date forms:
+    // IMF-fixdate, obsolete RFC 850, and obsolete asctime. Pi uses
+    // `Date.parse`, which also accepts these forms for Last-Modified.
+    parse_imf_fixdate_ms(value)
+        .or_else(|| parse_rfc850_date_ms(value))
+        .or_else(|| parse_asctime_date_ms(value))
+}
+
+fn parse_imf_fixdate_ms(value: &str) -> Option<u64> {
     let mut words = value.split_whitespace();
     let _weekday = words.next()?;
-    let day: i64 = words.next()?.parse().ok()?;
-    let month = match words.next()? {
+    let day = words.next()?.parse().ok()?;
+    let month = parse_month(words.next()?)?;
+    let year = words.next()?.parse().ok()?;
+    let time = words.next()?;
+    if words.next()? != "GMT" || words.next().is_some() {
+        return None;
+    }
+    parse_calendar_date_ms(year, month, day, time)
+}
+
+fn parse_rfc850_date_ms(value: &str) -> Option<u64> {
+    let mut words = value.split_whitespace();
+    let _weekday = words.next()?;
+    let mut date = words.next()?.split('-');
+    let day = date.next()?.parse().ok()?;
+    let month = parse_month(date.next()?)?;
+    let short_year: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(0..=99).contains(&short_year) {
+        return None;
+    }
+    let year = if short_year < 50 {
+        2_000 + short_year
+    } else {
+        1_900 + short_year
+    };
+    let time = words.next()?;
+    if words.next()? != "GMT" || words.next().is_some() {
+        return None;
+    }
+    parse_calendar_date_ms(year, month, day, time)
+}
+
+fn parse_asctime_date_ms(value: &str) -> Option<u64> {
+    let mut words = value.split_whitespace();
+    let _weekday = words.next()?;
+    let month = parse_month(words.next()?)?;
+    let day = words.next()?.parse().ok()?;
+    let time = words.next()?;
+    let year = words.next()?.parse().ok()?;
+    if words.next().is_some() {
+        return None;
+    }
+    parse_calendar_date_ms(year, month, day, time)
+}
+
+fn parse_month(value: &str) -> Option<i64> {
+    Some(match value {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -836,12 +889,18 @@ fn parse_http_date_ms(value: &str) -> Option<u64> {
         "Nov" => 11,
         "Dec" => 12,
         _ => return None,
-    };
-    let year: i64 = words.next()?.parse().ok()?;
-    let mut time = words.next()?.split(':');
+    })
+}
+
+fn parse_calendar_date_ms(year: i64, month: i64, day: i64, time: &str) -> Option<u64> {
+    let mut time = time.split(':');
     let hour: i64 = time.next()?.parse().ok()?;
     let minute: i64 = time.next()?.parse().ok()?;
     let second: i64 = time.next()?.parse().ok()?;
+    if time.next().is_some() {
+        return None;
+    }
+
     let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days_in_month = match month {
         2 if leap_year => 29,
@@ -849,9 +908,7 @@ fn parse_http_date_ms(value: &str) -> Option<u64> {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
-    if words.next()? != "GMT"
-        || time.next().is_some()
-        || !(1601..=9_999).contains(&year)
+    if !(1601..=9_999).contains(&year)
         || !(1..=days_in_month).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
