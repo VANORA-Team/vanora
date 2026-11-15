@@ -240,10 +240,10 @@ fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
 
 /// Convert the simplified core transcript to Gemini Content objects.
 ///
-/// Pi's TypeScript adapter also handles multimodal user/tool messages, thought
+/// Pi's TypeScript adapter also handles multimodal tool results, thought
 /// signatures, cross-model thought filtering, and model-specific tool ID
-/// replay. The Rust Message type currently carries only plain text and tool
-/// results, so this conversion preserves the available text/tool-call data.
+/// replay. The Rust Message type carries user images, but tool results remain
+/// text-only, so this conversion preserves the available content.
 fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
@@ -257,6 +257,21 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                     "role": "user",
                     "parts": [{"text": content}],
                 }));
+            }
+            Message::UserWithImages { text, images } => {
+                let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                if !text.is_empty() {
+                    parts.push(json!({"text": text}));
+                }
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "inlineData": {
+                            "mimeType": image.mime_type,
+                            "data": image.data
+                        }
+                    })
+                }));
+                contents.push(json!({"role": "user", "parts": parts}));
             }
             Message::Assistant {
                 text, tool_calls, ..

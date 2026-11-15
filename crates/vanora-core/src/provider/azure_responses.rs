@@ -52,6 +52,21 @@ impl AzureOpenAiResponsesProvider {
                         "content": [{"type": "input_text", "text": content}]
                     }));
                 }
+                Message::UserWithImages { text, images } => {
+                    let mut content =
+                        Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                    if !text.is_empty() {
+                        content.push(json!({"type": "input_text", "text": text}));
+                    }
+                    content.extend(images.iter().map(|image| {
+                        json!({
+                            "type": "input_image",
+                            "detail": "auto",
+                            "image_url": image.data_url()
+                        })
+                    }));
+                    input.push(json!({"role": "user", "content": content}));
+                }
                 Message::Assistant {
                     text, tool_calls, ..
                 } => {

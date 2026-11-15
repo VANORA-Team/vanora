@@ -8,7 +8,7 @@ use anyhow::Result;
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
     SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
-    model::{Message, ToolCall},
+    model::{Message, ToolCall, UserInput},
     provider::ProviderClient,
     tools,
 };
@@ -51,7 +51,7 @@ where
         goal,
         todos,
         subagent_config,
-        Some(prompt),
+        Some(UserInput::text(prompt)),
         cancellation,
         system_prompt,
         allowed_tools,
@@ -76,7 +76,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
-    prompt: Option<String>,
+    prompt: Option<UserInput>,
     cancellation: &CancellationToken,
     system_prompt: &str,
     allowed_tools: Option<&HashSet<String>>,
@@ -127,7 +127,7 @@ async fn run_prompt_inner<F>(
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
-    prompt: Option<String>,
+    prompt: Option<UserInput>,
     cancellation: &CancellationToken,
     system_prompt: &str,
     allowed_tools: Option<&HashSet<String>>,
@@ -147,7 +147,7 @@ where
             .last()
             .is_some_and(|message| matches!(message, Message::Assistant { .. }));
     if let Some(prompt) = prompt {
-        append_message(messages, Message::User(prompt), persist)?;
+        append_message(messages, prompt.into_message(), persist)?;
     }
     let mut turn = 1;
     loop {
@@ -167,7 +167,7 @@ where
                 return Ok(false);
             }
             for message in steering {
-                append_message(messages, Message::User(message), persist)?;
+                append_message(messages, message.into_message(), persist)?;
             }
         }
 
@@ -233,7 +233,7 @@ where
                 let steering = queue.take_steering();
                 if !steering.is_empty() {
                     for message in steering {
-                        append_message(messages, Message::User(message), persist)?;
+                        append_message(messages, message.into_message(), persist)?;
                     }
                     turn = turn.saturating_add(1);
                     continue;
@@ -242,7 +242,7 @@ where
                 let follow_up = queue.take_follow_up();
                 if !follow_up.is_empty() {
                     for message in follow_up {
-                        append_message(messages, Message::User(message), persist)?;
+                        append_message(messages, message.into_message(), persist)?;
                     }
                     turn = turn.saturating_add(1);
                     continue;

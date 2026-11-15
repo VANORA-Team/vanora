@@ -11,9 +11,10 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, InteractionKind as CoreInteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    PromptBehavior, SessionForkPosition, SessionReadHandle, SessionReadSnapshot,
+    AgentEvent, AgentQueueHandle, AgentSession, ImageContent,
+    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, PromptBehavior, SessionForkPosition,
+    SessionReadHandle, SessionReadSnapshot, parse_image_contents,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -197,15 +198,13 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     ..
                 } = command
                 {
-                    if !images.is_empty() {
-                        write_failure(
-                            &output,
-                            id,
-                            "prompt",
-                            "image input is not supported by the current headless runtime",
-                        )?;
-                        continue;
-                    }
+                    let images = match parse_image_contents(&images) {
+                        Ok(images) => images,
+                        Err(error) => {
+                            write_failure(&output, id, "prompt", format!("{error:#}"))?;
+                            continue;
+                        }
+                    };
                     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
                     let (interaction_client, interaction_receiver) =
                         vanora_core::InteractionClient::channel();
@@ -219,6 +218,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         agent,
                         queue.clone(),
                         message,
+                        images,
                         id,
                         Arc::clone(&output),
                         Arc::clone(&pending),
@@ -276,10 +276,11 @@ fn handle_idle_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return write_failure(output, id, "steer", "image input is not supported");
-            }
-            let disposition = queue.steer(message);
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            let disposition = queue.steer_with_images(message, images);
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "steer", Some(data)))
         }
@@ -288,10 +289,13 @@ fn handle_idle_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return write_failure(output, id, "follow_up", "image input is not supported");
-            }
-            let disposition = queue.follow_up(message);
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            let disposition = queue.follow_up_with_images(message, images);
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "follow_up", Some(data)))
         }
@@ -323,6 +327,9 @@ fn handle_idle_command(
                     });
                     if let Some(text) = result.selected_text {
                         data["text"] = json!(text);
+                    }
+                    if !result.selected_images.is_empty() {
+                        data["selectedImages"] = json!(result.selected_images);
                     }
                     write_response(output, RpcResponse::success(id, "fork", Some(data)))
                 }
@@ -380,6 +387,7 @@ async fn run_prompt(
     agent: &mut AgentSession,
     queue: AgentQueueHandle,
     prompt: String,
+    images: Vec<ImageContent>,
     id: Option<String>,
     output: Output,
     pending: PendingInteractions,
@@ -407,7 +415,7 @@ async fn run_prompt(
         };
 
         let result = {
-            let prompt_future = agent.prompt(prompt, &mut sink);
+            let prompt_future = agent.prompt_with_images(prompt, images, &mut sink);
             tokio::pin!(prompt_future);
             let mut input_closed = false;
             loop {
@@ -479,14 +487,15 @@ fn handle_running_command(
             images,
             streaming_behavior,
         } => {
-            if !images.is_empty() {
-                return write_failure(output, id, "prompt", "image input is not supported");
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => return write_failure(output, id, "prompt", format!("{error:#}")),
+            };
             let behavior = streaming_behavior.map(|behavior| match behavior {
                 StreamingBehavior::Steer => PromptBehavior::Steer,
                 StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
             });
-            match queue.prompt(message, behavior) {
+            match queue.prompt_with_images(message, images, behavior) {
                 Ok(disposition) => write_response(
                     output,
                     RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
@@ -499,10 +508,11 @@ fn handle_running_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return write_failure(output, id, "steer", "image input is not supported");
-            }
-            let disposition = queue.steer(message);
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            let disposition = queue.steer_with_images(message, images);
             write_response(
                 output,
                 RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
@@ -513,10 +523,13 @@ fn handle_running_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return write_failure(output, id, "follow_up", "image input is not supported");
-            }
-            let disposition = queue.follow_up(message);
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            let disposition = queue.follow_up_with_images(message, images);
             write_response(
                 output,
                 RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),

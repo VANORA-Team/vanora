@@ -27,6 +27,7 @@ use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
 use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -42,6 +43,7 @@ pub use interaction::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse, PermissionDecision,
 };
+pub use model::ImageContent;
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
@@ -67,6 +69,37 @@ pub use tool_fs::{
 };
 pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
 
+/// Parse and validate Pi-style RPC image content before adding it to a session.
+pub fn parse_image_contents(values: &[Value]) -> Result<Vec<ImageContent>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            if value.get("type").and_then(Value::as_str) != Some("image") {
+                anyhow::bail!("image input {index} must have type `image`");
+            }
+            let image: ImageContent = serde_json::from_value(value.clone())
+                .with_context(|| format!("decode image input {index}"))?;
+            if image.kind != "image" {
+                anyhow::bail!("image input {index} has an unsupported content type");
+            }
+            if !image.mime_type.starts_with("image/") {
+                anyhow::bail!(
+                    "image input {index} has invalid MIME type {:?}",
+                    image.mime_type
+                );
+            }
+            if image.data.is_empty() {
+                anyhow::bail!("image input {index} has empty base64 data");
+            }
+            STANDARD
+                .decode(&image.data)
+                .with_context(|| format!("image input {index} contains invalid base64 data"))?;
+            Ok(image)
+        })
+        .collect()
+}
+
 /// Where a new session branch should end relative to a selected entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +113,7 @@ pub enum SessionForkPosition {
 pub struct SessionForkResult {
     pub session_id: SessionId,
     pub selected_text: Option<String>,
+    pub selected_images: Vec<ImageContent>,
 }
 
 /// Whether a prompt submitted during an active run should interrupt at the
@@ -137,8 +171,8 @@ pub struct ClearedQueue {
 #[derive(Default)]
 struct PendingQueue {
     running: bool,
-    steering: VecDeque<String>,
-    follow_up: VecDeque<String>,
+    steering: VecDeque<model::UserInput>,
+    follow_up: VecDeque<model::UserInput>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
@@ -163,8 +197,16 @@ fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
 fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
     AgentQueueSnapshot {
         running: state.running,
-        steering: state.steering.iter().cloned().collect(),
-        follow_up: state.follow_up.iter().cloned().collect(),
+        steering: state
+            .steering
+            .iter()
+            .map(|input| input.text.clone())
+            .collect(),
+        follow_up: state
+            .follow_up
+            .iter()
+            .map(|input| input.text.clone())
+            .collect(),
         steering_mode: state.steering_mode,
         follow_up_mode: state.follow_up_mode,
     }
@@ -192,6 +234,16 @@ impl AgentQueueHandle {
         prompt: impl Into<String>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
+        self.prompt_with_images(prompt, Vec::new(), streaming_behavior)
+    }
+
+    /// Submit a text-and-image prompt while a run is active.
+    pub fn prompt_with_images(
+        &self,
+        prompt: impl Into<String>,
+        images: Vec<ImageContent>,
+        streaming_behavior: Option<PromptBehavior>,
+    ) -> Result<PromptDisposition> {
         let mut state = queue_lock(&self.0.state);
         if !state.running {
             anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
@@ -199,9 +251,13 @@ impl AgentQueueHandle {
         let behavior = streaming_behavior.ok_or_else(|| {
             anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
         })?;
+        let input = model::UserInput {
+            text: prompt.into(),
+            images,
+        };
         match behavior {
-            PromptBehavior::Steer => state.steering.push_back(prompt.into()),
-            PromptBehavior::FollowUp => state.follow_up.push_back(prompt.into()),
+            PromptBehavior::Steer => state.steering.push_back(input),
+            PromptBehavior::FollowUp => state.follow_up.push_back(input),
         }
         self.publish(&state);
         Ok(PromptDisposition::Queued)
@@ -210,16 +266,40 @@ impl AgentQueueHandle {
     /// Queue steering input, delivered after the current assistant/tool turn
     /// and before the next model request.
     pub fn steer(&self, message: impl Into<String>) -> QueuedInputDisposition {
+        self.steer_with_images(message, Vec::new())
+    }
+
+    /// Queue steering input with optional images for the next model request.
+    pub fn steer_with_images(
+        &self,
+        message: impl Into<String>,
+        images: Vec<ImageContent>,
+    ) -> QueuedInputDisposition {
         let mut state = queue_lock(&self.0.state);
-        state.steering.push_back(message.into());
+        state.steering.push_back(model::UserInput {
+            text: message.into(),
+            images,
+        });
         self.publish(&state);
         QueuedInputDisposition::Queued
     }
 
     /// Queue input to run after the current work and any steering messages.
     pub fn follow_up(&self, message: impl Into<String>) -> QueuedInputDisposition {
+        self.follow_up_with_images(message, Vec::new())
+    }
+
+    /// Queue follow-up input with optional images for after the current work.
+    pub fn follow_up_with_images(
+        &self,
+        message: impl Into<String>,
+        images: Vec<ImageContent>,
+    ) -> QueuedInputDisposition {
         let mut state = queue_lock(&self.0.state);
-        state.follow_up.push_back(message.into());
+        state.follow_up.push_back(model::UserInput {
+            text: message.into(),
+            images,
+        });
         self.publish(&state);
         QueuedInputDisposition::Queued
     }
@@ -236,8 +316,8 @@ impl AgentQueueHandle {
     pub fn clear_queue(&self) -> ClearedQueue {
         let mut state = queue_lock(&self.0.state);
         let cleared = ClearedQueue {
-            steering: state.steering.drain(..).collect(),
-            follow_up: state.follow_up.drain(..).collect(),
+            steering: state.steering.drain(..).map(|input| input.text).collect(),
+            follow_up: state.follow_up.drain(..).map(|input| input.text).collect(),
         };
         self.publish(&state);
         cleared
@@ -295,7 +375,7 @@ impl AgentQueueHandle {
         self.publish(&state);
     }
 
-    pub(crate) fn take_steering(&self) -> Vec<String> {
+    pub(crate) fn take_steering(&self) -> Vec<model::UserInput> {
         let mut state = queue_lock(&self.0.state);
         let count = match state.steering_mode {
             QueueMode::All => state.steering.len(),
@@ -312,7 +392,7 @@ impl AgentQueueHandle {
         messages
     }
 
-    pub(crate) fn take_follow_up(&self) -> Vec<String> {
+    pub(crate) fn take_follow_up(&self) -> Vec<model::UserInput> {
         let mut state = queue_lock(&self.0.state);
         let count = match state.follow_up_mode {
             QueueMode::All => state.follow_up.len(),
@@ -730,16 +810,28 @@ impl SessionReadHandle {
             if entry.kind != "message" {
                 continue;
             }
-            if entry.data.get("type").and_then(Value::as_str) != Some("user") {
+            let message_type = entry.data.get("type").and_then(Value::as_str);
+            if !matches!(message_type, Some("user" | "user_with_images")) {
                 continue;
             }
-            if let Some(text) = entry.data.get("payload").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    fork_messages.push(serde_json::json!({
-                        "entryId": entry.id.to_string(),
-                        "text": text,
-                    }));
-                }
+            let payload = entry.data.get("payload");
+            let text = payload.and_then(Value::as_str).or_else(|| {
+                payload
+                    .and_then(|payload| payload.get("text"))
+                    .and_then(Value::as_str)
+            });
+            let images = payload
+                .and_then(|payload| payload.get("images"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            if text.is_some_and(|text| !text.is_empty())
+                || images.as_array().is_some_and(|v| !v.is_empty())
+            {
+                fork_messages.push(serde_json::json!({
+                    "entryId": entry.id.to_string(),
+                    "text": text.unwrap_or_default(),
+                    "images": images,
+                }));
             }
         }
         let mut entry_indices = HashMap::with_capacity(entries.len());
@@ -865,30 +957,39 @@ impl AgentSession {
             .map(|persistence| (persistence.store.clone(), persistence.id))
             .ok_or_else(|| anyhow::anyhow!("fork requires a persistent session"))?;
         let source = store.load(source_id)?;
-        let (fork_at, selected_text) = match (entry_id, position) {
+        let (fork_at, selected_text, selected_images) = match (entry_id, position) {
             (Some(entry_id), SessionForkPosition::At) => {
                 if source.entry(entry_id).is_none() {
                     anyhow::bail!("session entry {entry_id} was not found");
                 }
-                (Some(entry_id), None)
+                (Some(entry_id), None, Vec::new())
             }
             (Some(entry_id), SessionForkPosition::Before) => {
                 let entry = source
                     .entry(entry_id)
                     .ok_or_else(|| anyhow::anyhow!("session entry {entry_id} was not found"))?;
+                let message_type = entry.data.get("type").and_then(Value::as_str);
                 if entry.kind != "message"
-                    || entry.data.get("type").and_then(Value::as_str) != Some("user")
+                    || !matches!(message_type, Some("user" | "user_with_images"))
                 {
                     anyhow::bail!("fork-before requires a user message entry");
                 }
-                (
-                    entry.parent_id,
-                    entry
-                        .data
-                        .get("payload")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                )
+                let payload = entry.data.get("payload");
+                let selected_text = payload
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("text"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned);
+                let selected_images = payload
+                    .and_then(|payload| payload.get("images"))
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<ImageContent>>)
+                    .transpose()?
+                    .unwrap_or_default();
+                (entry.parent_id, selected_text, selected_images)
             }
             (None, SessionForkPosition::At) => (
                 Some(
@@ -897,6 +998,7 @@ impl AgentSession {
                         .ok_or_else(|| anyhow::anyhow!("session has no active entry to clone"))?,
                 ),
                 None,
+                Vec::new(),
             ),
             (None, SessionForkPosition::Before) => {
                 anyhow::bail!("fork-before requires a user message entry")
@@ -915,6 +1017,7 @@ impl AgentSession {
         Ok(SessionForkResult {
             session_id: branch.id,
             selected_text,
+            selected_images,
         })
     }
 
@@ -987,8 +1090,22 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        self.prompt_with_images(prompt, Vec::new(), sink).await
+    }
+
+    /// Submit a text-and-image prompt while retaining prior turns.
+    pub async fn prompt_with_images<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
         let cancellation = CancellationToken::new();
-        self.prompt_with_cancel(prompt, &cancellation, sink).await
+        self.prompt_with_images_with_cancel(prompt, images, &cancellation, sink)
+            .await
     }
 
     /// Submit one prompt and report that it started immediately. Concurrent
@@ -1012,6 +1129,22 @@ impl AgentSession {
     pub async fn prompt_with_cancel<F>(
         &mut self,
         prompt: String,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        self.prompt_with_images_with_cancel(prompt, Vec::new(), cancellation, sink)
+            .await
+    }
+
+    /// Submit a text-and-image prompt that can be cancelled through a shared
+    /// token. Cancellation records the interrupted turn before returning.
+    pub async fn prompt_with_images_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<()>
@@ -1066,7 +1199,10 @@ impl AgentSession {
                 Ok(())
             };
 
-            let mut next_prompt = Some(prompt);
+            let mut next_prompt = Some(model::UserInput {
+                text: prompt,
+                images,
+            });
             loop {
                 let cancelled = agent::run_prompt_with_queue(
                     provider,

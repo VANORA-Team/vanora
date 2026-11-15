@@ -282,6 +282,8 @@ pub struct GetMessagesResult {
 pub struct ForkMessage {
     pub entry_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
 }
 
 /// Result data for `get_fork_messages`.

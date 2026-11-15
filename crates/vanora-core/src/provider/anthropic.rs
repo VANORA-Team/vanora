@@ -324,6 +324,26 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                 }
                 index += 1;
             }
+            Message::UserWithImages { text, images } => {
+                let mut content = Vec::new();
+                if !text.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": text}));
+                }
+                for image in images {
+                    content.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.mime_type,
+                            "data": image.data
+                        }
+                    }));
+                }
+                if !content.is_empty() {
+                    result.push(json!({"role": "user", "content": content}));
+                }
+                index += 1;
+            }
             Message::Assistant {
                 text, tool_calls, ..
             } => {

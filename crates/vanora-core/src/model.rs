@@ -7,10 +7,61 @@ use serde_json::Value;
 
 use crate::ProviderUsage;
 
+/// Base64-encoded image content accepted by a provider request.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageContent {
+    #[serde(rename = "type", default = "image_content_type")]
+    pub kind: String,
+    pub data: String,
+    pub mime_type: String,
+}
+
+fn image_content_type() -> String {
+    "image".into()
+}
+
+impl ImageContent {
+    /// Build the data URL form used by OpenAI-compatible image parts.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.data)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UserInput {
+    pub text: String,
+    pub images: Vec<ImageContent>,
+}
+
+impl UserInput {
+    pub(crate) fn text(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> Message {
+        if self.images.is_empty() {
+            Message::User(self.text)
+        } else {
+            Message::UserWithImages {
+                text: self.text,
+                images: self.images,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub(crate) enum Message {
     User(String),
+    UserWithImages {
+        text: String,
+        images: Vec<ImageContent>,
+    },
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,

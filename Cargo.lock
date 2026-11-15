@@ -3327,6 +3327,7 @@ dependencies = [
  "aws-sdk-bedrockruntime",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "base64 0.22.1",
  "globset",
  "google-cloud-auth",
  "ignore",

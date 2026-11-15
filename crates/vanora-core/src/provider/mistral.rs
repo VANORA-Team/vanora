@@ -47,6 +47,20 @@ impl MistralProvider {
                 Message::User(content) => {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
+                Message::UserWithImages { text, images } => {
+                    let mut content =
+                        Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                    if !text.is_empty() {
+                        content.push(json!({"type": "text", "text": text}));
+                    }
+                    content.extend(images.iter().map(|image| {
+                        json!({
+                            "type": "image_url",
+                            "imageUrl": image.data_url()
+                        })
+                    }));
+                    chat_messages.push(json!({"role": "user", "content": content}));
+                }
                 Message::Assistant {
                     text, tool_calls, ..
                 } => {

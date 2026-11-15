@@ -43,6 +43,20 @@ impl OpenAiProvider {
                         "content": [{"type": "input_text", "text": content}]
                     }));
                 }
+                Message::UserWithImages { text, images } => {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(json!({"type": "input_text", "text": text}));
+                    }
+                    content.extend(images.iter().map(|image| {
+                        json!({
+                            "type": "input_image",
+                            "detail": "auto",
+                            "image_url": image.data_url(),
+                        })
+                    }));
+                    input.push(json!({"role": "user", "content": content}));
+                }
                 Message::Assistant {
                     text, tool_calls, ..
                 } => {

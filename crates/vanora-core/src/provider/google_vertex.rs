@@ -446,6 +446,21 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
             Message::User(content) => {
                 contents.push(json!({"role": "user", "parts": [{"text": content}]}));
             }
+            Message::UserWithImages { text, images } => {
+                let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+                if !text.is_empty() {
+                    parts.push(json!({"text": text}));
+                }
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "inlineData": {
+                            "mimeType": image.mime_type,
+                            "data": image.data
+                        }
+                    })
+                }));
+                contents.push(json!({"role": "user", "parts": parts}));
+            }
             Message::Assistant {
                 text, tool_calls, ..
             } => {

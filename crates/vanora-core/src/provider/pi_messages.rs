@@ -266,6 +266,26 @@ fn pi_context(
                 "content": content,
                 "timestamp": 0
             })),
+            Message::UserWithImages { text, images } => {
+                let mut content = Vec::new();
+                if !text.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": text}));
+                }
+                for image in images {
+                    content.push(json!({
+                        "type": "image",
+                        "data": image.data,
+                        "mimeType": image.mime_type
+                    }));
+                }
+                if !content.is_empty() {
+                    transcript.push(json!({
+                        "role": "user",
+                        "content": content,
+                        "timestamp": 0
+                    }));
+                }
+            }
             Message::Assistant {
                 text,
                 tool_calls,

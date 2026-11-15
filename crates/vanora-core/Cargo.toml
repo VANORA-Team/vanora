@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+base64.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true

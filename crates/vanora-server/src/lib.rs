@@ -30,10 +30,11 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot},
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, EntryId, InteractionClient, InteractionIdAllocator,
-    InteractionKind, InteractionReceiver, InteractionRequest,
+    AgentEvent, AgentQueueHandle, AgentSession, EntryId, ImageContent, InteractionClient,
+    InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, PromptBehavior, RunConfig, SessionError,
     SessionForkPosition, SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
+    parse_image_contents,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -175,31 +176,48 @@ impl SessionManager {
         source_id: SessionId,
         entry_id: Option<EntryId>,
         position: Option<SessionForkPosition>,
-    ) -> std::result::Result<(SessionHandle, Option<String>), ForkSessionError> {
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
         let source = self.store.load(source_id).map_err(|error| match error {
             SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
             error => ForkSessionError::Failed(error.into()),
         })?;
-        let (fork_at, selected_text) = match entry_id {
+        let (fork_at, selected_text, selected_images) = match entry_id {
             Some(entry_id) => {
                 let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
                 match position.unwrap_or(SessionForkPosition::Before) {
-                    SessionForkPosition::At => (Some(entry_id), None),
+                    SessionForkPosition::At => (Some(entry_id), None, Vec::new()),
                     SessionForkPosition::Before => {
-                        if entry.kind != "message"
-                            || entry.data.get("type").and_then(serde_json::Value::as_str)
-                                != Some("user")
-                        {
+                        if entry.kind != "message" {
                             return Err(ForkSessionError::InvalidTarget);
                         }
-                        (
-                            entry.parent_id,
-                            entry
-                                .data
-                                .get("payload")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned),
-                        )
+                        let message_type =
+                            entry.data.get("type").and_then(serde_json::Value::as_str);
+                        let payload = entry.data.get("payload");
+                        match message_type {
+                            Some("user") => (
+                                entry.parent_id,
+                                payload
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                                Vec::new(),
+                            ),
+                            Some("user_with_images") => {
+                                let payload = payload.ok_or(ForkSessionError::InvalidTarget)?;
+                                let text = payload
+                                    .get("text")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned);
+                                let images = payload
+                                    .get("images")
+                                    .and_then(serde_json::Value::as_array)
+                                    .map_or(&[][..], Vec::as_slice);
+                                let images = parse_image_contents(images)
+                                    .map_err(ForkSessionError::Failed)?;
+                                (entry.parent_id, text, images)
+                            }
+                            _ => return Err(ForkSessionError::InvalidTarget),
+                        }
                     }
                 }
             }
@@ -210,6 +228,7 @@ impl SessionManager {
                 (
                     Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
                     None,
+                    Vec::new(),
                 )
             }
         };
@@ -224,7 +243,7 @@ impl SessionManager {
             .supervisor
             .register(agent)
             .map_err(ForkSessionError::Failed)?;
-        Ok((session, selected_text))
+        Ok((session, selected_text, selected_images))
     }
 
     /// Resume a known persistent session and start its worker if it is not
@@ -316,11 +335,11 @@ fn fork_session_error_text(error: ForkSessionError) -> String {
 fn fork_rpc_response(
     id: Option<String>,
     command: impl Into<String>,
-    result: std::result::Result<(SessionHandle, Option<String>), String>,
+    result: std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), String>,
     include_text: bool,
 ) -> RpcResponse {
     match result {
-        Ok((session, selected_text)) => {
+        Ok((session, selected_text, selected_images)) => {
             let mut data = json!({
                 "cancelled": false,
                 "sessionId": session.session_id().to_string(),
@@ -328,6 +347,9 @@ fn fork_rpc_response(
             if include_text {
                 if let Some(selected_text) = selected_text {
                     data["text"] = json!(selected_text);
+                }
+                if !selected_images.is_empty() {
+                    data["selectedImages"] = json!(selected_images);
                 }
             }
             RpcResponse::success(id, command, Some(data))
@@ -549,7 +571,7 @@ async fn fork_session(
         .map(EntryId::from_str)
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (session, selected_text) = state
+    let (session, selected_text, selected_images) = state
         .sessions
         .fork_session(source_id, entry_id, request.position)
         .map_err(|error| match error {
@@ -564,6 +586,9 @@ async fn fork_session(
     });
     if let Some(selected_text) = selected_text {
         response["selectedText"] = json!(selected_text);
+    }
+    if !selected_images.is_empty() {
+        response["selectedImages"] = json!(selected_images);
     }
     Ok(Json(response))
 }
@@ -971,19 +996,18 @@ async fn run_worker(
                 images,
                 ..
             }) => {
-                if !images.is_empty() {
-                    send_failure(
-                        request.response,
-                        id,
-                        "prompt",
-                        "image input is not supported by the current headless runtime",
-                    );
-                    continue;
-                }
+                let images = match parse_image_contents(&images) {
+                    Ok(images) => images,
+                    Err(error) => {
+                        send_failure(request.response, id, "prompt", format!("{error:#}"));
+                        continue;
+                    }
+                };
                 run_prompt(
                     &mut agent,
                     &queue,
                     message,
+                    images,
                     id,
                     request.response,
                     &mut commands,
@@ -1043,13 +1067,16 @@ fn handle_idle_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return Ok(Some(failure(id, "steer", "image input is not supported")));
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return Ok(Some(failure(id, "steer", format!("{error:#}"))));
+                }
+            };
             Ok(Some(success(
                 id,
                 "steer",
-                Some(json!({ "disposition": queue.steer(message) })),
+                Some(json!({ "disposition": queue.steer_with_images(message, images) })),
             )))
         }
         RpcCommand::FollowUp {
@@ -1057,17 +1084,18 @@ fn handle_idle_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                return Ok(Some(failure(
-                    id,
-                    "follow_up",
-                    "image input is not supported",
-                )));
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
+                }
+            };
             Ok(Some(success(
                 id,
                 "follow_up",
-                Some(json!({ "disposition": queue.follow_up(message) })),
+                Some(json!({
+                    "disposition": queue.follow_up_with_images(message, images)
+                })),
             )))
         }
         RpcCommand::Abort { id } => {
@@ -1123,6 +1151,7 @@ async fn run_prompt(
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     prompt: String,
+    images: Vec<ImageContent>,
     id: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
@@ -1164,7 +1193,7 @@ async fn run_prompt(
     };
 
     let result = {
-        let prompt_future = agent.prompt(prompt, &mut sink);
+        let prompt_future = agent.prompt_with_images(prompt, images, &mut sink);
         tokio::pin!(prompt_future);
         let mut commands_open = true;
         loop {
@@ -1229,15 +1258,18 @@ fn handle_running_command(
             images,
             streaming_behavior,
         } => {
-            if !images.is_empty() {
-                send_failure(response, id, "prompt", "image input is not supported");
-                return;
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    send_failure(response, id, "prompt", format!("{error:#}"));
+                    return;
+                }
+            };
             let behavior = streaming_behavior.map(|behavior| match behavior {
                 StreamingBehavior::Steer => PromptBehavior::Steer,
                 StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
             });
-            match queue.prompt(message, behavior) {
+            match queue.prompt_with_images(message, images, behavior) {
                 Ok(disposition) => send_response(
                     response,
                     RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
@@ -1250,16 +1282,21 @@ fn handle_running_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                send_failure(response, id, "steer", "image input is not supported");
-                return;
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    send_failure(response, id, "steer", format!("{error:#}"));
+                    return;
+                }
+            };
             send_response(
                 response,
                 RpcResponse::success(
                     id,
                     "steer",
-                    Some(json!({ "disposition": queue.steer(message) })),
+                    Some(json!({
+                        "disposition": queue.steer_with_images(message, images)
+                    })),
                 ),
             );
         }
@@ -1268,16 +1305,21 @@ fn handle_running_command(
             message,
             images,
         } => {
-            if !images.is_empty() {
-                send_failure(response, id, "follow_up", "image input is not supported");
-                return;
-            }
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    send_failure(response, id, "follow_up", format!("{error:#}"));
+                    return;
+                }
+            };
             send_response(
                 response,
                 RpcResponse::success(
                     id,
                     "follow_up",
-                    Some(json!({ "disposition": queue.follow_up(message) })),
+                    Some(json!({
+                        "disposition": queue.follow_up_with_images(message, images)
+                    })),
                 ),
             );
         }

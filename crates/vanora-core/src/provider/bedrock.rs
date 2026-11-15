@@ -10,14 +10,15 @@ use aws_sdk_bedrockruntime::{
     operation::RequestId,
     types::{
         CachePointBlock, CachePointType, CacheTtl, ContentBlock, ContentBlockDelta,
-        ContentBlockStart, ConversationRole, ConverseStreamOutput, InferenceConfiguration,
-        Message as BedrockMessage, StopReason, SystemContentBlock, Tool, ToolConfiguration,
-        ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus,
-        ToolSpecification, ToolUseBlock,
+        ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock, ImageFormat,
+        ImageSource, InferenceConfiguration, Message as BedrockMessage, StopReason,
+        SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
+        ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
     },
 };
 use aws_smithy_runtime_api::client::auth::AuthSchemeId;
-use aws_smithy_types::{Document, Number};
+use aws_smithy_types::{Blob, Document, Number};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
@@ -381,6 +382,43 @@ fn bedrock_messages(
                         .build()
                         .context("build Bedrock user message")?,
                 );
+                index += 1;
+            }
+            Message::UserWithImages { text, images } => {
+                let text_block_count = if text.trim().is_empty() { 0 } else { 1 };
+                let mut content = Vec::with_capacity(images.len() + text_block_count);
+                if !text.trim().is_empty() {
+                    content.push(ContentBlock::Text(text.clone()));
+                }
+                for image in images {
+                    let bytes = STANDARD
+                        .decode(&image.data)
+                        .context("decode base64 image for Bedrock")?;
+                    let format = match image.mime_type.to_ascii_lowercase().as_str() {
+                        "image/gif" => ImageFormat::Gif,
+                        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+                        "image/png" => ImageFormat::Png,
+                        "image/webp" => ImageFormat::Webp,
+                        mime_type => {
+                            bail!("Bedrock does not support image MIME type {mime_type:?}")
+                        }
+                    };
+                    let block = ImageBlock::builder()
+                        .format(format)
+                        .source(ImageSource::Bytes(Blob::new(bytes)))
+                        .build()
+                        .context("build Bedrock image block")?;
+                    content.push(ContentBlock::Image(block));
+                }
+                if !content.is_empty() {
+                    result.push(
+                        BedrockMessage::builder()
+                            .role(ConversationRole::User)
+                            .set_content(Some(content))
+                            .build()
+                            .context("build Bedrock user image message")?,
+                    );
+                }
                 index += 1;
             }
             Message::Assistant {
