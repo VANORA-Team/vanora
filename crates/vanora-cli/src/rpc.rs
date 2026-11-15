@@ -13,11 +13,12 @@ use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, InteractionKind as CoreInteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    PromptBehavior,
+    PromptBehavior, SessionReadHandle, SessionReadSnapshot,
 };
 use vanora_protocol::{
+    GetEntriesResult, GetLastAssistantTextResult, GetMessagesResult, GetTreeResult,
     InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcSessionState, StreamingBehavior,
     parse_input_record, serialize_jsonl_record,
 };
 
@@ -179,6 +180,7 @@ fn close_pending_interactions(pending: &PendingInteractions) {
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
+    let session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     spawn_input_reader(input_sender);
@@ -219,6 +221,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         id,
                         Arc::clone(&output),
                         Arc::clone(&pending),
+                        session_reader.clone(),
                         &mut input_receiver,
                     )
                     .await;
@@ -316,6 +319,14 @@ fn handle_idle_command(
                 RpcResponse::success(id, "get_state", Some(serde_json::to_value(state)?)),
             )
         }
+        command @ (RpcCommand::GetMessages { .. }
+        | RpcCommand::GetEntries { .. }
+        | RpcCommand::GetTree { .. }
+        | RpcCommand::GetLastAssistantText { .. }) => write_response(
+            output,
+            session_read_response(&command, agent.session_read_handle().as_ref())
+                .expect("matched session read command"),
+        ),
         RpcCommand::Prompt { .. } => {
             unreachable!("prompt commands are handled by the session loop")
         }
@@ -335,6 +346,7 @@ async fn run_prompt(
     id: Option<String>,
     output: Output,
     pending: PendingInteractions,
+    session_reader: Option<SessionReadHandle>,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
 ) -> Result<bool> {
     let (result, accepted, eof) = {
@@ -371,7 +383,13 @@ async fn run_prompt(
                                 handle_interaction_response(message, &pending);
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                                handle_running_command(command, &queue, &output, &pending)?;
+                                handle_running_command(
+                                    command,
+                                    &queue,
+                                    &output,
+                                    &pending,
+                                    session_reader.as_ref(),
+                                )?;
                             }
                             Some(InputRecord::ParseError(error)) => {
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
@@ -415,6 +433,7 @@ fn handle_running_command(
     queue: &AgentQueueHandle,
     output: &Output,
     pending: &PendingInteractions,
+    session_reader: Option<&SessionReadHandle>,
 ) -> Result<()> {
     match command {
         RpcCommand::Prompt {
@@ -491,11 +510,13 @@ fn handle_running_command(
                 ),
             )
         }
-        RpcCommand::GetState { id } => write_failure(
+        command @ (RpcCommand::GetState { .. }
+        | RpcCommand::GetMessages { .. }
+        | RpcCommand::GetEntries { .. }
+        | RpcCommand::GetTree { .. }
+        | RpcCommand::GetLastAssistantText { .. }) => write_response(
             output,
-            id,
-            "get_state",
-            "get_state is unavailable while a prompt is running",
+            session_read_response(&command, session_reader).expect("matched session read command"),
         ),
         unsupported => write_failure(
             output,
@@ -504,4 +525,76 @@ fn handle_running_command(
             "this command is not implemented by the current headless runtime",
         ),
     }
+}
+
+fn session_read_response(
+    command: &RpcCommand,
+    reader: Option<&SessionReadHandle>,
+) -> Option<RpcResponse> {
+    let (id, command_name, result) = match command {
+        RpcCommand::GetState { id } => (
+            id.clone(),
+            "get_state",
+            session_read_value(reader, |snapshot| {
+                Ok(serde_json::to_value(RpcSessionState {
+                    session_id: Some(snapshot.session_id.to_string()),
+                    message_count: snapshot.message_count,
+                    goal: snapshot.goal,
+                    todos: snapshot.todos,
+                })?)
+            }),
+        ),
+        RpcCommand::GetMessages { id } => (
+            id.clone(),
+            "get_messages",
+            session_read_value(reader, |snapshot| {
+                Ok(serde_json::to_value(GetMessagesResult {
+                    messages: snapshot.messages,
+                })?)
+            }),
+        ),
+        RpcCommand::GetEntries { id, since } => (
+            id.clone(),
+            "get_entries",
+            session_read_value(reader, |snapshot| {
+                Ok(serde_json::to_value(GetEntriesResult {
+                    entries: snapshot.entries_since(since.as_deref())?,
+                    leaf_id: snapshot.active_leaf,
+                })?)
+            }),
+        ),
+        RpcCommand::GetTree { id } => (
+            id.clone(),
+            "get_tree",
+            session_read_value(reader, |snapshot| {
+                Ok(serde_json::to_value(GetTreeResult {
+                    tree: snapshot.tree,
+                    leaf_id: snapshot.active_leaf,
+                })?)
+            }),
+        ),
+        RpcCommand::GetLastAssistantText { id } => (
+            id.clone(),
+            "get_last_assistant_text",
+            session_read_value(reader, |snapshot| {
+                Ok(serde_json::to_value(GetLastAssistantTextResult {
+                    text: snapshot.last_assistant_text,
+                })?)
+            }),
+        ),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(data) => RpcResponse::success(id, command_name, Some(data)),
+        Err(error) => RpcResponse::failure(id, command_name, format!("{error:#}")),
+    })
+}
+
+fn session_read_value(
+    reader: Option<&SessionReadHandle>,
+    build: impl FnOnce(SessionReadSnapshot) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let reader =
+        reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
+    build(reader.load()?)
 }

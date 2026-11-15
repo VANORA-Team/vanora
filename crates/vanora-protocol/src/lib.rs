@@ -106,20 +106,25 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Read messages on the selected session branch.
     GetMessages {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Read persisted entries in append order. `since` is an entry ID whose
+    /// record is excluded from the returned suffix.
     GetEntries {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<String>,
     },
+    /// Read the complete parent-linked session tree.
     GetTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Read the latest assistant text on the selected session branch.
     GetLastAssistantText {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

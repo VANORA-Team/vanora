@@ -20,7 +20,7 @@ mod tool_command;
 mod tool_fs;
 pub mod tools;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{fmt, str::FromStr};
@@ -585,6 +585,152 @@ struct Persistence {
     id: SessionId,
 }
 
+/// A cloneable reader for a persistent session's most recently saved state.
+///
+/// It can be used while another task mutably owns the corresponding
+/// [`AgentSession`], which lets RPC frontends answer read-only history queries
+/// during a model run without borrowing the agent or blocking its command loop.
+#[derive(Clone)]
+pub struct SessionReadHandle {
+    store: SessionStore,
+    id: SessionId,
+}
+
+/// A consistent view of the persisted active conversation and complete entry
+/// tree at the time [`SessionReadHandle::load`] read the session file.
+#[derive(Clone, Debug)]
+pub struct SessionReadSnapshot {
+    pub session_id: SessionId,
+    pub message_count: usize,
+    pub goal: Value,
+    pub todos: Value,
+    pub messages: Vec<Value>,
+    pub entries: Vec<Value>,
+    pub tree: Vec<Value>,
+    pub active_leaf: Option<String>,
+    pub last_assistant_text: Option<String>,
+}
+
+impl SessionReadSnapshot {
+    /// Return every persisted entry after `since`, in file order. The cursor
+    /// must identify an entry in this session; omitting it returns all entries.
+    pub fn entries_since(&self, since: Option<&str>) -> Result<Vec<Value>> {
+        let start = match since {
+            Some(raw_id) => {
+                let id = raw_id
+                    .parse::<vanora_session::EntryId>()
+                    .with_context(|| format!("invalid session entry cursor {raw_id:?}"))?;
+                let id = id.to_string();
+                let position = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("session entry cursor {raw_id:?} was not found")
+                    })?;
+                position + 1
+            }
+            None => 0,
+        };
+        Ok(self.entries.iter().skip(start).cloned().collect())
+    }
+}
+
+impl SessionReadHandle {
+    /// Load and decode a consistent snapshot of a persisted session.
+    pub fn load(&self) -> Result<SessionReadSnapshot> {
+        let snapshot = self.store.load(self.id)?;
+        let mut messages = Vec::new();
+        let mut goal = GoalState::default();
+        let mut todos = TodoState::default();
+        let mut last_assistant_candidate = None;
+
+        for entry in snapshot.active_branch()? {
+            match entry.kind.as_str() {
+                "message" => {
+                    let message: model::Message = serde_json::from_value(entry.data.clone())
+                        .with_context(|| {
+                            format!("decode persisted conversation entry {}", entry.id)
+                        })?;
+                    if let model::Message::Assistant {
+                        text, stop_reason, ..
+                    } = &message
+                    {
+                        let trimmed = text.trim();
+                        if stop_reason.as_deref() == Some("stop") || !trimmed.is_empty() {
+                            last_assistant_candidate =
+                                Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+                        }
+                    }
+                    messages.push(serde_json::to_value(message)?);
+                }
+                "goal_state" => {
+                    goal = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted goal state entry {}", entry.id)
+                    })?;
+                }
+                "todo_state" => {
+                    todos = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted TODO state entry {}", entry.id)
+                    })?;
+                }
+                kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
+            }
+        }
+
+        let entries = snapshot
+            .entries
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut entry_indices = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                entry_indices.insert(id.to_owned(), index);
+            }
+        }
+        let mut children = vec![Vec::new(); entries.len()];
+        let mut roots = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let parent_id = entry.get("parent_id").and_then(Value::as_str);
+            let entry_id = entry.get("id").and_then(Value::as_str);
+            match parent_id
+                .filter(|parent| Some(*parent) != entry_id)
+                .and_then(|parent| entry_indices.get(parent).copied())
+                .filter(|parent| *parent < index)
+            {
+                Some(parent) => children[parent].push(index),
+                None => roots.push(index),
+            }
+        }
+        let tree = roots
+            .into_iter()
+            .map(|root| build_session_tree_node(root, &entries, &children))
+            .collect();
+        Ok(SessionReadSnapshot {
+            session_id: snapshot.id,
+            message_count: messages.len(),
+            goal: serde_json::to_value(goal)?,
+            todos: serde_json::to_value(todos)?,
+            messages,
+            entries,
+            tree,
+            active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
+            last_assistant_text: last_assistant_candidate.flatten(),
+        })
+    }
+}
+
+fn build_session_tree_node(index: usize, entries: &[Value], children: &[Vec<usize>]) -> Value {
+    serde_json::json!({
+        "entry": entries[index],
+        "children": children[index]
+            .iter()
+            .map(|child| build_session_tree_node(*child, entries, children))
+            .collect::<Vec<_>>(),
+    })
+}
+
 impl AgentSession {
     /// Construct a new in-memory conversation using explicit credentials and settings.
     pub fn new(config: RunConfig) -> Result<Self> {
@@ -669,6 +815,17 @@ impl AgentSession {
     /// with a session store.
     pub fn session_id(&self) -> Option<SessionId> {
         self.persistence.as_ref().map(|persistence| persistence.id)
+    }
+
+    /// Return a reader for the latest persisted state, if this is a persistent
+    /// session. The returned handle remains usable while the agent runs.
+    pub fn session_read_handle(&self) -> Option<SessionReadHandle> {
+        self.persistence
+            .as_ref()
+            .map(|persistence| SessionReadHandle {
+                store: persistence.store.clone(),
+                id: persistence.id,
+            })
     }
 
     /// Attach a frontend that can answer `ask` and permission requests.

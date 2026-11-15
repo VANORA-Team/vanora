@@ -57,15 +57,20 @@ and event paths, so clients must allow them to interleave.
 Commands already accepted by the session worker continue if their WebSocket
 disconnects. Pending ask and permission requests remain attached to the session
 and are replayed when a client reconnects to that session. Other earlier events
-are not replayed.
+are not replayed as live events. Clients can reconstruct persisted history after
+connecting with the read-only `get_messages`, `get_entries`, and `get_tree` RPC
+commands. `get_messages` returns the active conversation branch;
+`get_entries` returns all persisted tree entries, optionally after a `since`
+entry ID; `get_tree` returns the complete parent-linked entry tree and active
+leaf.
 
 When a client falls behind the bounded event buffer, the server emits a
 `server_resync_required` event with the number of skipped records. The current
-protocol has no event cursor or replay endpoint. A client must mark its live
-transcript stale and reconnect if it needs pending interactions replayed; it
-cannot reconstruct skipped transcript events through this server API yet.
-`get_state` is available after the session becomes idle, but transcript replay
-is still pending.
+protocol has no cursor for transient lifecycle events, so clients must mark
+their live event view stale. Persisted transcript state can be rebuilt with
+`get_tree` or incrementally fetched with `get_entries`; transient events that
+were never persisted cannot be replayed. Read-only history and state queries
+can run while the agent is active and reflect the latest saved entries.
 
 ## Current boundary
 
