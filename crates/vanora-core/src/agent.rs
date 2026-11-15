@@ -1,25 +1,26 @@
 //! Headless agent loop shared by every frontend.
 
-use std::collections::HashSet;
 use std::path::Path;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::Result;
 
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
-    SubagentConfig, ToolWorkspace,
+    SubagentConfig, ToolCommandExecutor, ToolWorkspace,
     model::{Message, ToolCall},
     provider::ProviderClient,
     tools,
 };
 
-pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for substantial multi-step work: set it, update progress, and complete it when finished. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
+pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for substantial multi-step work: set it, update progress, and complete it when finished. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     tool_dir: &Path,
     tool_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -41,6 +42,7 @@ where
         messages,
         tool_dir,
         tool_workspace,
+        command_executor,
         permission_mode,
         interaction,
         session_allowed_tools,
@@ -63,6 +65,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     messages: &mut Vec<Message>,
     tool_dir: &Path,
     tool_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -85,6 +88,7 @@ where
         messages,
         tool_dir,
         tool_workspace,
+        command_executor,
         permission_mode,
         interaction,
         session_allowed_tools,
@@ -108,6 +112,7 @@ async fn run_prompt_inner<F>(
     messages: &mut Vec<Message>,
     tool_dir: &Path,
     tool_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -290,6 +295,7 @@ where
                     call,
                     tool_dir,
                     tool_workspace,
+                    command_executor,
                     permission_mode,
                     interaction,
                     session_allowed_tools,

@@ -15,6 +15,7 @@ mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
 pub mod subagents;
+mod tool_command;
 mod tool_fs;
 pub mod tools;
 
@@ -53,6 +54,11 @@ pub use subagent_runtime::{
     execute_subagent_invocation,
 };
 pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
+pub use tool_command::{
+    LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+    ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+    ToolCommandSessionStatus,
+};
 pub use tool_fs::{
     LocalToolFileSystem, ToolFileSystem, ToolFileSystemFuture, ToolPath, ToolReadFile,
     ToolWorkspace,
@@ -559,6 +565,7 @@ pub struct AgentSession {
     provider: provider::ProviderClient,
     tool_dir: PathBuf,
     tool_workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
@@ -584,12 +591,14 @@ impl AgentSession {
             )
         })?;
         let tool_workspace = ToolWorkspace::local(&tool_dir)?;
+        let command_executor = Arc::new(LocalToolCommandExecutor::default());
         let subagent_config = SubagentConfig::from_run_config(&config);
         let provider = subagent_config.provider_client(None)?;
         Ok(Self {
             provider,
             tool_dir,
             tool_workspace,
+            command_executor,
             messages: Vec::new(),
             persistence: None,
             permission_mode: config.permission_mode,
@@ -672,6 +681,14 @@ impl AgentSession {
         self.tool_workspace = workspace;
     }
 
+    /// Replace the executor used by the built-in bash and process tools.
+    ///
+    /// The executor may run processes locally or through a headless runtime.
+    /// Pi's bash output formatting remains in the shared core.
+    pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
+        self.command_executor = executor;
+    }
+
     /// Return the serializable current goal state.
     pub fn goal_state(&self) -> &GoalState {
         &self.goal
@@ -728,6 +745,7 @@ impl AgentSession {
                 provider,
                 tool_dir,
                 tool_workspace,
+                command_executor,
                 messages,
                 persistence,
                 permission_mode,
@@ -763,6 +781,7 @@ impl AgentSession {
                     messages,
                     tool_dir,
                     tool_workspace,
+                    command_executor,
                     *permission_mode,
                     interaction.as_ref(),
                     session_allowed_tools,

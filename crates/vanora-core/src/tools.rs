@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,11 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, BufReader},
-    process::Command,
-    time::timeout,
-};
+use tokio::io::{AsyncReadExt, BufReader};
 
 use crate::{
     AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -26,6 +21,10 @@ use crate::{
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::execute_subagent_invocation,
     subagents::{SubagentDefinition, discover_agents},
+    tool_command::{
+        ToolCommandExecutor, ToolCommandRequest, ToolCommandSessionSnapshot,
+        ToolCommandSessionStart, ToolCommandSessionStatus,
+    },
     tool_fs::ToolWorkspace,
 };
 
@@ -35,6 +34,7 @@ const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
 /// Result returned to the model after a built-in tool call.
@@ -54,6 +54,28 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "bash",
             description: "Run a shell command with the working directory as its current directory.",
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "process",
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
+                    "command": {"type": "string", "description": "Shell command to start."},
+                    "sessionId": {"type": "string", "description": "ID returned by process start."},
+                    "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}]}},
+                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}]}}
+                ],
+                "additionalProperties": false
+            }),
         },
         ToolSpec {
             name: "edit",
@@ -108,6 +130,7 @@ pub(crate) async fn execute(
     call: &ToolCall,
     root: &Path,
     workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -133,7 +156,8 @@ pub(crate) async fn execute(
         "read" => read_file(&call.input, workspace).await,
         "write" => write_file(&call.input, workspace).await,
         "edit" => edit_file(&call.input, workspace).await,
-        "bash" => run_shell(&call.input, root).await,
+        "bash" => run_shell(&call.input, root, command_executor.as_ref()).await,
+        "process" => run_process(&call.input, root, command_executor.as_ref()).await,
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
         "subagent" => {
@@ -141,6 +165,7 @@ pub(crate) async fn execute(
                 &call.input,
                 root,
                 workspace,
+                command_executor,
                 permission_mode,
                 interaction,
                 session_allowed_tools,
@@ -223,6 +248,10 @@ async fn authorize(
 fn is_side_effecting(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "bash" | "edit" | "write" | "spawn_subagent" => true,
+        "process" => matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("start" | "write" | "terminate")
+        ),
         "subagent" => call.input.get("action").and_then(Value::as_str) != Some("list"),
         _ => false,
     }
@@ -265,6 +294,7 @@ async fn run_subagents(
     input: &Value,
     root: &Path,
     workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -326,6 +356,7 @@ async fn run_subagents(
     let config = config.clone();
     let root = root.to_path_buf();
     let workspace = workspace.clone();
+    let command_executor = Arc::clone(command_executor);
     let interaction = interaction.cloned();
     let cancellation = cancellation.clone();
     let is_chain = matches!(&parsed.invocation, SubagentInvocation::Chain(_));
@@ -335,6 +366,7 @@ async fn run_subagents(
         let config = config.clone();
         let root = root.clone();
         let workspace = workspace.clone();
+        let command_executor = Arc::clone(&command_executor);
         let interaction = interaction.clone();
         let cancellation = cancellation.clone();
         let chain_failed = chain_failed.clone();
@@ -349,6 +381,7 @@ async fn run_subagents(
                 definition,
                 &root,
                 &workspace,
+                &command_executor,
                 &config,
                 permission_mode,
                 interaction.as_ref(),
@@ -512,6 +545,7 @@ async fn run_one_subagent(
     definition: SubagentDefinition,
     parent_root: &Path,
     workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
     config: &SubagentConfig,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -561,6 +595,7 @@ async fn run_one_subagent(
         &mut messages,
         &child_root,
         &child_workspace,
+        command_executor,
         permission_mode,
         interaction,
         &mut session_allowed_tools,
@@ -1228,18 +1263,20 @@ fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
     Ok(vec![(old_text.to_owned(), new_text.to_owned())])
 }
 
-async fn run_shell(input: &Value, root: &Path) -> Result<String> {
+async fn run_shell(
+    input: &Value,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+) -> Result<String> {
     let command_text = string_arg(input, "command")?;
-    let mut command = shell_command(command_text);
-    command
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = timeout(BASH_TIMEOUT, command.output())
-        .await
-        .context("shell command exceeded the 120 second timeout")?
-        .context("start shell command")?;
+    let working_directory = executor.working_directory(root).await?;
+    let output = executor
+        .execute(ToolCommandRequest {
+            command: command_text.to_owned(),
+            working_directory,
+            timeout: BASH_TIMEOUT,
+        })
+        .await?;
     // Pi appends stdout and stderr chunks to the same output accumulator without labeling either
     // stream. `Command::output` returns separate buffers, so concatenate them in a stable order.
     let mut combined_bytes = output.stdout;
@@ -1250,8 +1287,8 @@ async fn run_shell(input: &Value, root: &Path) -> Result<String> {
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
-    if !output.status.success() {
-        let status = output.status.code().map_or_else(
+    if output.exit_code != Some(0) {
+        let status = output.exit_code.map_or_else(
             || "terminated by signal".to_owned(),
             |code| format!("exit code {code}"),
         );
@@ -1264,18 +1301,114 @@ async fn run_shell(input: &Value, root: &Path) -> Result<String> {
     Ok(combined)
 }
 
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("bash");
-    process.arg("-lc").arg(command);
-    process
+async fn run_process(
+    input: &Value,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+) -> Result<String> {
+    let action = string_arg(input, "action")?;
+    let wait = process_wait(input)?;
+    match action {
+        "start" => {
+            validate_process_fields(input, &["action", "command", "waitMs"])?;
+            let command = string_arg(input, "command")?;
+            let working_directory = executor.working_directory(root).await?;
+            let snapshot = executor
+                .start_session(ToolCommandSessionStart {
+                    command: command.to_owned(),
+                    working_directory,
+                    initial_wait: wait,
+                })
+                .await?;
+            Ok(format_process_snapshot(snapshot))
+        }
+        "read" => {
+            validate_process_fields(input, &["action", "sessionId", "waitMs"])?;
+            let session_id = string_arg(input, "sessionId")?;
+            let snapshot = executor.read_session(session_id, wait).await?;
+            Ok(format_process_snapshot(snapshot))
+        }
+        "write" => {
+            validate_process_fields(input, &["action", "sessionId", "input"])?;
+            let session_id = string_arg(input, "sessionId")?;
+            let text = string_arg(input, "input")?;
+            let snapshot = executor
+                .write_session(session_id, text.as_bytes().to_vec())
+                .await?;
+            Ok(format_process_snapshot(snapshot))
+        }
+        "terminate" => {
+            validate_process_fields(input, &["action", "sessionId"])?;
+            let session_id = string_arg(input, "sessionId")?;
+            let snapshot = executor.terminate_session(session_id).await?;
+            Ok(format_process_snapshot(snapshot))
+        }
+        _ => bail!("process action must be `start`, `read`, `write`, or `terminate`"),
+    }
 }
 
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("powershell");
-    process.arg("-NoProfile").arg("-Command").arg(command);
-    process
+fn process_wait(input: &Value) -> Result<Duration> {
+    match input.get("waitMs") {
+        None => Ok(Duration::from_secs(1)),
+        Some(value) => {
+            let milliseconds = value
+                .as_u64()
+                .context("process field `waitMs` must be an integer from 0 to 5000")?;
+            if milliseconds > MAX_PROCESS_WAIT.as_millis() as u64 {
+                bail!("process field `waitMs` must be from 0 to 5000");
+            }
+            Ok(Duration::from_millis(milliseconds))
+        }
+    }
+}
+
+fn validate_process_fields(input: &Value, allowed: &[&str]) -> Result<()> {
+    let object = input
+        .as_object()
+        .context("process input must be a JSON object")?;
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed.contains(&field.as_str()))
+    {
+        bail!("unknown process field {field:?}");
+    }
+    Ok(())
+}
+
+fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> String {
+    let mut bytes = snapshot.stdout;
+    bytes.extend_from_slice(&snapshot.stderr);
+    let combined = String::from_utf8_lossy(&bytes);
+    let (mut output, truncation) = truncate_bash_tail(&combined);
+    if let Some(notice) = truncation.notice() {
+        output.push_str("\n\n");
+        output.push_str(&notice);
+    }
+    let truncated = snapshot
+        .stdout_truncated_bytes
+        .saturating_add(snapshot.stderr_truncated_bytes);
+    if truncated > 0 {
+        output.push_str(&format!("\n[{truncated} earlier output bytes discarded]"));
+    }
+    if output.is_empty() {
+        output.push_str("(no new output)");
+    }
+    output.push_str("\n\n");
+    match snapshot.status {
+        ToolCommandSessionStatus::Running => output.push_str(&format!(
+            "Process session `{}` is running. Use `process` with this sessionId to read output, write input, or terminate it.",
+            snapshot.id
+        )),
+        ToolCommandSessionStatus::Exited { exit_code: Some(code) } => output.push_str(&format!(
+            "Process session `{}` exited with code {code}.",
+            snapshot.id
+        )),
+        ToolCommandSessionStatus::Exited { exit_code: None } => output.push_str(&format!(
+            "Process session `{}` exited without a normal exit code.",
+            snapshot.id
+        )),
+    }
+    output
 }
 
 fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
