@@ -3,13 +3,14 @@
 use std::{
     env,
     io::{self, BufRead, IsTerminal, Read, Write},
+    net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
     thread,
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, ValueEnum};
+use clap::{Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
@@ -23,9 +24,8 @@ enum RunMode {
     Rpc,
 }
 
-#[derive(Debug, Parser)]
-#[command(name = "vanora", version, about = "Headless Rust coding agent")]
-struct Args {
+#[derive(Clone, Debug, ClapArgs)]
+struct RuntimeArgs {
     /// Provider to use. Defaults to VANORA_PROVIDER.
     #[arg(long)]
     provider: Option<String>,
@@ -66,7 +66,22 @@ struct Args {
     #[arg(long, conflicts_with = "session")]
     no_session: bool,
 
-    /// Run once and print the assistant response (the current CLI is headless by default).
+    /// Working directory exposed to file tools and used for shell commands.
+    #[arg(long, default_value = ".")]
+    tool_dir: PathBuf,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora",
+    version,
+    about = "Headless Rust coding agent",
+    after_help = "Server mode: vanora serve --model <MODEL> [OPTIONS]"
+)]
+struct Args {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
     #[arg(short, long)]
     print: bool,
 
@@ -74,13 +89,24 @@ struct Args {
     #[arg(long, value_enum, conflicts_with = "print")]
     mode: Option<RunMode>,
 
-    /// Working directory exposed to file tools and used for shell commands.
-    #[arg(long, default_value = ".")]
-    tool_dir: PathBuf,
-
     /// Initial prompt. If omitted, read it from stdin.
     #[arg(value_name = "PROMPT", num_args = 0..)]
     prompt: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora serve",
+    version,
+    about = "Run the local Vanora HTTP/WebSocket server"
+)]
+struct ServeArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
+    /// Loopback address for the local server.
+    #[arg(long, default_value = "127.0.0.1:7717")]
+    listen: SocketAddr,
 }
 
 #[tokio::main]
@@ -95,60 +121,33 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli() -> Result<()> {
-    let args = Args::parse();
+    let argv = env::args_os().collect::<Vec<_>>();
+    if argv.get(1).is_some_and(|argument| argument == "serve") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        return run_server(args).await;
+    }
+
+    let args = Args::parse_from(argv);
+    run_agent(args).await
+}
+
+async fn run_agent(args: Args) -> Result<()> {
     let _print_mode = args.print;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     if rpc_mode && !args.prompt.is_empty() {
         bail!("--mode rpc reads commands from stdin and does not accept an initial prompt");
     }
-    let provider_name = args
-        .provider
-        .or_else(|| env::var("VANORA_PROVIDER").ok())
-        .context("select a provider with --provider or VANORA_PROVIDER")?;
-    let provider = provider_name.parse::<ProviderKind>()?;
-    let api_key = args
-        .api_key
-        .or_else(|| {
-            provider
-                .api_key_env()
-                .iter()
-                .find_map(|name| env::var(name).ok())
-        })
-        .or_else(|| env::var("VANORA_API_KEY").ok())
-        .unwrap_or_default();
     let prompt = if rpc_mode {
         None
     } else {
         Some(read_prompt(args.prompt)?)
     };
-    let session_store = SessionStore::project(&args.tool_dir);
-    let google_cloud_project = args
-        .google_cloud_project
-        .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
-        .or_else(|| env::var("GCLOUD_PROJECT").ok());
-    let google_cloud_location = args
-        .google_cloud_location
-        .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok());
-    let project_root = args
-        .tool_dir
-        .canonicalize()
-        .with_context(|| format!("resolve tool directory {}", args.tool_dir.display()))?;
-    let config = RunConfig {
-        provider,
-        api: args.api,
-        model: args.model,
-        api_key,
-        base_url: args.base_url,
-        google_cloud_project,
-        google_cloud_location,
-        tool_dir: args.tool_dir,
-        agent_user_dir: user_agent_dir()?,
-        agent_project_dir: project_root.join(".vanora/agents"),
-        permission_mode: args.permission_mode,
-    };
-    let mut agent = if args.no_session {
+    let session_store = SessionStore::project(&args.runtime.tool_dir);
+    let config = build_run_config(&args.runtime)?;
+    let mut agent = if args.runtime.no_session {
         AgentSession::new(config)?
-    } else if let Some(id) = args.session {
+    } else if let Some(id) = args.runtime.session {
         AgentSession::resume(config, session_store, id)?
     } else {
         AgentSession::create(config, session_store)?
@@ -199,6 +198,97 @@ async fn run_cli() -> Result<()> {
         }
     }
     result
+}
+
+async fn run_server(args: ServeArgs) -> Result<()> {
+    if args.runtime.no_session {
+        bail!("server mode requires a persistent session and cannot use --no-session");
+    }
+    if !args.listen.ip().is_loopback() {
+        bail!("server mode currently only listens on loopback addresses");
+    }
+
+    let (owner_token, generated_token) = match env::var("VANORA_SERVER_TOKEN") {
+        Ok(token) => (token, false),
+        Err(env::VarError::NotPresent) => (SessionId::new().to_string(), true),
+        Err(error) => return Err(error).context("read VANORA_SERVER_TOKEN"),
+    };
+    vanora_server::validate_owner_token(&owner_token)?;
+
+    let store = SessionStore::project(&args.runtime.tool_dir);
+    let config = build_run_config(&args.runtime)?;
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("bind Vanora server to {}", args.listen))?;
+    let agent = if let Some(id) = args.runtime.session {
+        AgentSession::resume(config, store, id)?
+    } else {
+        AgentSession::create(config, store)?
+    };
+    let session_id = agent
+        .session_id()
+        .context("server session was not persisted")?;
+    let supervisor = vanora_server::SessionSupervisor::default();
+    supervisor.register(agent)?;
+
+    let address = listener
+        .local_addr()
+        .context("read Vanora server listener address")?;
+    eprintln!("Vanora server listening at http://{address}");
+    eprintln!("session: {session_id}");
+    if generated_token {
+        eprintln!("owner bearer token (shown once): {owner_token}");
+    } else {
+        eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
+    }
+
+    vanora_server::serve(listener, supervisor, owner_token).await
+}
+
+fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
+    let provider_name = args
+        .provider
+        .clone()
+        .or_else(|| env::var("VANORA_PROVIDER").ok())
+        .context("select a provider with --provider or VANORA_PROVIDER")?;
+    let provider = provider_name.parse::<ProviderKind>()?;
+    let api_key = args
+        .api_key
+        .clone()
+        .or_else(|| {
+            provider
+                .api_key_env()
+                .iter()
+                .find_map(|name| env::var(name).ok())
+        })
+        .or_else(|| env::var("VANORA_API_KEY").ok())
+        .unwrap_or_default();
+    let google_cloud_project = args
+        .google_cloud_project
+        .clone()
+        .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
+        .or_else(|| env::var("GCLOUD_PROJECT").ok());
+    let google_cloud_location = args
+        .google_cloud_location
+        .clone()
+        .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok());
+    let project_root = args
+        .tool_dir
+        .canonicalize()
+        .with_context(|| format!("resolve tool directory {}", args.tool_dir.display()))?;
+    Ok(RunConfig {
+        provider,
+        api: args.api,
+        model: args.model.clone(),
+        api_key,
+        base_url: args.base_url.clone(),
+        google_cloud_project,
+        google_cloud_location,
+        tool_dir: args.tool_dir.clone(),
+        agent_user_dir: user_agent_dir()?,
+        agent_project_dir: project_root.join(".vanora/agents"),
+        permission_mode: args.permission_mode,
+    })
 }
 
 fn user_agent_dir() -> Result<PathBuf> {

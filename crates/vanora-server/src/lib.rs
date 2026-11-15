@@ -7,13 +7,28 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    str::FromStr,
     sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use anyhow::{Context, Result, bail};
+use axum::{
+    Json, Router,
+    extract::{
+        Path, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+    routing::get,
+};
+use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, mpsc, oneshot},
+};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
@@ -21,12 +36,17 @@ use vanora_core::{
 };
 use vanora_protocol::{
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
-    InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
+    InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
 };
 
 const EVENT_CAPACITY: usize = 256;
 const COMMAND_CAPACITY: usize = 128;
+const SOCKET_OUTBOUND_CAPACITY: usize = 128;
+const SOCKET_INBOUND_CAPACITY: usize = 64;
+const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 1024 * 1024;
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v2";
+const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -188,6 +208,301 @@ impl SessionHandle {
             .await
             .context("session worker dropped a request response")?
             .map_err(anyhow::Error::msg)
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    supervisor: SessionSupervisor,
+    owner_token: Arc<str>,
+}
+
+/// Run the owner-only local HTTP/WebSocket server.
+///
+/// The listener is required to be loopback-only until a remote transport has
+/// an explicit TLS or trusted-proxy boundary and principal-based authorization.
+/// Every session route requires the configured bearer token. Browser-origin
+/// WebSocket upgrades are rejected; native clients negotiate `vanora.v2`.
+pub async fn serve(
+    listener: TcpListener,
+    supervisor: SessionSupervisor,
+    owner_token: String,
+) -> Result<()> {
+    let address = listener
+        .local_addr()
+        .context("read Vanora server listener address")?;
+    if !address.ip().is_loopback() {
+        bail!("Vanora server currently only accepts loopback listeners, got {address}");
+    }
+    validate_owner_token(&owner_token)?;
+
+    let state = ServerState {
+        supervisor,
+        owner_token: Arc::from(owner_token),
+    };
+    let app = Router::new()
+        .route("/v2/health", get(health))
+        .route("/v2/sessions", get(list_sessions))
+        .route("/v2/sessions/{session_id}/ws", get(session_websocket))
+        .with_state(state);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .context("serve Vanora HTTP/WebSocket API")
+}
+
+/// Validate a token before binding the server, including tokens supplied by an
+/// environment variable. Generated UUID v4 tokens meet the length requirement.
+pub fn validate_owner_token(token: &str) -> Result<()> {
+    if token.len() < MIN_OWNER_TOKEN_LENGTH
+        || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        bail!(
+            "server bearer tokens must contain at least {MIN_OWNER_TOKEN_LENGTH} visible ASCII characters"
+        );
+    }
+    Ok(())
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "protocolVersion": PROTOCOL_VERSION,
+    }))
+}
+
+async fn list_sessions(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let sessions = state
+        .supervisor
+        .session_ids()
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessions": sessions,
+    })))
+}
+
+async fn session_websocket(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+    websocket: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let requested_protocols = headers
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !requested_protocols
+        .split(',')
+        .map(str::trim)
+        .any(|protocol| protocol == WEBSOCKET_SUBPROTOCOL)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let session_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let session = state
+        .supervisor
+        .get(session_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(websocket
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_SIZE)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
+        .protocols([WEBSOCKET_SUBPROTOCOL])
+        .on_upgrade(move |socket| websocket_connection(socket, session)))
+}
+
+fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if constant_time_equal(provided.as_bytes(), owner_token.as_bytes()) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (*left ^ *right)
+        })
+        == 0
+}
+
+enum SocketOutput {
+    Record(RpcOutputRecord),
+    Flush,
+}
+
+async fn websocket_connection(socket: WebSocket, session: SessionHandle) {
+    let mut subscription = session.subscribe();
+    let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
+    let event_sender = outbound.clone();
+    let event_session_id = session.session_id();
+    let event_task = tokio::spawn(async move {
+        loop {
+            match subscription.recv().await {
+                Ok(record) => {
+                    if event_sender
+                        .send(SocketOutput::Record(record))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(dropped_events)) => {
+                    let notice = RpcOutputRecord::Event(json!({
+                        "type": "server_resync_required",
+                        "sessionId": event_session_id.to_string(),
+                        "droppedEvents": dropped_events,
+                    }));
+                    if event_sender
+                        .send(SocketOutput::Record(notice))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let (mut socket_sender, mut socket_receiver) = socket.split();
+    let writer_task = tokio::spawn(async move {
+        while let Some(output) = outbound_receiver.recv().await {
+            let message = match output {
+                SocketOutput::Record(record) => match serde_json::to_string(&record) {
+                    Ok(json) => Message::Text(json.into()),
+                    Err(_) => break,
+                },
+                SocketOutput::Flush => {
+                    if socket_sender.flush().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if socket_sender.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (requests, request_receiver) = mpsc::channel(SOCKET_INBOUND_CAPACITY);
+    let dispatch_task = tokio::spawn(dispatch_requests(
+        request_receiver,
+        session,
+        outbound.clone(),
+    ));
+
+    loop {
+        tokio::select! {
+            result = socket_receiver.next() => {
+                let Some(Ok(message)) = result else {
+                    break;
+                };
+                match message {
+                    Message::Text(text) => match vanora_protocol::parse_input_record(text.as_bytes()) {
+                        Ok(record) => {
+                            if requests.send(record).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let record = RpcOutputRecord::Response(RpcResponse::failure(
+                                None,
+                                "parse",
+                                error.to_string(),
+                            ));
+                            if outbound.send(SocketOutput::Record(record)).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Message::Binary(_) => {
+                        let record = RpcOutputRecord::Response(RpcResponse::failure(
+                            None,
+                            "parse",
+                            "binary WebSocket messages are not accepted; send a JSON text record",
+                        ));
+                        if outbound.send(SocketOutput::Record(record)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(_) => {
+                        if outbound.send(SocketOutput::Flush).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                }
+            }
+            _ = &mut writer_task => break,
+        }
+    }
+
+    drop(requests);
+    dispatch_task.abort();
+    event_task.abort();
+    writer_task.abort();
+}
+
+async fn dispatch_requests(
+    mut requests: mpsc::Receiver<RpcInputRecord>,
+    session: SessionHandle,
+    outbound: mpsc::Sender<SocketOutput>,
+) {
+    while let Some(record) = requests.recv().await {
+        let (id, command) = match &record {
+            RpcInputRecord::Command(command) => (
+                command.id().map(str::to_owned),
+                command.command_name().to_owned(),
+            ),
+            RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
+        };
+        match session.request(record).await {
+            Ok(Some(response)) => {
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    command,
+                    format!("{error:#}"),
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 

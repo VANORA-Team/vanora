@@ -13,5 +13,6 @@ anyhow.workspace = true
 clap = { version = "=4.6.7", features = ["derive"] }
 vanora-core = { path = "../vanora-core" }
 vanora-protocol = { path = "../vanora-protocol" }
+vanora-server = { path = "../vanora-server" }
 tokio.workspace = true
 
