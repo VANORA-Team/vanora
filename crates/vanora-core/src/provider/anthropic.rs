@@ -33,6 +33,7 @@ pub(crate) struct AnthropicProvider {
     pub base_url: String,
     pub api_key: String,
     pub max_output_tokens: Option<u64>,
+    pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub compat: Option<Value>,
 }
 
@@ -94,6 +95,7 @@ impl AnthropicProvider {
             &mut request_body,
             model_max_tokens,
             self.compat.as_ref(),
+            self.thinking_level_map.as_ref(),
             options,
         )?;
         if is_oauth_token || !system.is_empty() {
@@ -480,6 +482,7 @@ fn apply_generation_options(
     request_body: &mut Value,
     model_max_tokens: u64,
     compat: Option<&Value>,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
 ) -> Result<()> {
     let supports_temperature = compat
@@ -529,7 +532,8 @@ fn apply_generation_options(
             bail!("Anthropic adaptive thinking does not accept token budgets");
         }
         request_body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-        request_body["output_config"] = json!({"effort": anthropic_effort(reasoning)});
+        request_body["output_config"] =
+            json!({"effort": anthropic_effort(reasoning, thinking_level_map)});
         return Ok(());
     }
 
@@ -558,12 +562,28 @@ fn apply_generation_options(
     Ok(())
 }
 
-fn anthropic_effort(level: ThinkingLevel) -> &'static str {
-    match level {
+fn anthropic_effort(
+    level: ThinkingLevel,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> String {
+    let key = match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    };
+    let default = match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
-    }
+    };
+    thinking_level_map
+        .and_then(|mapping| mapping.get(key))
+        .and_then(Option::as_deref)
+        .unwrap_or(default)
+        .to_owned()
 }
 
 fn thinking_budget(level: ThinkingLevel, budgets: Option<&ThinkingBudgets>) -> u32 {

@@ -224,6 +224,9 @@ impl ProviderClient {
                 base_url: base_url.expect("Anthropic has a registered endpoint"),
                 api_key,
                 max_output_tokens: model_record.as_ref().map(|record| record.max_output_tokens),
+                thinking_level_map: model_record
+                    .as_ref()
+                    .and_then(|record| record.thinking_level_map.clone()),
                 compat: model_record.and_then(|record| record.compat),
             }),
             ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
@@ -268,11 +271,30 @@ impl ProviderClient {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let unsupported = if matches!(self, Self::OpenAiResponses(_)) {
-            options.unsupported_responses_option_names()
-        } else {
-            options.non_default_option_names()
+        let supported_options: &[&str] = match self {
+            Self::OpenAiResponses(_) => &["temperature", "max_tokens", "tool_choice"],
+            Self::Anthropic(_) => &[
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "cache_retention",
+            ],
+            Self::GoogleGenAi(_) | Self::GoogleVertex(_) => &[
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+            ],
+            _ => &[],
         };
+        let unsupported = options
+            .non_default_option_names()
+            .into_iter()
+            .filter(|name| !supported_options.contains(name))
+            .collect::<Vec<_>>();
         if !unsupported.is_empty() {
             bail!(
                 "provider API {} does not support request options: {}",
@@ -297,9 +319,21 @@ impl ProviderClient {
                 provider.complete(model, system, tools, on_text).await
             }
             Self::Bedrock(provider) => provider.complete(model, system, tools, on_text).await,
-            Self::Anthropic(provider) => provider.complete(model, system, tools, on_text).await,
-            Self::GoogleGenAi(provider) => provider.complete(model, system, tools, on_text).await,
-            Self::GoogleVertex(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::Anthropic(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
+            Self::GoogleGenAi(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
+            Self::GoogleVertex(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
             Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
             Self::PiMessages(provider) => provider.complete(model, system, tools, on_text).await,
         }
