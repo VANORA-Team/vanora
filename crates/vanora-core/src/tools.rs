@@ -14,7 +14,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tokio::{fs, process::Command, time::timeout};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, BufReader},
+    process::Command,
+    time::timeout,
+};
 
 use crate::{
     AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -609,29 +614,53 @@ fn error_result(message: String) -> ToolResult {
 
 async fn read_file(input: &Value, root: &Path) -> Result<String> {
     let path = existing_path(root, string_arg(input, "path")?)?;
-    let content = fs::read(&path)
-        .await
-        .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
-    let content = String::from_utf8_lossy(&content);
-    // JavaScript's String.split("\n") retains a final empty item after a trailing newline.
-    let lines = content.split('\n').collect::<Vec<_>>();
-    let total_file_lines = lines.len();
-    let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1) as usize;
+    let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1);
     let start_line = offset - 1;
+    let limit = integer_arg(input, "limit")?;
+    let end_line = limit.map_or(u64::MAX, |limit| start_line.saturating_add(limit));
+
+    let file = fs::File::open(&path)
+        .await
+        .with_context(|| format!("open {} as UTF-8 text", path.display()))?;
+    let metadata = file
+        .metadata()
+        .await
+        .with_context(|| format!("inspect {}", path.display()))?;
+    let file_size = metadata.len();
+    // Don't chase bytes appended after opening a nonempty file. Pseudo-files often report size
+    // zero, so those are read through EOF.
+    let mut remaining = (metadata.is_file() && file_size > 0).then_some(file_size);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buffer = vec![0; 64 * 1024];
+    let mut selection = ReadSelection::new(start_line, end_line);
+    loop {
+        let read_capacity = remaining
+            .map(|remaining| remaining.min(buffer.len() as u64) as usize)
+            .unwrap_or(buffer.len());
+        if read_capacity == 0 {
+            break;
+        }
+        let bytes_read = reader
+            .read(&mut buffer[..read_capacity])
+            .await
+            .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        if let Some(remaining) = &mut remaining {
+            *remaining -= bytes_read as u64;
+        }
+        selection.push_bytes(&buffer[..bytes_read]);
+    }
+    selection.finish_eof();
+
+    let total_file_lines = selection.total_file_lines();
     if start_line >= total_file_lines {
         bail!("Offset {offset} is beyond end of file ({total_file_lines} lines total)");
     }
 
-    let end_line = integer_arg(input, "limit")?
-        .map(|limit| {
-            start_line
-                .saturating_add(limit as usize)
-                .min(total_file_lines)
-        })
-        .unwrap_or(total_file_lines);
-    let selected_content = lines[start_line..end_line].join("\n");
-    let truncation = truncate_read_head(&selected_content);
-    let start_line_display = start_line + 1;
+    let truncation = selection.truncate();
+    let start_line_display = offset;
 
     if truncation.first_line_exceeds_limit {
         return Ok(format!(
@@ -659,10 +688,8 @@ async fn read_file(input: &Value, root: &Path) -> Result<String> {
         return Ok(format!("{}\n\n{notice}", truncation.content));
     }
 
-    if let Some(limit) = integer_arg(input, "limit")? {
-        let user_end_line = start_line
-            .saturating_add(limit as usize)
-            .min(total_file_lines);
+    if let Some(limit) = limit {
+        let user_end_line = start_line.saturating_add(limit).min(total_file_lines);
         if user_end_line < total_file_lines {
             let remaining = total_file_lines - user_end_line;
             let next_offset = user_end_line + 1;
@@ -685,61 +712,240 @@ struct ReadTruncation {
     first_line_bytes: usize,
 }
 
-fn truncate_read_head(content: &str) -> ReadTruncation {
-    // Pi's splitLinesForCounting treats an empty string as zero lines and drops only a trailing
-    // empty item when counting. The untruncated content itself keeps any trailing newline.
-    let mut lines = if content.is_empty() {
-        Vec::new()
-    } else {
-        content.split('\n').collect::<Vec<_>>()
-    };
-    if content.ends_with('\n') {
-        lines.pop();
-    }
-    let total_bytes = content.len();
-    if lines.len() <= MAX_READ_LINES && total_bytes <= MAX_READ_OUTPUT_BYTES {
-        return ReadTruncation {
-            content: content.to_owned(),
-            truncated: false,
-            by_lines: false,
-            output_lines: lines.len(),
-            first_line_exceeds_limit: false,
+struct ReadSelection {
+    start_line: u64,
+    end_line: u64,
+    file_line: u64,
+    selected_line_count: u64,
+    selected_bytes: usize,
+    last_selected_line_empty: bool,
+    first_line_bytes: usize,
+    stored_lines: Vec<String>,
+    stored_bytes: usize,
+    storage_stopped: bool,
+    line_raw: Vec<u8>,
+    line_raw_bytes: usize,
+    line_utf8: LossyUtf8Length,
+}
+
+impl ReadSelection {
+    fn new(start_line: u64, end_line: u64) -> Self {
+        Self {
+            start_line,
+            end_line,
+            file_line: 0,
+            selected_line_count: 0,
+            selected_bytes: 0,
+            last_selected_line_empty: true,
             first_line_bytes: 0,
-        };
-    }
-
-    let first_line_bytes = lines.first().map_or(0, |line| line.len());
-    if first_line_bytes > MAX_READ_OUTPUT_BYTES {
-        return ReadTruncation {
-            content: String::new(),
-            truncated: true,
-            by_lines: false,
-            output_lines: 0,
-            first_line_exceeds_limit: true,
-            first_line_bytes,
-        };
-    }
-
-    let mut output_lines = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut by_lines = true;
-    for (index, line) in lines.iter().enumerate().take(MAX_READ_LINES) {
-        let line_bytes = line.len() + usize::from(index > 0);
-        if output_bytes + line_bytes > MAX_READ_OUTPUT_BYTES {
-            by_lines = false;
-            break;
+            stored_lines: Vec::new(),
+            stored_bytes: 0,
+            storage_stopped: false,
+            line_raw: Vec::new(),
+            line_raw_bytes: 0,
+            line_utf8: LossyUtf8Length::default(),
         }
-        output_lines.push(*line);
-        output_bytes += line_bytes;
     }
 
-    ReadTruncation {
-        content: output_lines.join("\n"),
-        truncated: true,
-        by_lines,
-        output_lines: output_lines.len(),
-        first_line_exceeds_limit: false,
-        first_line_bytes,
+    fn current_line_is_selected(&self) -> bool {
+        self.file_line >= self.start_line && self.file_line < self.end_line
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let mut start = 0;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                self.push_line_part(&bytes[start..index]);
+                self.finish_line();
+                start = index + 1;
+            }
+        }
+        self.push_line_part(&bytes[start..]);
+    }
+
+    fn push_line_part(&mut self, bytes: &[u8]) {
+        if !self.current_line_is_selected() || bytes.is_empty() {
+            return;
+        }
+
+        self.line_raw_bytes = self.line_raw_bytes.saturating_add(bytes.len());
+        self.line_utf8.push(bytes);
+        if self.storage_stopped {
+            return;
+        }
+        if self.line_raw_bytes <= MAX_READ_OUTPUT_BYTES {
+            self.line_raw.extend_from_slice(bytes);
+        } else {
+            // Lossy UTF-8 conversion never makes a line shorter in bytes than its input. Once the
+            // raw line exceeds the output cap, retain only its measured length.
+            self.line_raw.clear();
+            self.storage_stopped = true;
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.current_line_is_selected() {
+            let line_bytes = self.line_utf8.finish();
+            let separator_bytes = usize::from(self.selected_line_count > 0);
+            self.selected_bytes = self
+                .selected_bytes
+                .saturating_add(line_bytes)
+                .saturating_add(separator_bytes);
+            if self.selected_line_count == 0 {
+                self.first_line_bytes = line_bytes;
+            }
+            self.selected_line_count = self.selected_line_count.saturating_add(1);
+            self.last_selected_line_empty = line_bytes == 0;
+
+            if !self.storage_stopped {
+                if line_bytes <= MAX_READ_OUTPUT_BYTES
+                    && self.stored_lines.len() < MAX_READ_LINES + 1
+                {
+                    let line = String::from_utf8_lossy(&self.line_raw).into_owned();
+                    self.stored_bytes = self
+                        .stored_bytes
+                        .saturating_add(line_bytes)
+                        .saturating_add(separator_bytes);
+                    self.stored_lines.push(line);
+                    if self.stored_bytes > MAX_READ_OUTPUT_BYTES {
+                        self.storage_stopped = true;
+                    }
+                } else {
+                    self.storage_stopped = true;
+                }
+            }
+        }
+
+        self.file_line = self.file_line.saturating_add(1);
+        self.line_raw.clear();
+        self.line_raw_bytes = 0;
+        self.line_utf8 = LossyUtf8Length::default();
+    }
+
+    fn finish_eof(&mut self) {
+        // split('\n') always has a final item, including for an empty file or a trailing newline.
+        self.finish_line();
+    }
+
+    fn total_file_lines(&self) -> u64 {
+        self.file_line
+    }
+
+    fn truncate(self) -> ReadTruncation {
+        // splitLinesForCounting treats empty text as zero lines and omits only the trailing empty
+        // item when counting. The content itself retains its final newline when untruncated.
+        let counted_lines = if self.selected_bytes == 0 {
+            0
+        } else {
+            self.selected_line_count - u64::from(self.last_selected_line_empty)
+        };
+        let truncated =
+            counted_lines > MAX_READ_LINES as u64 || self.selected_bytes > MAX_READ_OUTPUT_BYTES;
+        if !truncated {
+            return ReadTruncation {
+                content: self.stored_lines.join("\n"),
+                truncated: false,
+                by_lines: false,
+                output_lines: counted_lines as usize,
+                first_line_exceeds_limit: false,
+                first_line_bytes: 0,
+            };
+        }
+
+        if self.first_line_bytes > MAX_READ_OUTPUT_BYTES {
+            return ReadTruncation {
+                content: String::new(),
+                truncated: true,
+                by_lines: false,
+                output_lines: 0,
+                first_line_exceeds_limit: true,
+                first_line_bytes: self.first_line_bytes,
+            };
+        }
+
+        let stored_is_complete = self.stored_lines.len() as u64 == self.selected_line_count;
+        let mut lines = self.stored_lines;
+        if stored_is_complete && self.selected_bytes > 0 && self.last_selected_line_empty {
+            lines.pop();
+        }
+
+        let mut output_lines = Vec::new();
+        let mut output_bytes = 0usize;
+        let mut by_lines = true;
+        for (index, line) in lines.iter().enumerate().take(MAX_READ_LINES) {
+            let line_bytes = line.len().saturating_add(usize::from(index > 0));
+            if output_bytes.saturating_add(line_bytes) > MAX_READ_OUTPUT_BYTES {
+                by_lines = false;
+                break;
+            }
+            output_lines.push(line.as_str());
+            output_bytes = output_bytes.saturating_add(line_bytes);
+        }
+        if by_lines && output_lines.len() < MAX_READ_LINES && (lines.len() as u64) < counted_lines {
+            // The omitted next line was too large to retain, so the byte cap ended the output.
+            by_lines = false;
+        }
+
+        ReadTruncation {
+            content: output_lines.join("\n"),
+            truncated: true,
+            by_lines,
+            output_lines: output_lines.len(),
+            first_line_exceeds_limit: false,
+            first_line_bytes: self.first_line_bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LossyUtf8Length {
+    bytes: usize,
+    pending: Vec<u8>,
+}
+
+impl LossyUtf8Length {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+
+        let mut input = Vec::with_capacity(self.pending.len().saturating_add(bytes.len()));
+        input.extend_from_slice(&self.pending);
+        input.extend_from_slice(bytes);
+        self.pending.clear();
+
+        let mut offset = 0;
+        while offset < input.len() {
+            match std::str::from_utf8(&input[offset..]) {
+                Ok(valid) => {
+                    self.bytes = self.bytes.saturating_add(valid.len());
+                    break;
+                }
+                Err(error) => {
+                    let valid_bytes = error.valid_up_to();
+                    self.bytes = self.bytes.saturating_add(valid_bytes);
+                    offset += valid_bytes;
+                    match error.error_len() {
+                        Some(invalid_bytes) => {
+                            self.bytes = self.bytes.saturating_add('\u{fffd}'.len_utf8());
+                            offset += invalid_bytes;
+                        }
+                        None => {
+                            self.pending.extend_from_slice(&input[offset..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> usize {
+        if !self.pending.is_empty() {
+            self.bytes = self.bytes.saturating_add('\u{fffd}'.len_utf8());
+            self.pending.clear();
+        }
+        self.bytes
     }
 }
 
