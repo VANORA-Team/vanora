@@ -26,8 +26,9 @@ use crate::{
 
 use super::{
     google_genai::{
-        GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label, response_metadata,
-        send_google_request,
+        GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label,
+        google_tool_schema, response_metadata, send_google_request,
+        supports_google_strict_tool_sampling,
     },
     google_usage,
 };
@@ -146,19 +147,27 @@ impl GoogleVertexProvider {
             );
         }
         if !tools.is_empty() {
+            let supports_strict_sampling = supports_google_strict_tool_sampling(&self.model);
+            let mut uses_strict_sampling = false;
+            let function_declarations = tools
+                .iter()
+                .map(|tool| {
+                    let (schema, strict) = google_tool_schema(tool, supports_strict_sampling)?;
+                    uses_strict_sampling |= strict;
+                    Ok(json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parametersJsonSchema": schema,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
             body.insert(
                 "tools".to_owned(),
-                json!([{
-                    "functionDeclarations": tools.iter().map(|tool| {
-                        json!({
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parametersJsonSchema": rewrite_const_as_enum(&tool.input_schema),
-                        })
-                    }).collect::<Vec<_>>()
-                }]),
+                json!([{"functionDeclarations": function_declarations}]),
             );
-            if let Some(mode) = google_tool_choice(options.tool_choice.as_ref())? {
+            if let Some(mode) =
+                google_tool_choice(options.tool_choice.as_ref(), uses_strict_sampling)?
+            {
                 body.insert(
                     "toolConfig".to_owned(),
                     json!({"functionCallingConfig": {"mode": mode}}),
@@ -450,9 +459,14 @@ fn validate_vertex_options(options: &ProviderRequestOptions, tools: &[ToolSpec])
     Ok(())
 }
 
-fn google_tool_choice(choice: Option<&ToolChoice>) -> Result<Option<&'static str>> {
+fn google_tool_choice(
+    choice: Option<&ToolChoice>,
+    uses_strict_sampling: bool,
+) -> Result<Option<&'static str>> {
     match choice {
+        None if uses_strict_sampling => Ok(Some("VALIDATED")),
         None => Ok(None),
+        Some(ToolChoice::Auto) if uses_strict_sampling => Ok(Some("VALIDATED")),
         Some(ToolChoice::Auto) => Ok(Some("AUTO")),
         Some(ToolChoice::None) => Ok(Some("NONE")),
         Some(ToolChoice::Required) => Ok(Some("ANY")),
@@ -462,6 +476,7 @@ fn google_tool_choice(choice: Option<&ToolChoice>) -> Result<Option<&'static str
     }
 }
 
+/// Return the provider schema for one tool and whether strict sampling was applied.
 fn google_thinking_config(
     model_id: &str,
     model: Option<&ModelRecord>,

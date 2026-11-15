@@ -88,18 +88,25 @@ impl GoogleGenAiProvider {
             );
         }
         if !tools.is_empty() {
-            let function_calling_mode = google_function_calling_mode(options.tool_choice.as_ref())?;
+            let supports_strict_sampling = supports_google_strict_tool_sampling(&self.model);
+            let mut uses_strict_sampling = false;
+            let function_declarations = tools
+                .iter()
+                .map(|tool| {
+                    let (schema, strict) = google_tool_schema(tool, supports_strict_sampling)?;
+                    uses_strict_sampling |= strict;
+                    Ok(json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parametersJsonSchema": schema,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let function_calling_mode =
+                google_function_calling_mode(options.tool_choice.as_ref(), uses_strict_sampling)?;
             body.insert(
                 "tools".to_owned(),
-                json!([{
-                    "functionDeclarations": tools.iter().map(|tool| {
-                        json!({
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parametersJsonSchema": rewrite_const_as_enum(&tool.input_schema),
-                        })
-                    }).collect::<Vec<_>>()
-                }]),
+                json!([{"functionDeclarations": function_declarations}]),
             );
             if let Some(mode) = function_calling_mode {
                 body.insert(
@@ -108,9 +115,6 @@ impl GoogleGenAiProvider {
                 );
             }
         }
-        // Strict tool sampling is not represented by ToolSpec yet. Pi only
-        // selects VALIDATED mode when a tool carries strict-sampling metadata.
-
         // The Node SDK's automatic continuation is disabled by Pi. A direct
         // REST request does not do SDK-side continuation, so no extra request
         // or continuation behavior is needed here.
@@ -769,9 +773,14 @@ fn google_frame_data(frame: &str) -> Option<String> {
 }
 
 /// Map Pi's provider-neutral tool selection to Gemini's function-calling mode.
-fn google_function_calling_mode(choice: Option<&ToolChoice>) -> Result<Option<&'static str>> {
+fn google_function_calling_mode(
+    choice: Option<&ToolChoice>,
+    uses_strict_sampling: bool,
+) -> Result<Option<&'static str>> {
     match choice {
+        None if uses_strict_sampling => Ok(Some("VALIDATED")),
         None => Ok(None),
+        Some(ToolChoice::Auto) if uses_strict_sampling => Ok(Some("VALIDATED")),
         Some(ToolChoice::Auto) => Ok(Some("AUTO")),
         Some(ToolChoice::None) => Ok(Some("NONE")),
         Some(ToolChoice::Required) => Ok(Some("ANY")),
@@ -779,6 +788,58 @@ fn google_function_calling_mode(choice: Option<&ToolChoice>) -> Result<Option<&'
             bail!("Google Generative AI does not support named function tool choice")
         }
     }
+}
+
+/// Return the provider schema for one tool and whether strict sampling was applied.
+pub(super) fn google_tool_schema(
+    tool: &ToolSpec,
+    supports_strict_sampling: bool,
+) -> Result<(Value, bool)> {
+    use crate::constrained_sampling::{
+        ConstrainedSampling, StrictSampling, make_strict_json_schema,
+    };
+
+    let strict = match tool.constrained_sampling.as_ref() {
+        Some(ConstrainedSampling::JsonSchema { strict }) => strict,
+        _ => return Ok((rewrite_const_as_enum(&tool.input_schema), false)),
+    };
+
+    if !supports_strict_sampling {
+        if matches!(strict, StrictSampling::Require) {
+            bail!(
+                "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
+                tool.name
+            );
+        }
+        return Ok((rewrite_const_as_enum(&tool.input_schema), false));
+    }
+
+    match make_strict_json_schema(&tool.input_schema) {
+        Ok(schema) => Ok((rewrite_const_as_enum(&schema), true)),
+        Err(_error) if matches!(strict, StrictSampling::Prefer) => {
+            Ok((rewrite_const_as_enum(&tool.input_schema), false))
+        }
+        Err(error) => bail!(
+            "Tool {:?} requires JSON-schema constrained sampling, but {error}",
+            tool.name
+        ),
+    }
+}
+
+/// Pi enables Gemini strict sampling for Gemini 3 and later model IDs.
+pub(super) fn supports_google_strict_tool_sampling(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    let Some(version) = model_id
+        .strip_prefix("gemini-live-")
+        .or_else(|| model_id.strip_prefix("gemini-"))
+    else {
+        return false;
+    };
+    let major = version
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    major.parse::<u32>().is_ok_and(|major| major >= 3)
 }
 
 /// Build Gemini's generation configuration from the request options supported by Pi.
