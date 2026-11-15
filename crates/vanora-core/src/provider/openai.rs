@@ -1655,7 +1655,9 @@ fn responses_headers(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let is_opencode = matches!(provider, "opencode" | "opencode-go") || host == "opencode.ai";
+    let is_opencode = matches!(provider, "opencode" | "opencode-go")
+        || host == "opencode.ai"
+        || host.ends_with(".opencode.ai");
     insert_responses_header(
         &mut headers,
         USER_AGENT.as_str(),
@@ -1704,7 +1706,15 @@ fn responses_headers(
 
     // pi-ai adds this routing header in the OpenCode provider wrapper before
     // dispatching to the OpenAI Responses adapter.
-    if is_opencode && let Some(session_id) = options.session_id.as_deref() {
+    let has_opencode_session_override = options.headers.as_ref().is_some_and(|overrides| {
+        overrides
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+    });
+    if is_opencode
+        && !has_opencode_session_override
+        && let Some(session_id) = options.session_id.as_deref()
+    {
         insert_responses_header(&mut headers, "x-opencode-session", session_id)?;
     }
 
