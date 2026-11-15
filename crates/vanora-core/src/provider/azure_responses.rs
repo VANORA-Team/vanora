@@ -425,6 +425,20 @@ fn apply_azure_generation_options(
             .unwrap_or("none");
         request_body["reasoning"] = json!({"effort": off});
     }
+
+    // Pi applies model and request sampling parameters after the named fields,
+    // so explicit sampling values can override temperature, reasoning, and
+    // other request properties. The shared Rust options currently carry only
+    // the request-level map; preserve its last-write precedence here.
+    if let Some(sampling_params) = &options.sampling_params {
+        let payload = request_body
+            .as_object_mut()
+            .context("Azure OpenAI Responses payload must be an object")?;
+        for (name, value) in sampling_params {
+            payload.insert(name.clone(), value.clone());
+        }
+    }
+
     Ok(())
 }
 
