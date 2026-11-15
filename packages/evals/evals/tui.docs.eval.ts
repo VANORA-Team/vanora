@@ -188,7 +188,7 @@ async function inspectContextFooter(session: AgentSession, agentDir: string): Pr
 		};
 	} finally {
 		try {
-			mode.stop("resume-hint");
+			mode.stop();
 		} finally {
 			try {
 				await runtime.dispose();

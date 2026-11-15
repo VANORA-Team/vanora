@@ -156,8 +156,6 @@
 	"settings.modelThinking.summaryMany": "已配置 {count} 项",
 	"settings.tuiMode.label": "TUI mode",
 	"settings.tuiMode.description": "界面布局；regular 模式使用终端自身的滚动缓冲",
-	"settings.fullscreenExitOutput.label": "Fullscreen exit output",
-	"settings.fullscreenExitOutput.description": "退出全屏模式时打印完整 transcript 或仅打印 session 恢复提示",
 	"settings.fullscreenScrollbar.label": "Fullscreen scrollbar",
 	"settings.fullscreenScrollbar.description": "全屏模式下的滚动条行为；regular 模式下无效",
 	"settings.fullscreenCopyOnSelect.label": "Fullscreen copy on select",

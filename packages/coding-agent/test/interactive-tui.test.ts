@@ -1,8 +1,8 @@
 import type { Component, Terminal, TUI, WheelScrollLines } from "vanora/tui";
 import { Container, isViewportTUI, Text } from "vanora/tui";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
+import type { TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -25,6 +25,8 @@ const clipboardMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/utils/clipboard.ts", () => clipboardMocks);
+
+afterEach(() => vi.restoreAllMocks());
 
 class RecordingTerminal extends VirtualTerminal implements Terminal {
 	readonly writes: string[] = [];
@@ -78,7 +80,7 @@ describe("createInteractiveTui", () => {
 		altTui.stop();
 	});
 
-	it("replaces the renderer and restores the previous screen for resume-hint exits", async () => {
+	it("fullscreen exit stops the alt screen without replaying the transcript", async () => {
 		const terminal = new RecordingTerminal(40, 8);
 		const renderer = createInteractiveTui({
 			tuiMode: "regular",
@@ -111,6 +113,7 @@ describe("createInteractiveTui", () => {
 			options: { tuiMode?: TuiMode };
 			themeController: { rebindTui: () => void };
 			extensionTerminalInputSubscriptions: Set<never>;
+			switchTuiMode: (mode: TuiMode, restoreProgress?: boolean, startRenderer?: boolean) => boolean;
 		};
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
 			runtimeHost: {
@@ -128,7 +131,7 @@ describe("createInteractiveTui", () => {
 		stableUi = createInteractiveTuiReference(() => context.renderer);
 		context.ui = stableUi;
 		const { stopInteractiveTui, switchTuiMode } = InteractiveMode.prototype as unknown as {
-			stopInteractiveTui(this: SwitchContext, fullscreenExitOutput: FullscreenExitOutput): void;
+			stopInteractiveTui(this: SwitchContext): void;
 			switchTuiMode(this: SwitchContext, mode: TuiMode, restoreProgress?: boolean): boolean;
 		};
 
@@ -144,9 +147,15 @@ describe("createInteractiveTui", () => {
 		expect(invalidatedModes).toEqual(["fullscreen"]);
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
 
-		stopInteractiveTui.call(context, "resume-hint");
+		const fullscreenRenderer = context.renderer;
+		const switchTuiModeSpy = vi.spyOn(context, "switchTuiMode");
+		const renderNowSpy = vi.spyOn(context.renderer, "renderNow");
+		stopInteractiveTui.call(context);
 
+		expect(context.renderer).toBe(fullscreenRenderer);
 		expect(stableUi.mode).toBe("fullscreen");
+		expect(switchTuiModeSpy).not.toHaveBeenCalled();
+		expect(renderNowSpy).not.toHaveBeenCalled();
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
 	});
 });

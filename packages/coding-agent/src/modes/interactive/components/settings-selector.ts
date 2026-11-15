@@ -19,7 +19,6 @@ import {
 	CACHE_WARMING_MODES,
 	type CacheWarmingMode,
 	type DefaultProjectTrust,
-	type FullscreenExitOutput,
 	type MermaidRenderingMode,
 	type QuietStartup,
 	type SessionShareDestination,
@@ -100,7 +99,6 @@ export interface SettingsConfig {
 	showTerminalProgress: boolean;
 	taskCompletionNotificationMode: TaskCompletionNotificationMode;
 	tuiMode: TuiMode;
-	fullscreenExitOutput: FullscreenExitOutput;
 	fullscreenScrollbar: ScrollViewScrollbar;
 	fullscreenCopyOnSelect: boolean;
 	fullscreenWheelScrollLines: WheelScrollLines;
@@ -143,7 +141,6 @@ export interface SettingsCallbacks {
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onTaskCompletionNotificationModeChange: (mode: TaskCompletionNotificationMode) => void;
 	onTuiModeChange: (mode: TuiMode) => void;
-	onFullscreenExitOutputChange: (output: FullscreenExitOutput) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
 	onFullscreenCopyOnSelectChange: (enabled: boolean) => void;
 	onFullscreenWheelScrollLinesChange: (lines: WheelScrollLines) => void;
@@ -746,13 +743,6 @@ export class SettingsSelectorComponent extends Container {
 				values: ["regular", "fullscreen"],
 			},
 			{
-				id: "fullscreen-exit-output",
-				label: t("settings.fullscreenExitOutput.label"),
-				description: t("settings.fullscreenExitOutput.description"),
-				currentValue: config.fullscreenExitOutput,
-				values: ["transcript", "resume-hint"],
-			},
-			{
 				id: "fullscreen-scrollbar",
 				label: t("settings.fullscreenScrollbar.label"),
 				description: t("settings.fullscreenScrollbar.description"),
@@ -1032,9 +1022,6 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "tui-mode":
 						callbacks.onTuiModeChange(newValue as TuiMode);
-						break;
-					case "fullscreen-exit-output":
-						callbacks.onFullscreenExitOutputChange(newValue as FullscreenExitOutput);
 						break;
 					case "fullscreen-scrollbar":
 						callbacks.onFullscreenScrollbarChange(newValue as ScrollViewScrollbar);

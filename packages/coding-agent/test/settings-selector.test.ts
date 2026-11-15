@@ -23,12 +23,10 @@ describe("SettingsSelectorComponent", () => {
 	});
 
 	it("cycles through fullscreen settings", () => {
-		const onExitOutputChange = vi.fn();
 		const onScrollbarChange = vi.fn();
 		const onCopyOnSelectChange = vi.fn();
 		const onWheelScrollLinesChange = vi.fn();
 		const config = {
-			fullscreenExitOutput: "transcript",
 			fullscreenScrollbar: "auto",
 			fullscreenCopyOnSelect: true,
 			fullscreenWheelScrollLines: 7,
@@ -40,7 +38,6 @@ describe("SettingsSelectorComponent", () => {
 			availableThemes: [],
 		} as unknown as SettingsConfig;
 		const callbacks = {
-			onFullscreenExitOutputChange: onExitOutputChange,
 			onFullscreenScrollbarChange: onScrollbarChange,
 			onFullscreenCopyOnSelectChange: onCopyOnSelectChange,
 			onFullscreenWheelScrollLinesChange: onWheelScrollLinesChange,
@@ -52,8 +49,6 @@ describe("SettingsSelectorComponent", () => {
 			for (let i = 0; i < count; i++) list.handleInput("\r");
 		};
 
-		cycle("Fullscreen exit output", 2);
-		expect(onExitOutputChange.mock.calls.flat()).toEqual(["resume-hint", "transcript"]);
 		cycle("Fullscreen scrollbar", 3);
 		expect(onScrollbarChange.mock.calls.flat()).toEqual(["always", "hidden", "auto"]);
 		cycle("Fullscreen copy on select", 2);

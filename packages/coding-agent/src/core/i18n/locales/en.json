@@ -156,8 +156,6 @@
 	"settings.modelThinking.summaryMany": "{count} configured",
 	"settings.tuiMode.label": "TUI mode",
 	"settings.tuiMode.description": "Interface layout; regular mode uses the terminal's normal scrollback",
-	"settings.fullscreenExitOutput.label": "Fullscreen exit output",
-	"settings.fullscreenExitOutput.description": "Print the transcript or only a session resume hint when exiting fullscreen mode",
 	"settings.fullscreenScrollbar.label": "Fullscreen scrollbar",
 	"settings.fullscreenScrollbar.description": "Scrollbar behavior in fullscreen mode; has no effect in regular mode",
 	"settings.fullscreenCopyOnSelect.label": "Fullscreen copy on select",

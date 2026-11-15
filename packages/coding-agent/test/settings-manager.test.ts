@@ -509,28 +509,31 @@ describe("SettingsManager", () => {
 	});
 
 	it("validates and persists fullscreen settings", async () => {
-		const manager = SettingsManager.create(projectDir, agentDir);
-		expect(manager.getFullscreenExitOutput()).toBe("transcript");
-		expect(manager.getFullscreenScrollbar()).toBe("auto");
-		expect(manager.getFullscreenCopyOnSelect()).toBe(true);
-
-		manager.setFullscreenExitOutput("resume-hint");
-		manager.setFullscreenScrollbar("hidden");
-		manager.setFullscreenCopyOnSelect(false);
-		await manager.flush();
-		const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
-		expect(savedSettings.fullscreenExitOutput).toBe("resume-hint");
-		expect(savedSettings.fullscreenScrollbar).toBe("hidden");
-		expect(savedSettings.fullscreenCopyOnSelect).toBe(false);
-
 		writeFileSync(
 			join(agentDir, "settings.json"),
-			JSON.stringify({ fullscreenExitOutput: "nothing", fullscreenScrollbar: "sometimes" }),
+			JSON.stringify({
+				// fullscreenExitOutput is an unknown top-level key: ignored at load time, preserved on write-back.
+				fullscreenExitOutput: "transcript",
+				fullscreenScrollbar: "always",
+				fullscreenCopyOnSelect: false,
+			}),
 		);
-		const reloadedManager = SettingsManager.create(projectDir, agentDir);
-		expect(reloadedManager.getFullscreenExitOutput()).toBe("transcript");
-		expect(reloadedManager.getFullscreenScrollbar()).toBe("auto");
-		expect(reloadedManager.getFullscreenCopyOnSelect()).toBe(true);
+		const manager = SettingsManager.create(projectDir, agentDir);
+		// Non-default values from the file are applied at load time, independent of the write-back merge.
+		expect(manager.getFullscreenScrollbar()).toBe("always");
+		expect(manager.getFullscreenCopyOnSelect()).toBe(false);
+
+		manager.setFullscreenScrollbar("hidden");
+		manager.setFullscreenCopyOnSelect(true);
+		await manager.flush();
+		const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+		expect(savedSettings.fullscreenExitOutput).toBe("transcript");
+		expect(savedSettings.fullscreenScrollbar).toBe("hidden");
+		expect(savedSettings.fullscreenCopyOnSelect).toBe(true);
+
+		// Unsupported values still read back as the default.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenScrollbar: "sometimes" }));
+		expect(SettingsManager.create(projectDir, agentDir).getFullscreenScrollbar()).toBe("auto");
 	});
 
 	// #9758: wheel scrolling defaults to auto, persists line counts, and ignores invalid values.
