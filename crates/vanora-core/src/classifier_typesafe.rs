@@ -15,6 +15,9 @@ use crate::classifier::{
     ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, identity_headers,
     parse_usage, with_signal,
 };
+use crate::classifier_transport::{
+    ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+};
 
 struct ClassifierError {
     message: String,
@@ -98,86 +101,54 @@ async fn classify(
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build System One HTTP client: {error}"))?;
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| ClassifierError::new(error.message))?;
 
     let max_retries = options.max_retries.unwrap_or(2);
     let mut retry_index = 0;
     let body = loop {
-        let mut request = client
-            .post(endpoint.clone())
-            .headers(headers.clone())
-            .json(&payload);
-        if let Some(timeout) = options.timeout {
-            request = request.timeout(timeout);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                if error.is_timeout() {
-                    if let Some(timeout) = options.timeout {
-                        retry_timed_out_request(
-                            &mut retry_index,
-                            max_retries,
-                            timeout,
-                            options.max_retry_delay,
-                        )
-                        .await?;
-                        continue;
-                    }
+        let error = match post_classifier_json(
+            &client,
+            "System One API",
+            endpoint.as_str(),
+            &headers,
+            model,
+            options,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => break body,
+            Err(error) if error.kind == ClassifierRequestErrorKind::Timeout => {
+                if let Some(timeout) = options.timeout {
+                    retry_timed_out_request(
+                        &mut retry_index,
+                        max_retries,
+                        timeout,
+                        options.max_retry_delay,
+                    )
+                    .await?;
+                    continue;
                 }
-                return Err(error.to_string().into());
+                return Err(error.message.into());
             }
+            Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
+            Err(error) => return Err(error.message.into()),
         };
 
-        if response.status().is_success() {
-            let body_text = match response.text().await {
-                Ok(body) => body,
-                Err(error) => {
-                    if error.is_timeout() {
-                        if let Some(timeout) = options.timeout {
-                            retry_timed_out_request(
-                                &mut retry_index,
-                                max_retries,
-                                timeout,
-                                options.max_retry_delay,
-                            )
-                            .await?;
-                            continue;
-                        }
-                    }
-                    return Err(error.to_string().into());
-                }
-            };
-            break serde_json::from_str::<Value>(&body_text).map_err(|error| error.to_string())?;
-        }
-
-        let status = response.status();
-        let retry_override = response
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let retry_after = retry_after(response.headers());
-        let body_text = match response.text().await {
-            Ok(body) => body.trim().to_owned(),
-            Err(error) => {
-                if error.is_timeout() {
-                    if let Some(timeout) = options.timeout {
-                        retry_timed_out_request(
-                            &mut retry_index,
-                            max_retries,
-                            timeout,
-                            options.max_retry_delay,
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
-                return Err(error.to_string().into());
-            }
+        let Some(response) = error.response.as_ref() else {
+            return Err(error.message.into());
         };
-        let message = format_http_error(status, &body_text);
+        let status = StatusCode::from_u16(response.status).map_err(|status_error| {
+            format!("invalid System One response status: {status_error}")
+        })?;
+        let retry_override = response.headers.get("x-should-retry").map(String::as_str);
+        let retry_after = retry_after(&response.headers);
+        let body_text = error.body.as_deref().unwrap_or_default().trim();
+        let message = format_http_error(status, body_text);
 
-        if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
+        if retry_index >= max_retries || !is_retryable(status, retry_override) {
             return Err(message.into());
         }
         let provider_error_message = format!("System One API returned {}", status.as_u16());
@@ -534,24 +505,20 @@ async fn retry_timed_out_request(
     Ok(())
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_finite_float_prefix)
+        .and_then(|value| parse_finite_float_prefix(value))
     {
         return Some(Duration::from_secs_f64(
             (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
         ));
     }
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            parse_finite_float_prefix(value)
-                .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
-                .or_else(|| parse_http_date_delay(value))
-        })
+    headers.get("retry-after").and_then(|value| {
+        parse_finite_float_prefix(value)
+            .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
+            .or_else(|| parse_http_date_delay(value))
+    })
 }
 
 /// Match JavaScript's `Number.parseFloat` behavior for Retry-After header values.
