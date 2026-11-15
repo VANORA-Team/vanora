@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, aborted_result,
-    identity_headers, parse_usage, with_signal,
+    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, identity_headers,
+    parse_usage, with_signal,
 };
 
 struct ClassifierError {
@@ -54,9 +54,11 @@ impl ClassifierProvider for TypesafeSystemOneClassifier {
         context: &'a ClassifierContext,
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
+        // Pi records the result timestamp when classify() is called, before the first await.
+        let timestamp = now_ms();
         Box::pin(async move {
             with_signal(options.signal.as_ref(), async {
-                let mut result = empty_result(model);
+                let mut result = empty_result(model, timestamp);
                 match classify(model, context, options).await {
                     Ok((answers, usage)) => {
                         result.answers = answers;
@@ -71,7 +73,7 @@ impl ClassifierProvider for TypesafeSystemOneClassifier {
                 result
             })
             .await
-            .unwrap_or_else(|| aborted_result(model))
+            .unwrap_or_else(|| aborted_result(model, timestamp))
         })
     }
 }
@@ -178,11 +180,12 @@ async fn classify(
         if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
             return Err(message.into());
         }
+        let provider_error_message = format!("System One API returned {}", status.as_u16());
         pause_before_retry(
             retry_index,
             retry_after,
             options.max_retry_delay,
-            Some(&message),
+            Some(&provider_error_message),
         )
         .await?;
         retry_index += 1;
@@ -208,7 +211,7 @@ async fn classify(
     Ok((answers, usage))
 }
 
-fn empty_result(model: &ClassifierModel) -> ClassifierResult {
+fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
     ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
@@ -217,8 +220,14 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
-        timestamp: now_ms(),
+        timestamp,
     }
+}
+
+fn aborted_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
+    let mut result = empty_result(model, timestamp);
+    result.stop_reason = ClassifierStopReason::Aborted;
+    result
 }
 
 fn now_ms() -> u64 {
@@ -445,7 +454,9 @@ fn parse_answers(
                 let choice = answer
                     .get("choice")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("System One API returned an invalid choice for {id}"))?;
+                    .ok_or_else(|| {
+                        format!("System One API did not return a choice answer for {id}")
+                    })?;
                 let probabilities = answer
                     .get("probabilities")
                     .and_then(Value::as_object)
@@ -527,28 +538,32 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_f64)
+        .and_then(parse_finite_float_prefix)
     {
         return Some(Duration::from_secs_f64(
-            (millis / 1000.0).min(u64::MAX as f64 - 1.0),
+            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
         ));
     }
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
-            parse_nonnegative_f64(value)
-                .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
+            parse_finite_float_prefix(value)
+                .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
                 .or_else(|| parse_http_date_delay(value))
         })
 }
 
-fn parse_nonnegative_f64(value: &str) -> Option<f64> {
+/// Match JavaScript's `Number.parseFloat` behavior for Retry-After header values.
+fn parse_finite_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
     value
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|number| number.is_finite() && *number >= 0.0)
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .rev()
+        .find_map(|end| value[..end].trim_end().parse::<f64>().ok())
+        .filter(|number| number.is_finite())
 }
 
 /// Parse the IMF-fixdate form used by HTTP Retry-After headers without a date dependency.
@@ -657,12 +672,27 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
-    let mut chars = body.chars();
-    let prefix = chars.by_ref().take(max_chars).collect::<String>();
-    let rest = chars.count();
-    if rest == 0 {
-        prefix
-    } else {
-        format!("{prefix}... [truncated {rest} chars]")
+    // Pi uses JavaScript String.length / slice, which count UTF-16 code units.
+    let total_units = body.encode_utf16().count();
+    if total_units <= max_chars {
+        return body.to_owned();
     }
+
+    let mut prefix = String::new();
+    let mut used_units = 0;
+    for character in body.chars() {
+        let units = character.len_utf16();
+        if used_units + units <= max_chars {
+            prefix.push(character);
+            used_units += units;
+        } else {
+            // Rust strings cannot hold JavaScript's lone trailing high surrogate. Keep the
+            // truncated text at the same UTF-16 length with the Unicode replacement character.
+            if units == 2 && used_units + 1 == max_chars {
+                prefix.push('\u{FFFD}');
+            }
+            break;
+        }
+    }
+    format!("{prefix}... [truncated {} chars]", total_units - max_chars)
 }
