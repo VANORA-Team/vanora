@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::{check_response, stream_sse};
+use super::stream_sse;
 
 pub(crate) struct PiMessagesProvider {
     pub client: Client,
@@ -34,6 +34,9 @@ impl PiMessagesProvider {
     {
         let context = pi_context(messages, system, tools, &self.provider, &self.model);
         let endpoint = format!("{}/messages", self.base_url.trim_end_matches('/'));
+        // Pi's request always contains an options object; without provider
+        // options in the core call contract, serialize it empty and let the
+        // backend apply its defaults.
         let response = self
             .client
             .post(endpoint)
@@ -42,12 +45,12 @@ impl PiMessagesProvider {
             .json(&json!({
                 "model": self.model,
                 "context": context,
-                "options": { "toolChoice": "auto" }
+                "options": {}
             }))
             .send()
             .await
             .context("send Pi Messages request")?;
-        let response = check_response(response).await?;
+        let response = check_pi_messages_response(response).await?;
 
         let mut text_blocks = BTreeMap::<usize, String>::new();
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
@@ -57,6 +60,9 @@ impl PiMessagesProvider {
         let mut stop_reason = None;
         let mut response_id = None;
         stream_sse(response, |raw| {
+            if terminal {
+                return Ok(());
+            }
             if raw == "[DONE]" {
                 return Ok(());
             }
@@ -77,7 +83,10 @@ impl PiMessagesProvider {
                         .get("delta")
                         .and_then(Value::as_str)
                         .context("Pi Messages text delta is missing delta")?;
-                    text_blocks.entry(index).or_default().push_str(delta);
+                    text_blocks
+                        .get_mut(&index)
+                        .context("Pi Messages text delta arrived before its start")?
+                        .push_str(delta);
                     if !delta.is_empty() {
                         on_text(delta)?;
                     }
@@ -88,7 +97,13 @@ impl PiMessagesProvider {
                         .get("content")
                         .and_then(Value::as_str)
                         .context("Pi Messages text end is missing content")?;
-                    text_blocks.insert(index, content.to_owned());
+                    *text_blocks
+                        .get_mut(&index)
+                        .context("Pi Messages text end arrived before its start")? =
+                        content.to_owned();
+                }
+                "thinking_start" | "thinking_delta" | "thinking_end" => {
+                    // The shared Message type has no reasoning block or signature slot.
                 }
                 "toolcall_start" => {
                     let index = event_index(&event)?;
@@ -111,7 +126,8 @@ impl PiMessagesProvider {
                     let call = event
                         .get("toolCall")
                         .context("Pi Messages tool-call end is missing toolCall")?;
-                    tool_calls.insert(index, parse_tool_call(call)?);
+                    let partial = partial_tools.get(&index);
+                    tool_calls.insert(index, parse_tool_call(call, partial)?);
                     partial_tools.remove(&index);
                 }
                 "done" => {
@@ -136,9 +152,16 @@ impl PiMessagesProvider {
                         .get("errorMessage")
                         .and_then(Value::as_str)
                         .unwrap_or("Pi Messages backend reported an error");
-                    bail!("Pi Messages backend error: {message}");
+                    let reason = event
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|reason| matches!(*reason, "error" | "aborted"))
+                        .unwrap_or("error");
+                    bail!("Pi Messages backend {reason}: {message}");
                 }
-                other => bail!("unknown Pi Messages event type {other:?}"),
+                // Pi's TypeScript adapter forwards unrecognized event variants;
+                // this completion adapter ignores metadata it cannot represent.
+                _ => {}
             }
             Ok(())
         })
@@ -212,6 +235,9 @@ fn pi_context(
                         "name": call.name,
                         "arguments": call.input
                     }));
+                }
+                if content.is_empty() {
+                    continue;
                 }
                 let usage = usage.as_ref().map_or_else(empty_usage, |usage| {
                     json!({
@@ -296,20 +322,44 @@ fn event_index(event: &Value) -> Result<usize> {
         .context("Pi Messages event has an invalid contentIndex")
 }
 
-fn parse_tool_call(value: &Value) -> Result<ToolCall> {
+fn parse_tool_call(value: &Value, partial: Option<&PartialToolCall>) -> Result<ToolCall> {
     let id = value
         .get("id")
         .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            partial
+                .map(|call| call.id.as_str())
+                .filter(|id| !id.is_empty())
+        })
         .context("Pi Messages tool call is missing id")?;
     let name = value
         .get("name")
         .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            partial
+                .map(|call| call.name.as_str())
+                .filter(|name| !name.is_empty())
+        })
         .context("Pi Messages tool call is missing name")?;
-    let input = value
+    let input = match value
         .get("arguments")
-        .filter(|arguments| arguments.is_object())
-        .cloned()
-        .context("Pi Messages tool call arguments must be an object")?;
+        .filter(|arguments| !arguments.is_null())
+    {
+        Some(Value::Object(_)) => value["arguments"].clone(),
+        None => partial
+            .map(|call| call.arguments.as_str())
+            .filter(|arguments| !arguments.is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .context("parse streamed Pi Messages tool arguments")?
+            .unwrap_or_else(|| json!({})),
+        Some(other) => bail!("Pi Messages tool-call arguments must be an object: {other}"),
+    };
+    if !input.is_object() {
+        bail!("streamed Pi Messages tool-call arguments must be an object");
+    }
     Ok(ToolCall {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -318,21 +368,48 @@ fn parse_tool_call(value: &Value) -> Result<ToolCall> {
 }
 
 struct PartialToolCall {
+    id: String,
+    name: String,
     arguments: String,
 }
 
 impl PartialToolCall {
     fn from_start(event: &Value) -> Result<Self> {
-        event
+        let id = event
             .get("id")
             .and_then(Value::as_str)
             .context("Pi Messages tool-call start is missing id")?;
-        event
+        let name = event
             .get("toolName")
             .and_then(Value::as_str)
             .context("Pi Messages tool-call start is missing toolName")?;
         Ok(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
             arguments: String::new(),
         })
     }
+}
+
+async fn check_pi_messages_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let reason = status.canonical_reason().unwrap_or("");
+    let body = response.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    let error = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_object);
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(&body);
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str);
+    let code_suffix = code.map(|code| format!(" ({code})")).unwrap_or_default();
+    bail!("{status} {reason}: {message}{code_suffix}")
 }
