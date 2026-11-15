@@ -543,10 +543,12 @@ fn apply_generation_options(
         model_max_tokens
     };
     max_tokens = max_tokens.max(1);
-    let budget = u64::from(budget).min(max_tokens.saturating_sub(1024));
-    // Pi's Anthropic adapter falls back to its 1024 token default when the
-    // context clamp reduces the computed budget to zero.
-    let budget = if budget == 0 { 1024 } else { budget };
+    let budget = u64::from(budget);
+    let budget = if max_tokens <= budget {
+        budget.min(max_tokens.saturating_sub(1024))
+    } else {
+        budget
+    };
     request_body["max_tokens"] = json!(max_tokens);
     request_body["thinking"] = json!({
         "type": "enabled",
