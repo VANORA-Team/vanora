@@ -2,6 +2,7 @@
 
 mod agent;
 pub mod classifier;
+pub mod images;
 mod model;
 mod provider;
 pub mod tools;
