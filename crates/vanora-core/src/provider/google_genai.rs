@@ -185,7 +185,9 @@ impl GoogleGenAiProvider {
             .context("Google Generative AI stream ended without a finish reason")?;
         let stop_reason = match reason {
             "STOP" => "stop",
-            "MAX_TOKENS" => "length",
+            // Pi disables SDK-side continuation. A continuation finish is
+            // therefore surfaced as a normal token-limit stop.
+            "MAX_TOKENS" | "CONTINUATION" => "length",
             // These are the error-producing FinishReason values in Pi's
             // google-shared adapter. Completion has no error-message field, so
             // preserve the provider's reason in the returned error.
@@ -249,16 +251,36 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
     let mut tool_names = HashMap::<String, String>::new();
     let include_tool_ids = requires_tool_call_id(model);
     let mut normalized_ids = HashMap::<String, String>::new();
+    let mut pending_tool_calls = Vec::<(String, String)>::new();
+    let mut tool_results = HashMap::<String, ()>::new();
 
     for message in messages {
         match message {
             Message::User(content) => {
+                append_missing_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": content}],
                 }));
             }
             Message::UserWithImages { text, images } => {
+                append_missing_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
                 let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -271,13 +293,34 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                         }
                     })
                 }));
-                contents.push(json!({"role": "user", "parts": parts}));
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "user", "parts": parts}));
+                }
             }
             Message::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                stop_reason,
+                ..
             } => {
+                append_missing_tool_results(
+                    &mut contents,
+                    &pending_tool_calls,
+                    &tool_results,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
+                pending_tool_calls.clear();
+                tool_results.clear();
+
+                // Pi's transcript transformer drops incomplete assistant turns
+                // so they are not replayed as model input.
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    continue;
+                }
+
                 let mut parts = Vec::new();
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     parts.push(json!({"text": text}));
                 }
                 for call in tool_calls {
@@ -288,6 +331,7 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                     };
                     normalized_ids.insert(call.id.clone(), wire_id.clone());
                     tool_names.insert(call.id.clone(), call.name.clone());
+                    pending_tool_calls.push((call.id.clone(), call.name.clone()));
                     let mut function_call = json!({
                         "name": call.name,
                         "args": call.input,
@@ -309,42 +353,102 @@ fn google_contents(messages: &[Message], model: &str) -> Result<Vec<Value>> {
                 let name = tool_names.get(id).with_context(|| {
                     format!("Google function response {id:?} has no matching function call")
                 })?;
-                let wire_id = normalized_ids.get(id).unwrap_or(id);
-                let mut response = json!({
-                    "name": name,
-                    "response": if *is_error { json!({"error": content}) } else { json!({"output": content}) },
-                });
-                if include_tool_ids {
-                    response["id"] = json!(wire_id);
+                if pending_tool_calls.iter().any(|(call_id, _)| call_id == id) {
+                    tool_results.insert(id.clone(), ());
                 }
-                let function_response = json!({"functionResponse": response});
-
-                // Google requires function responses from the same tool turn
-                // to be sent together as parts of a single user Content.
-                if let Some(last) = contents.last_mut().filter(|last| {
-                    last.get("role").and_then(Value::as_str) == Some("user")
-                        && last
-                            .get("parts")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| {
-                                parts
-                                    .iter()
-                                    .any(|part| part.get("functionResponse").is_some())
-                            })
-                }) {
-                    if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
-                        parts.push(function_response);
-                    }
+                let response_text = if content.trim().is_empty() {
+                    ""
                 } else {
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [function_response],
-                    }));
-                }
+                    content.as_str()
+                };
+                let response = if *is_error {
+                    json!({"error": response_text})
+                } else {
+                    json!({"output": response_text})
+                };
+                append_function_response(
+                    &mut contents,
+                    name,
+                    id,
+                    response,
+                    include_tool_ids,
+                    &normalized_ids,
+                );
             }
         }
     }
+
+    append_missing_tool_results(
+        &mut contents,
+        &pending_tool_calls,
+        &tool_results,
+        include_tool_ids,
+        &normalized_ids,
+    );
     Ok(contents)
+}
+
+fn append_missing_tool_results(
+    contents: &mut Vec<Value>,
+    pending_tool_calls: &[(String, String)],
+    tool_results: &HashMap<String, ()>,
+    include_tool_ids: bool,
+    normalized_ids: &HashMap<String, String>,
+) {
+    for (id, name) in pending_tool_calls {
+        if !tool_results.contains_key(id) {
+            append_function_response(
+                contents,
+                name,
+                id,
+                json!({"error": "No result provided"}),
+                include_tool_ids,
+                normalized_ids,
+            );
+        }
+    }
+}
+
+fn append_function_response(
+    contents: &mut Vec<Value>,
+    name: &str,
+    id: &str,
+    response_value: Value,
+    include_tool_ids: bool,
+    normalized_ids: &HashMap<String, String>,
+) {
+    let mut response = json!({"name": name, "response": response_value});
+    if include_tool_ids {
+        let wire_id = normalized_ids
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| normalize_tool_call_id(id));
+        response["id"] = json!(wire_id);
+    }
+    let function_response = json!({"functionResponse": response});
+
+    // Google requires function responses from the same tool turn to be sent
+    // together as parts of a single user Content.
+    if let Some(last) = contents.last_mut().filter(|last| {
+        last.get("role").and_then(Value::as_str) == Some("user")
+            && last
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|part| part.get("functionResponse").is_some())
+                })
+    }) {
+        if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.push(function_response);
+        }
+    } else {
+        contents.push(json!({
+            "role": "user",
+            "parts": [function_response],
+        }));
+    }
 }
 
 fn requires_tool_call_id(model: &str) -> bool {
