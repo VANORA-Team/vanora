@@ -183,7 +183,10 @@ pub(crate) async fn post_classifier_json(
         .with_response(metadata, Some(response_text)));
     }
 
-    let value = serde_json::from_slice::<Value>(&body).map_err(|error| {
+    // Fetch's Response.json() decodes UTF-8 with BOM handling before parsing. Match that
+    // behavior for classifier responses instead of passing the BOM to serde_json.
+    let json_body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
+    let value = serde_json::from_slice::<Value>(json_body).map_err(|error| {
         ClassifierRequestError::new(ClassifierRequestErrorKind::InvalidJson, error.to_string())
             .with_response(metadata.clone(), Some(response_text))
     })?;
