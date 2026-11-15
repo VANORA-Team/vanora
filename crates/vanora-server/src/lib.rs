@@ -806,26 +806,16 @@ fn authorize_rpc_input(
     attached_session: SessionId,
     grants: &SessionGrantStore,
 ) -> Result<RpcAccess> {
-    let AuthenticatedPrincipal::Grant {
-        grant: handshake_grant,
-        bearer_token,
-    } = principal
-    else {
+    if matches!(principal, AuthenticatedPrincipal::Owner) {
         return Ok(RpcAccess::Allowed);
-    };
+    }
 
     // Re-read the grant at every inbound RPC boundary. Work already accepted
     // by the session queue may finish, but a revocation prevents the next RPC.
-    let Some(current_grant) = grants.lookup_token(bearer_token)? else {
+    let Some(current_grant) = active_grant_for_connection(principal, attached_session, grants)?
+    else {
         return Ok(RpcAccess::Revoked);
     };
-    if current_grant.id != handshake_grant.id
-        || current_grant.session_id != handshake_grant.session_id
-        || current_grant.permission != handshake_grant.permission
-        || current_grant.session_id != attached_session
-    {
-        return Ok(RpcAccess::Revoked);
-    }
 
     let RpcInputRecord::Command(command) = record else {
         return Ok(match current_grant.permission {
@@ -860,6 +850,32 @@ fn authorize_rpc_input(
             | RpcCommand::Clone { .. } => RpcAccess::Forbidden,
         },
     })
+}
+
+fn active_grant_for_connection(
+    principal: &AuthenticatedPrincipal,
+    attached_session: SessionId,
+    grants: &SessionGrantStore,
+) -> Result<Option<SessionGrant>> {
+    let AuthenticatedPrincipal::Grant {
+        grant: handshake_grant,
+        bearer_token,
+    } = principal
+    else {
+        return Ok(None);
+    };
+
+    let Some(current_grant) = grants.lookup_token(bearer_token)? else {
+        return Ok(None);
+    };
+    if current_grant.id != handshake_grant.id
+        || current_grant.session_id != handshake_grant.session_id
+        || current_grant.permission != handshake_grant.permission
+        || current_grant.session_id != attached_session
+    {
+        return Ok(None);
+    }
+    Ok(Some(current_grant))
 }
 
 fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
@@ -904,6 +920,7 @@ async fn websocket_connection(
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
 ) {
+    let attached_session_id = session.session_id();
     let mut subscription = session.subscribe();
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
     let event_sender = outbound.clone();
@@ -971,9 +988,22 @@ async fn websocket_connection(
         outbound.clone(),
         sessions,
     ));
+    let mut grant_recheck = tokio::time::interval(std::time::Duration::from_secs(1));
+    grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
+            _ = grant_recheck.tick() => {
+                if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
+                    match active_grant_for_connection(&principal, attached_session_id, &grants) {
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => {
+                            let _ = outbound.send(SocketOutput::Close).await;
+                            break;
+                        }
+                    }
+                }
+            }
             result = socket_receiver.next() => {
                 let Some(Ok(message)) = result else {
                     break;
@@ -981,7 +1011,7 @@ async fn websocket_connection(
                 match message {
                     Message::Text(text) => match vanora_protocol::parse_input_record(text.as_bytes()) {
                         Ok(record) => {
-                            match authorize_rpc_input(&principal, &record, session.session_id(), &grants) {
+                            match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
                                 Ok(RpcAccess::Allowed) => {
                                     if requests.send(record).await.is_err() {
                                         break;
