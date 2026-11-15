@@ -268,17 +268,25 @@ impl ProviderClient {
                 None,
                 None,
             )),
-            ChatApi::AnthropicMessages => Self::Anthropic(AnthropicProvider {
-                client,
-                model: model.to_owned(),
-                base_url: base_url.expect("Anthropic has a registered endpoint"),
-                api_key,
-                max_output_tokens: model_record.as_ref().map(|record| record.max_output_tokens),
-                thinking_level_map: model_record
-                    .as_ref()
-                    .and_then(|record| record.thinking_level_map.clone()),
-                compat: model_record.and_then(|record| record.compat),
-            }),
+            ChatApi::AnthropicMessages => {
+                // Anthropic merges request headers after model headers, including
+                // nullable removals, so keep the model defaults in the adapter.
+                let client = Client::builder()
+                    .build()
+                    .context("create Anthropic client")?;
+                Self::Anthropic(AnthropicProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Anthropic has a registered endpoint"),
+                    api_key,
+                    model_headers,
+                    max_output_tokens: model_record.as_ref().map(|record| record.max_output_tokens),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    compat: model_record.and_then(|record| record.compat),
+                })
+            }
             ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
                 client,
                 model: model.to_owned(),

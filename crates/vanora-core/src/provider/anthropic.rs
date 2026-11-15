@@ -35,6 +35,7 @@ pub(crate) struct AnthropicProvider {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub model_headers: HeaderMap,
     pub max_output_tokens: Option<u64>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub compat: Option<Value>,
@@ -207,17 +208,16 @@ impl AnthropicProvider {
                 insert_anthropic_header(&mut request_headers, header, session_id)?;
             }
         }
+        for (name, value) in &self.model_headers {
+            request_headers.insert(name.clone(), value.clone());
+        }
         if let Some(headers) = options.headers.as_ref() {
             for (name, value) in headers {
                 let name = HeaderName::from_bytes(name.as_bytes())
                     .with_context(|| format!("invalid Anthropic request header name {name:?}"))?;
                 let Some(value) = value else {
-                    // The provider client currently owns model headers as opaque
-                    // defaults. An empty value would still send a header, so do
-                    // not silently pretend it was removed.
-                    bail!(
-                        "Anthropic cannot remove default header {name} until model headers are passed to the adapter"
-                    );
+                    request_headers.remove(name);
+                    continue;
                 };
                 let value = HeaderValue::from_str(value).with_context(|| {
                     format!("invalid value for Anthropic request header {name}")
