@@ -1,0 +1,1099 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{
+    ConversationId, ConversationOwner, ConversationParent, ConversationRecord, DurableTaskId,
+    EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy, ROOT_CONVERSATION_ID, ReplayWake,
+    SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
+    SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+};
+
+const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS durable_schema (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS durable_metadata (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_id INTEGER NOT NULL CHECK (next_id > 0),
+    next_seq INTEGER NOT NULL CHECK (next_seq > 0)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    id INTEGER PRIMARY KEY,
+    record TEXT NOT NULL CHECK (json_valid(record))
+);
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    commit_seq INTEGER NOT NULL,
+    record TEXT NOT NULL CHECK (json_valid(record))
+);
+CREATE INDEX IF NOT EXISTS entries_by_conversation ON entries(conversation_id, id);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+    background INTEGER NOT NULL CHECK (background IN (0, 1)),
+    owner_id INTEGER REFERENCES tasks(id),
+    commit_seq INTEGER NOT NULL,
+    record TEXT NOT NULL CHECK (json_valid(record))
+);
+CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks(status, id);
+CREATE INDEX IF NOT EXISTS tasks_by_conversation ON tasks(conversation_id, id);
+CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks(owner_id, id);
+CREATE TABLE IF NOT EXISTS submissions (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    request_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),
+    commit_seq INTEGER NOT NULL,
+    record TEXT NOT NULL CHECK (json_valid(record))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS submissions_by_request
+    ON submissions(conversation_id, request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS submissions_by_conversation ON submissions(conversation_id, id);
+CREATE INDEX IF NOT EXISTS submissions_by_status ON submissions(status, id);
+"#;
+
+struct Inner {
+    // Keep the SQLite connection alive until before the owner lock is released.
+    connection: Mutex<Connection>,
+    _owner_lock: File,
+}
+
+/// SQLite-backed Durable state. A store takes an exclusive process lock for
+/// its lifetime; clients in one process should share clones of this handle.
+#[derive(Clone)]
+pub struct DurableStore(Arc<Inner>);
+
+impl DurableStore {
+    /// Open or create a Durable database and reserve its root conversation.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("create Durable database directory {}", parent.display())
+            })?;
+        }
+
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".owner.lock");
+        let lock_path = PathBuf::from(lock_name);
+        let owner_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open Durable owner lock {}", lock_path.display()))?;
+        owner_lock
+            .try_lock_exclusive()
+            .with_context(|| format!("Durable database is already open: {}", path.display()))?;
+
+        let mut connection = Connection::open(path)
+            .with_context(|| format!("open Durable SQLite database {}", path.display()))?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
+        connection.execute_batch(SCHEMA_SQL)?;
+
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO durable_schema(singleton, version) VALUES(1, ?1)",
+            [SCHEMA_VERSION],
+        )?;
+        let version: i64 = transaction.query_row(
+            "SELECT version FROM durable_schema WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "Durable database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            );
+        }
+        if version != SCHEMA_VERSION {
+            bail!("no migration is available for Durable schema version {version}");
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO durable_metadata(singleton, next_id, next_seq) VALUES(1, 2, 1)",
+            [],
+        )?;
+
+        let root_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
+            [ROOT_CONVERSATION_ID.get()],
+            |row| row.get(0),
+        )?;
+        if !root_exists {
+            let root = ConversationRecord {
+                id: ROOT_CONVERSATION_ID,
+                parent: None,
+                owner: None,
+                created_at_ms: now_ms(),
+            };
+            transaction.execute(
+                "INSERT INTO conversations(id, record) VALUES(?1, ?2)",
+                params![ROOT_CONVERSATION_ID.get(), encode(&root)?],
+            )?;
+        }
+        transaction.commit()?;
+
+        Ok(Self(Arc::new(Inner {
+            connection: Mutex::new(connection),
+            _owner_lock: owner_lock,
+        })))
+    }
+
+    /// Return a stored conversation by its stable ID.
+    pub fn conversation(&self, id: ConversationId) -> Result<Option<ConversationRecord>> {
+        let connection = self.connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM conversations WHERE id = ?1",
+                [id.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Create a child conversation with optional transcript ancestry and task ownership.
+    pub fn create_conversation(
+        &self,
+        parent: Option<ConversationParent>,
+        owner: Option<ConversationOwner>,
+    ) -> Result<ConversationRecord> {
+        self.transaction(|transaction| {
+            if let Some(parent) = &parent {
+                ensure_conversation(transaction, parent.conversation_id)?;
+                ensure_entry_in_conversation(transaction, parent.at, parent.conversation_id)?;
+            }
+            if let Some(owner) = &owner {
+                ensure_conversation(transaction, owner.conversation_id)?;
+                let task = load_task(transaction, owner.task_id)?;
+                if task.conversation_id != owner.conversation_id {
+                    bail!("conversation owner task belongs to another conversation");
+                }
+            }
+            let id = ConversationId::from_raw(next_id(transaction)?);
+            let record = ConversationRecord {
+                id,
+                parent,
+                owner,
+                created_at_ms: now_ms(),
+            };
+            transaction.execute(
+                "INSERT INTO conversations(id, record) VALUES(?1, ?2)",
+                params![id.get(), encode(&record)?],
+            )?;
+            Ok(record)
+        })
+    }
+
+    /// Append one immutable transcript entry in its own atomic commit.
+    pub fn append_entry(
+        &self,
+        conversation_id: ConversationId,
+        draft: EntryDraft,
+        by_task_id: Option<DurableTaskId>,
+    ) -> Result<EntryRecord> {
+        self.transaction(|transaction| {
+            let seq = next_seq(transaction)?;
+            append_entry_tx(transaction, conversation_id, draft, by_task_id, seq)
+        })
+    }
+
+    /// Read one conversation's entries in commit order.
+    pub fn entries(&self, conversation_id: ConversationId) -> Result<Vec<EntryRecord>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT record FROM entries WHERE conversation_id = ?1 ORDER BY id")?;
+        let rows = statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode(&row?)).collect()
+    }
+
+    /// Admit a submission. A repeated request ID in one conversation returns
+    /// the original record, making network retries idempotent.
+    pub fn admit_submission(&self, create: SubmissionCreate) -> Result<SubmissionRecord> {
+        self.transaction(|transaction| {
+            ensure_conversation(transaction, create.conversation_id)?;
+            if let Some(request_id) = create.request_id.as_deref()
+                && let Some(record) =
+                    load_submission_by_request(transaction, create.conversation_id, request_id)?
+            {
+                return Ok(record);
+            }
+
+            let id = SubmissionId::from_raw(next_id(transaction)?);
+            let status = if create.kind == SubmissionKind::Continue {
+                SubmissionStatus::Placed
+            } else {
+                SubmissionStatus::Queued
+            };
+            let record = SubmissionRecord {
+                id,
+                conversation_id: create.conversation_id,
+                kind: create.kind,
+                status,
+                request_id: create.request_id,
+                payload: create.payload,
+                entry: None,
+                answer: None,
+                reason: None,
+                detail: None,
+            };
+            let seq = next_seq(transaction)?;
+            insert_submission(transaction, &record, seq)?;
+            Ok(record)
+        })
+    }
+
+    /// Find an admitted request by its conversation-scoped idempotency key.
+    pub fn submission_by_request(
+        &self,
+        conversation_id: ConversationId,
+        request_id: &str,
+    ) -> Result<Option<SubmissionRecord>> {
+        let connection = self.connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
+                params![conversation_id.get(), request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Read a durable submission by ID.
+    pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>> {
+        let connection = self.connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM submissions WHERE id = ?1",
+                [id.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Place queued input/write into the transcript and update its submission
+    /// in the same transaction. Repeating placement returns the existing entry.
+    pub fn place_submission(
+        &self,
+        id: SubmissionId,
+        draft: EntryDraft,
+        by_task_id: Option<DurableTaskId>,
+    ) -> Result<EntryRecord> {
+        self.transaction(|transaction| {
+            let mut submission = load_submission(transaction, id)?;
+            if matches!(
+                submission.status,
+                SubmissionStatus::Placed | SubmissionStatus::Done
+            ) && let Some(entry_id) = submission.entry
+            {
+                return load_entry(transaction, entry_id);
+            }
+            if submission.status != SubmissionStatus::Queued {
+                bail!("submission {} is not queued", submission.id);
+            }
+            if submission.kind == SubmissionKind::Continue {
+                bail!("continue submissions do not create transcript entries");
+            }
+            let seq = next_seq(transaction)?;
+            let entry = append_entry_tx(
+                transaction,
+                submission.conversation_id,
+                draft,
+                by_task_id,
+                seq,
+            )?;
+            submission.entry = Some(entry.id);
+            submission.status = if submission.kind == SubmissionKind::Write {
+                SubmissionStatus::Done
+            } else {
+                SubmissionStatus::Placed
+            };
+            update_submission(transaction, &submission, seq)?;
+            Ok(entry)
+        })
+    }
+
+    /// Settle a placed input/continue, or withdraw any queued/placed submission.
+    pub fn settle_submission(
+        &self,
+        id: SubmissionId,
+        settlement: SubmissionSettlement,
+    ) -> Result<SubmissionRecord> {
+        self.transaction(|transaction| {
+            let mut submission = load_submission(transaction, id)?;
+            if matches!(
+                submission.status,
+                SubmissionStatus::Done | SubmissionStatus::Unanswered
+            ) {
+                return Ok(submission);
+            }
+            match settlement {
+                SubmissionSettlement::Done { answer } => {
+                    if submission.kind == SubmissionKind::Write
+                        || submission.status != SubmissionStatus::Placed
+                    {
+                        bail!("only a placed input or continue submission can be answered");
+                    }
+                    ensure_entry_in_conversation(transaction, answer, submission.conversation_id)?;
+                    submission.status = SubmissionStatus::Done;
+                    submission.answer = Some(answer);
+                    submission.reason = None;
+                    submission.detail = None;
+                }
+                SubmissionSettlement::Unanswered { reason, detail } => {
+                    if reason.is_empty() {
+                        bail!("unanswered submission reason must not be empty");
+                    }
+                    submission.status = SubmissionStatus::Unanswered;
+                    submission.answer = None;
+                    submission.reason = Some(reason);
+                    submission.detail = detail;
+                }
+            }
+            let seq = next_seq(transaction)?;
+            update_submission(transaction, &submission, seq)?;
+            Ok(submission)
+        })
+    }
+
+    /// Create a pending task with its first durable checkpoint.
+    pub fn create_task(&self, create: TaskCreate) -> Result<TaskRecord> {
+        if create.kind.trim().is_empty() {
+            bail!("task kind must not be empty");
+        }
+        if create.version == 0 {
+            bail!("task definition version must be positive");
+        }
+        if create.owner.is_some() && create.background {
+            bail!("task-owned tasks cannot be background tasks");
+        }
+        self.transaction(|transaction| {
+            ensure_conversation(transaction, create.conversation_id)?;
+            if let Some(owner_id) = create.owner {
+                let owner = load_task(transaction, owner_id)?;
+                if owner.conversation_id != create.conversation_id {
+                    bail!("owned task must use its owner's conversation");
+                }
+            }
+            let id = DurableTaskId::from_raw(next_id(transaction)?);
+            let record = TaskRecord {
+                id,
+                conversation_id: create.conversation_id,
+                kind: create.kind,
+                version: create.version,
+                input: create.input,
+                state: TaskState::Pending {
+                    checkpoint: create.initial_checkpoint,
+                    wake: None,
+                },
+                owner: create.owner,
+                background: create.background,
+                abort_requested: false,
+                abort_reason: None,
+                abandon_on_restart: Some(create.abandon_on_restart),
+                started_at_ms: None,
+                ended_at_ms: None,
+                restarts: 0,
+            };
+            let seq = next_seq(transaction)?;
+            insert_task(transaction, &record, seq)?;
+            Ok(record)
+        })
+    }
+
+    /// Atomically reserve the oldest pending task for one in-memory invocation.
+    pub fn claim_next_task(&self) -> Result<Option<TaskRecord>> {
+        self.transaction(|transaction| {
+            let record = transaction
+                .query_row(
+                    "SELECT record FROM tasks WHERE status = 'pending' ORDER BY id LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(record) = record else {
+                return Ok(None);
+            };
+            let mut task: TaskRecord = decode(&record)?;
+            let (checkpoint, wake) = match task.state {
+                TaskState::Pending { checkpoint, wake } => (checkpoint, wake),
+                _ => bail!("pending task row contains a non-pending state"),
+            };
+            task.state = TaskState::Running { checkpoint, wake };
+            task.started_at_ms.get_or_insert_with(now_ms);
+            let seq = next_seq(transaction)?;
+            update_task(transaction, &task, seq)?;
+            Ok(Some(task))
+        })
+    }
+
+    /// Read one task record.
+    pub fn task(&self, id: DurableTaskId) -> Result<Option<TaskRecord>> {
+        let connection = self.connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM tasks WHERE id = ?1",
+                [id.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Read task records in creation order, optionally scoped to one conversation.
+    pub fn tasks(&self, conversation_id: Option<ConversationId>) -> Result<Vec<TaskRecord>> {
+        let connection = self.connection()?;
+        let mut records = Vec::new();
+        if let Some(conversation_id) = conversation_id {
+            let mut statement = connection
+                .prepare("SELECT record FROM tasks WHERE conversation_id = ?1 ORDER BY id")?;
+            let rows =
+                statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                records.push(decode(&row?)?);
+            }
+        } else {
+            let mut statement = connection.prepare("SELECT record FROM tasks ORDER BY id")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                records.push(decode(&row?)?);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Persist a task's next checkpoint, wait, sleep, or terminal outcome.
+    /// Terminal parents remain `completing` until all owned child tasks settle.
+    pub fn commit_task_state(&self, id: DurableTaskId, next: TaskState) -> Result<TaskRecord> {
+        self.transaction(|transaction| {
+            let mut task = load_task(transaction, id)?;
+            if task.state.status() != TaskStatus::Running {
+                bail!("task {id} has no active invocation to commit");
+            }
+            if task.abort_requested
+                && !matches!(
+                    &next,
+                    TaskState::Terminal {
+                        outcome: TaskOutcome::Aborted { .. }
+                    }
+                )
+            {
+                bail!("task {id} has an abort request and must settle as aborted");
+            }
+            match &next {
+                TaskState::Running { .. } => {}
+                TaskState::Waiting { on, .. } => {
+                    if on.is_empty() {
+                        bail!("waiting task must name at least one dependency");
+                    }
+                    let mut unique = std::collections::HashSet::new();
+                    for dependency in on {
+                        if *dependency == id || !unique.insert(*dependency) {
+                            bail!(
+                                "task wait dependencies must be unique and cannot include itself"
+                            );
+                        }
+                        let child = load_task(transaction, *dependency)?;
+                        if child.conversation_id != task.conversation_id {
+                            bail!("task wait dependency belongs to another conversation");
+                        }
+                    }
+                }
+                TaskState::Sleeping { until_ms, .. } => {
+                    if *until_ms == 0 {
+                        bail!("sleep deadline must be a positive timestamp");
+                    }
+                }
+                TaskState::Terminal { .. } => {}
+                TaskState::Pending { .. } | TaskState::Completing { .. } => {
+                    bail!("task invocation cannot directly commit pending or completing state");
+                }
+            }
+
+            let seq = next_seq(transaction)?;
+            match next {
+                TaskState::Terminal { outcome } => {
+                    task.state = if has_live_children(transaction, id)? {
+                        TaskState::Completing { outcome }
+                    } else {
+                        task.ended_at_ms = Some(now_ms());
+                        TaskState::Terminal { outcome }
+                    };
+                }
+                state => task.state = state,
+            }
+            update_task(transaction, &task, seq)?;
+            settle_completing_tasks(transaction, task.conversation_id, seq)?;
+            load_task(transaction, id)
+        })
+    }
+
+    /// Mark a task and its ordinary owned descendants for cooperative abort.
+    /// Background conversation tasks are not included in an ancestor cascade.
+    pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
+        self.transaction(|transaction| {
+            let root = load_task(transaction, id)?;
+            if root.state.is_terminal() {
+                return Ok(0);
+            }
+            cascade_abort(transaction, id, None)
+        })
+    }
+
+    /// Wake due sleeps and waits whose task dependencies now satisfy their join policy.
+    pub fn wake_ready_tasks(&self, now_ms: u64) -> Result<usize> {
+        self.transaction(|transaction| {
+            let all = load_tasks_tx(transaction, None)?;
+            let mut wake_records = Vec::new();
+            let mut abort_ids = Vec::new();
+            for task in &all {
+                match &task.state {
+                    TaskState::Sleeping {
+                        checkpoint,
+                        until_ms,
+                    } if *until_ms <= now_ms => {
+                        wake_records.push((
+                            task.id,
+                            TaskState::Pending {
+                                checkpoint: checkpoint.clone(),
+                                wake: Some(ReplayWake::Time),
+                            },
+                        ));
+                    }
+                    TaskState::Waiting {
+                        checkpoint,
+                        on,
+                        policy,
+                    } => {
+                        let mut ended = Vec::new();
+                        let mut failed = Vec::new();
+                        for dependency in on {
+                            let child = load_task(transaction, *dependency)?;
+                            if let TaskState::Terminal { outcome } = &child.state {
+                                ended.push(child.id);
+                                if !outcome.is_success() {
+                                    failed.push(child.id);
+                                }
+                            }
+                        }
+                        let ready = match policy {
+                            JoinPolicy::Any => !ended.is_empty(),
+                            JoinPolicy::AllSettled => ended.len() == on.len(),
+                            JoinPolicy::FailFast => !failed.is_empty() || ended.len() == on.len(),
+                        };
+                        if ready {
+                            if *policy == JoinPolicy::FailFast && !failed.is_empty() {
+                                abort_ids
+                                    .extend(on.iter().copied().filter(|id| !ended.contains(id)));
+                                wake_records.push((
+                                    task.id,
+                                    TaskState::Pending {
+                                        checkpoint: checkpoint.clone(),
+                                        wake: Some(ReplayWake::Tasks { ended: failed }),
+                                    },
+                                ));
+                            } else {
+                                wake_records.push((
+                                    task.id,
+                                    TaskState::Pending {
+                                        checkpoint: checkpoint.clone(),
+                                        wake: Some(ReplayWake::Tasks { ended }),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let seq = next_seq(transaction)?;
+            for dependency in abort_ids {
+                cascade_abort(transaction, dependency, None)?;
+            }
+            for (id, state) in &wake_records {
+                let mut task = load_task(transaction, *id)?;
+                task.state = state.clone();
+                update_task(transaction, &task, seq)?;
+            }
+            settle_completing_tasks_all(transaction, seq)?;
+            Ok(wake_records.len())
+        })
+    }
+
+    /// Recover invocations left `running` by a process exit. Call before
+    /// scheduling after startup; the store's owner lock ensures only one
+    /// process can perform recovery or claim work at a time.
+    pub fn recover_running_tasks(&self, restart_limit: u32) -> Result<usize> {
+        if restart_limit == 0 {
+            bail!("task restart limit must be positive");
+        }
+        self.transaction(|transaction| {
+            let mut statement = transaction
+                .prepare("SELECT record FROM tasks WHERE status = 'running' ORDER BY id")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let mut running = Vec::new();
+            for row in rows {
+                running.push(decode::<TaskRecord>(&row?)?);
+            }
+            drop(statement);
+
+            let seq = next_seq(transaction)?;
+            let mut recovered = 0;
+            for mut task in running {
+                let (checkpoint, wake) = match task.state.clone() {
+                    TaskState::Running { checkpoint, wake } => (checkpoint, wake),
+                    _ => continue,
+                };
+                task.restarts = task.restarts.saturating_add(1);
+                let exceeded_restart_limit = task.restarts >= restart_limit;
+                if exceeded_restart_limit {
+                    let outcome = TaskOutcome::Faulted {
+                        error: TaskOutcomeError {
+                            message: format!("task exceeded the restart limit ({restart_limit})"),
+                            detail: None,
+                        },
+                    };
+                    task.state = if has_live_children(transaction, task.id)? {
+                        TaskState::Completing { outcome }
+                    } else {
+                        task.ended_at_ms = Some(now_ms());
+                        TaskState::Terminal { outcome }
+                    };
+                } else if task.abandon_on_restart == Some(true) {
+                    task.abort_requested = true;
+                    task.abort_reason = Some("restart".to_owned());
+                    task.state = TaskState::Pending { checkpoint, wake };
+                } else {
+                    task.state = TaskState::Pending { checkpoint, wake };
+                }
+                let id = task.id;
+                let should_cascade = task.abort_requested || exceeded_restart_limit;
+                update_task(transaction, &task, seq)?;
+                if should_cascade {
+                    cascade_abort(transaction, id, Some("restart"))?;
+                }
+                recovered += 1;
+            }
+            settle_completing_tasks_all(transaction, seq)?;
+            Ok(recovered)
+        })
+    }
+
+    fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Durable SQLite connection lock was poisoned"))
+    }
+
+    fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = operation(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+}
+
+fn append_entry_tx(
+    transaction: &Transaction<'_>,
+    conversation_id: ConversationId,
+    draft: EntryDraft,
+    by_task_id: Option<DurableTaskId>,
+    seq: i64,
+) -> Result<EntryRecord> {
+    if draft.kind.trim().is_empty() {
+        bail!("entry kind must not be empty");
+    }
+    ensure_conversation(transaction, conversation_id)?;
+    if let Some(task_id) = by_task_id {
+        let task = load_task(transaction, task_id)?;
+        if task.conversation_id != conversation_id {
+            bail!("entry task attribution belongs to another conversation");
+        }
+    }
+    if let Some(EntryHead::Entry(head)) = draft.head {
+        ensure_entry_in_conversation(transaction, head, conversation_id)?;
+    }
+    for edit in &draft.edits {
+        ensure_entry_in_conversation(transaction, edit.target, conversation_id)?;
+        if edit.action == crate::ContextEditAction::Replace && edit.messages.is_none() {
+            bail!("replacement context edit must include messages");
+        }
+        if edit.action == crate::ContextEditAction::Omit && edit.messages.is_some() {
+            bail!("omit context edit cannot include replacement messages");
+        }
+    }
+
+    let id = EntryId::from_raw(next_id(transaction)?);
+    let head = match draft.head {
+        Some(EntryHead::Entry(head)) => Some(head),
+        Some(EntryHead::SelfEntry) => Some(id),
+        None => None,
+    };
+    let entry = EntryRecord {
+        id,
+        conversation_id,
+        kind: draft.kind,
+        model: draft.model,
+        data: draft.data,
+        head,
+        edits: draft.edits,
+        by_task_id,
+    };
+    transaction.execute(
+        "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
+        params![id.get(), conversation_id.get(), seq, encode(&entry)?],
+    )?;
+    Ok(entry)
+}
+
+fn insert_submission(
+    transaction: &Transaction<'_>,
+    record: &SubmissionRecord,
+    seq: i64,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO submissions(id, conversation_id, request_id, status, commit_seq, record)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            record.id.get(),
+            record.conversation_id.get(),
+            record.request_id,
+            submission_status_str(record.status),
+            seq,
+            encode(record)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_submission(
+    transaction: &Transaction<'_>,
+    record: &SubmissionRecord,
+    seq: i64,
+) -> Result<()> {
+    let changed = transaction.execute(
+        "UPDATE submissions SET status = ?2, commit_seq = ?3, record = ?4 WHERE id = ?1",
+        params![
+            record.id.get(),
+            submission_status_str(record.status),
+            seq,
+            encode(record)?
+        ],
+    )?;
+    if changed != 1 {
+        bail!("submission {} disappeared during update", record.id);
+    }
+    Ok(())
+}
+
+fn submission_status_str(status: SubmissionStatus) -> &'static str {
+    match status {
+        SubmissionStatus::Queued => "queued",
+        SubmissionStatus::Placed => "placed",
+        SubmissionStatus::Done => "done",
+        SubmissionStatus::Unanswered => "unanswered",
+    }
+}
+
+fn insert_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO tasks(id, conversation_id, kind, status, abort_requested, background, owner_id, commit_seq, record)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            task.id.get(),
+            task.conversation_id.get(),
+            task.kind,
+            task.state.status().as_str(),
+            task.abort_requested,
+            task.background,
+            task.owner.map(DurableTaskId::get),
+            seq,
+            encode(task)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Result<()> {
+    let changed = transaction.execute(
+        "UPDATE tasks
+         SET conversation_id = ?2, kind = ?3, status = ?4, abort_requested = ?5,
+             background = ?6, owner_id = ?7, commit_seq = ?8, record = ?9
+         WHERE id = ?1",
+        params![
+            task.id.get(),
+            task.conversation_id.get(),
+            task.kind,
+            task.state.status().as_str(),
+            task.abort_requested,
+            task.background,
+            task.owner.map(DurableTaskId::get),
+            seq,
+            encode(task)?
+        ],
+    )?;
+    if changed != 1 {
+        bail!("task {} disappeared during update", task.id);
+    }
+    Ok(())
+}
+
+fn load_task(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<TaskRecord> {
+    let record = transaction
+        .query_row(
+            "SELECT record FROM tasks WHERE id = ?1",
+            [id.get()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .with_context(|| format!("Durable task {id} does not exist"))?;
+    decode(&record)
+}
+
+fn load_submission(transaction: &Transaction<'_>, id: SubmissionId) -> Result<SubmissionRecord> {
+    let record = transaction
+        .query_row(
+            "SELECT record FROM submissions WHERE id = ?1",
+            [id.get()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .with_context(|| format!("Durable submission {id} does not exist"))?;
+    decode(&record)
+}
+
+fn load_submission_by_request(
+    transaction: &Transaction<'_>,
+    conversation_id: ConversationId,
+    request_id: &str,
+) -> Result<Option<SubmissionRecord>> {
+    let record = transaction
+        .query_row(
+            "SELECT record FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
+            params![conversation_id.get(), request_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    record.map(|record| decode(&record)).transpose()
+}
+
+fn load_entry(transaction: &Transaction<'_>, id: EntryId) -> Result<EntryRecord> {
+    let record = transaction
+        .query_row(
+            "SELECT record FROM entries WHERE id = ?1",
+            [id.get()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .with_context(|| format!("Durable entry {id} does not exist"))?;
+    decode(&record)
+}
+
+fn load_tasks_tx(
+    transaction: &Transaction<'_>,
+    conversation_id: Option<ConversationId>,
+) -> Result<Vec<TaskRecord>> {
+    let mut tasks = Vec::new();
+    if let Some(conversation_id) = conversation_id {
+        let mut statement = transaction
+            .prepare("SELECT record FROM tasks WHERE conversation_id = ?1 ORDER BY id")?;
+        let rows = statement.query_map([conversation_id.get()], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            tasks.push(decode(&row?)?);
+        }
+    } else {
+        let mut statement = transaction.prepare("SELECT record FROM tasks ORDER BY id")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            tasks.push(decode(&row?)?);
+        }
+    }
+    Ok(tasks)
+}
+
+fn ensure_conversation(transaction: &Transaction<'_>, id: ConversationId) -> Result<()> {
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
+        [id.get()],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        bail!("Durable conversation {id} does not exist");
+    }
+    Ok(())
+}
+
+fn ensure_entry_in_conversation(
+    transaction: &Transaction<'_>,
+    entry_id: EntryId,
+    conversation_id: ConversationId,
+) -> Result<()> {
+    let owner = transaction
+        .query_row(
+            "SELECT conversation_id FROM entries WHERE id = ?1",
+            [entry_id.get()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .with_context(|| format!("Durable entry {entry_id} does not exist"))?;
+    if owner != conversation_id.get() {
+        bail!("Durable entry {entry_id} belongs to another conversation");
+    }
+    Ok(())
+}
+
+fn next_id(transaction: &Transaction<'_>) -> Result<i64> {
+    let current: i64 = transaction.query_row(
+        "SELECT next_id FROM durable_metadata WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let next = current
+        .checked_add(1)
+        .context("Durable ID space is exhausted")?;
+    transaction.execute(
+        "UPDATE durable_metadata SET next_id = ?1 WHERE singleton = 1",
+        [next],
+    )?;
+    Ok(current)
+}
+
+fn next_seq(transaction: &Transaction<'_>) -> Result<i64> {
+    let current: i64 = transaction.query_row(
+        "SELECT next_seq FROM durable_metadata WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let next = current
+        .checked_add(1)
+        .context("Durable commit sequence space is exhausted")?;
+    transaction.execute(
+        "UPDATE durable_metadata SET next_seq = ?1 WHERE singleton = 1",
+        [next],
+    )?;
+    Ok(current)
+}
+
+fn has_live_children(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<bool> {
+    transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_id = ?1 AND status <> 'terminal')",
+            [id.get()],
+            |row| row.get(0),
+        )
+        .context("check live Durable child tasks")
+}
+
+fn settle_completing_tasks_all(transaction: &Transaction<'_>, seq: i64) -> Result<()> {
+    let conversations = transaction
+        .prepare("SELECT DISTINCT conversation_id FROM tasks WHERE status = 'completing'")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for conversation_id in conversations {
+        settle_completing_tasks(transaction, ConversationId::from_raw(conversation_id), seq)?;
+    }
+    Ok(())
+}
+
+fn settle_completing_tasks(
+    transaction: &Transaction<'_>,
+    conversation_id: ConversationId,
+    seq: i64,
+) -> Result<()> {
+    loop {
+        let tasks = load_tasks_tx(transaction, Some(conversation_id))?;
+        let mut settled = false;
+        for mut task in tasks {
+            let TaskState::Completing { outcome } = task.state.clone() else {
+                continue;
+            };
+            if has_live_children(transaction, task.id)? {
+                continue;
+            }
+            task.state = TaskState::Terminal { outcome };
+            task.ended_at_ms = Some(now_ms());
+            update_task(transaction, &task, seq)?;
+            settled = true;
+        }
+        if !settled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cascade_abort(
+    transaction: &Transaction<'_>,
+    root: DurableTaskId,
+    abort_reason: Option<&str>,
+) -> Result<usize> {
+    let tasks = load_tasks_tx(transaction, None)?;
+    let mut pending = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = 0;
+    let seq = next_seq(transaction)?;
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(mut task) = tasks.iter().find(|task| task.id == id).cloned() else {
+            bail!("Durable task {id} does not exist");
+        };
+        if !task.state.is_terminal() && !task.abort_requested {
+            task.abort_requested = true;
+            if let Some(reason) = abort_reason {
+                task.abort_reason = Some(reason.to_owned());
+            }
+            update_task(transaction, &task, seq)?;
+            changed += 1;
+        }
+        for child in tasks.iter().filter(|child| child.owner == Some(id)) {
+            if !child.background && !child.state.is_terminal() {
+                pending.push(child.id);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn encode(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).context("serialize Durable record")
+}
+
+fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
+    serde_json::from_str(value).context("decode Durable record")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}

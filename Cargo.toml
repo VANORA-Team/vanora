@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora-cli", "crates/vanora-core", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
+members = ["crates/vanora-cli", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
 default-members = ["crates/vanora-cli"]
 resolver = "3"
 
@@ -25,4 +25,6 @@ aws-smithy-types = "=1.9.4"
 globset = "=0.4.20"
 ignore = "=0.4.33"
 regex = "=1.13.1"
+fs2 = "=0.4.3"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 
