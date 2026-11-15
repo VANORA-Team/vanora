@@ -33,6 +33,7 @@ const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
 const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
@@ -404,6 +405,8 @@ impl AnthropicProvider {
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
+        let supports_eager_tool_input_streaming =
+            anthropic_supports_eager_tool_input_streaming(self.compat.as_ref());
         let disable_preferred_strict_tools =
             has_exceeded_strict_tool_limits(options.session_id.as_deref());
         let mut preferred_fallback_schemas = Vec::with_capacity(tools.len());
@@ -438,6 +441,9 @@ impl AnthropicProvider {
             });
             if strict {
                 definition["strict"] = json!(true);
+            }
+            if supports_eager_tool_input_streaming {
+                definition["eager_input_streaming"] = json!(true);
             }
             tool_definitions.push(definition);
         }
@@ -546,6 +552,23 @@ impl AnthropicProvider {
             "anthropic-dangerous-direct-browser-access",
             "true",
         )?;
+        let mut beta_features = Vec::new();
+        if is_oauth_token {
+            beta_features.extend(OAUTH_BETAS.split(',').map(str::to_owned));
+        }
+        if !supports_eager_tool_input_streaming && !tools.is_empty() {
+            beta_features.push(FINE_GRAINED_TOOL_STREAMING_BETA.to_owned());
+        }
+        if thread_session_id.is_some() {
+            beta_features.push(MESSAGE_THREADS_BETA.to_owned());
+        }
+        if !beta_features.is_empty() {
+            insert_anthropic_header(
+                &mut request_headers,
+                "anthropic-beta",
+                &beta_features.join(","),
+            )?;
+        }
         if is_copilot {
             if !api_key.is_empty() {
                 insert_anthropic_header(
@@ -568,19 +591,10 @@ impl AnthropicProvider {
                 &format!("claude-cli/{CLAUDE_CODE_VERSION}"),
             )?;
             insert_anthropic_header(&mut request_headers, "x-app", "cli")?;
-            let betas = if thread_session_id.is_some() {
-                format!("{OAUTH_BETAS},{MESSAGE_THREADS_BETA}")
-            } else {
-                OAUTH_BETAS.to_owned()
-            };
-            insert_anthropic_header(&mut request_headers, "anthropic-beta", &betas)?;
         } else if !api_key.is_empty() {
             insert_anthropic_header(&mut request_headers, "x-api-key", api_key)?;
         } else if !has_auth_header(options.headers.as_ref()) {
             bail!("No API key for provider: {}", call_context.provider);
-        }
-        if !is_oauth_token && thread_session_id.is_some() {
-            insert_anthropic_header(&mut request_headers, "anthropic-beta", MESSAGE_THREADS_BETA)?;
         }
         if !is_oauth_token {
             for (name, value) in
@@ -797,12 +811,9 @@ impl AnthropicProvider {
             &call_context,
             |sse_event, data, payload| {
             if sse_event == "error" {
-                let message = if payload.is_null() {
-                    data.to_owned()
-                } else {
-                    anthropic_error(&payload)
-                };
-                bail!("Anthropic stream error: {message}");
+                // Pi throws the SSE data field as-is for `event: error`, even when
+                // it contains valid JSON with a nested `error.message`.
+                bail!("Anthropic stream error: {data}");
             }
             if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
@@ -811,9 +822,6 @@ impl AnthropicProvider {
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or(sse_event);
-            if event_type == "error" {
-                bail!("Anthropic stream error: {}", anthropic_error(&payload));
-            }
             match event_type {
                 "message_start" => {
                     saw_message_start = true;
@@ -1094,6 +1102,13 @@ fn anthropic_supports_strict_tools(compat: Option<&Value>) -> bool {
         .and_then(|compat| compat.get("supportsStrictTools"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn anthropic_supports_eager_tool_input_streaming(compat: Option<&Value>) -> bool {
+    compat
+        .and_then(|compat| compat.get("supportsEagerToolInputStreaming"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 const ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS: &[&str] = &[
@@ -1897,15 +1912,6 @@ fn map_stop_reason(reason: &str, _details: Option<&Value>) -> Result<String> {
     }
 }
 
-fn anthropic_error(payload: &Value) -> String {
-    payload
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| payload.to_string())
-}
-
 async fn stream_anthropic_sse<F>(
     mut response: AnthropicResponse,
     signal: Option<&crate::CancellationToken>,
@@ -1919,12 +1925,17 @@ where
     let mut buffer = Vec::new();
     let mut event_name = None;
     let mut data_lines = Vec::new();
+    let mut first_line = true;
     loop {
         let chunk = response.next_chunk(signal).await?;
         let Some(chunk) = chunk else { break };
         buffer.extend_from_slice(&chunk);
         while let Some(line) = take_sse_line(&mut buffer, false) {
-            let line = String::from_utf8_lossy(&line);
+            let mut line = String::from_utf8_lossy(&line).into_owned();
+            if first_line {
+                first_line = false;
+                line = line.strip_prefix('\u{feff}').unwrap_or(&line).to_owned();
+            }
             process_sse_line(
                 &line,
                 &mut event_name,
@@ -1937,7 +1948,11 @@ where
         }
     }
     while let Some(line) = take_sse_line(&mut buffer, true) {
-        let line = String::from_utf8_lossy(&line);
+        let mut line = String::from_utf8_lossy(&line).into_owned();
+        if first_line {
+            first_line = false;
+            line = line.strip_prefix('\u{feff}').unwrap_or(&line).to_owned();
+        }
         process_sse_line(
             &line,
             &mut event_name,
@@ -2019,23 +2034,20 @@ async fn dispatch_sse_event<F>(
 where
     F: FnMut(&str, &str, &Value) -> Result<()>,
 {
-    if event_name.is_some() || !data_lines.is_empty() {
+    if event_name.as_deref().is_some_and(|name| !name.is_empty()) || !data_lines.is_empty() {
         let data = data_lines.join("\n");
         let event_name = event_name.as_deref().unwrap_or("");
-        let payload = match serde_json::from_str::<Value>(&data) {
-            Ok(payload) => payload,
-            Err(_) if event_name == "error" => Value::Null,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("parse Anthropic {event_name} stream event"));
+        if event_name == "error" {
+            // Pi throws before parsing or notifying the provider-event hook.
+            on_event(event_name, &data, &Value::Null)?;
+        } else if ANTHROPIC_MESSAGE_EVENTS.contains(&event_name) {
+            let payload = parse_anthropic_json_with_repair(&data)
+                .with_context(|| format!("parse Anthropic {event_name} stream event"))?;
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                hook(&payload, call_context).await?;
             }
-        };
-        if !payload.is_null()
-            && let Some(hook) = options.on_provider_stream_event.as_ref()
-        {
-            hook(&payload, call_context).await?;
+            on_event(event_name, &data, &payload)?;
         }
-        on_event(event_name, &data, &payload)?;
     }
     *event_name = None;
     data_lines.clear();
@@ -2079,6 +2091,12 @@ impl PartialToolCall {
 /// Match Pi's JSON repair for malformed string literals in streamed tool arguments:
 /// escape raw control characters and preserve invalid backslashes as literal text.
 fn parse_tool_input(raw: &str) -> Result<Value> {
+    parse_anthropic_json_with_repair(raw)
+}
+
+/// Pi uses the same malformed-string repair for complete SSE event payloads
+/// and finished tool arguments before parsing JSON.
+fn parse_anthropic_json_with_repair(raw: &str) -> Result<Value> {
     match serde_json::from_str(raw) {
         Ok(value) => Ok(value),
         Err(original_error) => {
