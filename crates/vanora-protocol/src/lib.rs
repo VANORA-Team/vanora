@@ -38,6 +38,10 @@ pub const COMMAND_ABORT: &str = "abort";
 pub const COMMAND_CLEAR_QUEUE: &str = "clear_queue";
 /// Replace the current session with a fresh one.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
+/// Start a new session before a selected user message.
+pub const COMMAND_FORK: &str = "fork";
+/// Clone the current active branch into a new session.
+pub const COMMAND_CLONE: &str = "clone";
 /// Read current session state.
 pub const COMMAND_GET_STATE: &str = "get_state";
 /// Read conversation messages.
@@ -104,6 +108,18 @@ pub enum RpcCommand {
         )]
         parent_session: Option<String>,
     },
+    /// Create a new session ending immediately before a selected user entry.
+    Fork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "entryId")]
+        entry_id: String,
+    },
+    /// Clone the current active branch into a new session.
+    Clone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     GetState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -148,6 +164,8 @@ impl RpcCommand {
             | Self::Abort { id }
             | Self::ClearQueue { id }
             | Self::NewSession { id, .. }
+            | Self::Fork { id, .. }
+            | Self::Clone { id }
             | Self::GetState { id }
             | Self::GetMessages { id }
             | Self::GetForkMessages { id }
@@ -166,6 +184,8 @@ impl RpcCommand {
             Self::Abort { .. } => COMMAND_ABORT,
             Self::ClearQueue { .. } => COMMAND_CLEAR_QUEUE,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
+            Self::Fork { .. } => COMMAND_FORK,
+            Self::Clone { .. } => COMMAND_CLONE,
             Self::GetState { .. } => COMMAND_GET_STATE,
             Self::GetMessages { .. } => COMMAND_GET_MESSAGES,
             Self::GetForkMessages { .. } => COMMAND_GET_FORK_MESSAGES,

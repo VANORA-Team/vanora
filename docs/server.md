@@ -73,6 +73,9 @@ and `get_tree` RPC commands. `get_messages` returns the active conversation bran
 `get_entries` returns all persisted tree entries, optionally after a `since`
 entry ID; `get_tree` returns the complete parent-linked entry tree and active
 leaf.
+The WebSocket RPC `fork` and `clone` commands create a separate session and
+return its `sessionId`; connect to that session to continue the copied branch.
+The source worker remains attached to the original session.
 
 When a client falls behind the bounded event buffer, the server emits a
 `server_resync_required` event with the number of skipped records. The current

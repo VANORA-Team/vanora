@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, InteractionKind as CoreInteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    PromptBehavior, SessionReadHandle, SessionReadSnapshot,
+    PromptBehavior, SessionForkPosition, SessionReadHandle, SessionReadSnapshot,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -181,7 +181,7 @@ fn close_pending_interactions(pending: &PendingInteractions) {
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
-    let session_reader = agent.session_read_handle();
+    let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     spawn_input_reader(input_sender);
@@ -231,8 +231,10 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     if prompt_result? {
                         break;
                     }
+                    session_reader = agent.session_read_handle();
                 } else {
                     handle_idle_command(command, agent, &queue, &output)?;
+                    session_reader = agent.session_read_handle();
                 }
             }
             Some(InputRecord::ParseError(error)) => {
@@ -264,7 +266,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
 
 fn handle_idle_command(
     command: RpcCommand,
-    agent: &AgentSession,
+    agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     output: &Output,
 ) -> Result<()> {
@@ -308,6 +310,39 @@ fn handle_idle_command(
                 ),
             )
         }
+        RpcCommand::Fork { id, entry_id } => {
+            let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
+                Ok(entry_id) => entry_id,
+                Err(error) => return write_failure(output, id, "fork", error.to_string()),
+            };
+            match agent.fork_session(Some(entry_id), SessionForkPosition::Before) {
+                Ok(result) => {
+                    let mut data = json!({
+                        "cancelled": false,
+                        "sessionId": result.session_id.to_string(),
+                    });
+                    if let Some(text) = result.selected_text {
+                        data["text"] = json!(text);
+                    }
+                    write_response(output, RpcResponse::success(id, "fork", Some(data)))
+                }
+                Err(error) => write_failure(output, id, "fork", format!("{error:#}")),
+            }
+        }
+        RpcCommand::Clone { id } => match agent.fork_session(None, SessionForkPosition::At) {
+            Ok(result) => write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "clone",
+                    Some(json!({
+                        "cancelled": false,
+                        "sessionId": result.session_id.to_string(),
+                    })),
+                ),
+            ),
+            Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
+        },
         RpcCommand::GetState { id } => {
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
@@ -511,6 +546,12 @@ fn handle_running_command(
                     Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
                 ),
             )
+        }
+        RpcCommand::Fork { id, .. } => {
+            write_failure(output, id, "fork", "fork requires an idle agent session")
+        }
+        RpcCommand::Clone { id } => {
+            write_failure(output, id, "clone", "clone requires an idle agent session")
         }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }

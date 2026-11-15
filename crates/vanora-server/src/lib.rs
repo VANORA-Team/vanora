@@ -33,7 +33,7 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, EntryId, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, PromptBehavior, RunConfig, SessionError,
-    SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
+    SessionForkPosition, SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -170,11 +170,11 @@ impl SessionManager {
     /// Create a new session containing a branch from an existing session.
     /// `position` defaults to `before` when an entry is supplied. With no
     /// entry, the active leaf is cloned at `at` position.
-    fn fork_session(
+    pub fn fork_session(
         &self,
         source_id: SessionId,
         entry_id: Option<EntryId>,
-        position: Option<ForkPosition>,
+        position: Option<SessionForkPosition>,
     ) -> std::result::Result<(SessionHandle, Option<String>), ForkSessionError> {
         let source = self.store.load(source_id).map_err(|error| match error {
             SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
@@ -183,9 +183,9 @@ impl SessionManager {
         let (fork_at, selected_text) = match entry_id {
             Some(entry_id) => {
                 let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
-                match position.unwrap_or(ForkPosition::Before) {
-                    ForkPosition::At => (Some(entry_id), None),
-                    ForkPosition::Before => {
+                match position.unwrap_or(SessionForkPosition::Before) {
+                    SessionForkPosition::At => (Some(entry_id), None),
+                    SessionForkPosition::Before => {
                         if entry.kind != "message"
                             || entry.data.get("type").and_then(serde_json::Value::as_str)
                                 != Some("user")
@@ -204,7 +204,7 @@ impl SessionManager {
                 }
             }
             None => {
-                if position == Some(ForkPosition::Before) {
+                if position == Some(SessionForkPosition::Before) {
                     return Err(ForkSessionError::InvalidTarget);
                 }
                 (
@@ -279,18 +279,61 @@ enum SessionAccessError {
     Failed(anyhow::Error),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum ForkPosition {
-    Before,
-    At,
-}
-
 #[derive(Debug)]
-enum ForkSessionError {
+pub enum ForkSessionError {
     NotFound,
     InvalidTarget,
     Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for ForkSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("session or entry was not found"),
+            Self::InvalidTarget => formatter.write_str("fork position is invalid for this entry"),
+            Self::Failed(error) => write!(formatter, "could not create forked session: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ForkSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed(error) => Some(error.as_ref()),
+            Self::NotFound | Self::InvalidTarget => None,
+        }
+    }
+}
+
+fn fork_session_error_text(error: ForkSessionError) -> String {
+    match error {
+        ForkSessionError::NotFound => "session or entry was not found".into(),
+        ForkSessionError::InvalidTarget => "fork position is invalid for this entry".into(),
+        ForkSessionError::Failed(error) => format!("{error:#}"),
+    }
+}
+
+fn fork_rpc_response(
+    id: Option<String>,
+    command: impl Into<String>,
+    result: std::result::Result<(SessionHandle, Option<String>), String>,
+    include_text: bool,
+) -> RpcResponse {
+    match result {
+        Ok((session, selected_text)) => {
+            let mut data = json!({
+                "cancelled": false,
+                "sessionId": session.session_id().to_string(),
+            });
+            if include_text {
+                if let Some(selected_text) = selected_text {
+                    data["text"] = json!(selected_text);
+                }
+            }
+            RpcResponse::success(id, command, Some(data))
+        }
+        Err(error) => RpcResponse::failure(id, command, error),
+    }
 }
 
 impl std::fmt::Display for SessionAccessError {
@@ -489,7 +532,7 @@ struct ForkSessionRequest {
     #[serde(default)]
     entry_id: Option<String>,
     #[serde(default)]
-    position: Option<ForkPosition>,
+    position: Option<SessionForkPosition>,
 }
 
 async fn fork_session(
@@ -555,11 +598,12 @@ async fn session_websocket(
             SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
             SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
+    let sessions = state.sessions.clone();
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .protocols([WEBSOCKET_SUBPROTOCOL])
-        .on_upgrade(move |socket| websocket_connection(socket, session)))
+        .on_upgrade(move |socket| websocket_connection(socket, session, sessions)))
 }
 
 fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
@@ -592,7 +636,7 @@ enum SocketOutput {
     Flush,
 }
 
-async fn websocket_connection(socket: WebSocket, session: SessionHandle) {
+async fn websocket_connection(socket: WebSocket, session: SessionHandle, sessions: SessionManager) {
     let mut subscription = session.subscribe();
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
     let event_sender = outbound.clone();
@@ -654,6 +698,7 @@ async fn websocket_connection(socket: WebSocket, session: SessionHandle) {
         request_receiver,
         session,
         outbound.clone(),
+        sessions,
     ));
 
     loop {
@@ -713,6 +758,7 @@ async fn dispatch_requests(
     mut requests: mpsc::Receiver<RpcInputRecord>,
     session: SessionHandle,
     outbound: mpsc::Sender<SocketOutput>,
+    sessions: SessionManager,
 ) {
     while let Some(record) = requests.recv().await {
         let (id, command) = match &record {
@@ -722,6 +768,45 @@ async fn dispatch_requests(
             ),
             RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
         };
+        let fork_response = match &record {
+            RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
+                let result = entry_id
+                    .parse::<EntryId>()
+                    .map_err(|error| error.to_string())
+                    .and_then(|entry_id| {
+                        sessions
+                            .fork_session(
+                                session.session_id(),
+                                Some(entry_id),
+                                Some(SessionForkPosition::Before),
+                            )
+                            .map_err(fork_session_error_text)
+                    });
+                Some(fork_rpc_response(id.clone(), command.clone(), result, true))
+            }
+            RpcInputRecord::Command(RpcCommand::Clone { .. }) => {
+                let result = sessions
+                    .fork_session(session.session_id(), None, Some(SessionForkPosition::At))
+                    .map_err(fork_session_error_text);
+                Some(fork_rpc_response(
+                    id.clone(),
+                    command.clone(),
+                    result,
+                    false,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(response) = fork_response {
+            if outbound
+                .send(SocketOutput::Record(RpcOutputRecord::Response(response)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         match session.request(record).await {
             Ok(Some(response)) => {
                 if outbound.send(SocketOutput::Record(response)).await.is_err() {

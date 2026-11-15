@@ -67,6 +67,21 @@ pub use tool_fs::{
 };
 pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
 
+/// Where a new session branch should end relative to a selected entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionForkPosition {
+    Before,
+    At,
+}
+
+/// Result of forking a persisted session at a conversation entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionForkResult {
+    pub session_id: SessionId,
+    pub selected_text: Option<String>,
+}
+
 /// Whether a prompt submitted during an active run should interrupt at the
 /// next steering boundary or wait until the current work is complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -585,6 +600,32 @@ struct Persistence {
     id: SessionId,
 }
 
+fn decode_persisted_session(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<(Vec<model::Message>, GoalState, TodoState)> {
+    let mut messages = Vec::new();
+    let mut goal = GoalState::default();
+    let mut todos = TodoState::default();
+    for entry in snapshot.active_branch()? {
+        match entry.kind.as_str() {
+            "message" => messages
+                .push(serde_json::from_value(entry.data.clone()).with_context(|| {
+                    format!("decode persisted conversation entry {}", entry.id)
+                })?),
+            "goal_state" => {
+                goal = serde_json::from_value(entry.data.clone())
+                    .with_context(|| format!("decode persisted goal state entry {}", entry.id))?;
+            }
+            "todo_state" => {
+                todos = serde_json::from_value(entry.data.clone())
+                    .with_context(|| format!("decode persisted TODO state entry {}", entry.id))?;
+            }
+            kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
+        }
+    }
+    Ok((messages, goal, todos))
+}
+
 /// A cloneable reader for a persistent session's most recently saved state.
 ///
 /// It can be used while another task mutably owns the corresponding
@@ -798,29 +839,7 @@ impl AgentSession {
     /// Resume the active branch of a persistent Vanora conversation.
     pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
-        let mut messages = Vec::new();
-        let mut goal = GoalState::default();
-        let mut todos = TodoState::default();
-        for entry in snapshot.active_branch()? {
-            match entry.kind.as_str() {
-                "message" => {
-                    messages.push(serde_json::from_value(entry.data.clone()).with_context(
-                        || format!("decode persisted conversation entry {}", entry.id),
-                    )?)
-                }
-                "goal_state" => {
-                    goal = serde_json::from_value(entry.data.clone()).with_context(|| {
-                        format!("decode persisted goal state entry {}", entry.id)
-                    })?;
-                }
-                "todo_state" => {
-                    todos = serde_json::from_value(entry.data.clone()).with_context(|| {
-                        format!("decode persisted TODO state entry {}", entry.id)
-                    })?;
-                }
-                kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
-            }
-        }
+        let (messages, goal, todos) = decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config)?;
         session.messages = messages;
@@ -828,6 +847,75 @@ impl AgentSession {
         session.todos = todos;
         session.persistence = Some(Persistence { store, id });
         Ok(session)
+    }
+
+    /// Fork this session into an independent persisted branch. The source
+    /// session is unchanged and this agent continues from the new branch.
+    pub fn fork_session(
+        &mut self,
+        entry_id: Option<EntryId>,
+        position: SessionForkPosition,
+    ) -> Result<SessionForkResult> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot fork a session while its agent is running");
+        }
+        let (store, source_id) = self
+            .persistence
+            .as_ref()
+            .map(|persistence| (persistence.store.clone(), persistence.id))
+            .ok_or_else(|| anyhow::anyhow!("fork requires a persistent session"))?;
+        let source = store.load(source_id)?;
+        let (fork_at, selected_text) = match (entry_id, position) {
+            (Some(entry_id), SessionForkPosition::At) => {
+                if source.entry(entry_id).is_none() {
+                    anyhow::bail!("session entry {entry_id} was not found");
+                }
+                (Some(entry_id), None)
+            }
+            (Some(entry_id), SessionForkPosition::Before) => {
+                let entry = source
+                    .entry(entry_id)
+                    .ok_or_else(|| anyhow::anyhow!("session entry {entry_id} was not found"))?;
+                if entry.kind != "message"
+                    || entry.data.get("type").and_then(Value::as_str) != Some("user")
+                {
+                    anyhow::bail!("fork-before requires a user message entry");
+                }
+                (
+                    entry.parent_id,
+                    entry
+                        .data
+                        .get("payload")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+            }
+            (None, SessionForkPosition::At) => (
+                Some(
+                    source
+                        .active_leaf
+                        .ok_or_else(|| anyhow::anyhow!("session has no active entry to clone"))?,
+                ),
+                None,
+            ),
+            (None, SessionForkPosition::Before) => {
+                anyhow::bail!("fork-before requires a user message entry")
+            }
+        };
+        let branch = store.create_branch(source_id, fork_at)?;
+        let (messages, goal, todos) = decode_persisted_session(&branch)?;
+        self.messages = messages;
+        self.goal = goal;
+        self.todos = todos;
+        self.session_allowed_tools.clear();
+        self.persistence
+            .as_mut()
+            .expect("persistent session checked above")
+            .id = branch.id;
+        Ok(SessionForkResult {
+            session_id: branch.id,
+            selected_text,
+        })
     }
 
     /// Return this conversation's persistent ID, if it was created or resumed
