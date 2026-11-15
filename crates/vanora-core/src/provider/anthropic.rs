@@ -1,14 +1,17 @@
 //! Anthropic Messages streaming adapter.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Response};
+use reqwest::{
+    Client, Response,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ProviderRequestOptions, ProviderUsage, ThinkingBudgets, ThinkingLevel,
-    ToolChoice,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, StandardUserAgent, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -49,7 +52,12 @@ impl AnthropicProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let is_oauth_token = self.api_key.contains("sk-ant-oat");
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|api_key| api_key.expose_secret())
+            .unwrap_or(&self.api_key);
+        let is_oauth_token = api_key.contains("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -129,27 +137,114 @@ impl AnthropicProvider {
             request_body["tool_choice"] = anthropic_tool_choice(tool_choice);
         }
 
-        let endpoint = format!("{}/messages", self.base_url);
-        let mut request = self
-            .client
-            .post(endpoint)
-            .header("accept", "application/json")
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("anthropic-dangerous-direct-browser-access", "true");
-        if is_oauth_token {
-            request = request
-                .bearer_auth(&self.api_key)
-                .header("user-agent", format!("claude-cli/{CLAUDE_CODE_VERSION}"))
-                .header("x-app", "cli")
-                .header("anthropic-beta", OAUTH_BETAS);
-        } else {
-            request = request.header("x-api-key", &self.api_key);
+        if let Some(user_id) = options
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("user_id"))
+            .filter(|user_id| user_id.is_string())
+        {
+            request_body["metadata"] = json!({"user_id": user_id});
         }
-        let response = request
-            .json(&request_body)
-            .send()
-            .await
-            .context("send Anthropic request")?;
+
+        let call_context = ProviderCallContext {
+            provider: anthropic_provider_id(&self.base_url).to_owned(),
+            api: "anthropic-messages".to_owned(),
+            model: self.model.clone(),
+        };
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("Anthropic request was aborted");
+        }
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut request_body, &call_context).await?;
+        }
+        // Pi's Anthropic adapter always sends a streaming request, including when
+        // an onPayload hook returns a replacement payload.
+        request_body["stream"] = json!(true);
+
+        let endpoint = format!("{}/messages", self.base_url);
+        let mut request_headers = HeaderMap::new();
+        insert_anthropic_header(&mut request_headers, "accept", "application/json")?;
+        insert_anthropic_header(&mut request_headers, "anthropic-version", ANTHROPIC_VERSION)?;
+        insert_anthropic_header(
+            &mut request_headers,
+            "anthropic-dangerous-direct-browser-access",
+            "true",
+        )?;
+        if is_oauth_token {
+            insert_anthropic_header(
+                &mut request_headers,
+                "authorization",
+                &format!("Bearer {api_key}"),
+            )?;
+            insert_anthropic_header(
+                &mut request_headers,
+                "user-agent",
+                &format!("claude-cli/{CLAUDE_CODE_VERSION}"),
+            )?;
+            insert_anthropic_header(&mut request_headers, "x-app", "cli")?;
+            insert_anthropic_header(&mut request_headers, "anthropic-beta", OAUTH_BETAS)?;
+        } else if !api_key.is_empty() {
+            insert_anthropic_header(&mut request_headers, "x-api-key", api_key)?;
+        } else if !has_auth_header(options.headers.as_ref()) {
+            bail!("No API key for provider: {}", call_context.provider);
+        }
+        if !is_oauth_token {
+            for (name, value) in
+                anthropic_identity_headers(&self.base_url, options.identity.as_ref())?
+            {
+                request_headers.insert(name, value);
+            }
+            if let Some((header, session_id)) = anthropic_session_affinity(
+                &self.base_url,
+                self.compat.as_ref(),
+                options.session_id.as_deref(),
+                cache_control.is_some(),
+            ) {
+                insert_anthropic_header(&mut request_headers, header, session_id)?;
+            }
+        }
+        if let Some(headers) = options.headers.as_ref() {
+            for (name, value) in headers {
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid Anthropic request header name {name:?}"))?;
+                let Some(value) = value else {
+                    // The provider client currently owns model headers as opaque
+                    // defaults. An empty value would still send a header, so do
+                    // not silently pretend it was removed.
+                    bail!(
+                        "Anthropic cannot remove default header {name} until model headers are passed to the adapter"
+                    );
+                };
+                let value = HeaderValue::from_str(value).with_context(|| {
+                    format!("invalid value for Anthropic request header {name}")
+                })?;
+                request_headers.insert(name, value);
+            }
+        }
+        let mut request = self.client.post(endpoint).headers(request_headers);
+        if let Some(timeout_ms) = options.timeout_ms {
+            request = request.timeout(Duration::from_millis(timeout_ms));
+        } else {
+            // The Anthropic SDK used by Pi defaults to a ten-minute request
+            // timeout. Reqwest otherwise waits indefinitely.
+            request = request.timeout(Duration::from_secs(10 * 60));
+        }
+        let send = request.json(&request_body).send();
+        let response = match options.signal.as_ref() {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                response = send => response.context("send Anthropic request")?,
+            },
+            None => send.await.context("send Anthropic request")?,
+        };
+        if let Some(hook) = options.on_response.as_ref() {
+            hook(&anthropic_response(&response), &call_context).await?;
+        }
         let response = check_response(response).await?;
         let mut text = String::new();
         let mut calls = Vec::<PartialToolCall>::new();
@@ -160,18 +255,23 @@ impl AnthropicProvider {
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
-        stream_anthropic_sse(response, |sse_event, data| {
+        stream_anthropic_sse(
+            response,
+            options.signal.as_ref(),
+            options,
+            &call_context,
+            |sse_event, data, payload| {
             if sse_event == "error" {
-                let message = serde_json::from_str::<Value>(data)
-                    .map(|payload| anthropic_error(&payload))
-                    .unwrap_or_else(|_| data.to_owned());
+                let message = if payload.is_null() {
+                    data.to_owned()
+                } else {
+                    anthropic_error(&payload)
+                };
                 bail!("Anthropic stream error: {message}");
             }
             if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
             }
-            let payload: Value = serde_json::from_str(data)
-                .with_context(|| format!("parse Anthropic {sse_event} stream event"))?;
             let event_type = payload
                 .get("type")
                 .and_then(Value::as_str)
@@ -314,7 +414,8 @@ impl AnthropicProvider {
                 _ => {}
             }
             Ok(())
-        })
+            },
+        )
         .await?;
         if saw_message_start && !saw_message_stop {
             bail!("Anthropic stream ended before message_stop");
@@ -493,30 +594,16 @@ fn apply_generation_options(
         .and_then(|compat| compat.get("supportsMidConvoEffort"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let custom_thinking_budgets = options.thinking_budgets.as_ref().is_some_and(|budgets| {
-        budgets.minimal.is_some()
-            || budgets.low.is_some()
-            || budgets.medium.is_some()
-            || budgets.high.is_some()
-    });
-
-    if let Some(temperature) = options.temperature {
+    if let Some(temperature) = options.temperature.filter(|_| {
+        supports_temperature && options.reasoning.is_none() && !supports_mid_conversation_effort
+    }) {
         if !temperature.is_finite() || !(0.0..=1.0).contains(&temperature) {
             bail!("Anthropic temperature must be a finite number between 0 and 1");
-        }
-        if !supports_temperature {
-            bail!("Anthropic model does not support the temperature option");
-        }
-        if options.reasoning.is_some() || supports_mid_conversation_effort {
-            bail!("Anthropic temperature cannot be combined with extended thinking");
         }
         request_body["temperature"] = json!(temperature);
     }
 
     let Some(reasoning) = options.reasoning else {
-        if custom_thinking_budgets {
-            bail!("Anthropic thinking_budgets requires a reasoning level");
-        }
         return Ok(());
     };
 
@@ -528,9 +615,6 @@ fn apply_generation_options(
         bail!("Anthropic mid-conversation effort requires transcript message support");
     }
     if force_adaptive {
-        if custom_thinking_budgets {
-            bail!("Anthropic adaptive thinking does not accept token budgets");
-        }
         request_body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
         request_body["output_config"] =
             json!({"effort": anthropic_effort(reasoning, thinking_level_map)});
@@ -635,11 +719,163 @@ fn add_conversation_cache_control(messages: &mut [Value], cache_control: Option<
         Value::Array(blocks) => {
             if let Some(last_block) = blocks.last_mut()
                 && let Some(block) = last_block.as_object_mut()
+                && block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            "text" | "image" | "tool_result" | "tool_addition" | "tool_removal"
+                        )
+                    })
             {
                 block.insert("cache_control".into(), cache_control.clone());
             }
         }
         _ => {}
+    }
+}
+
+fn anthropic_session_affinity<'a>(
+    base_url: &str,
+    compat: Option<&Value>,
+    session_id: Option<&'a str>,
+    cache_enabled: bool,
+) -> Option<(&'static str, &'a str)> {
+    let session_id = session_id.filter(|session_id| !session_id.is_empty())?;
+    if !cache_enabled {
+        return None;
+    }
+    let host = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let is_openrouter = host.contains("openrouter.ai");
+    let sends_affinity = compat
+        .and_then(|compat| compat.get("sendSessionAffinityHeaders"))
+        .and_then(Value::as_bool)
+        .unwrap_or(is_openrouter);
+    if !sends_affinity {
+        return None;
+    }
+    let format = compat
+        .and_then(|compat| compat.get("sessionAffinityFormat"))
+        .and_then(Value::as_str)
+        .unwrap_or(if is_openrouter { "openrouter" } else { "" });
+    Some((
+        if format == "openrouter" {
+            "x-session-id"
+        } else {
+            "x-session-affinity"
+        },
+        session_id,
+    ))
+}
+
+fn anthropic_provider_id(base_url: &str) -> &str {
+    let host = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    if host.contains("openrouter.ai") {
+        "openrouter"
+    } else if host == "integrate.api.nvidia.com" {
+        "nvidia"
+    } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        "opencode"
+    } else {
+        "anthropic"
+    }
+}
+
+fn anthropic_identity_headers(
+    base_url: &str,
+    identity: Option<&ClientIdentity>,
+) -> Result<HeaderMap> {
+    let identity = identity.cloned().unwrap_or_default();
+    let user_agent = match identity.user_agent {
+        Some(UserAgentMode::Custom { custom }) => custom,
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => format!(
+            "vanora/{} ({}; rust; {})",
+            identity
+                .version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    };
+    let mut headers = HeaderMap::new();
+    insert_anthropic_header(&mut headers, "user-agent", &user_agent)?;
+
+    let Some(attribution) = identity.attribution else {
+        return Ok(headers);
+    };
+    let host = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    if host.contains("openrouter.ai") {
+        insert_anthropic_header(&mut headers, "HTTP-Referer", &attribution.url)?;
+        insert_anthropic_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
+        if let Some(categories) = attribution
+            .categories
+            .as_ref()
+            .filter(|categories| !categories.is_empty())
+        {
+            insert_anthropic_header(
+                &mut headers,
+                "X-OpenRouter-Categories",
+                &categories.join(","),
+            )?;
+        }
+    } else if host == "integrate.api.nvidia.com" {
+        let mut chars = attribution.name.chars();
+        let origin = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+            .unwrap_or_default();
+        insert_anthropic_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+    } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        insert_anthropic_header(&mut headers, "x-opencode-client", &attribution.name)?;
+    }
+    Ok(headers)
+}
+
+fn insert_anthropic_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid Anthropic request header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for Anthropic request header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn has_auth_header(headers: Option<&crate::ProviderHeaders>) -> bool {
+    headers.is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            value.as_ref().is_some_and(|value| !value.trim().is_empty())
+                && ["authorization", "x-api-key", "cf-aig-authorization"]
+                    .iter()
+                    .any(|expected| name.eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
+fn anthropic_response(response: &Response) -> ProviderResponse {
+    ProviderResponse {
+        status: response.status().as_u16(),
+        headers: response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+            })
+            .collect(),
     }
 }
 
@@ -740,25 +976,63 @@ fn anthropic_error(payload: &Value) -> String {
         .unwrap_or_else(|| payload.to_string())
 }
 
-async fn stream_anthropic_sse<F>(mut response: Response, mut on_event: F) -> Result<()>
+async fn stream_anthropic_sse<F>(
+    mut response: Response,
+    signal: Option<&crate::CancellationToken>,
+    options: &ProviderRequestOptions,
+    call_context: &ProviderCallContext,
+    mut on_event: F,
+) -> Result<()>
 where
-    F: FnMut(&str, &str) -> Result<()>,
+    F: FnMut(&str, &str, &Value) -> Result<()>,
 {
     let mut buffer = Vec::new();
     let mut event_name = None;
     let mut data_lines = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("read Anthropic stream")? {
+    loop {
+        let chunk = match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                chunk = response.chunk() => chunk.context("read Anthropic stream")?,
+            },
+            None => response.chunk().await.context("read Anthropic stream")?,
+        };
+        let Some(chunk) = chunk else { break };
         buffer.extend_from_slice(&chunk);
         while let Some(line) = take_sse_line(&mut buffer, false) {
             let line = String::from_utf8_lossy(&line);
-            process_sse_line(&line, &mut event_name, &mut data_lines, &mut on_event)?;
+            process_sse_line(
+                &line,
+                &mut event_name,
+                &mut data_lines,
+                options,
+                call_context,
+                &mut on_event,
+            )
+            .await?;
         }
     }
     while let Some(line) = take_sse_line(&mut buffer, true) {
         let line = String::from_utf8_lossy(&line);
-        process_sse_line(&line, &mut event_name, &mut data_lines, &mut on_event)?;
+        process_sse_line(
+            &line,
+            &mut event_name,
+            &mut data_lines,
+            options,
+            call_context,
+            &mut on_event,
+        )
+        .await?;
     }
-    dispatch_sse_event(&mut event_name, &mut data_lines, &mut on_event)
+    dispatch_sse_event(
+        &mut event_name,
+        &mut data_lines,
+        options,
+        call_context,
+        &mut on_event,
+    )
+    .await
 }
 
 fn take_sse_line(buffer: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
@@ -785,17 +1059,19 @@ fn take_sse_line(buffer: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
     None
 }
 
-fn process_sse_line<F>(
+async fn process_sse_line<F>(
     line: &str,
     event_name: &mut Option<String>,
     data_lines: &mut Vec<String>,
+    options: &ProviderRequestOptions,
+    call_context: &ProviderCallContext,
     on_event: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(&str, &str) -> Result<()>,
+    F: FnMut(&str, &str, &Value) -> Result<()>,
 {
     if line.is_empty() {
-        return dispatch_sse_event(event_name, data_lines, on_event);
+        return dispatch_sse_event(event_name, data_lines, options, call_context, on_event).await;
     }
     if line.starts_with(':') {
         return Ok(());
@@ -810,17 +1086,33 @@ where
     Ok(())
 }
 
-fn dispatch_sse_event<F>(
+async fn dispatch_sse_event<F>(
     event_name: &mut Option<String>,
     data_lines: &mut Vec<String>,
+    options: &ProviderRequestOptions,
+    call_context: &ProviderCallContext,
     on_event: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(&str, &str) -> Result<()>,
+    F: FnMut(&str, &str, &Value) -> Result<()>,
 {
     if event_name.is_some() || !data_lines.is_empty() {
         let data = data_lines.join("\n");
-        on_event(event_name.as_deref().unwrap_or(""), &data)?;
+        let event_name = event_name.as_deref().unwrap_or("");
+        let payload = match serde_json::from_str::<Value>(&data) {
+            Ok(payload) => payload,
+            Err(_) if event_name == "error" => Value::Null,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("parse Anthropic {event_name} stream event"));
+            }
+        };
+        if !payload.is_null()
+            && let Some(hook) = options.on_provider_stream_event.as_ref()
+        {
+            hook(&payload, call_context).await?;
+        }
+        on_event(event_name, &data, &payload)?;
     }
     *event_name = None;
     data_lines.clear();
