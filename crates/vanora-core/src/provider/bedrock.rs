@@ -29,7 +29,7 @@ use aws_smithy_runtime_api::client::{
     runtime_components::RuntimeComponents,
 };
 use aws_smithy_types::config_bag::ConfigBag;
-use aws_smithy_types::{Blob, Document, Number};
+use aws_smithy_types::{Blob, Document, Number, body::SdkBody};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -84,6 +84,13 @@ impl BedrockProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Bedrock request was aborted");
+        }
         let client = if options.api_key.is_some()
             || options
                 .env
@@ -103,26 +110,73 @@ impl BedrockProvider {
             inference_configuration(&self.model, model_record.as_ref(), options)?;
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
+        let request_messages = bedrock_messages(messages, cache_prompt, long_cache_ttl)?;
+        let mut request_system = Vec::new();
+        if !system.is_empty() {
+            request_system.push(SystemContentBlock::Text(system.to_owned()));
+            if cache_prompt {
+                request_system.push(SystemContentBlock::CachePoint(cache_point(long_cache_ttl)?));
+            }
+        }
+        let tool_config = build_tool_config(tools, options.tool_choice.as_ref())?;
         let mut request = client
             .converse_stream()
             .model_id(&self.model)
-            .inference_config(inference_config);
-
-        for message in bedrock_messages(messages, cache_prompt, long_cache_ttl)? {
+            .inference_config(inference_config.clone());
+        for message in request_messages.iter().cloned() {
             request = request.messages(message);
         }
-        if !system.is_empty() {
-            request = request.system(SystemContentBlock::Text(system.to_owned()));
-            if cache_prompt {
-                request =
-                    request.system(SystemContentBlock::CachePoint(cache_point(long_cache_ttl)?));
-            }
+        for block in request_system.iter().cloned() {
+            request = request.system(block);
         }
-        if let Some(tool_config) = build_tool_config(tools, options.tool_choice.as_ref())? {
-            request = request.tool_config(tool_config);
+        if let Some(tool_config) = tool_config.as_ref() {
+            request = request.tool_config(tool_config.clone());
         }
-        if let Some(fields) = additional_model_request_fields {
-            request = request.additional_model_request_fields(fields);
+        if let Some(fields) = additional_model_request_fields.as_ref() {
+            request = request.additional_model_request_fields(fields.clone());
+        }
+
+        let payload_override = if let Some(hook) = options.on_payload.as_ref() {
+            let context = bedrock_call_context(&self.model);
+            let mut payload = bedrock_request_payload(
+                &self.model,
+                &request_messages,
+                &request_system,
+                &inference_config,
+                tool_config.as_ref(),
+                additional_model_request_fields.as_ref(),
+            )?;
+            hook(&mut payload, &context).await?;
+            let payload = payload
+                .as_object()
+                .context("Bedrock on_payload hook must return an object")?;
+            let model_id = payload
+                .get("modelId")
+                .and_then(Value::as_str)
+                .filter(|model_id| !model_id.is_empty())
+                .context("Bedrock on_payload hook must preserve a non-empty modelId")?
+                .to_owned();
+            let body_payload = Value::Object(
+                payload
+                    .iter()
+                    .filter(|(key, _)| is_converse_stream_body_field(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
+            Some((
+                model_id,
+                serde_json::to_vec(&body_payload).context("encode Bedrock on_payload body")?,
+            ))
+        } else {
+            None
+        };
+
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Bedrock request was aborted");
         }
 
         let response_headers = Arc::new(Mutex::new(None));
@@ -130,6 +184,17 @@ impl BedrockProvider {
         if options.on_response.is_some() {
             customized =
                 customized.interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
+        }
+        if let Some((model_id, body)) = payload_override {
+            customized = customized.map_request(move |mut request: HttpRequest| {
+                rewrite_bedrock_model_path(&mut request, &model_id)?;
+                *request.body_mut() = SdkBody::from(body.clone());
+                request
+                    .headers_mut()
+                    .try_insert("content-length", body.len().to_string().as_str())
+                    .map_err(anyhow::Error::from)?;
+                Ok::<_, anyhow::Error>(request)
+            });
         }
         let custom_headers = request_headers(options.headers.as_ref(), options.identity.as_ref());
         if !custom_headers.is_empty() {
@@ -146,10 +211,16 @@ impl BedrockProvider {
                 Ok::<_, anyhow::Error>(request)
             });
         }
-        let mut response = customized
-            .send()
-            .await
-            .map_err(|error| format_bedrock_error(&error))?;
+        let send = customized.send();
+        let mut response = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Bedrock request was aborted"),
+                result = send => result.map_err(|error| format_bedrock_error(&error))?,
+            }
+        } else {
+            send.await.map_err(|error| format_bedrock_error(&error))?
+        };
         if let Some(hook) = options.on_response.as_ref() {
             let response = response_headers
                 .lock()
@@ -164,12 +235,24 @@ impl BedrockProvider {
         let mut stop_reason: Option<StopReason> = None;
         let mut usage = None;
 
-        while let Some(event) = response
-            .stream
-            .recv()
-            .await
-            .map_err(|error| format_bedrock_error(&error))?
-        {
+        let call_context = bedrock_call_context(&self.model);
+        loop {
+            let next_event = if let Some(signal) = options.signal.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Bedrock request was aborted"),
+                    result = response.stream.recv() => result,
+                }
+            } else {
+                response.stream.recv().await
+            };
+            let Some(event) = next_event.map_err(|error| format_bedrock_error(&error))? else {
+                break;
+            };
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                let payload = bedrock_stream_event_value(&event);
+                hook(&payload, &call_context).await?;
+            }
             match event {
                 ConverseStreamOutput::MessageStart(event) => {
                     if !matches!(event.role(), ConversationRole::Assistant) {
@@ -832,6 +915,417 @@ async fn invoke_response_hook(
         model: model.to_owned(),
     };
     hook(response, &context).await
+}
+
+fn bedrock_call_context(model: &str) -> ProviderCallContext {
+    ProviderCallContext {
+        provider: "amazon-bedrock".to_owned(),
+        api: "bedrock-converse-stream".to_owned(),
+        model: model.to_owned(),
+    }
+}
+
+fn bedrock_request_payload(
+    model_id: &str,
+    messages: &[BedrockMessage],
+    system: &[SystemContentBlock],
+    inference: &InferenceConfiguration,
+    tool_config: Option<&ToolConfiguration>,
+    additional_model_request_fields: Option<&Document>,
+) -> Result<Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("modelId".to_owned(), Value::String(model_id.to_owned()));
+    payload.insert(
+        "messages".to_owned(),
+        Value::Array(
+            messages
+                .iter()
+                .map(bedrock_message_value)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    );
+
+    let mut inference_value = serde_json::Map::new();
+    if let Some(max_tokens) = inference.max_tokens() {
+        inference_value.insert("maxTokens".to_owned(), json!(max_tokens));
+    }
+    if let Some(temperature) = inference.temperature() {
+        inference_value.insert("temperature".to_owned(), json!(temperature));
+    }
+    if let Some(top_p) = inference.top_p() {
+        inference_value.insert("topP".to_owned(), json!(top_p));
+    }
+    if !inference.stop_sequences().is_empty() {
+        inference_value.insert(
+            "stopSequences".to_owned(),
+            json!(inference.stop_sequences()),
+        );
+    }
+    payload.insert("inferenceConfig".to_owned(), Value::Object(inference_value));
+
+    if !system.is_empty() {
+        payload.insert(
+            "system".to_owned(),
+            Value::Array(
+                system
+                    .iter()
+                    .map(bedrock_system_content_value)
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        );
+    }
+    if let Some(tool_config) = tool_config {
+        payload.insert(
+            "toolConfig".to_owned(),
+            bedrock_tool_config_value(tool_config)?,
+        );
+    }
+    if let Some(fields) = additional_model_request_fields {
+        payload.insert(
+            "additionalModelRequestFields".to_owned(),
+            document_to_value(fields),
+        );
+    }
+
+    Ok(Value::Object(payload))
+}
+
+fn bedrock_message_value(message: &BedrockMessage) -> Result<Value> {
+    Ok(json!({
+        "role": message.role().as_str(),
+        "content": message.content().iter().map(bedrock_content_block_value).collect::<Result<Vec<_>>>()?,
+    }))
+}
+
+fn bedrock_content_block_value(block: &ContentBlock) -> Result<Value> {
+    Ok(match block {
+        ContentBlock::Text(text) => json!({"text": text}),
+        ContentBlock::Image(image) => json!({"image": bedrock_image_block_value(image)?}),
+        ContentBlock::ToolUse(tool_use) => json!({
+            "toolUse": {
+                "toolUseId": tool_use.tool_use_id(),
+                "name": tool_use.name(),
+                "input": document_to_value(tool_use.input()),
+            }
+        }),
+        ContentBlock::ToolResult(tool_result) => {
+            let content = tool_result
+                .content()
+                .iter()
+                .map(|block| match block {
+                    ToolResultContentBlock::Text(text) => Ok(json!({"text": text})),
+                    ToolResultContentBlock::Json(value) => {
+                        Ok(json!({"json": document_to_value(value)}))
+                    }
+                    _ => bail!("Bedrock on_payload cannot serialize this tool-result block"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut value = json!({
+                "toolUseId": tool_result.tool_use_id(),
+                "content": content,
+            });
+            if let Some(status) = tool_result.status() {
+                value["status"] = json!(status.as_str());
+            }
+            if let Some(block_type) = tool_result.r#type() {
+                value["type"] = json!(block_type);
+            }
+            json!({"toolResult": value})
+        }
+        ContentBlock::CachePoint(cache_point) => {
+            json!({"cachePoint": bedrock_cache_point_value(cache_point)})
+        }
+        _ => bail!("Bedrock on_payload cannot serialize this content block"),
+    })
+}
+
+fn bedrock_system_content_value(block: &SystemContentBlock) -> Result<Value> {
+    Ok(match block {
+        SystemContentBlock::Text(text) => json!({"text": text}),
+        SystemContentBlock::CachePoint(cache_point) => {
+            json!({"cachePoint": bedrock_cache_point_value(cache_point)})
+        }
+        _ => bail!("Bedrock on_payload cannot serialize this system content block"),
+    })
+}
+
+fn bedrock_cache_point_value(cache_point: &CachePointBlock) -> Value {
+    let mut value = json!({"type": cache_point.r#type().as_str()});
+    if let Some(ttl) = cache_point.ttl() {
+        value["ttl"] = json!(ttl.as_str());
+    }
+    value
+}
+
+fn bedrock_image_block_value(image: &ImageBlock) -> Result<Value> {
+    let source = image
+        .source()
+        .context("Bedrock image block is missing its source")?;
+    let source = match source {
+        ImageSource::Bytes(bytes) => json!({"bytes": STANDARD.encode(bytes.as_ref())}),
+        _ => bail!("Bedrock on_payload cannot serialize this image source"),
+    };
+    Ok(json!({
+        "format": image.format().as_str(),
+        "source": source,
+    }))
+}
+
+fn bedrock_tool_config_value(config: &ToolConfiguration) -> Result<Value> {
+    let tools = config
+        .tools()
+        .iter()
+        .map(|tool| match tool {
+            Tool::ToolSpec(specification) => {
+                let input_schema = match specification.input_schema() {
+                    Some(ToolInputSchema::Json(schema)) => document_to_value(schema),
+                    Some(_) => bail!("Bedrock on_payload cannot serialize this tool input schema"),
+                    None => Value::Null,
+                };
+                let mut spec =
+                    json!({"name": specification.name(), "inputSchema": {"json": input_schema}});
+                if let Some(description) = specification.description() {
+                    spec["description"] = json!(description);
+                }
+                if let Some(strict) = specification.strict() {
+                    spec["strict"] = json!(strict);
+                }
+                Ok(json!({"toolSpec": spec}))
+            }
+            Tool::CachePoint(cache_point) => {
+                Ok(json!({"cachePoint": bedrock_cache_point_value(cache_point)}))
+            }
+            _ => bail!("Bedrock on_payload cannot serialize this tool kind"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut value = json!({"tools": tools});
+    if let Some(choice) = config.tool_choice() {
+        value["toolChoice"] = match choice {
+            BedrockToolChoice::Auto(_) => json!({"auto": {}}),
+            BedrockToolChoice::Any(_) => json!({"any": {}}),
+            BedrockToolChoice::Tool(tool) => json!({"tool": {"name": tool.name()}}),
+            _ => bail!("Bedrock on_payload cannot serialize this tool choice"),
+        };
+    }
+    Ok(value)
+}
+
+fn document_to_value(document: &Document) -> Value {
+    match document {
+        Document::Null => Value::Null,
+        Document::Bool(value) => Value::Bool(*value),
+        Document::Number(Number::PosInt(value)) => json!(value),
+        Document::Number(Number::NegInt(value)) => json!(value),
+        Document::Number(Number::Float(value)) => json!(value),
+        Document::String(value) => Value::String(value.clone()),
+        Document::Array(values) => Value::Array(values.iter().map(document_to_value).collect()),
+        Document::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), document_to_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn is_converse_stream_body_field(name: &str) -> bool {
+    matches!(
+        name,
+        "additionalModelRequestFields"
+            | "additionalModelResponseFieldPaths"
+            | "guardrailConfig"
+            | "inferenceConfig"
+            | "messages"
+            | "outputConfig"
+            | "performanceConfig"
+            | "promptVariables"
+            | "requestMetadata"
+            | "serviceTier"
+            | "system"
+            | "toolConfig"
+    )
+}
+
+fn rewrite_bedrock_model_path(request: &mut HttpRequest, model_id: &str) -> Result<()> {
+    let uri = request.uri();
+    let model_marker = "/model/";
+    let model_start = uri
+        .find(model_marker)
+        .context("Bedrock request URI did not contain its model path")?
+        + model_marker.len();
+    let suffix_start = uri[model_start..]
+        .find("/converse-stream")
+        .map(|offset| model_start + offset)
+        .context("Bedrock request URI did not end in converse-stream")?;
+    let escaped_model_id = encode_bedrock_path_label(model_id);
+    let uri = format!(
+        "{}{}{}",
+        &uri[..model_start],
+        escaped_model_id,
+        &uri[suffix_start..]
+    );
+    request
+        .set_uri(uri)
+        .map_err(anyhow::Error::from)
+        .context("update Bedrock request model path")
+}
+
+fn encode_bedrock_path_label(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn bedrock_stream_event_value(event: &ConverseStreamOutput) -> Value {
+    match event {
+        ConverseStreamOutput::MessageStart(event) => {
+            json!({"messageStart": {"role": event.role().as_str()}})
+        }
+        ConverseStreamOutput::ContentBlockStart(event) => {
+            let start = event.start().map(|start| match start {
+                ContentBlockStart::ToolUse(tool_use) => {
+                    let mut value = json!({
+                        "toolUseId": tool_use.tool_use_id(),
+                        "name": tool_use.name(),
+                    });
+                    if let Some(kind) = tool_use.r#type() {
+                        value["type"] = json!(kind.as_str());
+                    }
+                    json!({"toolUse": value})
+                }
+                ContentBlockStart::Image(image) => {
+                    json!({"image": {"format": image.format().as_str()}})
+                }
+                ContentBlockStart::ToolResult(tool_result) => {
+                    let mut value = json!({"toolUseId": tool_result.tool_use_id()});
+                    if let Some(kind) = tool_result.r#type() {
+                        value["type"] = json!(kind);
+                    }
+                    if let Some(status) = tool_result.status() {
+                        value["status"] = json!(status.as_str());
+                    }
+                    json!({"toolResult": value})
+                }
+                ContentBlockStart::Unknown => json!({}),
+            });
+            json!({
+                "contentBlockStart": {
+                    "contentBlockIndex": event.content_block_index(),
+                    "start": start,
+                }
+            })
+        }
+        ConverseStreamOutput::ContentBlockDelta(event) => {
+            let delta = event.delta().map(|delta| match delta {
+                ContentBlockDelta::Text(text) => json!({"text": text}),
+                ContentBlockDelta::ToolUse(tool_use) => {
+                    json!({"toolUse": {"input": tool_use.input()}})
+                }
+                ContentBlockDelta::ReasoningContent(reasoning) => {
+                    if let Ok(text) = reasoning.as_text() {
+                        json!({"reasoningContent": {"text": text}})
+                    } else if let Ok(signature) = reasoning.as_signature() {
+                        json!({"reasoningContent": {"signature": signature}})
+                    } else if let Ok(redacted) = reasoning.as_redacted_content() {
+                        json!({"reasoningContent": {"redactedContent": STANDARD.encode(redacted.as_ref())}})
+                    } else {
+                        json!({"reasoningContent": {}})
+                    }
+                }
+                ContentBlockDelta::Image(image) => {
+                    let source = image.source().and_then(|source| {
+                        source
+                            .as_bytes()
+                            .ok()
+                            .map(|bytes| json!({"bytes": STANDARD.encode(bytes.as_ref())}))
+                    });
+                    json!({"image": {"source": source}})
+                }
+                ContentBlockDelta::ToolResult(results) => json!({
+                    "toolResult": results.iter().map(|delta| match delta {
+                        aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Text(text) => json!({"text": text}),
+                        aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Json(value) => json!({"json": document_to_value(value)}),
+                        aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Unknown => json!({}),
+                    }).collect::<Vec<_>>()
+                }),
+                _ => json!({}),
+            });
+            json!({
+                "contentBlockDelta": {
+                    "contentBlockIndex": event.content_block_index(),
+                    "delta": delta,
+                }
+            })
+        }
+        ConverseStreamOutput::ContentBlockStop(event) => {
+            json!({"contentBlockStop": {"contentBlockIndex": event.content_block_index()}})
+        }
+        ConverseStreamOutput::MessageStop(event) => {
+            let mut value = json!({"stopReason": event.stop_reason().as_str()});
+            if let Some(fields) = event.additional_model_response_fields() {
+                value["additionalModelResponseFields"] = document_to_value(fields);
+            }
+            json!({"messageStop": value})
+        }
+        ConverseStreamOutput::Metadata(event) => {
+            let mut value = serde_json::Map::new();
+            if let Some(usage) = event.usage() {
+                let mut usage_value = json!({
+                    "inputTokens": usage.input_tokens(),
+                    "outputTokens": usage.output_tokens(),
+                    "totalTokens": usage.total_tokens(),
+                });
+                if let Some(count) = usage.cache_read_input_tokens() {
+                    usage_value["cacheReadInputTokens"] = json!(count);
+                }
+                if let Some(count) = usage.cache_write_input_tokens() {
+                    usage_value["cacheWriteInputTokens"] = json!(count);
+                }
+                if !usage.cache_details().is_empty() {
+                    usage_value["cacheDetails"] = json!(
+                        usage
+                            .cache_details()
+                            .iter()
+                            .map(|detail| json!({
+                                "ttl": detail.ttl().as_str(),
+                                "inputTokens": detail.input_tokens(),
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                value.insert("usage".to_owned(), usage_value);
+            }
+            if let Some(metrics) = event.metrics() {
+                value.insert(
+                    "metrics".to_owned(),
+                    json!({"latencyMs": metrics.latency_ms()}),
+                );
+            }
+            if let Some(performance_config) = event.performance_config() {
+                value.insert(
+                    "performanceConfig".to_owned(),
+                    json!({"latency": performance_config.latency().as_str()}),
+                );
+            }
+            if let Some(service_tier) = event.service_tier() {
+                value.insert(
+                    "serviceTier".to_owned(),
+                    json!({"type": service_tier.r#type().as_str()}),
+                );
+            }
+            json!({"metadata": Value::Object(value)})
+        }
+        ConverseStreamOutput::Unknown => json!({"unknown": true}),
+        _ => json!({"unknown": true}),
+    }
 }
 
 fn inference_configuration(
