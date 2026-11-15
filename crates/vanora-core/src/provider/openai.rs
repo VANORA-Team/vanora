@@ -1123,27 +1123,24 @@ fn apply_responses_options(
     }
 
     if supports_reasoning {
-        if let Some(summary) = options
+        let reasoning_summary = options
             .reasoning_summary
             .as_deref()
-            .filter(|summary| !summary.is_empty())
-        {
+            .filter(|summary| !summary.is_empty());
+        if let Some(summary) = reasoning_summary {
             if !matches!(summary, "auto" | "concise" | "detailed") {
                 bail!("unsupported OpenAI Responses reasoning summary {summary:?}");
             }
         }
-        let requested_reasoning = options.reasoning.or_else(|| {
-            options
-                .reasoning_summary
-                .as_ref()
-                .map(|_| ThinkingLevel::Medium)
-        });
+        let requested_reasoning = options
+            .reasoning
+            .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
         let effort = requested_reasoning
             .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map));
         if let Some(effort) = effort {
             request_body["reasoning"] = json!({
                 "effort": effort,
-                "summary": options.reasoning_summary.as_deref().unwrap_or("auto")
+                "summary": reasoning_summary.unwrap_or("auto")
             });
             request_body["include"] = json!(["reasoning.encrypted_content"]);
         } else if provider != "github-copilot"
