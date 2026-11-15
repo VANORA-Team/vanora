@@ -395,7 +395,11 @@ impl AnthropicProvider {
             .as_ref()
             .map(|api_key| api_key.expose_secret())
             .unwrap_or(&self.api_key);
-        let is_oauth_token = api_key.contains("sk-ant-oat");
+        let is_copilot = self.provider == "github-copilot";
+        // Pi handles Copilot before the regular Anthropic OAuth path: its token
+        // is an authToken (Bearer), even if its contents resemble an Anthropic
+        // OAuth token.
+        let is_oauth_token = !is_copilot && api_key.contains("sk-ant-oat");
         let mut request_messages = anthropic_messages(messages, is_oauth_token);
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -542,7 +546,17 @@ impl AnthropicProvider {
             "anthropic-dangerous-direct-browser-access",
             "true",
         )?;
-        if is_oauth_token {
+        if is_copilot {
+            if !api_key.is_empty() {
+                insert_anthropic_header(
+                    &mut request_headers,
+                    "authorization",
+                    &format!("Bearer {api_key}"),
+                )?;
+            } else if !has_auth_header(options.headers.as_ref()) {
+                bail!("No API key for provider: {}", call_context.provider);
+            }
+        } else if is_oauth_token {
             insert_anthropic_header(
                 &mut request_headers,
                 "authorization",
@@ -574,17 +588,36 @@ impl AnthropicProvider {
             {
                 request_headers.insert(name, value);
             }
-            if let Some((header, session_id)) = anthropic_session_affinity(
-                &self.base_url,
-                self.compat.as_ref(),
-                options.session_id.as_deref(),
-                cache_control.is_some(),
-            ) {
-                insert_anthropic_header(&mut request_headers, header, session_id)?;
+            if !is_copilot {
+                if let Some((header, session_id)) = anthropic_session_affinity(
+                    &self.base_url,
+                    self.compat.as_ref(),
+                    options.session_id.as_deref(),
+                    cache_control.is_some(),
+                ) {
+                    insert_anthropic_header(&mut request_headers, header, session_id)?;
+                }
             }
         }
         for (name, value) in &self.model_headers {
             request_headers.insert(name.clone(), value.clone());
+        }
+        if is_copilot {
+            let initiator = if messages.last().is_some_and(|message| {
+                !matches!(message, Message::User(_) | Message::UserWithImages { .. })
+            }) {
+                "agent"
+            } else {
+                "user"
+            };
+            insert_anthropic_header(&mut request_headers, "X-Initiator", initiator)?;
+            insert_anthropic_header(&mut request_headers, "Openai-Intent", "conversation-edits")?;
+            let has_images = messages.iter().any(|message| {
+                matches!(message, Message::UserWithImages { images, .. } if images.iter().any(|image| image.kind == "image"))
+            });
+            if has_images {
+                insert_anthropic_header(&mut request_headers, "Copilot-Vision-Request", "true")?;
+            }
         }
         if let Some(headers) = options.headers.as_ref() {
             for (name, value) in headers {
