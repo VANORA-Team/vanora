@@ -258,7 +258,10 @@ impl GoogleVertexProvider {
         let stop_reason = match reason {
             "STOP" if calls.is_empty() => "stop",
             "STOP" => "toolUse",
-            "MAX_TOKENS" => "length",
+            // Pi maps both a per-request token limit and Gemini's continuation
+            // marker to a completed turn at the length boundary. It does not
+            // transparently resume the stream after CONTINUATION.
+            "MAX_TOKENS" | "CONTINUATION" => "length",
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"
