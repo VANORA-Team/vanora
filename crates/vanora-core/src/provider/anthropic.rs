@@ -1,17 +1,31 @@
 //! Anthropic Messages streaming adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::{
     ProviderUsage,
     model::{Completion, Message, ToolCall, ToolSpec},
+    model_catalog::find_static_model,
 };
 
-use super::{check_response, stream_sse};
+use super::check_response;
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const CLAUDE_CODE_VERSION: &str = "2.1.322";
+const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
+const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+];
 
 pub(crate) struct AnthropicProvider {
     pub client: Client,
@@ -31,114 +45,191 @@ impl AnthropicProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let request_messages = anthropic_messages(messages);
-        let tool_definitions = tools
+        let is_oauth_token = self.api_key.starts_with("sk-ant-oat");
+        let mut request_messages = anthropic_messages(messages, is_oauth_token);
+        add_conversation_cache_control(&mut request_messages);
+        let mut tool_definitions = tools
             .iter()
             .map(|tool| {
                 json!({
-                    "name": tool.name,
+                    "name": if is_oauth_token {
+                        claude_code_tool_name(tool.name)
+                    } else {
+                        tool.name.to_owned()
+                    },
                     "description": tool.description,
                     "input_schema": tool.input_schema
                 })
             })
             .collect::<Vec<_>>();
+        if let Some(last_tool) = tool_definitions.last_mut() {
+            last_tool["cache_control"] = json!({"type": "ephemeral"});
+        }
+        let max_tokens = find_static_model("anthropic", &self.model)
+            .map(|model| model.max_output_tokens)
+            .unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
+        let mut request_body = json!({
+            "model": self.model,
+            "messages": request_messages,
+            "max_tokens": max_tokens,
+            "stream": true
+        });
+        if is_oauth_token || !system.is_empty() {
+            let mut system_blocks = Vec::new();
+            if is_oauth_token {
+                system_blocks.push(json!({
+                    "type": "text",
+                    "text": "You are Claude Code, Anthropic's official CLI for Claude.",
+                    "cache_control": {"type": "ephemeral"}
+                }));
+            }
+            if !system.is_empty() {
+                system_blocks.push(json!({
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"}
+                }));
+            }
+            request_body["system"] = Value::Array(system_blocks);
+        }
+        if !tool_definitions.is_empty() {
+            request_body["tools"] = Value::Array(tool_definitions);
+        }
+
         let endpoint = format!("{}/messages", self.base_url);
-        let response = self
+        let mut request = self
             .client
             .post(endpoint)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&json!({
-                "model": self.model,
-                "system": system,
-                "messages": request_messages,
-                "tools": tool_definitions,
-                "max_tokens": 8192,
-                "stream": true
-            }))
+            .header("accept", "application/json")
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("anthropic-dangerous-direct-browser-access", "true");
+        if is_oauth_token {
+            request = request
+                .bearer_auth(&self.api_key)
+                .header("user-agent", format!("claude-cli/{CLAUDE_CODE_VERSION}"))
+                .header("x-app", "cli")
+                .header("anthropic-beta", OAUTH_BETAS);
+        } else {
+            request = request.header("x-api-key", &self.api_key);
+        }
+        let response = request
+            .json(&request_body)
             .send()
             .await
             .context("send Anthropic request")?;
         let response = check_response(response).await?;
         let mut text = String::new();
         let mut calls = BTreeMap::<usize, PartialToolCall>::new();
-        let mut usage = ProviderUsage::default();
-        let mut saw_usage = false;
+        let mut open_tool_calls = BTreeSet::new();
+        let mut usage: Option<ProviderUsage> = None;
         let mut stop_reason = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
-            let payload: Value =
-                serde_json::from_str(event).context("parse Anthropic stream event")?;
-            match payload.get("type").and_then(Value::as_str) {
-                Some("message_start") => {
+        let mut saw_message_start = false;
+        let mut saw_message_stop = false;
+        stream_anthropic_sse(response, |sse_event, data| {
+            if sse_event == "error" {
+                let message = serde_json::from_str::<Value>(data)
+                    .map(|payload| anthropic_error(&payload))
+                    .unwrap_or_else(|_| data.to_owned());
+                bail!("Anthropic stream error: {message}");
+            }
+            if !sse_event.is_empty() && !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
+                return Ok(());
+            }
+            let payload: Value = serde_json::from_str(data)
+                .with_context(|| format!("parse Anthropic {sse_event} stream event"))?;
+            let event_type = payload
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or(sse_event);
+            if event_type == "error" {
+                bail!("Anthropic stream error: {}", anthropic_error(&payload));
+            }
+            match event_type {
+                "message_start" => {
+                    if saw_message_start {
+                        bail!("Anthropic stream contains multiple message_start events");
+                    }
+                    saw_message_start = true;
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
                         if let Some(raw_usage) = message.get("usage") {
-                            usage.input_tokens = raw_usage
-                                .get("input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default();
-                            usage.cache_read_tokens = raw_usage
-                                .get("cache_read_input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default();
-                            usage.cache_write_tokens = raw_usage
-                                .get("cache_creation_input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default();
-                            saw_usage = true;
+                            update_usage(&mut usage, raw_usage);
                         }
                     }
                 }
-                Some("message_delta") => {
+                "message_delta" => {
                     if let Some(raw_usage) = payload.get("usage") {
-                        usage.output_tokens = raw_usage
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_default();
-                        saw_usage = true;
+                        update_usage(&mut usage, raw_usage);
                     }
-                    stop_reason = payload
+                    if let Some(raw_reason) = payload
                         .get("delta")
                         .and_then(|delta| delta.get("stop_reason"))
                         .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    {
+                        let details = payload
+                            .get("delta")
+                            .and_then(|delta| delta.get("stop_details"));
+                        stop_reason = Some(map_stop_reason(raw_reason, details)?);
+                    }
                 }
-                Some("content_block_start") => {
+                "content_block_start" => {
                     let index = payload
                         .get("index")
                         .and_then(Value::as_u64)
                         .context("Anthropic content block is missing its index")?
                         as usize;
-                    if let Some(block) = payload.get("content_block").filter(|block| {
-                        block.get("type").and_then(Value::as_str) == Some("tool_use")
-                    }) {
-                        let id = block
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .context("Anthropic tool use is missing its ID")?;
-                        let name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .context("Anthropic tool use is missing its name")?;
-                        let initial = block
-                            .get("input")
-                            .filter(|value| {
-                                !value.as_object().is_some_and(|object| object.is_empty())
-                            })
-                            .map(Value::to_string)
-                            .unwrap_or_default();
-                        calls.insert(
-                            index,
-                            PartialToolCall {
-                                id: id.to_owned(),
-                                name: name.to_owned(),
-                                arguments: initial,
-                            },
-                        );
+                    if let Some(block) = payload.get("content_block") {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let id = block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .context("Anthropic tool use is missing its ID")?;
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .context("Anthropic tool use is missing its name")?;
+                                let initial = block
+                                    .get("input")
+                                    .filter(|value| {
+                                        !value.as_object().is_some_and(|object| object.is_empty())
+                                    })
+                                    .map(Value::to_string)
+                                    .unwrap_or_default();
+                                if calls
+                                    .insert(
+                                        index,
+                                        PartialToolCall {
+                                            id: id.to_owned(),
+                                            name: if is_oauth_token {
+                                                local_tool_name(name, tools)
+                                            } else {
+                                                name.to_owned()
+                                            },
+                                            arguments: initial,
+                                        },
+                                    )
+                                    .is_some()
+                                {
+                                    bail!("Anthropic reused tool content block index {index}");
+                                }
+                                open_tool_calls.insert(index);
+                            }
+                            Some("text") => {
+                                if let Some(initial_text) =
+                                    block.get("text").and_then(Value::as_str)
+                                    && !initial_text.is_empty()
+                                {
+                                    text.push_str(initial_text);
+                                    on_text(initial_text)?;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                Some("content_block_delta") => {
+                "content_block_delta" => {
                     let index = payload
                         .get("index")
                         .and_then(Value::as_u64)
@@ -155,6 +246,11 @@ impl AnthropicProvider {
                             }
                         }
                         Some("input_json_delta") => {
+                            if !open_tool_calls.contains(&index) {
+                                bail!(
+                                    "Anthropic sent tool JSON for unopened content block {index}"
+                                );
+                            }
                             let partial = calls
                                 .get_mut(&index)
                                 .context("Anthropic sent tool JSON before its tool_use block")?;
@@ -167,35 +263,48 @@ impl AnthropicProvider {
                         _ => {}
                     }
                 }
-                Some("error") => bail!(
-                    "Anthropic stream error: {}",
-                    payload.get("error").unwrap_or(&payload)
-                ),
+                "content_block_stop" => {
+                    let index = payload
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .context("Anthropic content block stop is missing its index")?
+                        as usize;
+                    open_tool_calls.remove(&index);
+                }
+                "message_stop" => saw_message_stop = true,
                 _ => {}
             }
             Ok(())
         })
         .await?;
+        if !saw_message_start {
+            bail!("Anthropic stream ended before message_start");
+        }
+        if !saw_message_stop {
+            bail!("Anthropic stream ended before message_stop");
+        }
+        if !open_tool_calls.is_empty() {
+            bail!("Anthropic stream ended with an unfinished tool_use content block");
+        }
+        let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
         let tool_calls = calls
             .into_values()
             .map(PartialToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
-        usage.total_tokens = usage
-            .input_tokens
-            .saturating_add(usage.output_tokens)
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_write_tokens);
+        if let Some(usage) = &mut usage {
+            update_total_tokens(usage);
+        }
         Ok(Completion {
             text,
             tool_calls,
-            usage: saw_usage.then_some(usage),
-            stop_reason,
+            usage,
+            stop_reason: Some(stop_reason),
             response_id,
         })
     }
 }
 
-fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
+fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < messages.len() {
@@ -212,9 +321,21 @@ fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
                     content.push(json!({"type": "text", "text": text}));
                 }
                 for call in tool_calls {
-                    content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": call.input}));
+                    let name = if is_oauth_token {
+                        claude_code_tool_name(&call.name)
+                    } else {
+                        call.name.clone()
+                    };
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": normalize_tool_call_id(&call.id),
+                        "name": name,
+                        "input": call.input
+                    }));
                 }
-                result.push(json!({"role": "assistant", "content": content}));
+                if !content.is_empty() {
+                    result.push(json!({"role": "assistant", "content": content}));
+                }
                 index += 1;
             }
             Message::ToolResult { .. } => {
@@ -226,7 +347,12 @@ fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
                     ..
                 }) = messages.get(index)
                 {
-                    content.push(json!({"type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error}));
+                    content.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": normalize_tool_call_id(id),
+                        "content": output,
+                        "is_error": is_error
+                    }));
                     index += 1;
                 }
                 result.push(json!({"role": "user", "content": content}));
@@ -234,6 +360,237 @@ fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
         }
     }
     result
+}
+
+fn add_conversation_cache_control(messages: &mut [Value]) {
+    let Some(last_message) = messages.last_mut() else {
+        return;
+    };
+    if last_message.get("role").and_then(Value::as_str) != Some("user") {
+        return;
+    }
+    let Some(content) = last_message.get_mut("content") else {
+        return;
+    };
+    match content {
+        Value::String(text) => {
+            *content = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        }
+        Value::Array(blocks) => {
+            if let Some(last_block) = blocks.last_mut()
+                && let Some(block) = last_block.as_object_mut()
+            {
+                block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_tool_call_id(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
+}
+
+fn claude_code_tool_name(name: &str) -> String {
+    const TOOLS: &[&str] = &[
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Grep",
+        "Glob",
+        "AskUserQuestion",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "KillShell",
+        "NotebookEdit",
+        "Skill",
+        "Task",
+        "TaskOutput",
+        "TodoWrite",
+        "WebFetch",
+        "WebSearch",
+    ];
+    TOOLS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(name))
+        .map(|candidate| (*candidate).to_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn local_tool_name(name: &str, tools: &[ToolSpec]) -> String {
+    tools
+        .iter()
+        .find(|tool| tool.name.eq_ignore_ascii_case(name))
+        .map(|tool| tool.name.to_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
+    let current = usage.get_or_insert_with(ProviderUsage::default);
+    if let Some(count) = raw.get("input_tokens").and_then(Value::as_u64) {
+        current.input_tokens = count;
+    }
+    if let Some(count) = raw.get("output_tokens").and_then(Value::as_u64) {
+        current.output_tokens = count;
+    }
+    if let Some(count) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        current.cache_read_tokens = count;
+    }
+    if let Some(count) = raw
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        current.cache_write_tokens = count;
+    } else if let Some(cache_creation) = raw.get("cache_creation") {
+        let five_minute = cache_creation
+            .get("ephemeral_5m_input_tokens")
+            .and_then(Value::as_u64);
+        let one_hour = cache_creation
+            .get("ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64);
+        if five_minute.is_some() || one_hour.is_some() {
+            current.cache_write_tokens = five_minute
+                .unwrap_or_default()
+                .saturating_add(one_hour.unwrap_or_default());
+        }
+    }
+    update_total_tokens(current);
+}
+
+fn update_total_tokens(usage: &mut ProviderUsage) {
+    usage.total_tokens = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+}
+
+fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<String> {
+    match reason {
+        "end_turn" | "pause_turn" | "stop_sequence" => Ok("stop".to_owned()),
+        "max_tokens" => Ok("length".to_owned()),
+        "tool_use" => Ok("toolUse".to_owned()),
+        "refusal" => {
+            let explanation = details
+                .and_then(|details| details.get("explanation"))
+                .and_then(Value::as_str)
+                .filter(|explanation| !explanation.is_empty())
+                .unwrap_or("The model refused to complete the request");
+            bail!("Anthropic refusal: {explanation}");
+        }
+        "sensitive" => bail!("Anthropic stopped with reason: sensitive"),
+        other => bail!("Unhandled Anthropic stop reason: {other}"),
+    }
+}
+
+fn anthropic_error(payload: &Value) -> String {
+    payload
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload.to_string())
+}
+
+async fn stream_anthropic_sse<F>(mut response: Response, mut on_event: F) -> Result<()>
+where
+    F: FnMut(&str, &str) -> Result<()>,
+{
+    let mut buffer = Vec::new();
+    let mut event_name = None;
+    let mut data_lines = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("read Anthropic stream")? {
+        buffer.extend_from_slice(&chunk);
+        while let Some(line) = take_sse_line(&mut buffer, false) {
+            let line = String::from_utf8_lossy(&line);
+            process_sse_line(&line, &mut event_name, &mut data_lines, &mut on_event)?;
+        }
+    }
+    while let Some(line) = take_sse_line(&mut buffer, true) {
+        let line = String::from_utf8_lossy(&line);
+        process_sse_line(&line, &mut event_name, &mut data_lines, &mut on_event)?;
+    }
+    dispatch_sse_event(&mut event_name, &mut data_lines, &mut on_event)
+}
+
+fn take_sse_line(buffer: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
+    for index in 0..buffer.len() {
+        let byte = buffer[index];
+        if byte == b'\n' {
+            let line = buffer.drain(..index).collect();
+            buffer.drain(..1);
+            return Some(line);
+        }
+        if byte == b'\r' {
+            if index + 1 == buffer.len() && !eof {
+                return None;
+            }
+            let delimiter_len = usize::from(buffer.get(index + 1) == Some(&b'\n')) + 1;
+            let line = buffer.drain(..index).collect();
+            buffer.drain(..delimiter_len);
+            return Some(line);
+        }
+    }
+    if eof && !buffer.is_empty() {
+        return Some(std::mem::take(buffer));
+    }
+    None
+}
+
+fn process_sse_line<F>(
+    line: &str,
+    event_name: &mut Option<String>,
+    data_lines: &mut Vec<String>,
+    on_event: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str, &str) -> Result<()>,
+{
+    if line.is_empty() {
+        return dispatch_sse_event(event_name, data_lines, on_event);
+    }
+    if line.starts_with(':') {
+        return Ok(());
+    }
+    let (field, value) = line.split_once(':').unwrap_or((line, ""));
+    let value = value.strip_prefix(' ').unwrap_or(value);
+    match field {
+        "event" => *event_name = Some(value.to_owned()),
+        "data" => data_lines.push(value.to_owned()),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn dispatch_sse_event<F>(
+    event_name: &mut Option<String>,
+    data_lines: &mut Vec<String>,
+    on_event: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str, &str) -> Result<()>,
+{
+    if event_name.is_some() || !data_lines.is_empty() {
+        let data = data_lines.join("\n");
+        on_event(event_name.as_deref().unwrap_or(""), &data)?;
+    }
+    *event_name = None;
+    data_lines.clear();
+    Ok(())
 }
 
 struct PartialToolCall {
