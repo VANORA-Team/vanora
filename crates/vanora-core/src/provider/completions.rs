@@ -1,14 +1,15 @@
 //! OpenAI Chat Completions API streaming adapter.
 
-use std::collections::BTreeMap;
-
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderUsage,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
-use super::{check_response, openai_chat_usage, stream_sse};
+use super::stream_sse;
 
 /// Native adapter for providers that implement OpenAI Chat Completions.
 ///
@@ -92,8 +93,7 @@ impl OpenAiCompletionsProvider {
                     "function": {
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": tool.input_schema,
-                        "strict": false
+                        "parameters": tool.input_schema
                     }
                 })
             })
@@ -117,10 +117,10 @@ impl OpenAiCompletionsProvider {
             .send()
             .await
             .context("send OpenAI Chat Completions request")?;
-        let response = check_response(response).await?;
+        let response = check_completions_response(response).await?;
 
         let mut text = String::new();
-        let mut streamed_calls = BTreeMap::<u64, StreamedToolCall>::new();
+        let mut streamed_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
@@ -132,9 +132,12 @@ impl OpenAiCompletionsProvider {
             let payload: Value = serde_json::from_str(event)
                 .context("parse OpenAI Chat Completions stream chunk")?;
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
-                bail!("OpenAI Chat Completions stream error: {error}");
+                bail!(
+                    "OpenAI Chat Completions stream error: {}",
+                    provider_error_message(error)
+                );
             }
-            if let Some(reported_usage) = payload.get("usage").and_then(openai_chat_usage) {
+            if let Some(reported_usage) = payload.get("usage").and_then(parse_chat_usage) {
                 usage = Some(reported_usage);
             }
             if response_id.is_none() {
@@ -149,8 +152,19 @@ impl OpenAiCompletionsProvider {
                 return Ok(());
             };
 
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+            {
                 finish_reason = Some(reason.to_owned());
+            }
+            if usage.is_none()
+                && let Some(reported_usage) = choice.get("usage").and_then(parse_chat_usage)
+            {
+                // Some OpenAI-compatible providers put usage on each choice
+                // instead of the final top-level chunk.
+                usage = Some(reported_usage);
             }
 
             let Some(delta) = choice.get("delta") else {
@@ -177,20 +191,22 @@ impl OpenAiCompletionsProvider {
         })
         .await?;
 
-        let reason = finish_reason
+        let raw_reason = finish_reason
             .as_deref()
             .context("OpenAI Chat Completions stream ended without finish_reason")?;
-        match reason {
-            "stop" | "end" | "length" | "tool_calls" | "function_call" => {}
+        let reason = match raw_reason {
+            "stop" | "end" => "stop",
+            "length" => "length",
+            "tool_calls" | "function_call" => "toolUse",
             "content_filter" | "network_error" => {
-                bail!("OpenAI Chat Completions finished with reason {reason:?}");
+                bail!("OpenAI Chat Completions finished with reason {raw_reason:?}");
             }
             other => bail!("unknown OpenAI Chat Completions finish_reason {other:?}"),
-        }
+        };
 
         let tool_calls = streamed_calls
             .into_iter()
-            .map(|(index, call)| finish_tool_call(index, call))
+            .map(finish_tool_call)
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Completion {
@@ -205,26 +221,67 @@ impl OpenAiCompletionsProvider {
 
 #[derive(Default)]
 struct StreamedToolCall {
+    index: Option<u64>,
+    order: usize,
     id: String,
     name: String,
     arguments: String,
 }
 
-fn merge_tool_delta(calls: &mut BTreeMap<u64, StreamedToolCall>, delta: &Value) -> Result<()> {
-    let index = delta
-        .get("index")
-        .and_then(Value::as_u64)
-        .context("OpenAI Chat Completions tool call delta is missing its index")?;
+fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<()> {
+    let delta_object = delta
+        .as_object()
+        .context("OpenAI Chat Completions tool call delta is not an object")?;
+    let index = delta.get("index").and_then(Value::as_u64);
+    let id = delta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     if let Some(kind) = delta.get("type").and_then(Value::as_str)
         && kind != "function"
     {
         bail!("unsupported OpenAI Chat Completions tool type {kind:?}");
     }
+    if delta_object.contains_key("custom") {
+        bail!("custom OpenAI Chat Completions tools are not supported by the shared tool format");
+    }
 
-    let call = calls.entry(index).or_default();
-    if let Some(id) = delta.get("id").and_then(Value::as_str)
-        && !id.is_empty()
+    let by_index = index.and_then(|index| calls.iter().position(|call| call.index == Some(index)));
+    let by_id = id.and_then(|id| calls.iter().position(|call| call.id == id));
+    if let (Some(by_index), Some(by_id)) = (by_index, by_id)
+        && by_index != by_id
     {
+        bail!("OpenAI Chat Completions tool call index and id refer to different calls");
+    }
+    let position = by_index
+        .or(by_id)
+        .or_else(|| (index.is_none() && id.is_none() && calls.len() == 1).then_some(0));
+    let position = match position {
+        Some(position) => position,
+        None if index.is_none() && id.is_none() => {
+            bail!("OpenAI Chat Completions tool call delta is missing its index and id")
+        }
+        None => {
+            let order = calls.len();
+            calls.push(StreamedToolCall {
+                index,
+                order,
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            order
+        }
+    };
+
+    let call = &mut calls[position];
+    if let Some(index) = index {
+        call.index = Some(index);
+    }
+    if let Some(id) = id {
+        if !call.id.is_empty() && call.id != id {
+            bail!("OpenAI Chat Completions tool call id changed during streaming");
+        }
         call.id = id.to_owned();
     }
     if let Some(function) = delta.get("function") {
@@ -245,23 +302,113 @@ fn merge_tool_delta(calls: &mut BTreeMap<u64, StreamedToolCall>, delta: &Value) 
     Ok(())
 }
 
-fn finish_tool_call(index: u64, call: StreamedToolCall) -> Result<ToolCall> {
+fn finish_tool_call(call: StreamedToolCall) -> Result<ToolCall> {
     if call.id.is_empty() {
-        bail!("OpenAI Chat Completions tool call {index} is missing its id");
+        bail!(
+            "OpenAI Chat Completions tool call {} is missing its id",
+            call.order
+        );
     }
     if call.name.is_empty() {
-        bail!("OpenAI Chat Completions tool call {index} is missing its function name");
+        bail!(
+            "OpenAI Chat Completions tool call {} is missing its function name",
+            call.order
+        );
     }
     let arguments = if call.arguments.is_empty() {
         "{}"
     } else {
         &call.arguments
     };
-    let input = serde_json::from_str(arguments)
-        .with_context(|| format!("parse OpenAI Chat Completions tool call {index} arguments"))?;
+    let input = serde_json::from_str(arguments).with_context(|| {
+        format!(
+            "parse OpenAI Chat Completions tool call {} arguments",
+            call.order
+        )
+    })?;
     Ok(ToolCall {
         id: call.id,
         name: call.name,
         input,
+    })
+}
+
+async fn check_completions_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .map(provider_error_message)
+        })
+        .filter(|message| !message.is_empty())
+        .unwrap_or(body);
+    bail!("OpenAI Chat Completions request failed with HTTP {status}: {detail}")
+}
+
+fn provider_error_message(error: &Value) -> String {
+    let mut message = if let Some(message) = error.as_str() {
+        message.to_owned()
+    } else if let Some(message) = error.get("message").and_then(Value::as_str) {
+        let kind = error
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("code").and_then(Value::as_str));
+        match kind {
+            Some(kind) if !kind.is_empty() => format!("{message} ({kind})"),
+            _ => message.to_owned(),
+        }
+    } else {
+        error.to_string()
+    };
+    if let Some(raw) = error
+        .get("metadata")
+        .and_then(|metadata| metadata.get("raw"))
+        .and_then(Value::as_str)
+        && !message.contains(raw)
+    {
+        message.push('\n');
+        message.push_str(raw);
+    }
+    message
+}
+
+fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
+    let prompt_tokens = value.get("prompt_tokens")?.as_u64()?;
+    let output_tokens = value
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let details = value.get("prompt_tokens_details");
+    let cache_read_tokens = details
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .or_else(|| value.get("cached_tokens").and_then(Value::as_u64))
+        .unwrap_or_default();
+    let cache_write_tokens = details
+        .and_then(|details| details.get("cache_write_tokens").and_then(Value::as_u64))
+        .or_else(|| {
+            details.and_then(|details| details.get("cache_creation_tokens").and_then(Value::as_u64))
+        })
+        .unwrap_or_default();
+    let input_tokens = prompt_tokens
+        .saturating_sub(cache_read_tokens)
+        .saturating_sub(cache_write_tokens);
+    Some(ProviderUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens: input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens),
     })
 }
