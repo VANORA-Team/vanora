@@ -92,7 +92,11 @@ impl OpenAiProvider {
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let replay_messages = prepare_responses_messages(messages);
-        let grammar_call_ids = grammar_call_ids(&replay_messages, &grammar_tool_input_properties);
+        let grammar_call_ids = grammar_call_ids(
+            &self.provider,
+            &replay_messages,
+            &grammar_tool_input_properties,
+        );
         let mut input = Vec::with_capacity(replay_messages.len() + 1);
         if !system.is_empty() {
             let instruction_role = if self.supports_reasoning
@@ -151,7 +155,8 @@ impl OpenAiProvider {
                         }));
                     }
                     for call in tool_calls {
-                        let (call_id, item_id) = split_responses_tool_call_id(&call.id);
+                        let (call_id, item_id) =
+                            split_responses_tool_call_id(&self.provider, &call.id);
                         if let Some(input_property) = grammar_tool_input_properties.get(&call.name)
                         {
                             let raw_input =
@@ -183,7 +188,7 @@ impl OpenAiProvider {
                 Message::ToolResult { id, content, .. } => {
                     // Responses tool outputs use call_id; the optional output-item ID is
                     // carried only on the preceding function_call item.
-                    let (call_id, _) = split_responses_tool_call_id(id);
+                    let (call_id, _) = split_responses_tool_call_id(&self.provider, id);
                     let output = if content.trim().is_empty() {
                         "(no tool output)"
                     } else {
@@ -318,6 +323,7 @@ impl OpenAiProvider {
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
         let mut text_delta_indexes = BTreeSet::<usize>::new();
+        let mut active_text_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
@@ -355,11 +361,14 @@ impl OpenAiProvider {
                         let index = event_index(&payload)?;
                         let partial = partial_calls.entry(index).or_default();
                         merge_partial_tool_call(partial, item, &grammar_tool_input_properties)?;
+                    } else if item.get("type").and_then(Value::as_str) == Some("message") {
+                        active_text_indexes.insert(event_index(&payload)?);
                     }
                 }
                 Some("response.output_text.delta") | Some("response.refusal.delta") => {
                     let index = event_index(&payload)?;
-                    if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                    if active_text_indexes.contains(&index)
+                        && let Some(delta) = payload.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
                         text_by_index.entry(index).or_default().push_str(delta);
@@ -451,6 +460,7 @@ impl OpenAiProvider {
                                 calls.insert(index, call);
                             }
                             Some("message") => {
+                                active_text_indexes.remove(&index);
                                 let final_text = response_message_text(item);
                                 set_final_text(
                                     index,
@@ -479,39 +489,6 @@ impl OpenAiProvider {
                     if let Some(raw_usage) = response.get("usage") {
                         usage = openai_responses_usage(raw_usage);
                     }
-                    if let Some(output) = response.get("output").and_then(Value::as_array) {
-                        for (index, item) in output.iter().enumerate() {
-                            match item.get("type").and_then(Value::as_str) {
-                                Some("function_call" | "custom_tool_call") => {
-                                    let partial = partial_calls.remove(&index);
-                                    calls.insert(
-                                        index,
-                                        response_tool_call(
-                                            item,
-                                            partial.as_ref(),
-                                            &grammar_tool_input_properties,
-                                        )?,
-                                    );
-                                }
-                                Some("message") => {
-                                    let final_text = response_message_text(item);
-                                    set_final_text(
-                                        index,
-                                        final_text,
-                                        &mut text_by_index,
-                                        &text_delta_indexes,
-                                        &mut finalized_text_indexes,
-                                        on_text,
-                                    )?;
-                                }
-                                _ => {
-                                    // Reasoning and custom tool output are not representable
-                                    // by the current shared Completion/Message types.
-                                }
-                            }
-                        }
-                    }
-
                     let status = response.get("status").and_then(Value::as_str).unwrap_or(
                         if event_type == "response.incomplete" {
                             "incomplete"
@@ -851,14 +828,11 @@ fn responses_retry_delay(
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(parse_responses_float_prefix)
         .filter(|value| value.is_finite())
         .or_else(|| {
             response.header("retry-after").and_then(|value| {
-                value
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
+                parse_responses_float_prefix(&value)
                     .filter(|seconds| seconds.is_finite())
                     .map(|seconds| seconds * 1000.0)
                     .or_else(|| parse_responses_retry_date_ms(&value))
@@ -878,6 +852,16 @@ fn responses_retry_delay(
         return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
     }
     Ok(responses_backoff_delay(retry_index))
+}
+
+fn parse_responses_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    value
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .rev()
+        .find_map(|end| value[..end].parse::<f64>().ok())
 }
 
 fn responses_backoff_delay(retry_index: u32) -> Duration {
@@ -1784,12 +1768,17 @@ fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error
     }
 }
 
-fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {
-    id.split_once('|')
-        .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
+    if matches!(provider, "openai" | "openai-codex" | "opencode") {
+        id.split_once('|')
+            .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+    } else {
+        (id, None)
+    }
 }
 
 fn grammar_call_ids(
+    provider: &str,
     messages: &[Message],
     grammar_tool_input_properties: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
@@ -1801,7 +1790,11 @@ fn grammar_call_ids(
         })
         .flatten()
         .filter(|call| grammar_tool_input_properties.contains_key(&call.name))
-        .map(|call| split_responses_tool_call_id(&call.id).0.to_owned())
+        .map(|call| {
+            split_responses_tool_call_id(provider, &call.id)
+                .0
+                .to_owned()
+        })
         .collect()
 }
 
@@ -1830,7 +1823,10 @@ fn normalize_responses_item_id(id: &str) -> String {
 }
 
 fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
-    let reported_input_tokens = value.get("input_tokens")?.as_u64()?;
+    let reported_input_tokens = value
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     let output_tokens = value
         .get("output_tokens")
         .and_then(Value::as_u64)
@@ -1855,7 +1851,7 @@ fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
         total_tokens: value
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| reported_input_tokens.saturating_add(output_tokens)),
+            .unwrap_or_default(),
     })
 }
 
@@ -1879,6 +1875,7 @@ fn response_error(response: &Value) -> String {
         .get("incomplete_details")
         .and_then(|details| details.get("reason"))
         .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
     {
         return format!("incomplete: {reason}");
     }
