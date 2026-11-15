@@ -1,7 +1,8 @@
 //! Cloudflare Workers AI's REST envelope for System One classifiers.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -109,7 +110,7 @@ async fn classify_request(
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                if retry_index >= max_retries || error.is_builder() {
+                if retry_index >= max_retries {
                     return Err(ClassifierError::new(error.to_string()));
                 }
                 pause_before_retry(retry_index, None, options.max_retry_delay, None)
@@ -121,13 +122,36 @@ async fn classify_request(
         };
 
         if response.status().is_success() {
-            let body_text = response
-                .text()
-                .await
-                .map_err(|error| ClassifierError::new(format!("read {LABEL} response: {error}")))?;
-            break serde_json::from_str::<Value>(&body_text).map_err(|error| {
-                ClassifierError::new(format!("parse {LABEL} response: {error}"))
-            })?;
+            let body_text = match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    if retry_index >= max_retries {
+                        return Err(ClassifierError::new(format!(
+                            "read {LABEL} response: {error}"
+                        )));
+                    }
+                    pause_before_retry(retry_index, None, options.max_retry_delay, None)
+                        .await
+                        .map_err(ClassifierError::new)?;
+                    retry_index += 1;
+                    continue;
+                }
+            };
+            match serde_json::from_str::<Value>(&body_text) {
+                Ok(body) => break body,
+                Err(error) => {
+                    if retry_index >= max_retries {
+                        return Err(ClassifierError::new(format!(
+                            "parse {LABEL} response: {error}"
+                        )));
+                    }
+                    pause_before_retry(retry_index, None, options.max_retry_delay, None)
+                        .await
+                        .map_err(ClassifierError::new)?;
+                    retry_index += 1;
+                    continue;
+                }
+            }
         }
 
         let status = response.status();
@@ -137,7 +161,21 @@ async fn classify_request(
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok());
         let retry_override = retry_override.map(str::to_owned);
-        let body_text = response.text().await.unwrap_or_default().trim().to_owned();
+        let body_text = match response.text().await {
+            Ok(body) => body.trim().to_owned(),
+            Err(error) => {
+                if retry_index >= max_retries {
+                    return Err(ClassifierError::new(format!(
+                        "read {LABEL} response: {error}"
+                    )));
+                }
+                pause_before_retry(retry_index, None, options.max_retry_delay, None)
+                    .await
+                    .map_err(ClassifierError::new)?;
+                retry_index += 1;
+                continue;
+            }
+        };
         let message = format_http_error(status, &body_text);
         if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
             return Err(ClassifierError::new(message));
@@ -195,8 +233,9 @@ fn endpoint(base_url: &str, options: &ClassifierOptions) -> Result<Url, Classifi
         let account_id = options
             .env
             .get("CLOUDFLARE_ACCOUNT_ID")
-            .filter(|value| !value.is_empty())
             .cloned()
+            .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 ClassifierError::new(
                     "Cloudflare Workers AI requires CLOUDFLARE_ACCOUNT_ID in provider env or a resolved account URL",
@@ -498,7 +537,7 @@ fn parse_answers(
                 let choice = answer
                     .get("choice")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{LABEL} returned an invalid choice for {id}"))?;
+                    .ok_or_else(|| format!("{LABEL} did not return a choice answer for {id}"))?;
                 let probabilities = answer
                     .get("probabilities")
                     .and_then(Value::as_object)
@@ -562,24 +601,89 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_f64)
+        .and_then(parse_finite_f64)
     {
         return Some(Duration::from_secs_f64(
-            (millis / 1000.0).min(u64::MAX as f64 - 1.0),
+            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
         ));
     }
-    headers
+    let value = headers
         .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_nonnegative_f64)
-        .map(|seconds| Duration::from_secs_f64(seconds.min(u64::MAX as f64 - 1.0)))
+        .and_then(|value| value.to_str().ok())?;
+    if let Some(seconds) = parse_finite_f64(value) {
+        Some(Duration::from_secs_f64(
+            seconds.max(0.0).min(u64::MAX as f64 - 1.0),
+        ))
+    } else {
+        parse_http_date_delay(value)
+    }
 }
 
-fn parse_nonnegative_f64(value: &str) -> Option<f64> {
+fn parse_finite_f64(value: &str) -> Option<f64> {
     value
+        .trim()
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value >= 0.0)
+        .filter(|value| value.is_finite())
+}
+
+fn parse_http_date_delay(value: &str) -> Option<Duration> {
+    let (_, date) = value.split_once(',')?;
+    let fields = date.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 || fields[4] != "GMT" {
+        return None;
+    }
+    let day = fields[0].parse::<u32>().ok()?;
+    let month = match fields[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = fields[2].parse::<i64>().ok()?;
+    let mut time = fields[3].split(':');
+    let hour = time.next()?.parse::<u32>().ok()?;
+    let minute = time.next()?.parse::<u32>().ok()?;
+    let second = time.next()?.parse::<u32>().ok()?;
+    if !(1601..=9999).contains(&year)
+        || day == 0
+        || day > 31
+        || time.next().is_some()
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let timestamp = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second.min(59));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(Duration::from_secs_f64((timestamp as f64 - now).max(0.0)))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn pause_before_retry(
@@ -592,9 +696,18 @@ fn pause_before_retry(
         let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
         let delay = retry_after.unwrap_or_else(|| {
             let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
-            Duration::from_secs_f64(seconds.min(8.0))
+            // pi-ai applies up to 25% downward jitter to exponential backoff.
+            let mut hasher = RandomState::new().build_hasher();
+            retry_index.hash(&mut hasher);
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .hash(&mut hasher);
+            let jitter = hasher.finish() as f64 / u64::MAX as f64;
+            Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
         });
-        if !max_delay.is_zero() && delay > max_delay {
+        if retry_after.is_some() && !max_delay.is_zero() && delay > max_delay {
             let suffix = provider_error_message
                 .map(|message| format!(". {message}"))
                 .unwrap_or_default();
