@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Url, header::HeaderMap};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpStream,
     sync::Mutex,
@@ -70,6 +71,7 @@ struct CodexWebSocketState {
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct CodexWebSocketCacheKey {
     provider_key: usize,
+    credential_fingerprint: [u8; 32],
     account_id: String,
     session_id: Option<String>,
 }
@@ -267,7 +269,7 @@ impl OpenAiCodexResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let shared_state = self.shared_websocket_state(account_id, session_id);
+        let shared_state = self.shared_websocket_state(api_key, account_id, session_id);
         let mut state = shared_state.lock().await;
         let now = Instant::now();
         if state.socket.is_some()
@@ -541,11 +543,13 @@ impl OpenAiCodexResponsesProvider {
 
     fn shared_websocket_state(
         &self,
+        api_key: &str,
         account_id: &str,
         session_id: Option<&str>,
     ) -> Arc<Mutex<CodexWebSocketState>> {
         let key = CodexWebSocketCacheKey {
             provider_key: self.api_key.as_ptr() as usize,
+            credential_fingerprint: Sha256::digest(api_key.as_bytes()).into(),
             account_id: account_id.to_owned(),
             session_id: session_id.map(str::to_owned),
         };
