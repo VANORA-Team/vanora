@@ -1,6 +1,9 @@
 //! Anthropic Messages streaming adapter.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
@@ -10,16 +13,17 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderRequestOptions, ProviderResponse,
-    ProviderUsage, StandardUserAgent, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    StandardUserAgent, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
-
-use super::check_response;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const CLAUDE_CODE_VERSION: &str = "2.1.322";
 const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
+const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
+const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
     "message_start",
@@ -226,27 +230,107 @@ impl AnthropicProvider {
                 request_headers.insert(name, value);
             }
         }
-        let mut request = self.client.post(endpoint).headers(request_headers);
-        if let Some(timeout_ms) = options.timeout_ms {
-            request = request.timeout(Duration::from_millis(timeout_ms));
-        } else {
-            // The Anthropic SDK used by Pi defaults to a ten-minute request
-            // timeout. Reqwest otherwise waits indefinitely.
-            request = request.timeout(Duration::from_secs(10 * 60));
+        // reqwest's `.json()` adds this default after headers are merged. Add it
+        // explicitly so the injected transport sees the same wire request.
+        if !request_headers.contains_key("content-type") {
+            insert_anthropic_header(&mut request_headers, "content-type", "application/json")?;
         }
-        let send = request.json(&request_body).send();
-        let response = match options.signal.as_ref() {
-            Some(signal) => tokio::select! {
-                biased;
-                _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                response = send => response.context("send Anthropic request")?,
-            },
-            None => send.await.context("send Anthropic request")?,
+        let body = serde_json::to_vec(&request_body).context("encode Anthropic request")?;
+        let timeout_ms = options.timeout_ms.unwrap_or(ANTHROPIC_DEFAULT_TIMEOUT_MS);
+        let timeout = Duration::from_millis(timeout_ms);
+        let wire_headers = anthropic_wire_headers(&request_headers)?;
+        let max_retries = options.max_retries.unwrap_or_default();
+        let mut retry_index = 0;
+        let mut response = loop {
+            if options
+                .signal
+                .as_ref()
+                .is_some_and(crate::CancellationToken::is_cancelled)
+            {
+                bail!("Anthropic request was aborted");
+            }
+
+            let attempt = if let Some(transport) = options.http_transport.as_ref() {
+                let send = transport.send(ProviderHttpRequest {
+                    method: ProviderHttpMethod::Post,
+                    url: endpoint.clone(),
+                    headers: wire_headers.clone(),
+                    body: Some(body.clone()),
+                    timeout_ms: Some(timeout_ms),
+                });
+                let result = match options.signal.as_ref() {
+                    Some(signal) => tokio::select! {
+                        biased;
+                        _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                        result = tokio::time::timeout(timeout, send) => result,
+                    },
+                    None => tokio::time::timeout(timeout, send).await,
+                };
+                match result {
+                    Ok(Ok(response)) => Ok(AnthropicResponse::Injected(response)),
+                    Ok(Err(error)) => Err((error, true)),
+                    Err(_) => Err((anyhow::anyhow!("Anthropic request timed out"), true)),
+                }
+            } else {
+                let send = self
+                    .client
+                    .post(&endpoint)
+                    .headers(request_headers.clone())
+                    .body(body.clone())
+                    .timeout(timeout)
+                    .send();
+                let result = match options.signal.as_ref() {
+                    Some(signal) => tokio::select! {
+                        biased;
+                        _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                        result = send => result,
+                    },
+                    None => send.await,
+                };
+                match result {
+                    Ok(response) => Ok(AnthropicResponse::Reqwest(response)),
+                    Err(error) => {
+                        let retryable = !error.is_builder();
+                        Err((error.context("send Anthropic request"), retryable))
+                    }
+                }
+            };
+
+            match attempt {
+                Ok(response) if response.is_retryable() && retry_index < max_retries => {
+                    let delay = anthropic_retry_delay(&response, retry_index, options)?;
+                    retry_index += 1;
+                    sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+                }
+                Ok(response) => break response,
+                Err((error, retryable)) if retryable && retry_index < max_retries => {
+                    let delay = anthropic_backoff_delay(retry_index);
+                    retry_index += 1;
+                    sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+                    let _ = error;
+                }
+                Err((error, _)) => return Err(error),
+            }
         };
         if let Some(hook) = options.on_response.as_ref() {
-            hook(&anthropic_response(&response), &call_context).await?;
+            hook(&response.metadata(), &call_context).await?;
         }
-        let response = check_response(response).await?;
+        if !(200..300).contains(&response.status()) {
+            let status = response.status();
+            let body = match response.read_all_body(options.signal.as_ref()).await {
+                Ok(body) => body,
+                Err(error)
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(crate::CancellationToken::is_cancelled) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => String::new(),
+            };
+            bail!("provider returned HTTP {status}: {body}");
+        }
         let mut text = String::new();
         let mut calls = Vec::<PartialToolCall>::new();
         let mut open_blocks = BTreeMap::<usize, OpenBlock>::new();
@@ -848,19 +932,235 @@ fn has_auth_header(headers: Option<&crate::ProviderHeaders>) -> bool {
     })
 }
 
-fn anthropic_response(response: &Response) -> ProviderResponse {
-    ProviderResponse {
-        status: response.status().as_u16(),
-        headers: response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
+enum AnthropicResponse {
+    Reqwest(Response),
+    Injected(ProviderHttpResponse),
+}
+
+impl AnthropicResponse {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Reqwest(response) => response.status().as_u16(),
+            Self::Injected(response) => response.metadata.status,
+        }
+    }
+
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+            Self::Injected(response) => ProviderResponse {
+                status: response.metadata.status,
+                headers: response
+                    .metadata
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+            },
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Reqwest(response) => response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            Self::Injected(response) => response
+                .metadata
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    fn is_retryable(&self) -> bool {
+        match self.header("x-should-retry").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => matches!(self.status(), 408 | 409 | 429) || self.status() >= 500,
+        }
+    }
+
+    async fn next_chunk(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<Vec<u8>>> {
+        let next = async {
+            match self {
+                Self::Reqwest(response) => response
+                    .chunk()
+                    .await
+                    .context("read Anthropic stream")
+                    .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+                Self::Injected(response) => response
+                    .body
+                    .next_chunk()
+                    .await
+                    .transpose()
+                    .context("read injected Anthropic stream"),
+            }
+        };
+        match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                chunk = next => chunk,
+            },
+            None => next.await,
+        }
+    }
+
+    async fn read_all_body(&mut self, signal: Option<&crate::CancellationToken>) -> Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk(signal).await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+fn anthropic_wire_headers(headers: &HeaderMap) -> Result<BTreeMap<String, String>> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            value
+                .to_str()
+                .with_context(|| format!("invalid Anthropic request header {name}"))
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn anthropic_retry_delay(
+    response: &AnthropicResponse,
+    retry_index: u32,
+    options: &ProviderRequestOptions,
+) -> Result<Duration> {
+    let requested_ms = response
+        .header("retry-after-ms")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .or_else(|| {
+            response.header("retry-after").and_then(|value| {
                 value
-                    .to_str()
+                    .trim()
+                    .parse::<f64>()
                     .ok()
-                    .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+                    .filter(|seconds| seconds.is_finite())
+                    .map(|seconds| seconds * 1000.0)
+                    .or_else(|| parse_anthropic_retry_date_ms(&value))
             })
-            .collect(),
+        });
+    if let Some(requested_ms) = requested_ms {
+        let max_delay_ms = options
+            .max_retry_delay_ms
+            .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
+        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+            bail!(
+                "server requested {}s retry delay (max: {}s). Anthropic request returned HTTP {}",
+                (requested_ms / 1000.0).ceil() as u64,
+                max_delay_ms.div_ceil(1000),
+                response.status()
+            );
+        }
+        return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
+    }
+    Ok(anthropic_backoff_delay(retry_index))
+}
+
+fn anthropic_backoff_delay(retry_index: u32) -> Duration {
+    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
+    let clock_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
+    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
+}
+
+fn parse_anthropic_retry_date_ms(value: &str) -> Option<f64> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1_i64,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut time_parts = parts.next()?.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    if parts.next()? != "GMT"
+        || time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+async fn sleep_anthropic_retry(
+    duration: Duration,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<()> {
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+            _ = tokio::time::sleep(duration) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }
     }
 }
 
@@ -962,7 +1262,7 @@ fn anthropic_error(payload: &Value) -> String {
 }
 
 async fn stream_anthropic_sse<F>(
-    mut response: Response,
+    mut response: AnthropicResponse,
     signal: Option<&crate::CancellationToken>,
     options: &ProviderRequestOptions,
     call_context: &ProviderCallContext,
@@ -975,14 +1275,7 @@ where
     let mut event_name = None;
     let mut data_lines = Vec::new();
     loop {
-        let chunk = match signal {
-            Some(signal) => tokio::select! {
-                biased;
-                _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                chunk = response.chunk() => chunk.context("read Anthropic stream")?,
-            },
-            None => response.chunk().await.context("read Anthropic stream")?,
-        };
+        let chunk = response.next_chunk(signal).await?;
         let Some(chunk) = chunk else { break };
         buffer.extend_from_slice(&chunk);
         while let Some(line) = take_sse_line(&mut buffer, false) {
