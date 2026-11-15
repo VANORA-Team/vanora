@@ -546,6 +546,7 @@ impl AnthropicProvider {
         {
             request_body["metadata"] = json!({"user_id": user_id});
         }
+        let request_body_before_payload_hook = request_body.clone();
 
         let call_context = ProviderCallContext {
             provider: self.provider.clone(),
@@ -692,13 +693,18 @@ impl AnthropicProvider {
                 && has_preferred_strict_tools
                 && anthropic_strict_tool_limit_error(status, &error_body)
                 && let Some(fallback_full_body) = anthropic_preferred_tool_fallback_body(
-                    &request_body,
+                    &request_body_before_payload_hook,
                     &preferred_fallback_schemas,
                 )?
             {
                 strict_fallback_used = true;
                 mark_anthropic_strict_tool_limits_exceeded(options.session_id.as_deref());
                 request_body = fallback_full_body;
+                if let Some(hook) = options.on_payload.as_ref() {
+                    hook(&mut request_body, &call_context).await?;
+                }
+                // Pi rebuilds the downgraded request and invokes onPayload again before retrying.
+                request_body["stream"] = json!(true);
                 if let Some(prepared) = prepared_thread.as_ref() {
                     let mut body = request_body.clone();
                     body["thread"] = json!({"type":"create"});
