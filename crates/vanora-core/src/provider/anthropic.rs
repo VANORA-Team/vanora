@@ -1,7 +1,8 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,6 +12,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
@@ -25,6 +27,8 @@ const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
 const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
+const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
     "message_start",
     "message_delta",
@@ -44,6 +48,329 @@ pub(crate) struct AnthropicProvider {
     pub max_output_tokens: Option<u64>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub compat: Option<Value>,
+}
+
+#[derive(Clone)]
+struct AnthropicThreadEntry {
+    prefix_count: usize,
+    prefix_hash: String,
+    reply_id: String,
+}
+
+#[derive(Clone)]
+enum AnthropicThreadState {
+    Entry(AnthropicThreadEntry),
+    Off,
+}
+
+struct PreparedAnthropicThread {
+    session_id: String,
+    body: Value,
+    /// Full payload after `on_payload`; `body` may contain only a suffix for `continue`.
+    full_body: Value,
+}
+
+enum AnthropicThreadFallback {
+    StartNew,
+    Disable,
+}
+
+static ANTHROPIC_THREAD_STATE: OnceLock<Mutex<HashMap<String, AnthropicThreadState>>> =
+    OnceLock::new();
+
+fn anthropic_thread_state() -> &'static Mutex<HashMap<String, AnthropicThreadState>> {
+    ANTHROPIC_THREAD_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_anthropic_thread_state(session_id: &str, state: AnthropicThreadState) {
+    let mut states = anthropic_thread_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    states.remove(session_id);
+    states.insert(session_id.to_owned(), state);
+    if states.len() > MAX_THREAD_STATE_ENTRIES
+        && let Some(oldest_other_session) = states
+            .keys()
+            .find(|key| key.as_str() != session_id)
+            .cloned()
+    {
+        states.remove(&oldest_other_session);
+    }
+}
+
+fn anthropic_supports_message_threads(base_url: &str, compat: Option<&Value>) -> bool {
+    compat
+        .and_then(|compat| compat.get("supportsMessageThreads"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| base_url.contains("api.anthropic.com"))
+}
+
+fn prepare_anthropic_thread_request(
+    session_id: &str,
+    provider: &str,
+    endpoint: &str,
+    full_body: &Value,
+) -> Result<Option<PreparedAnthropicThread>> {
+    let messages = full_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .context("Anthropic request messages must be an array")?;
+    let mut states = anthropic_thread_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    match states.get(session_id).cloned() {
+        Some(AnthropicThreadState::Off) => Ok(None),
+        Some(AnthropicThreadState::Entry(entry))
+            if messages.len() > entry.prefix_count
+                && hash_anthropic_thread_prefix(
+                    provider,
+                    endpoint,
+                    full_body,
+                    &messages[..entry.prefix_count],
+                )? == entry.prefix_hash =>
+        {
+            // Anthropic consumes a continuation exactly once. Remove it before sending so
+            // simultaneous requests cannot both continue the same server-side reply.
+            states.remove(session_id);
+            let mut body = full_body.clone();
+            let object = body
+                .as_object_mut()
+                .context("Anthropic request payload must be an object")?;
+            object.remove("system");
+            object.remove("tools");
+            object.insert(
+                "messages".to_owned(),
+                Value::Array(messages[entry.prefix_count..].to_vec()),
+            );
+            object.insert(
+                "thread".to_owned(),
+                json!({"type":"continue", "previous_message_id":entry.reply_id}),
+            );
+            Ok(Some(PreparedAnthropicThread {
+                session_id: session_id.to_owned(),
+                body,
+                full_body: full_body.clone(),
+            }))
+        }
+        _ => {
+            let mut body = full_body.clone();
+            body["thread"] = json!({"type":"create"});
+            Ok(Some(PreparedAnthropicThread {
+                session_id: session_id.to_owned(),
+                body,
+                full_body: full_body.clone(),
+            }))
+        }
+    }
+}
+
+fn hash_anthropic_thread_prefix(
+    provider: &str,
+    endpoint: &str,
+    full_body: &Value,
+    messages: &[Value],
+) -> Result<String> {
+    let mut settings = full_body.clone();
+    let object = settings
+        .as_object_mut()
+        .context("Anthropic request payload must be an object")?;
+    object.remove("messages");
+    object.remove("thread");
+    let payload =
+        normalize_anthropic_thread_value(&json!([provider, endpoint, settings, messages]), None);
+    let encoded = serde_json::to_vec(&payload).context("encode Anthropic thread prefix")?;
+    let digest = Sha256::digest(encoded);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn normalize_anthropic_thread_value(value: &Value, key: Option<&str>) -> Value {
+    if key == Some("content")
+        && let Value::String(text) = value
+    {
+        return json!([{"type":"text", "text":text}]);
+    }
+    match value {
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| normalize_anthropic_thread_value(value, None))
+                .collect(),
+        ),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        normalize_anthropic_thread_value(value, Some(key)),
+                    )
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn anthropic_thread_fallback(status: u16, body: &str) -> Option<AnthropicThreadFallback> {
+    let payload = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    let error = payload.get("error");
+    let error_code = error
+        .and_then(|error| error.get("details"))
+        .and_then(|details| details.get("error_code"))
+        .and_then(Value::as_str);
+    match error_code {
+        Some(
+            "thread_not_found"
+            | "thread_already_continued"
+            | "thread_continue_in_flight"
+            | "thread_fingerprint_mismatch",
+        ) => return Some(AnthropicThreadFallback::StartNew),
+        Some("thread_unsupported_request") => return Some(AnthropicThreadFallback::Disable),
+        _ => {}
+    }
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(body);
+    (status == 400 && message.to_ascii_lowercase().contains("thread"))
+        .then_some(AnthropicThreadFallback::Disable)
+}
+
+fn anthropic_reply_message(completion: &Completion, is_oauth_token: bool) -> Option<Value> {
+    let mut content = Vec::new();
+    if !completion.text.trim().is_empty() {
+        content.push(json!({"type":"text", "text":completion.text}));
+    }
+    for call in &completion.tool_calls {
+        content.push(json!({
+            "type":"tool_use",
+            "id":normalize_tool_call_id(&call.id),
+            "name": if is_oauth_token { claude_code_tool_name(&call.name) } else { call.name.clone() },
+            "input":&call.input
+        }));
+    }
+    (!content.is_empty()).then(|| json!({"role":"assistant", "content":content}))
+}
+
+fn record_anthropic_thread_reply(
+    session_id: &str,
+    provider: &str,
+    endpoint: &str,
+    prepared: &PreparedAnthropicThread,
+    completion: &Completion,
+    is_oauth_token: bool,
+) -> Result<()> {
+    let Some(reply_id) = completion.response_id.as_deref() else {
+        return Ok(());
+    };
+    let mut messages = prepared
+        .full_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .context("Anthropic request messages must be an array")?
+        .clone();
+    let Some(reply_message) = anthropic_reply_message(completion, is_oauth_token) else {
+        return Ok(());
+    };
+    messages.push(reply_message);
+    let prefix_hash =
+        hash_anthropic_thread_prefix(provider, endpoint, &prepared.full_body, &messages)?;
+    set_anthropic_thread_state(
+        session_id,
+        AnthropicThreadState::Entry(AnthropicThreadEntry {
+            prefix_count: messages.len(),
+            prefix_hash,
+            reply_id: reply_id.to_owned(),
+        }),
+    );
+    Ok(())
+}
+
+async fn send_anthropic_body(
+    client: &Client,
+    endpoint: &str,
+    request_headers: &HeaderMap,
+    timeout_ms: u64,
+    request_body: &Value,
+    options: &ProviderRequestOptions,
+) -> Result<AnthropicResponse> {
+    let body = serde_json::to_vec(request_body).context("encode Anthropic request")?;
+    let timeout = Duration::from_millis(timeout_ms);
+    let wire_headers = anthropic_wire_headers(request_headers)?;
+    let max_retries = options.max_retries.unwrap_or_default();
+    let mut retry_index = 0;
+    loop {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("Anthropic request was aborted");
+        }
+
+        let attempt = if let Some(transport) = options.http_transport.as_ref() {
+            let send = transport.send(ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: endpoint.to_owned(),
+                headers: wire_headers.clone(),
+                body: Some(body.clone()),
+                timeout_ms: Some(timeout_ms),
+            });
+            let result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                    result = tokio::time::timeout(timeout, send) => result,
+                },
+                None => tokio::time::timeout(timeout, send).await,
+            };
+            match result {
+                Ok(Ok(response)) => Ok(AnthropicResponse::Injected(response)),
+                Ok(Err(error)) => Err((error, true)),
+                Err(_) => Err((anyhow::anyhow!("Anthropic request timed out"), true)),
+            }
+        } else {
+            let send = client
+                .post(endpoint)
+                .headers(request_headers.clone())
+                .body(body.clone())
+                .timeout(timeout)
+                .send();
+            let result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Anthropic request was aborted"),
+                    result = send => result,
+                },
+                None => send.await,
+            };
+            match result {
+                Ok(response) => Ok(AnthropicResponse::Reqwest(response)),
+                Err(error) => {
+                    let retryable = !error.is_builder();
+                    Err((error.context("send Anthropic request"), retryable))
+                }
+            }
+        };
+
+        match attempt {
+            Ok(response) if response.is_retryable() && retry_index < max_retries => {
+                let delay = anthropic_retry_delay(&response, retry_index, options)?;
+                retry_index += 1;
+                sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+            }
+            Ok(response) => return Ok(response),
+            Err((error, retryable)) if retryable && retry_index < max_retries => {
+                let delay = anthropic_backoff_delay(retry_index);
+                retry_index += 1;
+                sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
+                let _ = error;
+            }
+            Err((error, _)) => return Err(error),
+        }
+    }
 }
 
 impl AnthropicProvider {
@@ -172,6 +499,11 @@ impl AnthropicProvider {
         request_body["stream"] = json!(true);
 
         let endpoint = format!("{}/messages", self.base_url);
+        let thread_session_id = (cache_control.is_some()
+            && anthropic_supports_message_threads(&self.base_url, self.compat.as_ref()))
+        .then(|| options.session_id.as_deref())
+        .flatten()
+        .filter(|session_id| !session_id.is_empty());
         let mut request_headers = HeaderMap::new();
         insert_anthropic_header(&mut request_headers, "accept", "application/json")?;
         insert_anthropic_header(&mut request_headers, "anthropic-version", ANTHROPIC_VERSION)?;
@@ -192,11 +524,19 @@ impl AnthropicProvider {
                 &format!("claude-cli/{CLAUDE_CODE_VERSION}"),
             )?;
             insert_anthropic_header(&mut request_headers, "x-app", "cli")?;
-            insert_anthropic_header(&mut request_headers, "anthropic-beta", OAUTH_BETAS)?;
+            let betas = if thread_session_id.is_some() {
+                format!("{OAUTH_BETAS},{MESSAGE_THREADS_BETA}")
+            } else {
+                OAUTH_BETAS.to_owned()
+            };
+            insert_anthropic_header(&mut request_headers, "anthropic-beta", &betas)?;
         } else if !api_key.is_empty() {
             insert_anthropic_header(&mut request_headers, "x-api-key", api_key)?;
         } else if !has_auth_header(options.headers.as_ref()) {
             bail!("No API key for provider: {}", call_context.provider);
+        }
+        if !is_oauth_token && thread_session_id.is_some() {
+            insert_anthropic_header(&mut request_headers, "anthropic-beta", MESSAGE_THREADS_BETA)?;
         }
         if !is_oauth_token {
             for (name, value) in
@@ -235,89 +575,36 @@ impl AnthropicProvider {
         if !request_headers.contains_key("content-type") {
             insert_anthropic_header(&mut request_headers, "content-type", "application/json")?;
         }
-        let body = serde_json::to_vec(&request_body).context("encode Anthropic request")?;
         let timeout_ms = options.timeout_ms.unwrap_or(ANTHROPIC_DEFAULT_TIMEOUT_MS);
-        let timeout = Duration::from_millis(timeout_ms);
-        let wire_headers = anthropic_wire_headers(&request_headers)?;
-        let max_retries = options.max_retries.unwrap_or_default();
-        let mut retry_index = 0;
-        let mut response = loop {
-            if options
-                .signal
-                .as_ref()
-                .is_some_and(crate::CancellationToken::is_cancelled)
-            {
-                bail!("Anthropic request was aborted");
-            }
-
-            let attempt = if let Some(transport) = options.http_transport.as_ref() {
-                let send = transport.send(ProviderHttpRequest {
-                    method: ProviderHttpMethod::Post,
-                    url: endpoint.clone(),
-                    headers: wire_headers.clone(),
-                    body: Some(body.clone()),
-                    timeout_ms: Some(timeout_ms),
-                });
-                let result = match options.signal.as_ref() {
-                    Some(signal) => tokio::select! {
-                        biased;
-                        _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                        result = tokio::time::timeout(timeout, send) => result,
-                    },
-                    None => tokio::time::timeout(timeout, send).await,
-                };
-                match result {
-                    Ok(Ok(response)) => Ok(AnthropicResponse::Injected(response)),
-                    Ok(Err(error)) => Err((error, true)),
-                    Err(_) => Err((anyhow::anyhow!("Anthropic request timed out"), true)),
-                }
+        let mut prepared_thread = if options.disable_continuation != Some(true) {
+            if let Some(session_id) = thread_session_id {
+                prepare_anthropic_thread_request(
+                    session_id,
+                    &self.provider,
+                    &endpoint,
+                    &request_body,
+                )?
             } else {
-                let send = self
-                    .client
-                    .post(&endpoint)
-                    .headers(request_headers.clone())
-                    .body(body.clone())
-                    .timeout(timeout)
-                    .send();
-                let result = match options.signal.as_ref() {
-                    Some(signal) => tokio::select! {
-                        biased;
-                        _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                        result = send => result,
-                    },
-                    None => send.await,
-                };
-                match result {
-                    Ok(response) => Ok(AnthropicResponse::Reqwest(response)),
-                    Err(error) => {
-                        let retryable = !error.is_builder();
-                        Err((error.context("send Anthropic request"), retryable))
-                    }
-                }
-            };
-
-            match attempt {
-                Ok(response) if response.is_retryable() && retry_index < max_retries => {
-                    let delay = anthropic_retry_delay(&response, retry_index, options)?;
-                    retry_index += 1;
-                    sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
-                }
-                Ok(response) => break response,
-                Err((error, retryable)) if retryable && retry_index < max_retries => {
-                    let delay = anthropic_backoff_delay(retry_index);
-                    retry_index += 1;
-                    sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
-                    let _ = error;
-                }
-                Err((error, _)) => return Err(error),
+                None
             }
+        } else {
+            None
         };
-        if let Some(hook) = options.on_response.as_ref() {
-            hook(&response.metadata(), &call_context).await?;
-        }
+        let first_body = prepared_thread
+            .as_ref()
+            .map_or(&request_body, |thread| &thread.body);
+        let mut response = send_anthropic_body(
+            &self.client,
+            &endpoint,
+            &request_headers,
+            timeout_ms,
+            first_body,
+            options,
+        )
+        .await?;
         if !(200..300).contains(&response.status()) {
             let status = response.status();
-            let body = match response.read_all_body(options.signal.as_ref()).await {
+            let error_body = match response.read_all_body(options.signal.as_ref()).await {
                 Ok(body) => body,
                 Err(error)
                     if options
@@ -329,7 +616,69 @@ impl AnthropicProvider {
                 }
                 Err(_) => String::new(),
             };
-            bail!("provider returned HTTP {status}: {body}");
+            let fallback = prepared_thread
+                .as_ref()
+                .and_then(|_| anthropic_thread_fallback(status, &error_body));
+            match fallback {
+                Some(AnthropicThreadFallback::StartNew) => {
+                    let prepared = prepared_thread
+                        .as_ref()
+                        .context("Anthropic thread fallback lost its request")?;
+                    let mut body = prepared.full_body.clone();
+                    body["thread"] = json!({"type":"create"});
+                    prepared_thread = Some(PreparedAnthropicThread {
+                        session_id: prepared.session_id.clone(),
+                        body: body.clone(),
+                        full_body: prepared.full_body.clone(),
+                    });
+                    response = send_anthropic_body(
+                        &self.client,
+                        &endpoint,
+                        &request_headers,
+                        timeout_ms,
+                        &body,
+                        options,
+                    )
+                    .await?;
+                }
+                Some(AnthropicThreadFallback::Disable) => {
+                    let prepared = prepared_thread
+                        .as_ref()
+                        .context("Anthropic thread fallback lost its request")?;
+                    let session_id = prepared.session_id.clone();
+                    set_anthropic_thread_state(&session_id, AnthropicThreadState::Off);
+                    prepared_thread = None;
+                    response = send_anthropic_body(
+                        &self.client,
+                        &endpoint,
+                        &request_headers,
+                        timeout_ms,
+                        &request_body,
+                        options,
+                    )
+                    .await?;
+                }
+                None => bail!("provider returned HTTP {status}: {error_body}"),
+            }
+            if !(200..300).contains(&response.status()) {
+                let status = response.status();
+                let body = match response.read_all_body(options.signal.as_ref()).await {
+                    Ok(body) => body,
+                    Err(error)
+                        if options
+                            .signal
+                            .as_ref()
+                            .is_some_and(crate::CancellationToken::is_cancelled) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => String::new(),
+                };
+                bail!("provider returned HTTP {status}: {body}");
+            }
+        }
+        if let Some(hook) = options.on_response.as_ref() {
+            hook(&response.metadata(), &call_context).await?;
         }
         let mut text = String::new();
         let mut calls = Vec::<PartialToolCall>::new();
@@ -512,13 +861,26 @@ impl AnthropicProvider {
         if let Some(usage) = &mut usage {
             update_total_tokens(usage);
         }
-        Ok(Completion {
+        let completion = Completion {
             text,
             tool_calls,
             usage,
             stop_reason,
             response_id,
-        })
+        };
+        if options.disable_continuation != Some(true)
+            && let Some(prepared) = prepared_thread.as_ref()
+        {
+            record_anthropic_thread_reply(
+                &prepared.session_id,
+                &self.provider,
+                &endpoint,
+                prepared,
+                &completion,
+                is_oauth_token,
+            )?;
+        }
+        Ok(completion)
     }
 }
 

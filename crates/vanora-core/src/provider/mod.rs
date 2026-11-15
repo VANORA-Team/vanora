@@ -430,6 +430,7 @@ impl ProviderClient {
                 "thinking_budgets",
                 "cache_retention",
                 "session_id",
+                "disable_continuation",
                 "metadata",
             ],
             Self::GoogleGenAi(_) => &[
