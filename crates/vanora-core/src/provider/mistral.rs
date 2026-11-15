@@ -476,7 +476,7 @@ fn mistral_tool_choice(choice: &ToolChoice) -> Value {
 }
 
 fn mistral_function_tool(tool: &ToolSpec) -> Result<Value> {
-    use crate::constrained_sampling::{ConstrainedSampling, StrictSampling};
+    use crate::tool_sampling::{ConstrainedSampling, StrictSampling};
 
     let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling.as_ref()
     else {
