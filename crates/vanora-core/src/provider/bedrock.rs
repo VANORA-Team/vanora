@@ -372,7 +372,9 @@ impl BedrockProvider {
                             "Bedrock thinking blocks are unsupported by the shared message format"
                         ),
                         Some(ContentBlockDelta::Image(_) | ContentBlockDelta::Unknown) => {}
-                        None => bail!("Bedrock returned a content-block delta without content"),
+                        // Pi's optional delta checks treat an empty delta event
+                        // as a no-op, so keep consuming the stream.
+                        None => {}
                         Some(_) => {}
                     }
                 }
