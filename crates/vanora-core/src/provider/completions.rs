@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions API streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -46,6 +46,21 @@ impl OpenAiCompletionsProvider {
         F: FnMut(&str) -> Result<()>,
     {
         let transcript_messages = transform_transcript(messages);
+        let supports_grammar_tools = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsOpenAIGrammarTools"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut grammar_tools = HashMap::new();
+        for tool in tools {
+            if let Some(grammar) = crate::tool_sampling::resolve_grammar_constrained_sampling(
+                tool,
+                supports_grammar_tools,
+            )? {
+                grammar_tools.insert(tool.name.to_owned(), grammar);
+            }
+        }
         let model_record = crate::model_catalog::find_model(&self.provider, &self.model);
         let supports_reasoning = model_record
             .as_ref()
@@ -155,16 +170,37 @@ impl OpenAiCompletionsProvider {
                             tool_calls
                                 .iter()
                                 .map(|call| {
-                                    json!({
-                                        "id": call.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": call.name,
-                                            "arguments": call.input.to_string()
-                                        }
-                                    })
+                                    if let Some(grammar) = grammar_tools.get(&call.name) {
+                                        let input = call
+                                            .input
+                                            .get(grammar.input_property.as_str())
+                                            .and_then(Value::as_str)
+                                            .with_context(|| {
+                                                format!(
+                                                    "Grammar tool call \"{}\" requires argument \"{}\" to be a string.",
+                                                    call.name, grammar.input_property
+                                                )
+                                            })?;
+                                        Ok(json!({
+                                            "id": call.id,
+                                            "type": "custom",
+                                            "custom": {
+                                                "name": call.name,
+                                                "input": input
+                                            }
+                                        }))
+                                    } else {
+                                        Ok(json!({
+                                            "id": call.id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": call.name,
+                                                "arguments": call.input.to_string()
+                                            }
+                                        }))
+                                    }
                                 })
-                                .collect(),
+                                .collect::<Result<Vec<_>>>()?,
                         );
                     }
                     transcript.push(assistant);
@@ -194,6 +230,22 @@ impl OpenAiCompletionsProvider {
         let tool_definitions = tools
             .iter()
             .map(|tool| {
+                if let Some(grammar) = grammar_tools.get(tool.name) {
+                    return Ok(json!({
+                        "type": "custom",
+                        "custom": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "format": {
+                                "type": "grammar",
+                                "grammar": {
+                                    "syntax": grammar.syntax,
+                                    "definition": grammar.definition
+                                }
+                            }
+                        }
+                    }));
+                }
                 let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
                     tool,
                     supports_strict_mode,
@@ -506,7 +558,7 @@ impl OpenAiCompletionsProvider {
 
             if let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tool_delta in tool_deltas {
-                    merge_tool_delta(&mut streamed_calls, tool_delta)?;
+                    merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
                 }
             }
         }
@@ -1814,17 +1866,35 @@ fn close_pending_tool_calls(
     existing_tool_result_ids.clear();
 }
 
-#[derive(Default)]
+enum StreamedToolInput {
+    Function,
+    Custom {
+        property: String,
+        buffer: GrammarToolInputBuffer,
+    },
+}
+
+struct GrammarToolInputBuffer {
+    input: String,
+    started: bool,
+    closed: bool,
+}
+
 struct StreamedToolCall {
     index: Option<u64>,
     order: usize,
     id: String,
     name: String,
     arguments: String,
+    input: StreamedToolInput,
 }
 
-fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<()> {
-    let delta_object = delta
+fn merge_tool_delta(
+    calls: &mut Vec<StreamedToolCall>,
+    delta: &Value,
+    grammar_tools: &HashMap<String, crate::tool_sampling::GrammarSampling>,
+) -> Result<()> {
+    delta
         .as_object()
         .context("OpenAI Chat Completions tool call delta is not an object")?;
     let index = delta.get("index").and_then(Value::as_u64);
@@ -1832,14 +1902,24 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
-    if let Some(kind) = delta.get("type").and_then(Value::as_str)
-        && kind != "function"
-    {
-        bail!("unsupported OpenAI Chat Completions tool type {kind:?}");
-    }
-    if delta_object.contains_key("custom") {
-        bail!("custom OpenAI Chat Completions tools are not supported by the shared tool format");
-    }
+    // Pi selects custom handling from the `custom` payload shape, not the
+    // optional `type` field. If both custom and function payloads are present,
+    // function wins; if a later delta changes function -> custom, the custom
+    // input replaces the partial function arguments.
+    let function = delta
+        .get("function")
+        .filter(|function| is_truthy_json(function));
+    let custom = delta.get("custom").filter(|custom| is_truthy_json(custom));
+    let is_custom = custom.is_some() && function.is_none();
+    let name = function
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            custom
+                .and_then(|custom| custom.get("name"))
+                .and_then(Value::as_str)
+        })
+        .filter(|name| !name.is_empty());
 
     let by_index = index.and_then(|index| calls.iter().position(|call| call.index == Some(index)));
     let by_id = id.and_then(|id| calls.iter().position(|call| call.id == id));
@@ -1858,12 +1938,28 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         }
         None => {
             let order = calls.len();
+            let name = name.unwrap_or_default();
             calls.push(StreamedToolCall {
                 index,
                 order,
                 id: String::new(),
-                name: String::new(),
+                name: name.to_owned(),
                 arguments: String::new(),
+                input: if is_custom {
+                    StreamedToolInput::Custom {
+                        property: grammar_tools
+                            .get(name)
+                            .map(|grammar| grammar.input_property.clone())
+                            .unwrap_or_else(|| "input".to_owned()),
+                        buffer: GrammarToolInputBuffer {
+                            input: String::new(),
+                            started: false,
+                            closed: false,
+                        },
+                    }
+                } else {
+                    StreamedToolInput::Function
+                },
             });
             order
         }
@@ -1879,30 +1975,114 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         }
         call.id = id.to_owned();
     }
-    if let Some(function) = delta.get("function") {
-        if let Some(name) = function.get("name").and_then(Value::as_str)
-            && !name.is_empty()
-        {
-            // Per Chat Completions, the name is normally sent in one delta;
-            // retaining the first non-empty value also tolerates providers
-            // that repeat it on subsequent argument chunks.
-            if call.name.is_empty() {
-                call.name = name.to_owned();
+    if call.name.is_empty()
+        && let Some(name) = name
+    {
+        call.name = name.to_owned();
+    }
+    if is_custom && matches!(&call.input, StreamedToolInput::Function) {
+        let property = grammar_tools
+            .get(&call.name)
+            .map(|grammar| grammar.input_property.clone())
+            .unwrap_or_else(|| "input".to_owned());
+        call.arguments.clear();
+        call.input = StreamedToolInput::Custom {
+            property,
+            buffer: GrammarToolInputBuffer {
+                input: String::new(),
+                started: false,
+                closed: false,
+            },
+        };
+    }
+
+    match &mut call.input {
+        StreamedToolInput::Function => {
+            if let Some(function) = function {
+                if let Some(arguments) = function.get("arguments")
+                    && is_truthy_json(arguments)
+                {
+                    let arguments = arguments.as_str().context(
+                        "OpenAI Chat Completions function arguments delta is not a string",
+                    )?;
+                    call.arguments.push_str(arguments);
+                }
             }
         }
-        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-            call.arguments.push_str(arguments);
+        StreamedToolInput::Custom { property, buffer } => {
+            if let Some(input) = custom.and_then(|custom| custom.get("input"))
+                && is_truthy_json(input)
+            {
+                let input = input
+                    .as_str()
+                    .context("OpenAI Chat Completions custom tool input delta is not a string")?;
+                append_grammar_tool_input_delta(&mut call.arguments, property, buffer, input)?;
+            }
         }
     }
     Ok(())
 }
 
-fn finish_tool_call(call: StreamedToolCall) -> Result<ToolCall> {
+fn append_grammar_tool_input_delta(
+    arguments: &mut String,
+    property: &str,
+    buffer: &mut GrammarToolInputBuffer,
+    input_delta: &str,
+) -> Result<()> {
+    if buffer.closed {
+        bail!("grammar tool input for property {property:?} changed after it was closed");
+    }
+    if input_delta.is_empty() {
+        return Ok(());
+    }
+
+    buffer.input.push_str(input_delta);
+    if !buffer.started {
+        let property = serde_json::to_string(property)?;
+        arguments.push('{');
+        arguments.push_str(&property);
+        arguments.push_str(":\"");
+        buffer.started = true;
+    }
+    let encoded_delta = serde_json::to_string(input_delta)?;
+    arguments.push_str(
+        encoded_delta
+            .strip_prefix('"')
+            .and_then(|encoded| encoded.strip_suffix('"'))
+            .expect("JSON string serialization includes surrounding quotes"),
+    );
+    Ok(())
+}
+
+fn close_grammar_tool_input(
+    arguments: &mut String,
+    property: &str,
+    buffer: &mut GrammarToolInputBuffer,
+) -> Result<()> {
+    if buffer.closed {
+        return Ok(());
+    }
+    if !buffer.started {
+        let property = serde_json::to_string(property)?;
+        arguments.push('{');
+        arguments.push_str(&property);
+        arguments.push_str(":\"");
+        buffer.started = true;
+    }
+    arguments.push_str("\"}");
+    buffer.closed = true;
+    Ok(())
+}
+
+fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
     if call.id.is_empty() {
         bail!(
             "OpenAI Chat Completions tool call {} is missing its id",
             call.order
         );
+    }
+    if let StreamedToolInput::Custom { property, buffer } = &mut call.input {
+        close_grammar_tool_input(&mut call.arguments, property, buffer)?;
     }
     if call.name.is_empty() {
         bail!(
@@ -1924,6 +2104,14 @@ fn finish_tool_call(call: StreamedToolCall) -> Result<ToolCall> {
     if !input.is_object() {
         bail!(
             "OpenAI Chat Completions tool call {} arguments must be a JSON object",
+            call.order
+        );
+    }
+    if let StreamedToolInput::Custom { property, buffer } = &call.input
+        && input.get(property).and_then(Value::as_str) != Some(buffer.input.as_str())
+    {
+        bail!(
+            "OpenAI Chat Completions custom tool call {} input changed during JSON reconstruction",
             call.order
         );
     }
