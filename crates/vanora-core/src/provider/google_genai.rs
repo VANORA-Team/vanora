@@ -60,10 +60,9 @@ impl GoogleGenAiProvider {
             bail!("Google Generative AI request was aborted");
         }
         let contents = google_contents(messages, &self.model)?;
-        let mut body = Map::new();
-        body.insert("contents".to_owned(), json!(contents));
+        let mut config = Map::new();
         if !system.is_empty() {
-            body.insert(
+            config.insert(
                 "systemInstruction".to_owned(),
                 json!({"parts": [{"text": system}]}),
             );
@@ -82,7 +81,7 @@ impl GoogleGenAiProvider {
             generation_config.insert("thinkingConfig".to_owned(), thinking_config);
         }
         if !generation_config.is_empty() {
-            body.insert(
+            config.insert(
                 "generationConfig".to_owned(),
                 Value::Object(generation_config),
             );
@@ -104,30 +103,56 @@ impl GoogleGenAiProvider {
                 .collect::<Result<Vec<_>>>()?;
             let function_calling_mode =
                 google_function_calling_mode(options.tool_choice.as_ref(), uses_strict_sampling)?;
-            body.insert(
+            config.insert(
                 "tools".to_owned(),
                 json!([{"functionDeclarations": function_declarations}]),
             );
             if let Some(mode) = function_calling_mode {
-                body.insert(
+                config.insert(
                     "toolConfig".to_owned(),
                     json!({"functionCallingConfig": {"mode": mode}}),
                 );
             }
         }
-        // The Node SDK's automatic continuation is disabled by Pi. A direct
-        // REST request does not do SDK-side continuation, so no extra request
-        // or continuation behavior is needed here.
-        let mut body = Value::Object(body);
+        // Keep the SDK parameter shape for on_payload. In Pi, `model` is a
+        // path parameter and `config` is flattened into the REST request body.
+        config.insert("automaticContinuation".to_owned(), json!(false));
+        let mut payload = json!({
+            "model": self.model,
+            "contents": contents,
+            "config": Value::Object(config),
+        });
         let call_context = ProviderCallContext {
             provider: self.provider.clone(),
             api: "google-generative-ai".to_owned(),
             model: self.model.clone(),
         };
         if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut body, &call_context).await?;
+            hook(&mut payload, &call_context).await?;
         }
-        let endpoint = stream_endpoint(&self.base_url, &self.model)?;
+        let request_model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .context("Google Generative AI on_payload must preserve a string model")?;
+        let contents = payload
+            .get("contents")
+            .cloned()
+            .context("Google Generative AI on_payload must preserve contents")?;
+        let mut body = Map::from_iter([("contents".to_owned(), contents)]);
+        if let Some(config) = payload.get("config") {
+            let config = config
+                .as_object()
+                .context("Google Generative AI on_payload config must be an object")?;
+            for (key, value) in config {
+                // This controls SDK-side follow-up requests and has no REST
+                // representation. Pi defaults it to false for this adapter.
+                if key != "automaticContinuation" {
+                    body.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let body = Value::Object(body);
+        let endpoint = stream_endpoint(&self.base_url, request_model)?;
         let api_key = options
             .api_key
             .as_ref()
@@ -417,18 +442,6 @@ pub(super) async fn send_google_request(
                 sleep_before_retry(delay, options.signal.as_ref(), provider_label).await?;
             }
             Ok(response) => return Ok(response),
-            Err(error) if retries < max_retries => {
-                let delay = default_retry_delay(retries);
-                if let Some(limit) = options.max_retry_delay_ms.filter(|limit| *limit > 0)
-                    && delay > Duration::from_millis(limit)
-                {
-                    return Err(error).context(format!(
-                        "{provider_label} retry delay exceeds configured maximum"
-                    ));
-                }
-                retries += 1;
-                sleep_before_retry(delay, options.signal.as_ref(), provider_label).await?;
-            }
             Err(error) => return Err(error).context(format!("send {provider_label} request")),
         }
     }
@@ -564,25 +577,149 @@ fn retry_delay(
     retry_index: u32,
     max_retry_delay_ms: Option<u64>,
 ) -> Result<Duration> {
-    let server_delay = response
+    let server_delay_ms = response
         .header("retry-after-ms")
         .as_deref()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_millis)
+        .and_then(parse_float_prefix)
+        .filter(|value| value.is_finite())
         .or_else(|| {
-            response
-                .header("retry-after")
-                .as_deref()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(Duration::from_secs)
+            let value = response.header("retry-after")?;
+            parse_float_prefix(&value)
+                .filter(|seconds| seconds.is_finite())
+                .map(|seconds| seconds * 1_000.0)
+                .or_else(|| http_date_retry_delay_ms(&value))
         });
-    let delay = server_delay.unwrap_or_else(|| default_retry_delay(retry_index));
-    if let Some(limit) = max_retry_delay_ms.filter(|limit| *limit > 0)
-        && delay > Duration::from_millis(limit)
-    {
-        bail!("Google provider requested a retry delay longer than the configured maximum");
+    if let Some(delay_ms) = server_delay_ms {
+        let limit = max_retry_delay_ms.unwrap_or(60_000);
+        if limit > 0 && delay_ms > limit as f64 {
+            bail!("Google provider requested a retry delay of {delay_ms}ms (maximum: {limit}ms)");
+        }
+        return Duration::try_from_secs_f64(delay_ms.max(0.0) / 1_000.0)
+            .context("Google provider requested an unrepresentable retry delay");
     }
-    Ok(delay)
+    Ok(default_retry_delay(retry_index))
+}
+
+fn parse_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    if value.starts_with("Infinity") || value.starts_with("+Infinity") {
+        return Some(f64::INFINITY);
+    }
+    if value.starts_with("-Infinity") {
+        return Some(f64::NEG_INFINITY);
+    }
+
+    let bytes = value.as_bytes();
+    let mut index = usize::from(
+        bytes
+            .first()
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-'),
+    );
+    let mut has_digit = false;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        has_digit = true;
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            has_digit = true;
+            index += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+
+    if bytes
+        .get(index)
+        .is_some_and(|byte| *byte == b'e' || *byte == b'E')
+    {
+        let mut exponent_end = index + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| *byte == b'+' || *byte == b'-')
+        {
+            exponent_end += 1;
+        }
+        let first_exponent_digit = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > first_exponent_digit {
+            index = exponent_end;
+        }
+    }
+    value[..index].parse().ok()
+}
+
+fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
+    let (_, date) = value.trim().split_once(", ")?;
+    let mut fields = date.split_whitespace();
+    let day = fields.next()?.parse::<u32>().ok()?;
+    let month = match fields.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = fields.next()?.parse::<i64>().ok()?;
+    let (hour, minute, second) = {
+        let mut time = fields.next()?.split(':');
+        (
+            time.next()?.parse::<u32>().ok()?,
+            time.next()?.parse::<u32>().ok()?,
+            time.next()?.parse::<u32>().ok()?,
+        )
+    };
+    if !fields.next()?.eq_ignore_ascii_case("GMT")
+        || fields.next().is_some()
+        || year < 1601
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let target_seconds = (days_from_civil(year, month, day) as f64 * 86_400.0)
+        + f64::from(hour * 3_600 + minute * 60 + second);
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds - now_seconds) * 1_000.0).max(0.0))
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn default_retry_delay(retry_index: u32) -> Duration {
