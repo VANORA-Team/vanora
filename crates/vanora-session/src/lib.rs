@@ -106,6 +106,26 @@ impl Default for SessionMetadata {
     }
 }
 
+fn branch_metadata(
+    source: &SessionMetadata,
+    source_id: SessionId,
+    at: Option<EntryId>,
+) -> SessionMetadata {
+    let mut metadata = source.0.as_object().cloned().unwrap_or_else(|| {
+        let mut object = serde_json::Map::new();
+        object.insert("sourceMetadata".into(), source.0.clone());
+        object
+    });
+    metadata.insert("parentSession".into(), Value::String(source_id.to_string()));
+    if let Some(entry_id) = at {
+        metadata.insert(
+            "forkedFromEntry".into(),
+            Value::String(entry_id.to_string()),
+        );
+    }
+    SessionMetadata(Value::Object(metadata))
+}
+
 /// One immutable node in the session tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
@@ -242,6 +262,59 @@ impl SessionStore {
                 metadata,
                 entries: Vec::new(),
                 active_leaf: None,
+            };
+            self.persist(&snapshot)?;
+            drop(lock);
+            return Ok(snapshot);
+        }
+    }
+
+    /// Create an independent session containing the path through `at` from an
+    /// existing session. Passing `None` creates an empty child session.
+    /// Source entries receive new IDs while preserving their order, payloads,
+    /// and timestamps; the source session is left unchanged.
+    pub fn create_branch(
+        &self,
+        source_id: SessionId,
+        at: Option<EntryId>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let source = self.load(source_id)?;
+        let source_path = match at {
+            Some(entry_id) => source.branch_to(entry_id)?,
+            None => Vec::new(),
+        };
+        let metadata = branch_metadata(&source.metadata, source_id, at);
+
+        fs::create_dir_all(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        loop {
+            let id = SessionId::new();
+            let lock = self.lock(id, LockKind::Exclusive)?;
+            let path = self.session_path(id);
+            if path.exists() {
+                drop(lock);
+                continue;
+            }
+
+            let mut entries = Vec::with_capacity(source_path.len());
+            let mut parent_id = None;
+            for source_entry in source_path {
+                let entry = SessionEntry {
+                    id: EntryId::new(),
+                    parent_id,
+                    created_at_ms: source_entry.created_at_ms,
+                    kind: source_entry.kind.clone(),
+                    data: source_entry.data.clone(),
+                };
+                parent_id = Some(entry.id);
+                entries.push(entry);
+            }
+            let snapshot = SessionSnapshot {
+                id,
+                created_at_ms: now_ms(),
+                metadata: metadata.clone(),
+                entries,
+                active_leaf: parent_id,
             };
             self.persist(&snapshot)?;
             drop(lock);

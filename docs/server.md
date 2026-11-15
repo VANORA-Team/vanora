@@ -37,6 +37,7 @@ persistent session and prints its ID.
 | `GET` | `/v2/health` | none | Return health and protocol version. |
 | `GET` | `/v2/sessions` | bearer token | List persisted sessions in the project store. |
 | `POST` | `/v2/sessions` | bearer token | Create a persisted session using the server's startup configuration. |
+| `POST` | `/v2/sessions/{session_id}/fork` | bearer token | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/ws` | bearer token | Upgrade to the session RPC/event stream. |
 
 `GET /v2/sessions` returns `{ "protocolVersion": "...", "sessions": ["..."] }`.
@@ -44,6 +45,14 @@ persistent session and prints its ID.
 Workers for saved sessions are resumed lazily when a client connects to their
 WebSocket route. New sessions inherit the provider, model, and tool
 configuration supplied when the server starts.
+
+`POST /v2/sessions/{session_id}/fork` accepts `{"entryId":"...","position":"before"}`
+or `{"entryId":"...","position":"at"}`. `before` is for a user message
+and starts the new session at its parent; `at` copies through the selected
+entry. Omitting `entryId` copies the current active branch through its leaf.
+The response includes the new `sessionId`; connect to that session's WebSocket
+route to continue it. The source session is unchanged, and copied entries get
+new IDs so both session trees can evolve independently.
 
 The WebSocket upgrade must request the `vanora.v2` subprotocol. Requests with an
 `Origin` header are rejected. Each WebSocket text frame carries one JSON

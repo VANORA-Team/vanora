@@ -20,17 +20,17 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc, oneshot},
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, InteractionClient, InteractionIdAllocator,
+    AgentEvent, AgentQueueHandle, AgentSession, EntryId, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, PromptBehavior, RunConfig, SessionError,
     SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
@@ -167,6 +167,66 @@ impl SessionManager {
         self.supervisor.register(agent)
     }
 
+    /// Create a new session containing a branch from an existing session.
+    /// `position` defaults to `before` when an entry is supplied. With no
+    /// entry, the active leaf is cloned at `at` position.
+    fn fork_session(
+        &self,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<ForkPosition>,
+    ) -> std::result::Result<(SessionHandle, Option<String>), ForkSessionError> {
+        let source = self.store.load(source_id).map_err(|error| match error {
+            SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
+            error => ForkSessionError::Failed(error.into()),
+        })?;
+        let (fork_at, selected_text) = match entry_id {
+            Some(entry_id) => {
+                let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
+                match position.unwrap_or(ForkPosition::Before) {
+                    ForkPosition::At => (Some(entry_id), None),
+                    ForkPosition::Before => {
+                        if entry.kind != "message"
+                            || entry.data.get("type").and_then(serde_json::Value::as_str)
+                                != Some("user")
+                        {
+                            return Err(ForkSessionError::InvalidTarget);
+                        }
+                        (
+                            entry.parent_id,
+                            entry
+                                .data
+                                .get("payload")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                        )
+                    }
+                }
+            }
+            None => {
+                if position == Some(ForkPosition::Before) {
+                    return Err(ForkSessionError::InvalidTarget);
+                }
+                (
+                    Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
+                    None,
+                )
+            }
+        };
+        let branch = self
+            .store
+            .create_branch(source_id, fork_at)
+            .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let agent =
+            AgentSession::resume(self.config.as_ref().clone(), self.store.clone(), branch.id)
+                .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let session = self
+            .supervisor
+            .register(agent)
+            .map_err(ForkSessionError::Failed)?;
+        Ok((session, selected_text))
+    }
+
     /// Resume a known persistent session and start its worker if it is not
     /// already attached to this server process.
     pub fn resume_session(&self, session_id: SessionId) -> Result<SessionHandle> {
@@ -216,6 +276,20 @@ impl SessionManager {
 #[derive(Debug)]
 enum SessionAccessError {
     NotFound(SessionId),
+    Failed(anyhow::Error),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ForkPosition {
+    Before,
+    At,
+}
+
+#[derive(Debug)]
+enum ForkSessionError {
+    NotFound,
+    InvalidTarget,
     Failed(anyhow::Error),
 }
 
@@ -344,6 +418,7 @@ pub async fn serve(
     let app = Router::new()
         .route("/v2/health", get(health))
         .route("/v2/sessions", get(list_sessions).post(create_session))
+        .route("/v2/sessions/{session_id}/fork", post(fork_session))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket))
         .with_state(state);
 
@@ -406,6 +481,48 @@ async fn create_session(
         "protocolVersion": PROTOCOL_VERSION,
         "sessionId": session.session_id().to_string(),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkSessionRequest {
+    #[serde(default)]
+    entry_id: Option<String>,
+    #[serde(default)]
+    position: Option<ForkPosition>,
+}
+
+async fn fork_session(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ForkSessionRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let source_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let entry_id = request
+        .entry_id
+        .as_deref()
+        .map(EntryId::from_str)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (session, selected_text) = state
+        .sessions
+        .fork_session(source_id, entry_id, request.position)
+        .map_err(|error| match error {
+            ForkSessionError::NotFound => StatusCode::NOT_FOUND,
+            ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST,
+            ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+    let mut response = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sourceSessionId": source_id.to_string(),
+        "sessionId": session.session_id().to_string(),
+    });
+    if let Some(selected_text) = selected_text {
+        response["selectedText"] = json!(selected_text);
+    }
+    Ok(Json(response))
 }
 
 async fn session_websocket(
