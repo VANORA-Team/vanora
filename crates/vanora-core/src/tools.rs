@@ -114,8 +114,32 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal",
-            description: "Set, update, complete, or inspect the current session goal.",
-            input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["set","update","complete","get"]},"title":{"type":"string"},"description":{"type":["string","null"]},"progress":{"type":"string"},"summary":{"type":["string","null"]}},"required":["action"],"additionalProperties":false}),
+            description: "Manage the persistent outcome contract for this session. Set an objective with success criteria, verification surface, and constraints; update progress; inspect it; or complete it with concrete evidence. Pause, resume, or clear only when the user explicitly requests that lifecycle change.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["set", "update", "complete", "get", "pause", "resume", "clear"]},
+                    "title": {"type": "string"},
+                    "description": {"type": ["string", "null"]},
+                    "success_criteria": {"type": ["string", "null"]},
+                    "verification": {"type": ["string", "null"]},
+                    "constraints": {"type": ["string", "null"]},
+                    "progress": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "summary": {"type": ["string", "null"]}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"properties": {"action": {"const": "set"}}, "required": ["title"], "not": {"anyOf": [{"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
+                    {"properties": {"action": {"const": "update"}}, "required": ["progress"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
+                    {"properties": {"action": {"const": "complete"}}, "required": ["evidence"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}]}},
+                    {"properties": {"action": {"const": "get"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "pause"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "resume"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }}
+                ],
+                "additionalProperties": false
+            }),
         },
         ToolSpec {
             name: "todo",

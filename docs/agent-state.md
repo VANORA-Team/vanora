@@ -6,18 +6,31 @@ persists changes with the session so they survive a restart and resume.
 
 ## Goal
 
-Use the `goal` tool for one substantial objective attached to the conversation:
+Use the `goal` tool for one substantial objective attached to the conversation.
+Define the outcome and, when available, its success condition, verification
+surface, and constraints:
 
 ```json
-{"action":"set","title":"Implement the provider retry policy","description":"Preserve streaming behavior and retry-after handling."}
+{"action":"set","title":"Implement the provider retry policy","description":"Preserve streaming behavior and retry-after handling.","success_criteria":"Transient failures retry within the configured limit.","verification":"Provider adapter tests and a recorded HTTP retry trace.","constraints":"Do not retry non-idempotent tool effects."}
 {"action":"update","progress":"Request classification is implemented; retry handling remains."}
 {"action":"get"}
-{"action":"complete","summary":"Retry policy is implemented and reviewed."}
+{"action":"complete","summary":"Retry policy is implemented and reviewed.","evidence":"The adapter tests pass and the retry trace shows the configured Retry-After delay."}
 ```
 
-The current lifecycle is `active` or `completed`. Setting a new goal replaces
-the retained goal record. The goal is session-scoped and is returned by RPC
-`get_state`.
+The goal is session-scoped and persists across resume. Current lifecycle states
+are `active`, `paused`, and `completed`. The model can set, update, inspect, and
+complete a goal; completion requires an evidence statement. Setting a new goal
+replaces the retained goal record. RPC `get_state` returns the current goal.
+Users can request pause, resume, and clear in the conversation; the agent uses
+the goal tool to apply those changes to its live session state.
+
+The corresponding lifecycle actions are `{"action":"pause"}` (active to
+paused), `{"action":"resume"}` (paused to active), and
+`{"action":"clear"}` (remove the current goal).
+
+The current implementation does not yet automatically continue an active goal
+across idle turns or enforce a token budget. Those are separate pieces of the
+Codex-style Goal behavior still to implement.
 
 ## TODO checklist
 
