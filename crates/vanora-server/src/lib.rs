@@ -5,6 +5,8 @@
 //! all connected clients. Network transports authenticate clients and enforce
 //! session grants before calling [`SessionHandle::request`].
 
+mod grants;
+
 use std::{
     collections::{HashMap, VecDeque},
     str::FromStr,
@@ -20,9 +22,12 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
+use grants::{
+    CreatedSessionGrant, SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
@@ -455,9 +460,18 @@ impl SessionHandle {
 struct ServerState {
     sessions: SessionManager,
     owner_token: Arc<str>,
+    grants: Arc<SessionGrantStore>,
 }
 
-/// Run the owner-only local HTTP/WebSocket server.
+enum AuthenticatedPrincipal {
+    Owner,
+    Grant {
+        grant: SessionGrant,
+        bearer_token: String,
+    },
+}
+
+/// Run the local HTTP/WebSocket server.
 ///
 /// The listener is required to be loopback-only until a remote transport has
 /// an explicit TLS or trusted-proxy boundary and principal-based authorization.
@@ -467,6 +481,7 @@ pub async fn serve(
     listener: TcpListener,
     sessions: SessionManager,
     owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
 ) -> Result<()> {
     let address = listener
         .local_addr()
@@ -475,15 +490,22 @@ pub async fn serve(
         bail!("Vanora server currently only accepts loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
+    let grants = SessionGrantStore::open(grants_database)?;
 
     let state = ServerState {
         sessions,
         owner_token: Arc::from(owner_token),
+        grants: Arc::new(grants),
     };
     let app = Router::new()
         .route("/v2/health", get(health))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
+        .route(
+            "/v2/sessions/{session_id}/grants",
+            get(list_session_grants).post(create_session_grant),
+        )
+        .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket))
         .with_state(state);
 
@@ -519,14 +541,20 @@ async fn list_sessions(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    authorize(&headers, &state.owner_token)?;
-    let sessions = state
-        .sessions
-        .session_ids()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>();
+    let principal = authenticate(&headers, &state)?;
+    let sessions = match principal {
+        AuthenticatedPrincipal::Owner => state
+            .sessions
+            .session_ids()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        AuthenticatedPrincipal::Grant { bearer_token, .. } => state
+            .grants
+            .list_session_ids_for_token(&bearer_token)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    }
+    .into_iter()
+    .map(|id| id.to_string())
+    .collect::<Vec<_>>();
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "sessions": sessions,
@@ -593,13 +621,109 @@ async fn fork_session(
     Ok(Json(response))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSessionGrantRequest {
+    permission: SessionGrantPermission,
+}
+
+async fn list_session_grants(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let session_id = parse_session_id(&raw_session_id)?;
+    ensure_session_exists(&state.sessions, session_id)?;
+    let grants = state
+        .grants
+        .list_active_grants_for_session(session_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessionId": session_id.to_string(),
+        "grants": grants.iter().map(grant_metadata).collect::<Vec<_>>(),
+    })))
+}
+
+async fn create_session_grant(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<CreateSessionGrantRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let session_id = parse_session_id(&raw_session_id)?;
+    ensure_session_exists(&state.sessions, session_id)?;
+    let CreatedSessionGrant {
+        grant,
+        bearer_token,
+    } = state
+        .grants
+        .create(session_id, request.permission)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut response = grant_metadata(&grant);
+    response["protocolVersion"] = json!(PROTOCOL_VERSION);
+    response["bearerToken"] = json!(bearer_token);
+    Ok(Json(response))
+}
+
+async fn revoke_session_grant(
+    State(state): State<ServerState>,
+    Path(raw_grant_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let grant_id = SessionGrantId::from_str(&raw_grant_id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let revoked = state
+        .grants
+        .revoke(grant_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !revoked {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "grantId": grant_id.to_string(),
+        "revoked": true,
+    })))
+}
+
+fn grant_metadata(grant: &SessionGrant) -> serde_json::Value {
+    json!({
+        "grantId": grant.id.to_string(),
+        "sessionId": grant.session_id.to_string(),
+        "permission": grant.permission,
+        "createdAtMs": grant.created_at_ms,
+        "revokedAtMs": grant.revoked_at_ms,
+    })
+}
+
+fn parse_session_id(raw_session_id: &str) -> Result<SessionId, StatusCode> {
+    SessionId::from_str(raw_session_id).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn ensure_session_exists(
+    sessions: &SessionManager,
+    session_id: SessionId,
+) -> Result<(), StatusCode> {
+    let session_ids = sessions
+        .session_ids()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if session_ids.contains(&session_id) {
+        Ok(())
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
 async fn session_websocket(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
-    authorize(&headers, &state.owner_token)?;
+    let principal = authenticate(&headers, &state)?;
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -615,7 +739,12 @@ async fn session_websocket(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let session_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let session_id = parse_session_id(&raw_session_id)?;
+    if let AuthenticatedPrincipal::Grant { grant, .. } = &principal
+        && grant.session_id != session_id
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let session = state
         .sessions
         .attach_session(session_id)
@@ -624,11 +753,14 @@ async fn session_websocket(
             SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
     let sessions = state.sessions.clone();
+    let grants = Arc::clone(&state.grants);
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .protocols([WEBSOCKET_SUBPROTOCOL])
-        .on_upgrade(move |socket| websocket_connection(socket, session, sessions)))
+        .on_upgrade(move |socket| {
+            websocket_connection(socket, session, sessions, grants, principal)
+        }))
 }
 
 fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
@@ -641,6 +773,102 @@ fn authorize(headers: &HeaderMap, owner_token: &str) -> Result<(), StatusCode> {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn authenticate(
+    headers: &HeaderMap,
+    state: &ServerState,
+) -> Result<AuthenticatedPrincipal, StatusCode> {
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if constant_time_equal(provided.as_bytes(), state.owner_token.as_bytes()) {
+        return Ok(AuthenticatedPrincipal::Owner);
+    }
+
+    let grant = state
+        .grants
+        .lookup_token(provided)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(AuthenticatedPrincipal::Grant {
+        grant,
+        bearer_token: provided.to_owned(),
+    })
+}
+
+fn authorize_rpc_input(
+    principal: &AuthenticatedPrincipal,
+    record: &RpcInputRecord,
+    attached_session: SessionId,
+    grants: &SessionGrantStore,
+) -> Result<RpcAccess> {
+    let AuthenticatedPrincipal::Grant {
+        grant: handshake_grant,
+        bearer_token,
+    } = principal
+    else {
+        return Ok(RpcAccess::Allowed);
+    };
+
+    // Re-read the grant at every inbound RPC boundary. Work already accepted
+    // by the session queue may finish, but a revocation prevents the next RPC.
+    let Some(current_grant) = grants.lookup_token(bearer_token)? else {
+        return Ok(RpcAccess::Revoked);
+    };
+    if current_grant.id != handshake_grant.id
+        || current_grant.session_id != handshake_grant.session_id
+        || current_grant.permission != handshake_grant.permission
+        || current_grant.session_id != attached_session
+    {
+        return Ok(RpcAccess::Revoked);
+    }
+
+    let RpcInputRecord::Command(command) = record else {
+        return Ok(match current_grant.permission {
+            SessionGrantPermission::View => RpcAccess::Forbidden,
+            SessionGrantPermission::Full => RpcAccess::Allowed,
+        });
+    };
+
+    if matches!(
+        command,
+        RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
+    ) {
+        return Ok(RpcAccess::Forbidden);
+    }
+
+    Ok(match current_grant.permission {
+        SessionGrantPermission::Full => RpcAccess::Allowed,
+        SessionGrantPermission::View => match command {
+            RpcCommand::GetState { .. }
+            | RpcCommand::GetMessages { .. }
+            | RpcCommand::GetForkMessages { .. }
+            | RpcCommand::GetEntries { .. }
+            | RpcCommand::GetTree { .. }
+            | RpcCommand::GetLastAssistantText { .. } => RpcAccess::Allowed,
+            RpcCommand::Prompt { .. }
+            | RpcCommand::Steer { .. }
+            | RpcCommand::FollowUp { .. }
+            | RpcCommand::Abort { .. }
+            | RpcCommand::ClearQueue { .. }
+            | RpcCommand::NewSession { .. }
+            | RpcCommand::Fork { .. }
+            | RpcCommand::Clone { .. } => RpcAccess::Forbidden,
+        },
+    })
+}
+
+fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
+    match record {
+        RpcInputRecord::Command(command) => (
+            command.id().map(str::to_owned),
+            command.command_name().to_owned(),
+        ),
+        RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
     }
 }
 
@@ -659,9 +887,23 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 enum SocketOutput {
     Record(RpcOutputRecord),
     Flush,
+    Close,
 }
 
-async fn websocket_connection(socket: WebSocket, session: SessionHandle, sessions: SessionManager) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RpcAccess {
+    Allowed,
+    Forbidden,
+    Revoked,
+}
+
+async fn websocket_connection(
+    socket: WebSocket,
+    session: SessionHandle,
+    sessions: SessionManager,
+    grants: Arc<SessionGrantStore>,
+    principal: AuthenticatedPrincipal,
+) {
     let mut subscription = session.subscribe();
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
     let event_sender = outbound.clone();
@@ -711,6 +953,10 @@ async fn websocket_connection(socket: WebSocket, session: SessionHandle, session
                     }
                     continue;
                 }
+                SocketOutput::Close => {
+                    let _ = socket_sender.send(Message::Close(None)).await;
+                    break;
+                }
             };
             if socket_sender.send(message).await.is_err() {
                 break;
@@ -735,8 +981,27 @@ async fn websocket_connection(socket: WebSocket, session: SessionHandle, session
                 match message {
                     Message::Text(text) => match vanora_protocol::parse_input_record(text.as_bytes()) {
                         Ok(record) => {
-                            if requests.send(record).await.is_err() {
-                                break;
+                            match authorize_rpc_input(&principal, &record, session.session_id(), &grants) {
+                                Ok(RpcAccess::Allowed) => {
+                                    if requests.send(record).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(RpcAccess::Forbidden) => {
+                                    let (id, command) = rpc_correlation(&record);
+                                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                        id,
+                                        command,
+                                        "permission denied: grant does not allow this RPC",
+                                    ));
+                                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(RpcAccess::Revoked) | Err(_) => {
+                                    let _ = outbound.send(SocketOutput::Close).await;
+                                    break;
+                                }
                             }
                         }
                         Err(error) => {

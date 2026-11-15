@@ -239,7 +239,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
 
-    vanora_server::serve(listener, sessions, owner_token).await
+    let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
+    vanora_server::serve(listener, sessions, owner_token, grants_database).await
 }
 
 async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
