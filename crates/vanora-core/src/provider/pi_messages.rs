@@ -7,8 +7,9 @@ use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderUsage,
+    CacheRetention, ProviderRequestOptions, ProviderUsage,
     model::{Completion, Message, ToolCall, ToolSpec},
+    provider::SecretString,
 };
 
 use super::stream_sse;
@@ -27,29 +28,73 @@ impl PiMessagesProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        request_options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        if self.api_key.is_empty() {
+        let api_key = request_options
+            .api_key
+            .as_ref()
+            .map(SecretString::expose_secret)
+            .unwrap_or(&self.api_key);
+        if api_key.is_empty() {
             bail!("No API key provided for provider \"{}\"", self.provider);
         }
 
         let context = pi_context(messages, system, tools, &self.provider, &self.model);
         let endpoint = format!("{}/messages", self.base_url.trim_end_matches('/'));
-        // Pi's request always contains an options object; without provider
-        // options in the core call contract, serialize it empty and let the
-        // backend apply its defaults.
+        let mut backend_options = serde_json::Map::new();
+        if let Some(temperature) = request_options.temperature {
+            backend_options.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(max_tokens) = request_options.max_tokens {
+            backend_options.insert("maxTokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(reasoning) = request_options.reasoning {
+            backend_options.insert("reasoning".to_owned(), json!(reasoning));
+        }
+        let cache_retention = request_options.cache_retention.or_else(|| {
+            let configured = request_options
+                .env
+                .as_ref()
+                .and_then(|env| env.get("PI_CACHE_RETENTION"))
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| {
+                    std::env::var("PI_CACHE_RETENTION")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                });
+            (configured.as_deref() == Some("long")).then_some(CacheRetention::Long)
+        });
+        if let Some(cache_retention) = cache_retention {
+            backend_options.insert("cacheRetention".to_owned(), json!(cache_retention));
+        }
+        if let Some(session_id) = &request_options.session_id {
+            backend_options.insert("sessionId".to_owned(), json!(session_id));
+        }
+        if let Some(tool_choice) = &request_options.tool_choice {
+            let value = match tool_choice {
+                super::ToolChoice::Auto => json!("auto"),
+                super::ToolChoice::None => json!("none"),
+                super::ToolChoice::Required => json!("required"),
+                super::ToolChoice::Function { name } => {
+                    json!({"type": "function", "function": {"name": name}})
+                }
+            };
+            backend_options.insert("toolChoice".to_owned(), value);
+        }
         let response = self
             .client
             .post(endpoint)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(api_key)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&json!({
                 "model": self.model,
                 "context": context,
-                "options": {}
+                "options": backend_options
             }))
             .send()
             .await

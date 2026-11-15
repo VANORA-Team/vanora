@@ -288,6 +288,15 @@ impl ProviderClient {
                 "reasoning",
                 "thinking_budgets",
             ],
+            Self::PiMessages(_) => &[
+                "api_key",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+            ],
             _ => &[],
         };
         let unsupported = options
@@ -335,7 +344,11 @@ impl ProviderClient {
                     .await
             }
             Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
-            Self::PiMessages(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::PiMessages(provider) => {
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
+            }
         }
     }
 
