@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -844,7 +844,7 @@ impl OpenAiCodexResponsesProvider {
                     codex_retry_sleep(attempt, delay, options).await?;
                     continue;
                 }
-                bail!("provider returned HTTP {}: {}", metadata.status, body_text);
+                bail!("{}", codex_http_error_message(metadata.status, &body_text));
             }
 
             let mut reader = CodexSseReader::new(response);
@@ -1344,6 +1344,74 @@ fn codex_request_cancelled(options: &ProviderRequestOptions) -> bool {
         .signal
         .as_ref()
         .is_some_and(|signal| signal.is_cancelled())
+}
+
+fn codex_http_error_message(status: u16, body: &str) -> String {
+    let raw = if body.is_empty() {
+        reqwest::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|status| status.canonical_reason())
+            .unwrap_or("Request failed")
+            .to_owned()
+    } else {
+        body.to_owned()
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(body) else {
+        return raw;
+    };
+    let Some(error) = payload.get("error").filter(|error| error.is_object()) else {
+        return raw;
+    };
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .or_else(|| {
+            error
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|kind| !kind.is_empty())
+        });
+    let is_usage_limit = status == 429
+        || code.is_some_and(|code| {
+            let code = code.to_ascii_lowercase();
+            [
+                "usage_limit_reached",
+                "usage_not_included",
+                "rate_limit_exceeded",
+            ]
+            .iter()
+            .any(|needle| code.contains(needle))
+        });
+    if is_usage_limit {
+        let plan = error
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .filter(|plan| !plan.is_empty())
+            .map(|plan| format!(" ({})", plan.to_lowercase()))
+            .unwrap_or_default();
+        let when = error
+            .get("resets_at")
+            .and_then(Value::as_f64)
+            .filter(|timestamp| *timestamp != 0.0)
+            .map(|timestamp| {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    * 1000.0;
+                let minutes = ((timestamp * 1000.0 - now_ms) / 60_000.0).round().max(0.0) as u64;
+                format!(" Try again in ~{minutes} min.")
+            })
+            .unwrap_or_default();
+        return format!("You have hit your ChatGPT usage limit{plan}.{when}");
+    }
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(raw)
 }
 
 fn codex_retryable_status(status: u16, body: &str) -> bool {
