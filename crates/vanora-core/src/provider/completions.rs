@@ -10,8 +10,8 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    ClientIdentity, ProviderRequestOptions, ProviderUsage, StandardUserAgent, ToolChoice,
-    UserAgentMode,
+    CacheRetention, ClientIdentity, ProviderRequestOptions, ProviderUsage, StandardUserAgent,
+    ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -137,6 +137,31 @@ impl OpenAiCompletionsProvider {
             "stream": true,
             "stream_options": { "include_usage": true }
         });
+        let cache_retention = resolve_cache_retention(options);
+        let supports_long_cache_retention =
+            supports_long_cache_retention(&self.provider, &self.base_url, self.compat.as_ref());
+        let prompt_cache_key_mode = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("promptCacheKeyMode"))
+            .and_then(Value::as_str);
+        let supports_prompt_cache_key = match prompt_cache_key_mode {
+            Some("enabled") => true,
+            Some("disabled") => false,
+            Some("auto") | None => {
+                self.base_url.contains("api.openai.com")
+                    || (cache_retention == CacheRetention::Long && supports_long_cache_retention)
+            }
+            Some(_) => false,
+        };
+        if cache_retention != CacheRetention::None {
+            if supports_prompt_cache_key && let Some(session_id) = options.session_id.as_deref() {
+                request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
+            }
+            if cache_retention == CacheRetention::Long && supports_long_cache_retention {
+                request_body["prompt_cache_retention"] = json!("24h");
+            }
+        }
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
         }
@@ -182,6 +207,8 @@ impl OpenAiCompletionsProvider {
             &self.model_headers,
             options.identity.as_ref(),
             options,
+            cache_retention,
+            self.compat.as_ref(),
             api_key,
         )?;
         let mut request = self
@@ -366,6 +393,8 @@ fn completions_headers(
     model_headers: &HeaderMap,
     identity: Option<&ClientIdentity>,
     options: &ProviderRequestOptions,
+    cache_retention: CacheRetention,
+    compat: Option<&Value>,
     api_key: &str,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
@@ -420,6 +449,25 @@ fn completions_headers(
         headers.insert(name.clone(), value.clone());
     }
 
+    // Pi sends a stable affinity key only when caching remains enabled. The
+    // default format is OpenRouter's for that provider and OpenAI-compatible
+    // affinity headers for other providers that explicitly enable it.
+    if cache_retention != CacheRetention::None
+        && let Some(session_id) = options.session_id.as_deref()
+        && sends_session_affinity_headers(provider, base_url, compat)
+    {
+        let format = session_affinity_format(provider, base_url, compat);
+        if format == "openrouter" {
+            insert_completions_header(&mut headers, "x-session-id", session_id)?;
+        } else {
+            if format == "openai" {
+                insert_completions_header(&mut headers, "session_id", session_id)?;
+            }
+            insert_completions_header(&mut headers, "x-client-request-id", session_id)?;
+            insert_completions_header(&mut headers, "x-session-affinity", session_id)?;
+        }
+    }
+
     // Caller headers have final precedence and a null value removes a default,
     // including the generated authorization and identity headers.
     if let Some(overrides) = &options.headers {
@@ -437,6 +485,82 @@ fn completions_headers(
         }
     }
     Ok(headers)
+}
+
+fn resolve_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
+    if let Some(retention) = options.cache_retention {
+        return retention;
+    }
+    let env_retention = options
+        .env
+        .as_ref()
+        .and_then(|env| env.get("PI_CACHE_RETENTION"))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var("PI_CACHE_RETENTION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    if env_retention.as_deref() == Some("long") {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
+fn supports_long_cache_retention(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
+    if let Some(value) = compat
+        .and_then(|compat| compat.get("supportsLongCacheRetention"))
+        .and_then(Value::as_bool)
+    {
+        return value;
+    }
+    let provider = provider.to_ascii_lowercase();
+    let base_url = base_url.to_ascii_lowercase();
+    let is_together = provider == "together"
+        || base_url.contains("api.together.ai")
+        || base_url.contains("api.together.xyz");
+    let is_cloudflare_workers_ai =
+        provider == "cloudflare-workers-ai" || base_url.contains("api.cloudflare.com");
+    let is_cloudflare_ai_gateway =
+        provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
+    let is_nvidia = provider == "nvidia" || base_url.contains("integrate.api.nvidia.com");
+    let is_ant_ling = provider == "ant-ling" || base_url.contains("api.ant-ling.com");
+    !(is_together
+        || is_cloudflare_workers_ai
+        || is_cloudflare_ai_gateway
+        || is_nvidia
+        || is_ant_ling)
+}
+
+fn sends_session_affinity_headers(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
+    compat
+        .and_then(|compat| compat.get("sendSessionAffinityHeaders"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| is_openrouter(provider, base_url))
+}
+
+fn session_affinity_format(provider: &str, base_url: &str, compat: Option<&Value>) -> String {
+    compat
+        .and_then(|compat| compat.get("sessionAffinityFormat"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if is_openrouter(provider, base_url) {
+                "openrouter".to_owned()
+            } else {
+                "openai".to_owned()
+            }
+        })
+}
+
+fn is_openrouter(provider: &str, base_url: &str) -> bool {
+    provider == "openrouter" || base_url.to_ascii_lowercase().contains("openrouter.ai")
+}
+
+fn clamp_prompt_cache_key(value: &str) -> String {
+    value.chars().take(64).collect()
 }
 
 fn insert_completions_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
