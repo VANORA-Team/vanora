@@ -137,6 +137,8 @@ impl ProviderClient {
                     | ChatApi::AzureOpenAiResponses
                     | ChatApi::OpenAiCodexResponses
                     | ChatApi::BedrockConverseStream
+                    | ChatApi::AnthropicMessages
+                    | ChatApi::GoogleGenerativeAi
                     | ChatApi::GoogleVertex
                     | ChatApi::MistralConversations
                     | ChatApi::PiMessages
