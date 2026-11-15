@@ -410,15 +410,18 @@ fn bedrock_messages(
                         .context("build Bedrock image block")?;
                     content.push(ContentBlock::Image(block));
                 }
-                if !content.is_empty() {
-                    result.push(
-                        BedrockMessage::builder()
-                            .role(ConversationRole::User)
-                            .set_content(Some(content))
-                            .build()
-                            .context("build Bedrock user image message")?,
-                    );
+                if content.is_empty() {
+                    // Pi turns an empty multimodal user message into a required
+                    // text block instead of dropping the whole turn.
+                    content.push(ContentBlock::Text(EMPTY_TEXT_PLACEHOLDER.to_owned()));
                 }
+                result.push(
+                    BedrockMessage::builder()
+                        .role(ConversationRole::User)
+                        .set_content(Some(content))
+                        .build()
+                        .context("build Bedrock user image message")?,
+                );
                 index += 1;
             }
             Message::Assistant {
