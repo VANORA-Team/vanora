@@ -15,11 +15,12 @@ use reqwest::{Client, Url};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ProviderUsage,
+    ProviderRequestOptions, ProviderUsage,
     model::{Completion, Message, ToolCall, ToolSpec},
+    model_catalog::find_model,
 };
 
-use super::{check_response, stream_sse};
+use super::{ThinkingBudgets, ThinkingLevel, ToolChoice, check_response, stream_sse};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +39,7 @@ impl GoogleGenAiProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -52,6 +54,26 @@ impl GoogleGenAiProvider {
                 json!({"parts": [{"text": system}]}),
             );
         }
+        let mut generation_config = Map::new();
+        if let Some(temperature) = options.temperature {
+            if !temperature.is_finite() {
+                bail!("Google Generative AI temperature must be a finite number");
+            }
+            generation_config.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(thinking_config) = google_thinking_config(&self.model, options)? {
+            generation_config.insert("thinkingConfig".to_owned(), thinking_config);
+        }
+        if !generation_config.is_empty() {
+            body.insert(
+                "generationConfig".to_owned(),
+                Value::Object(generation_config),
+            );
+        }
+        let function_calling_mode = google_function_calling_mode(options.tool_choice.as_ref())?;
         if !tools.is_empty() {
             body.insert(
                 "tools".to_owned(),
@@ -65,11 +87,15 @@ impl GoogleGenAiProvider {
                     }).collect::<Vec<_>>()
                 }]),
             );
+            if let Some(mode) = function_calling_mode {
+                body.insert(
+                    "toolConfig".to_owned(),
+                    json!({"functionCallingConfig": {"mode": mode}}),
+                );
+            }
         }
-        // ProviderClient currently supplies no generation options or tool-choice
-        // setting, and ToolSpec has no strict-sampling metadata. The SDK adapter
-        // can set temperature/maxOutputTokens, thinkingConfig, and toolConfig;
-        // those controls cannot be reconstructed from this provider call.
+        // Strict tool sampling is not represented by ToolSpec yet. Pi only
+        // selects VALIDATED mode when a tool carries strict-sampling metadata.
 
         // The Node SDK's automatic continuation is disabled by Pi. A direct
         // REST request does not do SDK-side continuation, so no extra request
@@ -223,6 +249,229 @@ impl GoogleGenAiProvider {
             response_id,
         })
     }
+}
+
+/// Map Pi's provider-neutral tool selection to Gemini's function-calling mode.
+fn google_function_calling_mode(choice: Option<&ToolChoice>) -> Result<Option<&'static str>> {
+    match choice {
+        None => Ok(None),
+        Some(ToolChoice::Auto) => Ok(Some("AUTO")),
+        Some(ToolChoice::None) => Ok(Some("NONE")),
+        Some(ToolChoice::Required) => Ok(Some("ANY")),
+        Some(ToolChoice::Function { .. }) => {
+            bail!("Google Generative AI does not support named function tool choice")
+        }
+    }
+}
+
+/// Build Gemini's generation configuration from the request options supported by Pi.
+fn google_thinking_config(
+    model_id: &str,
+    options: &ProviderRequestOptions,
+) -> Result<Option<Value>> {
+    let model = find_model("google-generative-ai", model_id);
+    let supports_reasoning = model
+        .as_ref()
+        .map(|model| model.capabilities.reasoning)
+        .unwrap_or_else(|| infer_google_reasoning_support(model_id));
+    if !supports_reasoning {
+        if options.reasoning.is_some() {
+            bail!("Google Generative AI model {model_id:?} does not support reasoning options");
+        }
+        return Ok(None);
+    }
+
+    let level_map = model
+        .as_ref()
+        .and_then(|model| model.thinking_level_map.as_ref());
+    if let Some(requested_level) = options.reasoning {
+        let requested = thinking_level_name(requested_level);
+        let clamped_level = clamp_google_thinking_level(requested, level_map);
+        let resolved_level = resolve_google_thinking_level(clamped_level, level_map)?;
+        if uses_google_thinking_level(model_id) {
+            Ok(Some(json!({
+                "includeThoughts": true,
+                "thinkingLevel": google_api_thinking_level(resolved_level),
+            })))
+        } else {
+            Ok(Some(json!({
+                "includeThoughts": true,
+                "thinkingBudget": google_thinking_budget(
+                    model_id,
+                    resolved_level,
+                    options.thinking_budgets.as_ref(),
+                ),
+            })))
+        }
+    } else if !uses_google_thinking_level(model_id) {
+        // Pi's streamSimple explicitly disables token-budget thinking by default.
+        Ok(Some(json!({"thinkingBudget": 0})))
+    } else {
+        // Gemini 3+ may not support fully disabled thinking. Pi clamps "off"
+        // through the model's supported-level map and uses that minimum instead.
+        let fallback_level = clamp_google_thinking_level("off", level_map);
+        if fallback_level == "off" {
+            Ok(Some(json!({"thinkingBudget": 0})))
+        } else {
+            let resolved_level = resolve_google_thinking_level(fallback_level, level_map)?;
+            Ok(Some(json!({
+                "thinkingLevel": google_api_thinking_level(resolved_level),
+            })))
+        }
+    }
+}
+
+const GOOGLE_THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+/// Mirror Pi's clampThinkingLevel behavior, including model-specific mappings.
+fn clamp_google_thinking_level(
+    requested: &str,
+    level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
+) -> &'static str {
+    let requested_index = GOOGLE_THINKING_LEVELS
+        .iter()
+        .position(|level| *level == requested)
+        .unwrap_or(0);
+    let supported = |level: &str| match level_map.and_then(|map| map.get(level)) {
+        Some(None) => false,
+        Some(Some(_)) | None if level == "xhigh" || level == "max" => {
+            matches!(level_map.and_then(|map| map.get(level)), Some(Some(_)))
+        }
+        _ => true,
+    };
+
+    if supported(requested) {
+        return requested;
+    }
+    if let Some(level) = GOOGLE_THINKING_LEVELS
+        .iter()
+        .skip(requested_index + 1)
+        .copied()
+        .find(|level| supported(level))
+    {
+        return level;
+    }
+    GOOGLE_THINKING_LEVELS[..requested_index]
+        .iter()
+        .rev()
+        .copied()
+        .find(|level| supported(level))
+        .unwrap_or("off")
+}
+
+fn resolve_google_thinking_level(
+    level: &str,
+    level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
+) -> Result<&'static str> {
+    let mapped = level_map
+        .and_then(|map| map.get(level))
+        .and_then(Option::as_deref)
+        .unwrap_or(level)
+        .to_ascii_lowercase();
+    match mapped.as_str() {
+        "minimal" => Ok("minimal"),
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        _ => bail!("unsupported Google thinking level mapping {level:?} -> {mapped:?}"),
+    }
+}
+
+fn google_api_thinking_level(level: &str) -> &'static str {
+    match level {
+        "minimal" => "MINIMAL",
+        "low" => "LOW",
+        "medium" => "MEDIUM",
+        "high" => "HIGH",
+        _ => unreachable!("resolved Google thinking level is validated"),
+    }
+}
+
+/// Match Pi's model-specific token budgets for Gemini 2.5, or -1 for dynamic.
+fn google_thinking_budget(
+    model_id: &str,
+    level: &str,
+    custom_budgets: Option<&ThinkingBudgets>,
+) -> i64 {
+    let custom = custom_budgets.and_then(|budgets| match level {
+        "minimal" => budgets.minimal,
+        "low" => budgets.low,
+        "medium" => budgets.medium,
+        "high" => budgets.high,
+        _ => None,
+    });
+    if let Some(budget) = custom {
+        return i64::from(budget);
+    }
+
+    let model_id = model_id.to_ascii_lowercase();
+    let defaults = if model_id.contains("2.5-pro") {
+        Some([128, 2_048, 8_192, 32_768])
+    } else if model_id.contains("2.5-flash-lite") {
+        Some([512, 2_048, 8_192, 24_576])
+    } else if model_id.contains("2.5-flash") {
+        Some([128, 2_048, 8_192, 24_576])
+    } else {
+        None
+    };
+    match (defaults, level) {
+        (Some(budgets), "minimal") => budgets[0],
+        (Some(budgets), "low") => budgets[1],
+        (Some(budgets), "medium") => budgets[2],
+        (Some(budgets), "high") => budgets[3],
+        _ => -1,
+    }
+}
+
+fn infer_google_reasoning_support(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    model_id.contains("2.5")
+        || model_id.contains("thinking")
+        || uses_google_thinking_level(&model_id)
+}
+
+fn uses_google_thinking_level(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    if matches!(
+        model_id.as_str(),
+        "gemini-flash-latest" | "gemini-flash-lite-latest"
+    ) || model_id.contains("gemma4")
+        || model_id.contains("gemma-4")
+    {
+        return true;
+    }
+
+    if let Some(version) = model_id.strip_prefix("gemini-") {
+        let mut parts = version.splitn(2, '-');
+        let numeric = parts.next().unwrap_or_default();
+        let suffix = parts.next().unwrap_or_default();
+        let major = numeric.split('.').next().unwrap_or_default();
+        if major == "3"
+            && (suffix.starts_with("pro") || suffix.starts_with("flash"))
+            && (numeric == "3"
+                || numeric.strip_prefix("3.").is_some_and(|minor| {
+                    !minor.is_empty() && minor.chars().all(|c| c.is_ascii_digit())
+                }))
+        {
+            return true;
+        }
+        if major.parse::<u32>().is_ok_and(|major| major >= 4) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Construct the streaming endpoint while allowing a configured API root to
