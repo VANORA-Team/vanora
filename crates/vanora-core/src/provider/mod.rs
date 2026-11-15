@@ -206,6 +206,18 @@ impl ProviderClient {
                 base_url: base_url.expect("Azure Responses requires an endpoint"),
                 api_version: azure_api_version(),
                 api_key,
+                supports_reasoning: model_record
+                    .as_ref()
+                    .is_some_and(|record| record.capabilities.reasoning),
+                supports_prompt_cache_key: model_record
+                    .as_ref()
+                    .and_then(|record| record.compat.as_ref())
+                    .and_then(|compat| compat.get("promptCacheKeyMode"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some("disabled"),
+                thinking_level_map: model_record
+                    .as_ref()
+                    .and_then(|record| record.thinking_level_map.clone()),
             }),
             ChatApi::BedrockConverseStream => Self::Bedrock(BedrockProvider::new(
                 model,
@@ -297,6 +309,14 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
+            Self::AzureResponses(_) => &[
+                "api_key",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "session_id",
+            ],
             _ => &[],
         };
         let unsupported = options
@@ -325,7 +345,9 @@ impl ProviderClient {
                 provider.complete(model, system, tools, on_text).await
             }
             Self::AzureResponses(provider) => {
-                provider.complete(model, system, tools, on_text).await
+                provider
+                    .complete(model, system, tools, options, on_text)
+                    .await
             }
             Self::Bedrock(provider) => provider.complete(model, system, tools, on_text).await,
             Self::Anthropic(provider) => {

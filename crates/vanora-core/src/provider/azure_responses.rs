@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url, header::ACCEPT};
 use serde_json::{Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 use super::{check_response, openai_responses_usage, stream_sse};
 
@@ -27,6 +30,9 @@ pub(crate) struct AzureOpenAiResponsesProvider {
     pub base_url: String,
     pub api_version: String,
     pub api_key: String,
+    pub supports_reasoning: bool,
+    pub supports_prompt_cache_key: bool,
+    pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl AzureOpenAiResponsesProvider {
@@ -35,6 +41,7 @@ impl AzureOpenAiResponsesProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -145,17 +152,25 @@ impl AzureOpenAiResponsesProvider {
         if !tool_definitions.is_empty() {
             request_body["tools"] = json!(tool_definitions);
         }
+        apply_azure_generation_options(
+            &mut request_body,
+            self.supports_reasoning,
+            self.supports_prompt_cache_key,
+            self.thinking_level_map.as_ref(),
+            options,
+        )?;
 
-        // `ProviderClient` supplies deployment and API-version values already,
-        // but currently resolves them to the model ID and `v1`. This call also
-        // has no slots for Pi's request-level sampling, reasoning, tool-choice,
-        // custom-header, identity, retry, or cancellation options.
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(crate::provider::SecretString::expose_secret)
+            .unwrap_or(&self.api_key);
         let response = self
             .client
             .post(endpoint)
             // Azure OpenAI API keys use the `api-key` header. Sending a bearer
             // token here would silently turn this into the wrong auth scheme.
-            .header("api-key", &self.api_key)
+            .header("api-key", api_key)
             .header(ACCEPT, "text/event-stream")
             .json(&request_body)
             .send()
@@ -358,6 +373,120 @@ impl AzureOpenAiResponsesProvider {
             response_id,
         })
     }
+}
+
+fn apply_azure_generation_options(
+    request_body: &mut Value,
+    supports_reasoning: bool,
+    supports_prompt_cache_key: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    if let Some(temperature) = options.temperature {
+        if !temperature.is_finite() {
+            bail!("Azure OpenAI Responses temperature must be a finite number");
+        }
+        request_body["temperature"] = json!(temperature);
+    }
+    if let Some(max_tokens) = options.max_tokens.filter(|max_tokens| *max_tokens > 0) {
+        request_body["max_output_tokens"] = json!(max_tokens.max(16));
+    }
+    if let Some(tool_choice) = &options.tool_choice {
+        request_body["tool_choice"] = match tool_choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Function { name } => json!({"type": "function", "name": name}),
+        };
+    }
+    if supports_prompt_cache_key && let Some(session_id) = options.session_id.as_deref() {
+        request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
+    }
+
+    if !supports_reasoning {
+        return Ok(());
+    }
+    if let Some(requested) = options.reasoning {
+        let effort = clamp_azure_reasoning(requested, thinking_level_map)?;
+        let key = thinking_level_key(effort);
+        let wire_effort = thinking_level_map
+            .and_then(|mapping| mapping.get(key))
+            .and_then(Option::as_deref)
+            .unwrap_or(key);
+        request_body["reasoning"] = json!({"effort": wire_effort, "summary": "auto"});
+        request_body["include"] = json!(["reasoning.encrypted_content"]);
+    } else if !matches!(
+        thinking_level_map.and_then(|mapping| mapping.get("off")),
+        Some(None)
+    ) {
+        let off = thinking_level_map
+            .and_then(|mapping| mapping.get("off"))
+            .and_then(Option::as_deref)
+            .unwrap_or("none");
+        request_body["reasoning"] = json!({"effort": off});
+    }
+    Ok(())
+}
+
+fn clamp_azure_reasoning(
+    requested: ThinkingLevel,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Result<ThinkingLevel> {
+    let levels = [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::Xhigh,
+        ThinkingLevel::Max,
+    ];
+    let requested_index = levels
+        .iter()
+        .position(|level| *level == requested)
+        .context("invalid Azure OpenAI reasoning level")?;
+    let supported = |level: ThinkingLevel| {
+        let key = thinking_level_key(level);
+        match thinking_level_map.and_then(|mapping| mapping.get(key)) {
+            Some(None) => false,
+            Some(Some(_)) => true,
+            None => !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max),
+        }
+    };
+    if supported(requested) {
+        return Ok(requested);
+    }
+    if let Some(level) = levels
+        .iter()
+        .skip(requested_index + 1)
+        .copied()
+        .find(|level| supported(*level))
+    {
+        return Ok(level);
+    }
+    if let Some(level) = levels[..requested_index]
+        .iter()
+        .rev()
+        .copied()
+        .find(|level| supported(*level))
+    {
+        return Ok(level);
+    }
+    bail!("Azure OpenAI model has no compatible reasoning level")
+}
+
+fn thinking_level_key(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn clamp_prompt_cache_key(value: &str) -> String {
+    value.chars().take(64).collect()
 }
 
 /// Resolve Azure's request-scoped endpoint settings with Pi's precedence:
