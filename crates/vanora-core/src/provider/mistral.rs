@@ -1,15 +1,27 @@
 //! Native Mistral Conversations streaming adapter.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Response};
+use reqwest::{
+    Client, Response,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderUsage,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHeaders, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderResponseBody, ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
+    model_catalog::{ModelRecord, find_model},
 };
+
+use super::ToolChoice;
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
@@ -29,6 +41,7 @@ impl MistralProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -76,7 +89,7 @@ impl MistralProvider {
                         assistant["content"] = Value::Array(content_parts);
                     }
                     if !tool_calls.is_empty() {
-                        assistant["tool_calls"] = Value::Array(
+                        assistant["toolCalls"] = Value::Array(
                             tool_calls
                                 .iter()
                                 .map(|call| {
@@ -103,7 +116,7 @@ impl MistralProvider {
                 } => {
                     let mut tool_result = json!({
                         "role": "tool",
-                        "tool_call_id": normalize_id.normalize(id),
+                        "toolCallId": normalize_id.normalize(id),
                         "content": [{"type": "text", "text": tool_result_text(content, *is_error)}]
                     });
                     if let Some(name) = tool_names.get(id) {
@@ -137,29 +150,111 @@ impl MistralProvider {
             request["tools"] = Value::Array(tool_definitions);
         }
 
+        if let Some(temperature) = options.temperature {
+            if !temperature.is_finite() {
+                bail!("Mistral temperature must be a finite number");
+            }
+            request["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            request["maxTokens"] = json!(max_tokens);
+        }
+        if let Some(tool_choice) = options.tool_choice.as_ref() {
+            request["toolChoice"] = mistral_tool_choice(tool_choice);
+        }
+
+        let model_record = find_model("mistral", &self.model);
+        apply_mistral_reasoning(&mut request, model_record.as_ref(), options)?;
+        if options.cache_retention != Some(CacheRetention::None)
+            && let Some(session_id) = options.session_id.as_deref().filter(|id| !id.is_empty())
+        {
+            request["promptCacheKey"] = json!(session_id);
+        }
+
+        let call_context = ProviderCallContext {
+            provider: "mistral".to_owned(),
+            api: "mistral-conversations".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut request, &call_context).await?;
+        }
+
         let endpoint = mistral_endpoint(&self.base_url)?;
-        let response = self
-            .client
-            .post(endpoint)
-            .bearer_auth(&self.api_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&request)
-            .send()
-            .await
-            .context("send Mistral Conversations request")?;
-        let response = check_mistral_response(response).await?;
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|api_key| api_key.expose_secret())
+            .unwrap_or(&self.api_key);
+        let (headers, wire_headers) = mistral_request_headers(
+            model_record.as_ref(),
+            api_key,
+            options.identity.as_ref(),
+            options.headers.as_ref(),
+            options
+                .session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .filter(|_| options.cache_retention != Some(CacheRetention::None)),
+        )?;
+        let body = serde_json::to_vec(&mistral_wire_payload(request))
+            .context("encode Mistral Conversations request")?;
+        let timeout_ms = options.timeout_ms.unwrap_or(60_000);
+        let response = if let Some(transport) = options.http_transport.as_ref() {
+            let send = transport.send(ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: endpoint.to_string(),
+                headers: wire_headers,
+                body: Some(body),
+                timeout_ms: Some(timeout_ms),
+            });
+            let response = await_mistral_headers(send, options, timeout_ms).await?;
+            MistralResponse::Injected(response)
+        } else {
+            let send = self
+                .client
+                .post(endpoint)
+                .headers(headers)
+                .body(body)
+                .send();
+            let response = await_mistral_headers(send, options, timeout_ms)
+                .await?
+                .context("send Mistral Conversations request")?;
+            MistralResponse::Reqwest(response)
+        };
+        let metadata = response.metadata();
+        if let Some(hook) = options.on_response.as_ref() {
+            hook(&metadata, &call_context).await?;
+        }
+        let mut response = response;
+        if !(200..300).contains(&metadata.status) {
+            let body = response.read_all_body().await?;
+            let body = truncate_chars(body.trim(), MAX_MISTRAL_ERROR_BODY_CHARS);
+            if body.is_empty() {
+                let detail = reqwest::StatusCode::from_u16(metadata.status)
+                    .ok()
+                    .and_then(|status| status.canonical_reason().map(str::to_owned))
+                    .unwrap_or_else(|| format!("Request failed with status {}", metadata.status));
+                bail!("Mistral API error ({}): {detail}", metadata.status);
+            }
+            bail!("Mistral API error ({}): {body}", metadata.status);
+        }
 
         let mut text = String::new();
         let mut tool_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
-        stream_mistral_sse(response, |event| {
+        let mut event_stream = MistralSseReader::new(response);
+        while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
             if event.trim() == "[DONE]" {
-                return Ok(false);
+                break;
             }
             let payload: Value =
-                serde_json::from_str(event).context("parse Mistral streaming event")?;
+                serde_json::from_str(&event).context("parse Mistral streaming event")?;
+            if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                hook(&payload, &call_context).await?;
+            }
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                 bail!("Mistral streaming error: {error}");
             }
@@ -178,7 +273,7 @@ impl MistralProvider {
             };
 
             let Some(choice) = choices.first() else {
-                return Ok(true);
+                continue;
             };
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
                 && !reason.is_empty()
@@ -187,7 +282,7 @@ impl MistralProvider {
             }
 
             let Some(delta) = choice.get("delta") else {
-                return Ok(true);
+                continue;
             };
             if let Some(content) = delta.get("content") {
                 match content {
@@ -223,9 +318,7 @@ impl MistralProvider {
                     merge_tool_delta(&mut tool_calls, tool_delta)?;
                 }
             }
-            Ok(true)
-        })
-        .await?;
+        }
 
         let stop_reason = match finish_reason.as_deref() {
             Some("stop") => "stop",
@@ -252,30 +345,377 @@ impl MistralProvider {
 
 /// Mistral's upstream adapter accepts all SSE line endings, combines repeated
 /// `data:` fields, and stops consuming the response once it sees `[DONE]`.
-async fn stream_mistral_sse<F>(mut response: Response, mut on_event: F) -> Result<()>
+enum MistralResponse {
+    Reqwest(Response),
+    Injected(ProviderHttpResponse),
+}
+
+impl MistralResponse {
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Injected(response) => response.metadata.clone(),
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Reqwest(response) => response
+                .chunk()
+                .await
+                .context("read Mistral stream")
+                .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+            Self::Injected(response) => response
+                .body
+                .next_chunk()
+                .await
+                .transpose()
+                .context("read Mistral stream"),
+        }
+    }
+
+    async fn read_all_body(&mut self) -> Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+struct MistralSseReader {
+    response: MistralResponse,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl MistralSseReader {
+    fn new(response: MistralResponse) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            if let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(data));
+                }
+                continue;
+            }
+
+            let chunk = if let Some(signal) = signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Mistral request was aborted"),
+                    chunk = self.response.next_chunk() => chunk?,
+                }
+            } else {
+                self.response.next_chunk().await?
+            };
+            let Some(chunk) = chunk else {
+                self.finished = true;
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = std::mem::take(&mut self.buffer);
+                return Ok(mistral_frame_data(&String::from_utf8_lossy(&frame)));
+            };
+            self.buffer.extend_from_slice(&chunk);
+        }
+    }
+}
+
+async fn await_mistral_headers<F, T, E>(
+    request: F,
+    options: &ProviderRequestOptions,
+    timeout_ms: u64,
+) -> Result<T>
 where
-    F: FnMut(&str) -> Result<bool>,
+    F: Future<Output = std::result::Result<T, E>>,
+    E: Into<anyhow::Error>,
 {
-    let mut buffer = Vec::<u8>::new();
-    while let Some(chunk) = response.chunk().await.context("read Mistral stream")? {
-        buffer.extend_from_slice(&chunk);
-        while let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&buffer) {
-            let frame = buffer.drain(..frame_end).collect::<Vec<_>>();
-            buffer.drain(..delimiter_len);
-            if let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&frame))
-                && !on_event(&data)?
-            {
+    let wait = tokio::time::timeout(Duration::from_millis(timeout_ms), request);
+    let result = if let Some(signal) = options.signal.as_ref() {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("Mistral request was aborted"),
+            result = wait => result,
+        }
+    } else {
+        wait.await
+    };
+    result
+        .map_err(|_| anyhow::anyhow!("Mistral response headers timed out after {timeout_ms}ms"))?
+        .map_err(Into::into)
+}
+
+fn mistral_tool_choice(choice: &ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Function { name } => json!({
+            "type": "function",
+            "function": {"name": name}
+        }),
+    }
+}
+
+fn mistral_wire_payload(mut payload: Value) -> Value {
+    for (source, target) in [
+        ("topP", "top_p"),
+        ("maxTokens", "max_tokens"),
+        ("randomSeed", "random_seed"),
+        ("responseFormat", "response_format"),
+        ("toolChoice", "tool_choice"),
+        ("presencePenalty", "presence_penalty"),
+        ("frequencyPenalty", "frequency_penalty"),
+        ("parallelToolCalls", "parallel_tool_calls"),
+        ("reasoningEffort", "reasoning_effort"),
+        ("promptMode", "prompt_mode"),
+        ("promptCacheKey", "prompt_cache_key"),
+        ("safePrompt", "safe_prompt"),
+    ] {
+        remap_mistral_field(&mut payload, source, target);
+    }
+    if let Some(response_format) = payload.get_mut("response_format") {
+        remap_mistral_field(response_format, "jsonSchema", "json_schema");
+        if let Some(json_schema) = response_format.get_mut("json_schema") {
+            remap_mistral_field(json_schema, "schemaDefinition", "schema");
+        }
+    }
+    if let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            remap_mistral_field(message, "toolCalls", "tool_calls");
+            remap_mistral_field(message, "toolCallId", "tool_call_id");
+            if let Some(chunks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for chunk in chunks {
+                    for (source, target) in [
+                        ("imageUrl", "image_url"),
+                        ("documentUrl", "document_url"),
+                        ("documentName", "document_name"),
+                        ("fileId", "file_id"),
+                        ("referenceIds", "reference_ids"),
+                        ("inputAudio", "input_audio"),
+                    ] {
+                        remap_mistral_field(chunk, source, target);
+                    }
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn remap_mistral_field(value: &mut Value, source: &str, target: &str) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(value) = object.remove(source) {
+        object.insert(target.to_owned(), value);
+    }
+}
+
+fn apply_mistral_reasoning(
+    request: &mut Value,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
+        // Pi clamps reasoning requests to "off" for models that do not advertise
+        // reasoning, so they produce no Mistral-specific reasoning fields.
+        return Ok(());
+    };
+
+    if let Some(level_map) = model.thinking_level_map.as_ref() {
+        let level = options
+            .reasoning
+            .map(|level| clamp_mistral_thinking_level(level, level_map))
+            .unwrap_or("off");
+        let effort = if level != "off" {
+            level_map
+                .get(level)
+                .and_then(Clone::clone)
+                .unwrap_or_else(|| "high".to_owned())
+        } else {
+            // Pi sends a mapped "off" value by default when a model defines one.
+            let Some(effort) = level_map.get(level).and_then(Clone::clone) else {
                 return Ok(());
+            };
+            effort
+        };
+        if !matches!(effort.as_str(), "none" | "low" | "medium" | "high" | "max") {
+            bail!(
+                "Mistral model {:?} maps reasoning to unsupported effort {effort:?}",
+                model.id
+            );
+        }
+        request["reasoningEffort"] = json!(effort);
+    } else if options.reasoning.is_some() {
+        request["promptMode"] = json!("reasoning");
+    }
+    Ok(())
+}
+
+fn clamp_mistral_thinking_level(
+    requested: ThinkingLevel,
+    level_map: &BTreeMap<String, Option<String>>,
+) -> &'static str {
+    let all_levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let available = all_levels
+        .iter()
+        .copied()
+        .filter(|level| {
+            let mapped = level_map.get(*level);
+            if mapped.is_some_and(Option::is_none) {
+                return false;
+            }
+            !matches!(*level, "xhigh" | "max") || mapped.is_some()
+        })
+        .collect::<Vec<_>>();
+    let requested_index = all_levels
+        .iter()
+        .position(|level| *level == thinking_level_name(requested))
+        .unwrap_or_default();
+    if let Some(level) = available.iter().copied().find(|level| {
+        all_levels
+            .iter()
+            .position(|candidate| candidate == level)
+            .is_some_and(|index| index >= requested_index)
+    }) {
+        return level;
+    }
+    available
+        .iter()
+        .copied()
+        .rev()
+        .find(|level| {
+            all_levels
+                .iter()
+                .position(|candidate| candidate == level)
+                .is_some_and(|index| index < requested_index)
+        })
+        .or_else(|| available.first().copied())
+        .unwrap_or("off")
+}
+
+fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn mistral_request_headers(
+    model: Option<&ModelRecord>,
+    api_key: &str,
+    identity: Option<&ClientIdentity>,
+    overrides: Option<&ProviderHeaders>,
+    session_id: Option<&str>,
+) -> Result<(HeaderMap, BTreeMap<String, String>)> {
+    let mut headers = HeaderMap::new();
+    insert_mistral_header(&mut headers, "accept", "text/event-stream")?;
+    insert_mistral_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
+    insert_mistral_header(&mut headers, "content-type", "application/json")?;
+    insert_mistral_header(&mut headers, "user-agent", &mistral_user_agent(identity))?;
+
+    if let Some(model) = model {
+        for (name, value) in &model.headers {
+            insert_mistral_header(&mut headers, name, value)?;
+        }
+    }
+    if let Some(overrides) = overrides {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid Mistral request header name {name:?}"))?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for Mistral request header {name}"))?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
             }
         }
     }
 
-    if !buffer.is_empty()
-        && let Some(data) = mistral_frame_data(&String::from_utf8_lossy(&buffer))
-    {
-        on_event(&data)?;
+    let has_explicit_affinity = model.is_some_and(|model| {
+        model
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("x-affinity"))
+    }) || overrides.is_some_and(|headers| {
+        headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("x-affinity"))
+    });
+    if let Some(session_id) = session_id.filter(|_| !has_explicit_affinity) {
+        insert_mistral_header(&mut headers, "x-affinity", session_id)?;
     }
+
+    let wire_headers = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
+    Ok((headers, wire_headers))
+}
+
+fn insert_mistral_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid Mistral request header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for Mistral request header {name}"))?;
+    headers.insert(name, value);
     Ok(())
+}
+
+fn mistral_user_agent(identity: Option<&ClientIdentity>) -> String {
+    let identity = identity.cloned().unwrap_or_default();
+    match identity.user_agent {
+        Some(UserAgentMode::Custom { custom }) => custom,
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => format!(
+            "vanora/{} ({}; rust; {})",
+            identity
+                .version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    }
 }
 
 fn find_mistral_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
@@ -454,23 +894,6 @@ fn mistral_endpoint(base_url: &str) -> Result<reqwest::Url> {
     base.set_path(&path);
     base.join("v1/chat/completions")
         .context("build Mistral Conversations endpoint")
-}
-
-async fn check_mistral_response(response: Response) -> Result<Response> {
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    let body = truncate_chars(body.trim(), MAX_MISTRAL_ERROR_BODY_CHARS);
-    if body.is_empty() {
-        let detail = status
-            .canonical_reason()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Request failed with status {status}"));
-        bail!("Mistral API error ({status}): {detail}");
-    }
-    bail!("Mistral API error ({status}): {body}");
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {
