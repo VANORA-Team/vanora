@@ -33,7 +33,10 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    CacheRetention, ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    model::{Completion, Message, ToolCall, ToolSpec},
+};
 
 use super::{check_response, openai_responses_usage, stream_sse};
 
@@ -64,6 +67,13 @@ struct CodexWebSocketState {
     continuation: Option<CodexContinuation>,
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct CodexWebSocketCacheKey {
+    provider_key: usize,
+    account_id: String,
+    session_id: Option<String>,
+}
+
 #[derive(Debug)]
 struct CodexApiError {
     code: Option<String>,
@@ -87,8 +97,9 @@ struct WebSocketFailure {
     retry_with_full_context: bool,
 }
 
-static CODEX_SESSION_STATES: OnceLock<StdMutex<HashMap<usize, Arc<Mutex<CodexWebSocketState>>>>> =
-    OnceLock::new();
+static CODEX_SESSION_STATES: OnceLock<
+    StdMutex<HashMap<CodexWebSocketCacheKey, Arc<Mutex<CodexWebSocketState>>>>,
+> = OnceLock::new();
 static NEXT_CODEX_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Responses adapter for the ChatGPT Codex backend.
@@ -101,6 +112,8 @@ pub(crate) struct OpenAiCodexResponsesProvider {
     pub base_url: Option<String>,
     pub api_key: String,
     pub model_headers: HeaderMap,
+    pub supports_reasoning: bool,
+    pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl OpenAiCodexResponsesProvider {
@@ -109,15 +122,23 @@ impl OpenAiCodexResponsesProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        if self.api_key.trim().is_empty() {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|api_key| api_key.expose_secret())
+            .unwrap_or(&self.api_key);
+        if api_key.trim().is_empty() {
             bail!("OpenAI Codex requires an explicit ChatGPT access token");
         }
-        let account_id = extract_account_id(&self.api_key)?;
+        // The per-call credential must still identify a ChatGPT account. A
+        // generic OpenAI API key is not valid for the Codex backend.
+        let account_id = extract_account_id(api_key)?;
         let input = codex_input(messages)?;
         let tool_definitions = tools
             .iter()
@@ -133,6 +154,7 @@ impl OpenAiCodexResponsesProvider {
             .collect::<Vec<_>>();
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
+        let prompt_cache_key = codex_prompt_cache_key(options);
         let mut request_body = json!({
             "model": self.model,
             "store": false,
@@ -144,18 +166,27 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
+        if let Some(prompt_cache_key) = prompt_cache_key.as_deref() {
+            request_body["prompt_cache_key"] = json!(prompt_cache_key);
+        }
         if !tool_definitions.is_empty() {
             request_body["tools"] = json!(tool_definitions);
         }
+        apply_codex_generation_options(
+            &mut request_body,
+            !tool_definitions.is_empty(),
+            self.supports_reasoning,
+            self.thinking_level_map.as_ref(),
+            options,
+        )?;
 
-        let shared_state = self.shared_websocket_state();
-        let session_id = shared_state.lock().await.session_id.clone();
-        request_body["prompt_cache_key"] = json!(session_id);
         self.complete_websocket_or_sse(
             endpoint,
             request_body,
+            api_key,
             &account_id,
-            &session_id,
+            prompt_cache_key.as_deref(),
+            prompt_cache_key.is_some(),
             messages.len(),
             &self.model_headers,
             on_text,
@@ -167,8 +198,10 @@ impl OpenAiCodexResponsesProvider {
         &self,
         endpoint: Url,
         request_body: Value,
+        api_key: &str,
         account_id: &str,
-        session_id: &str,
+        session_id: Option<&str>,
+        allow_continuation: bool,
         assistant_message_index: usize,
         model_headers: &HeaderMap,
         on_text: &mut F,
@@ -181,7 +214,10 @@ impl OpenAiCodexResponsesProvider {
                 .complete_websocket(
                     &endpoint,
                     &request_body,
+                    api_key,
                     account_id,
+                    session_id,
+                    allow_continuation,
                     assistant_message_index,
                     model_headers,
                     on_text,
@@ -192,21 +228,38 @@ impl OpenAiCodexResponsesProvider {
                 Err(failure) if failure.retry_with_full_context && attempt == 0 => continue,
                 Err(failure) if !failure.saw_event => {
                     return self
-                        .complete_sse(&endpoint, &request_body, account_id, session_id, on_text)
+                        .complete_sse(
+                            &endpoint,
+                            &request_body,
+                            api_key,
+                            account_id,
+                            session_id,
+                            on_text,
+                        )
                         .await;
                 }
                 Err(failure) => return Err(failure.error),
             }
         }
-        self.complete_sse(&endpoint, &request_body, account_id, session_id, on_text)
-            .await
+        self.complete_sse(
+            &endpoint,
+            &request_body,
+            api_key,
+            account_id,
+            session_id,
+            on_text,
+        )
+        .await
     }
 
     async fn complete_websocket<F>(
         &self,
         endpoint: &Url,
         full_body: &Value,
+        api_key: &str,
         account_id: &str,
+        session_id: Option<&str>,
+        allow_continuation: bool,
         assistant_message_index: usize,
         model_headers: &HeaderMap,
         on_text: &mut F,
@@ -214,7 +267,7 @@ impl OpenAiCodexResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let shared_state = self.shared_websocket_state();
+        let shared_state = self.shared_websocket_state(account_id, session_id);
         let mut state = shared_state.lock().await;
         let now = Instant::now();
         if state.socket.is_some()
@@ -232,7 +285,7 @@ impl OpenAiCodexResponsesProvider {
             state.continuation = None;
             match connect_codex_websocket(
                 endpoint,
-                &self.api_key,
+                api_key,
                 account_id,
                 &state.session_id,
                 model_headers,
@@ -256,6 +309,7 @@ impl OpenAiCodexResponsesProvider {
         let request_body = state
             .continuation
             .as_ref()
+            .filter(|_| allow_continuation)
             .and_then(|continuation| cached_websocket_body(full_body, continuation))
             .unwrap_or_else(|| full_body.clone());
         let mut frame = request_body;
@@ -418,14 +472,18 @@ impl OpenAiCodexResponsesProvider {
             }
         };
         let response_items = assistant_response_items(&completion, assistant_message_index);
-        state.continuation = completion
-            .response_id
-            .as_ref()
-            .map(|response_id| CodexContinuation {
-                request_body: full_body.clone(),
-                response_id: response_id.clone(),
-                response_items,
-            });
+        state.continuation = if allow_continuation {
+            completion
+                .response_id
+                .as_ref()
+                .map(|response_id| CodexContinuation {
+                    request_body: full_body.clone(),
+                    response_id: response_id.clone(),
+                    response_items,
+                })
+        } else {
+            None
+        };
         state.last_used_at = Some(Instant::now());
         schedule_websocket_expiry(Arc::downgrade(&shared_state));
         Ok(completion)
@@ -435,8 +493,9 @@ impl OpenAiCodexResponsesProvider {
         &self,
         endpoint: &Url,
         request_body: &Value,
+        api_key: &str,
         account_id: &str,
-        session_id: &str,
+        session_id: Option<&str>,
         on_text: &mut F,
     ) -> Result<Completion>
     where
@@ -445,15 +504,21 @@ impl OpenAiCodexResponsesProvider {
         let response = self
             .client
             .post(endpoint.clone())
-            .bearer_auth(&self.api_key)
+            .bearer_auth(api_key)
             .header("chatgpt-account-id", account_id)
             .header("originator", "pi")
             .header("OpenAI-Beta", "responses=experimental")
             .header("accept", "text/event-stream")
             .header("content-type", "application/json")
-            .header("session-id", session_id)
-            .header("x-client-request-id", session_id)
-            .json(request_body)
+            .json(request_body);
+        let request = if let Some(session_id) = session_id {
+            response
+                .header("session-id", session_id)
+                .header("x-client-request-id", session_id)
+        } else {
+            response
+        };
+        let response = request
             .send()
             .await
             .context("send OpenAI Codex Responses SSE request")?;
@@ -474,15 +539,23 @@ impl OpenAiCodexResponsesProvider {
         accumulator.finish()
     }
 
-    fn shared_websocket_state(&self) -> Arc<Mutex<CodexWebSocketState>> {
-        let key = self.api_key.as_ptr() as usize;
+    fn shared_websocket_state(
+        &self,
+        account_id: &str,
+        session_id: Option<&str>,
+    ) -> Arc<Mutex<CodexWebSocketState>> {
+        let key = CodexWebSocketCacheKey {
+            provider_key: self.api_key.as_ptr() as usize,
+            account_id: account_id.to_owned(),
+            session_id: session_id.map(str::to_owned),
+        };
         let states = CODEX_SESSION_STATES.get_or_init(|| StdMutex::new(HashMap::new()));
         let mut states = states.lock().unwrap_or_else(|poison| poison.into_inner());
         states
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| {
                 Arc::new(Mutex::new(CodexWebSocketState {
-                    session_id: next_codex_session_id(),
+                    session_id: key.session_id.unwrap_or_else(next_codex_session_id),
                     ..CodexWebSocketState::default()
                 }))
             })
@@ -492,13 +565,130 @@ impl OpenAiCodexResponsesProvider {
 
 impl Drop for OpenAiCodexResponsesProvider {
     fn drop(&mut self) {
-        let key = self.api_key.as_ptr() as usize;
+        let provider_key = self.api_key.as_ptr() as usize;
         if let Some(states) = CODEX_SESSION_STATES.get() {
             states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&key);
+                .retain(|key, _| key.provider_key != provider_key);
         }
+    }
+}
+
+fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
+    if options.cache_retention == Some(CacheRetention::None) {
+        return None;
+    }
+    options
+        .session_id
+        .as_deref()
+        .map(|session_id| session_id.chars().take(64).collect())
+}
+
+fn apply_codex_generation_options(
+    request_body: &mut Value,
+    has_tools: bool,
+    supports_reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    if let Some(temperature) = options.temperature {
+        if !temperature.is_finite() {
+            bail!("OpenAI Codex temperature must be a finite number");
+        }
+        request_body["temperature"] = json!(temperature);
+    }
+
+    if let Some(tool_choice) = &options.tool_choice {
+        request_body["tool_choice"] = match tool_choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Function { name } => {
+                bail!("OpenAI Codex does not support named function tool choice ({name})")
+            }
+        };
+    }
+    if matches!(&options.tool_choice, Some(ToolChoice::Required)) && !has_tools {
+        bail!("OpenAI Codex cannot require a tool when no tools are available");
+    }
+
+    if let Some(requested) = options.reasoning {
+        if let Some(effort) =
+            clamp_codex_reasoning(requested, supports_reasoning, thinking_level_map)
+        {
+            request_body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+        }
+    } else if supports_reasoning
+        && !matches!(
+            thinking_level_map.and_then(|map| map.get("off")),
+            Some(None)
+        )
+    {
+        let effort = thinking_level_map
+            .and_then(|map| map.get("off"))
+            .and_then(Option::as_deref)
+            .unwrap_or("none");
+        request_body["reasoning"] = json!({ "effort": effort });
+    }
+    Ok(())
+}
+
+fn clamp_codex_reasoning(
+    requested: ThinkingLevel,
+    supports_reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<String> {
+    if !supports_reasoning {
+        return None;
+    }
+    let levels = [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::Xhigh,
+        ThinkingLevel::Max,
+    ];
+    let requested_index = levels.iter().position(|level| *level == requested)?;
+    let available = |level: ThinkingLevel| {
+        let key = codex_thinking_level_key(level);
+        match thinking_level_map.and_then(|map| map.get(key)) {
+            Some(None) => false,
+            Some(Some(_)) => true,
+            None => !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max),
+        }
+    };
+    let level = levels
+        .iter()
+        .skip(requested_index)
+        .copied()
+        .find(|level| available(*level))
+        .or_else(|| {
+            levels[..requested_index]
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| available(*level))
+        })?;
+    let key = codex_thinking_level_key(level);
+    Some(
+        thinking_level_map
+            .and_then(|map| map.get(key))
+            .and_then(Option::as_deref)
+            .unwrap_or(key)
+            .to_owned(),
+    )
+}
+
+fn codex_thinking_level_key(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
     }
 }
 
