@@ -1,0 +1,654 @@
+//! Versioned JSONL session storage for the Rust Pi implementation.
+//!
+//! Project sessions live below `<project>/.pi-rust/sessions/`; user sessions live
+//! below `~/.pi-rust/sessions/`. This crate intentionally does not inspect or
+//! import any legacy Pi data.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tempfile::NamedTempFile;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Current on-disk schema version. Every JSONL record carries this version.
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// Identifier for a persisted session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(Uuid);
+
+impl SessionId {
+    /// Generate a new random session identifier.
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::str::FromStr for SessionId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(value).map(Self)
+    }
+}
+
+/// Identifier for a node in a session's parent-linked entry tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntryId(Uuid);
+
+impl EntryId {
+    /// Generate a new random entry identifier.
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for EntryId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for EntryId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::str::FromStr for EntryId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(value).map(Self)
+    }
+}
+
+/// Application-defined session metadata stored in the header record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionMetadata(pub Value);
+
+impl SessionMetadata {
+    /// Create metadata from a JSON value.
+    pub fn new(value: Value) -> Self {
+        Self(value)
+    }
+
+    /// Return an empty JSON object.
+    pub fn empty() -> Self {
+        Self(Value::Object(Default::default()))
+    }
+}
+
+impl Default for SessionMetadata {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// One immutable node in the session tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    pub id: EntryId,
+    pub parent_id: Option<EntryId>,
+    pub created_at_ms: u64,
+    /// A caller-defined type such as `message`, `tool_call`, or `tool_result`.
+    pub kind: String,
+    /// Caller-defined JSON payload. The storage layer does not interpret it.
+    pub data: Value,
+}
+
+/// A loaded session snapshot, with entries in persisted order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSnapshot {
+    pub id: SessionId,
+    pub created_at_ms: u64,
+    pub metadata: SessionMetadata,
+    pub entries: Vec<SessionEntry>,
+    /// Current branch cursor. Appends use this entry as their parent.
+    pub active_leaf: Option<EntryId>,
+}
+
+impl SessionSnapshot {
+    /// Find an entry by ID.
+    pub fn entry(&self, id: EntryId) -> Option<&SessionEntry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// Return IDs for all current tree leaves in persisted entry order.
+    pub fn branch_leaves(&self) -> Vec<EntryId> {
+        let parents: std::collections::HashSet<_> = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.parent_id)
+            .collect();
+        self.entries
+            .iter()
+            .filter(|entry| !parents.contains(&entry.id))
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// Return the root-to-entry path. `end` may be an internal node, which is
+    /// useful as a fork point as well as a branch leaf.
+    pub fn branch_to(&self, end: EntryId) -> Result<Vec<&SessionEntry>, SessionError> {
+        let mut path = Vec::new();
+        let mut cursor = Some(end);
+
+        while let Some(id) = cursor {
+            let entry = self.entry(id).ok_or(SessionError::EntryNotFound(id))?;
+            path.push(entry);
+            cursor = entry.parent_id;
+        }
+
+        path.reverse();
+        Ok(path)
+    }
+
+    /// Return the currently selected root-to-leaf path, if one is active.
+    pub fn active_branch(&self) -> Result<Vec<&SessionEntry>, SessionError> {
+        match self.active_leaf {
+            Some(id) => self.branch_to(id),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Store for sessions in one `.pi-rust` data directory.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    sessions_dir: PathBuf,
+}
+
+impl SessionStore {
+    /// Use `<project_root>/.pi-rust/sessions/` for project-local sessions.
+    pub fn project(project_root: impl AsRef<Path>) -> Self {
+        Self::from_data_dir(project_root.as_ref().join(".pi-rust"))
+    }
+
+    /// Use `~/.pi-rust/sessions/` for user-wide sessions.
+    pub fn user() -> Result<Self, SessionError> {
+        let home = home_dir().ok_or(SessionError::HomeDirectoryUnavailable)?;
+        Ok(Self::from_data_dir(home.join(".pi-rust")))
+    }
+
+    /// Use an explicitly supplied `.pi-rust` data directory.
+    pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            sessions_dir: data_dir.as_ref().join("sessions"),
+        }
+    }
+
+    /// Return the directory containing session JSONL files.
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    /// Create and persist an empty session.
+    pub fn create(&self, metadata: SessionMetadata) -> Result<SessionSnapshot, SessionError> {
+        fs::create_dir_all(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+
+        loop {
+            let id = SessionId::new();
+            let lock = self.lock(id, LockKind::Exclusive)?;
+            let path = self.session_path(id);
+            if path.exists() {
+                drop(lock);
+                continue;
+            }
+
+            let snapshot = SessionSnapshot {
+                id,
+                created_at_ms: now_ms(),
+                metadata,
+                entries: Vec::new(),
+                active_leaf: None,
+            };
+            self.persist(&snapshot)?;
+            drop(lock);
+            return Ok(snapshot);
+        }
+    }
+
+    /// Load a session and validate its complete JSONL record sequence.
+    pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        self.load_unlocked(id)
+    }
+
+    /// Append an entry to the active branch and atomically persist the updated
+    /// session. The returned entry's parent is the prior active leaf.
+    pub fn append(
+        &self,
+        id: SessionId,
+        kind: impl Into<String>,
+        data: Value,
+    ) -> Result<SessionEntry, SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let entry = SessionEntry {
+            id: EntryId::new(),
+            parent_id: snapshot.active_leaf,
+            created_at_ms: now_ms(),
+            kind: kind.into(),
+            data,
+        };
+        snapshot.active_leaf = Some(entry.id);
+        snapshot.entries.push(entry.clone());
+        self.persist(&snapshot)?;
+        Ok(entry)
+    }
+
+    /// Fork at any existing entry by moving the active cursor there. The next
+    /// append creates a sibling branch while preserving all existing entries.
+    pub fn fork(&self, id: SessionId, at: EntryId) -> Result<(), SessionError> {
+        self.set_active_leaf(id, Some(at), false)
+    }
+
+    /// Continue an existing branch from one of the session's current leaves.
+    pub fn continue_branch(&self, id: SessionId, leaf: EntryId) -> Result<(), SessionError> {
+        self.set_active_leaf(id, Some(leaf), true)
+    }
+
+    /// Continue the currently selected branch by loading its snapshot. This is
+    /// a convenience for frontends that want an explicit continue operation.
+    pub fn continue_active(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
+        self.load(id)
+    }
+
+    fn set_active_leaf(
+        &self,
+        id: SessionId,
+        leaf: Option<EntryId>,
+        require_leaf: bool,
+    ) -> Result<(), SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        if let Some(leaf_id) = leaf {
+            if snapshot.entry(leaf_id).is_none() {
+                return Err(SessionError::EntryNotFound(leaf_id));
+            }
+            if require_leaf && !snapshot.branch_leaves().contains(&leaf_id) {
+                return Err(SessionError::NotBranchLeaf(leaf_id));
+            }
+        } else if require_leaf {
+            return Err(SessionError::NotBranchLeaf(EntryId::default()));
+        }
+        snapshot.active_leaf = leaf;
+        self.persist(&snapshot)
+    }
+
+    fn load_unlocked(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
+        let path = self.session_path(id);
+        let file = File::open(&path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.clone(), source)
+            }
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut line_number = 0usize;
+        let mut snapshot: Option<SessionSnapshot> = None;
+        let mut saw_head = false;
+
+        loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|source| SessionError::io(path.clone(), source))?;
+            if read == 0 {
+                break;
+            }
+            line_number += 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: DiskRecord =
+                serde_json::from_str(&line).map_err(|source| SessionError::InvalidJsonLine {
+                    path: path.clone(),
+                    line: line_number,
+                    source,
+                })?;
+            let version = record.version();
+            if version != SESSION_SCHEMA_VERSION {
+                return Err(SessionError::UnsupportedVersion {
+                    path,
+                    line: line_number,
+                    version,
+                });
+            }
+
+            match record {
+                DiskRecord::Header {
+                    id: header_id,
+                    created_at_ms,
+                    metadata,
+                    ..
+                } => {
+                    if snapshot.is_some() {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: "header must be the first record".into(),
+                        });
+                    }
+                    if header_id != id {
+                        return Err(SessionError::SessionIdMismatch {
+                            path,
+                            expected: id,
+                            actual: header_id,
+                        });
+                    }
+                    snapshot = Some(SessionSnapshot {
+                        id,
+                        created_at_ms,
+                        metadata,
+                        entries: Vec::new(),
+                        active_leaf: None,
+                    });
+                }
+                DiskRecord::Entry { entry, .. } => {
+                    let current =
+                        snapshot
+                            .as_mut()
+                            .ok_or_else(|| SessionError::InvalidRecordSequence {
+                                path: path.clone(),
+                                line: line_number,
+                                message: "entry appears before header".into(),
+                            })?;
+                    if saw_head {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: "entry appears after active-leaf record".into(),
+                        });
+                    }
+                    if current.entry(entry.id).is_some() {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: format!("duplicate entry ID {}", entry.id),
+                        });
+                    }
+                    if let Some(parent_id) = entry.parent_id {
+                        if current.entry(parent_id).is_none() {
+                            return Err(SessionError::InvalidRecordSequence {
+                                path,
+                                line: line_number,
+                                message: format!(
+                                    "parent entry {parent_id} is missing or appears later"
+                                ),
+                            });
+                        }
+                    }
+                    current.entries.push(entry);
+                }
+                DiskRecord::ActiveLeaf { entry_id, .. } => {
+                    let current =
+                        snapshot
+                            .as_mut()
+                            .ok_or_else(|| SessionError::InvalidRecordSequence {
+                                path: path.clone(),
+                                line: line_number,
+                                message: "active-leaf record appears before header".into(),
+                            })?;
+                    if saw_head {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: "duplicate active-leaf record".into(),
+                        });
+                    }
+                    if let Some(entry_id) = entry_id {
+                        if current.entry(entry_id).is_none() {
+                            return Err(SessionError::InvalidRecordSequence {
+                                path,
+                                line: line_number,
+                                message: format!("active leaf {entry_id} does not exist"),
+                            });
+                        }
+                    }
+                    current.active_leaf = entry_id;
+                    saw_head = true;
+                }
+            }
+        }
+
+        let snapshot = snapshot.ok_or_else(|| SessionError::InvalidRecordSequence {
+            path: path.clone(),
+            line: 1,
+            message: "session file is empty".into(),
+        })?;
+        if !saw_head {
+            return Err(SessionError::InvalidRecordSequence {
+                path,
+                line: line_number,
+                message: "active-leaf record is missing".into(),
+            });
+        }
+        Ok(snapshot)
+    }
+
+    fn persist(&self, snapshot: &SessionSnapshot) -> Result<(), SessionError> {
+        fs::create_dir_all(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        let path = self.session_path(snapshot.id);
+        let mut temp = NamedTempFile::new_in(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+
+        serde_json::to_writer(
+            &mut temp,
+            &DiskRecord::Header {
+                version: SESSION_SCHEMA_VERSION,
+                id: snapshot.id,
+                created_at_ms: snapshot.created_at_ms,
+                metadata: snapshot.metadata.clone(),
+            },
+        )
+        .map_err(|source| SessionError::Serialize(source))?;
+        temp.write_all(b"\n")
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+
+        for entry in &snapshot.entries {
+            serde_json::to_writer(
+                &mut temp,
+                &DiskRecord::Entry {
+                    version: SESSION_SCHEMA_VERSION,
+                    entry: entry.clone(),
+                },
+            )
+            .map_err(SessionError::Serialize)?;
+            temp.write_all(b"\n")
+                .map_err(|source| SessionError::io(path.clone(), source))?;
+        }
+
+        serde_json::to_writer(
+            &mut temp,
+            &DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: snapshot.active_leaf,
+            },
+        )
+        .map_err(SessionError::Serialize)?;
+        temp.write_all(b"\n")
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+
+        temp.persist(&path)
+            .map_err(|error| SessionError::io(path.clone(), error.error))?;
+        sync_directory(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        Ok(())
+    }
+
+    fn lock(&self, id: SessionId, kind: LockKind) -> Result<SessionLock, SessionError> {
+        fs::create_dir_all(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        let lock_path = self.sessions_dir.join(format!("{id}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|source| SessionError::io(lock_path.clone(), source))?;
+        match kind {
+            LockKind::Shared => file
+                .lock_shared()
+                .map_err(|source| SessionError::io(lock_path, source))?,
+            LockKind::Exclusive => file
+                .lock_exclusive()
+                .map_err(|source| SessionError::io(lock_path, source))?,
+        }
+        Ok(SessionLock { file })
+    }
+
+    fn session_path(&self, id: SessionId) -> PathBuf {
+        self.sessions_dir.join(format!("{id}.jsonl"))
+    }
+}
+
+#[derive(Debug)]
+struct SessionLock {
+    file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LockKind {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum DiskRecord {
+    Header {
+        version: u32,
+        id: SessionId,
+        created_at_ms: u64,
+        metadata: SessionMetadata,
+    },
+    Entry {
+        version: u32,
+        entry: SessionEntry,
+    },
+    ActiveLeaf {
+        version: u32,
+        entry_id: Option<EntryId>,
+    },
+}
+
+impl DiskRecord {
+    fn version(&self) -> u32 {
+        match self {
+            Self::Header { version, .. }
+            | Self::Entry { version, .. }
+            | Self::ActiveLeaf { version, .. } => *version,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("session {0} does not exist")]
+    SessionNotFound(SessionId),
+    #[error("entry {0} does not exist in this session")]
+    EntryNotFound(EntryId),
+    #[error("entry {0} is not a current branch leaf")]
+    NotBranchLeaf(EntryId),
+    #[error("unsupported session schema version {version} in {path}, line {line}")]
+    UnsupportedVersion {
+        path: PathBuf,
+        line: usize,
+        version: u32,
+    },
+    #[error("invalid JSON in {path}, line {line}: {source}")]
+    InvalidJsonLine {
+        path: PathBuf,
+        line: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("invalid session record sequence in {path}, line {line}: {message}")]
+    InvalidRecordSequence {
+        path: PathBuf,
+        line: usize,
+        message: String,
+    },
+    #[error("session ID in {path} does not match: expected {expected}, got {actual}")]
+    SessionIdMismatch {
+        path: PathBuf,
+        expected: SessionId,
+        actual: SessionId,
+    },
+    #[error("could not determine the user's home directory")]
+    HomeDirectoryUnavailable,
+    #[error("could not serialize session record: {0}")]
+    Serialize(#[source] serde_json::Error),
+}
+
+impl SessionError {
+    fn io(path: PathBuf, source: std::io::Error) -> Self {
+        Self::Io { path, source }
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
