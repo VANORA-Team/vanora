@@ -200,7 +200,8 @@ const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
 };
 
 const SUBTASK_TRANSITIONS: Readonly<Record<SubtaskState, readonly SubtaskState[]>> = {
-	queued: ["running", "cancelled"],
+	// Assignment creation or startup can fail before the queued subtask ever begins running.
+	queued: ["running", "failed", "cancelled"],
 	running: ["succeeded", "failed", "cancelled", "interrupted"],
 	succeeded: [],
 	failed: [],

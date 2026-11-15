@@ -50,6 +50,18 @@ describe("TaskDispatcher", () => {
 		expect(sent).toEqual(["a1"]);
 	});
 
+	it("marks a failed dispatch and preserves the original startup error", async () => {
+		const { task, dispatcher, gateway, store } = setup();
+		gateway.createAssignment = async () => {
+			throw new Error("The child session could not be created");
+		};
+
+		await expect(dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" })).rejects.toThrow(
+			"The child session could not be created",
+		);
+		expect(store.subtasksOf(task.id)).toMatchObject([{ state: "failed" }]);
+	});
+
 	it("maps the assignment back to its subtask", async () => {
 		const { task, dispatcher } = setup();
 		const { subtask } = await dispatcher.dispatch({ taskId: task.id, role: "scout", task: "查引用点" });
