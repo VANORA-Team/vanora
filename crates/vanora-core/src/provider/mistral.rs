@@ -129,18 +129,8 @@ impl MistralProvider {
 
         let tool_definitions = tools
             .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.input_schema,
-                        "strict": false
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
+            .map(mistral_function_tool)
+            .collect::<Result<Vec<_>>>()?;
         let mut request = json!({
             "model": self.model,
             "stream": true,
@@ -482,6 +472,48 @@ fn mistral_tool_choice(choice: &ToolChoice) -> Value {
             "type": "function",
             "function": {"name": name}
         }),
+    }
+}
+
+fn mistral_function_tool(tool: &ToolSpec) -> Result<Value> {
+    use crate::constrained_sampling::{ConstrainedSampling, StrictSampling};
+
+    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling.as_ref()
+    else {
+        return Ok(json!({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+                "strict": false
+            }
+        }));
+    };
+
+    match crate::make_strict_json_schema(&tool.input_schema) {
+        Ok(parameters) => Ok(json!({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": parameters,
+                "strict": true
+            }
+        })),
+        Err(_) if matches!(strict, StrictSampling::Prefer) => Ok(json!({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+                "strict": false
+            }
+        })),
+        Err(error) => bail!(
+            "Tool {:?} requires JSON-schema constrained sampling, but {error}",
+            tool.name
+        ),
     }
 }
 
