@@ -356,6 +356,62 @@ impl AzureOpenAiResponsesProvider {
     }
 }
 
+/// Resolve Azure's request-scoped endpoint settings with Pi's precedence:
+/// explicit base URL, ambient Azure base URL, resource name, then model URL.
+pub(crate) fn resolve_azure_base_url(
+    explicit_base_url: Option<String>,
+    model_base_url: Option<String>,
+) -> Result<String> {
+    let env_base_url = std::env::var("AZURE_OPENAI_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let resource_base_url = std::env::var("AZURE_OPENAI_RESOURCE_NAME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|resource| format!("https://{resource}.openai.azure.com/openai/v1"));
+    let value = explicit_base_url
+        .filter(|value| !value.trim().is_empty())
+        .or(env_base_url)
+        .or(resource_base_url)
+        .or(model_base_url)
+        .context(
+            "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or provide a model base URL.",
+        )?;
+    let value = value.trim().trim_end_matches('/');
+    let url =
+        Url::parse(value).with_context(|| format!("invalid Azure OpenAI base URL: {value}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        bail!("Azure OpenAI base URL must use http or https");
+    }
+    Ok(value.to_owned())
+}
+
+/// Resolve Azure-specific API version and deployment overrides from the
+/// environment when no request-level options are available.
+pub(crate) fn azure_api_version() -> String {
+    std::env::var("AZURE_OPENAI_API_VERSION")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "v1".to_owned())
+}
+
+pub(crate) fn azure_deployment_name(model: &str) -> String {
+    let mut deployment = None;
+    if let Ok(value) = std::env::var("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") {
+        for entry in value.split(',') {
+            let Some((model_id, deployment_name)) = entry.trim().split_once('=') else {
+                continue;
+            };
+            if model_id.trim() == model && !deployment_name.trim().is_empty() {
+                // Pi applies the map in order, so a later duplicate wins.
+                deployment = Some(deployment_name.trim().to_owned());
+            }
+        }
+    }
+    deployment.unwrap_or_else(|| model.to_owned())
+}
+
 /// Resolve the Azure Responses endpoint and retain Azure's `api-version` query.
 ///
 /// For Azure host roots, mirror Pi's URL normalization to `/openai/v1`. Custom

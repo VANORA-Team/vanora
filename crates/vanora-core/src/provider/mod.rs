@@ -24,7 +24,10 @@ use crate::{
     model_catalog::find_model,
     provider::{
         anthropic::AnthropicProvider,
-        azure_responses::AzureOpenAiResponsesProvider,
+        azure_responses::{
+            AzureOpenAiResponsesProvider, azure_api_version, azure_deployment_name,
+            resolve_azure_base_url,
+        },
         bedrock::BedrockProvider,
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
@@ -135,15 +138,19 @@ impl ProviderClient {
             .default_headers(model_headers)
             .build()
             .context("create HTTP client")?;
-        let default_url = model_record
+        let model_base_url = model_record
             .as_ref()
-            .and_then(|record| record.base_url.clone())
+            .and_then(|record| record.base_url.clone());
+        let default_url = model_base_url
+            .clone()
             .or_else(|| kind.0.base_url.map(str::to_owned))
             .or_else(|| default_base_url(api).map(str::to_owned));
-        let base_url = if matches!(api, ChatApi::GoogleVertex | ChatApi::BedrockConverseStream) {
-            base_url.or(default_url)
-        } else {
-            Some(normalize_base_url(base_url.or(default_url), api)?)
+        let base_url = match api {
+            ChatApi::AzureOpenAiResponses => {
+                Some(resolve_azure_base_url(base_url, model_base_url)?)
+            }
+            ChatApi::GoogleVertex | ChatApi::BedrockConverseStream => base_url.or(default_url),
+            _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
         let provider = match api {
             ChatApi::OpenAiResponses => Self::OpenAiResponses(OpenAiProvider {
@@ -169,9 +176,9 @@ impl ProviderClient {
             ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
                 client,
                 model: model.to_owned(),
-                deployment_name: model.to_owned(),
+                deployment_name: azure_deployment_name(model),
                 base_url: base_url.expect("Azure Responses requires an endpoint"),
-                api_version: "v1".to_owned(),
+                api_version: azure_api_version(),
                 api_key,
             }),
             ChatApi::BedrockConverseStream => Self::Bedrock(BedrockProvider::new(
