@@ -105,18 +105,29 @@ impl BedrockProvider {
         {
             bail!("Bedrock request was aborted");
         }
-        let client = if options.api_key.is_some()
-            || options.bearer_token.is_some()
-            || options.region.is_some()
-            || options.profile.is_some()
-            || options
-                .env
-                .as_ref()
-                .is_some_and(|values| !values.is_empty())
-        {
-            build_client(self, options).await?
+        let resolve_client = async {
+            if options.api_key.is_some()
+                || options.bearer_token.is_some()
+                || options.region.is_some()
+                || options.profile.is_some()
+                || options
+                    .env
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+            {
+                build_client(self, options).await
+            } else {
+                self.client().await.map(Clone::clone)
+            }
+        };
+        let client = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Bedrock request was aborted"),
+                result = resolve_client => result?,
+            }
         } else {
-            self.client().await?.clone()
+            resolve_client.await?
         };
         let model_record = find_model("amazon-bedrock", &self.model);
         // Pi's transformMessages lowers images to a placeholder when the
