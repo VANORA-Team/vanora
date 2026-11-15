@@ -16,11 +16,12 @@ mod pi_messages;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Response};
+use reqwest::{Client, Response, header::HeaderMap};
 
 use crate::{
     ProviderUsage,
     model::{Completion, Message, ToolSpec},
+    model_catalog::find_static_model,
     provider::{
         anthropic::AnthropicProvider,
         azure_responses::AzureOpenAiResponsesProvider,
@@ -95,7 +96,14 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let api = match requested_api {
+        let model_record = find_static_model(kind.id(), model);
+        let model_api = model_record
+            .map(|record| {
+                ChatApi::from_str(&record.api)
+                    .with_context(|| format!("model catalog has unknown API {:?}", record.api))
+            })
+            .transpose()?;
+        let api = match requested_api.or(model_api) {
             Some(api) if kind.0.chat_apis.contains(&api) => api,
             Some(api) => bail!("provider {} does not use chat API {api}", kind.id()),
             None if kind.0.chat_apis.len() == 1 => kind.0.chat_apis[0],
@@ -112,11 +120,23 @@ impl ProviderClient {
         {
             bail!("provider API credential is empty");
         }
-        let client = Client::builder().build().context("create HTTP client")?;
-        let default_url = kind
-            .0
-            .base_url
-            .map(str::to_owned)
+        let mut model_headers = HeaderMap::new();
+        if let Some(model_record) = model_record {
+            for (name, value) in &model_record.headers {
+                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid model header name {name:?}"))?;
+                let value = reqwest::header::HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for model header {name}"))?;
+                model_headers.insert(name, value);
+            }
+        }
+        let client = Client::builder()
+            .default_headers(model_headers)
+            .build()
+            .context("create HTTP client")?;
+        let default_url = model_record
+            .and_then(|record| record.base_url.clone())
+            .or_else(|| kind.0.base_url.map(str::to_owned))
             .or_else(|| default_base_url(api).map(str::to_owned));
         let base_url = if matches!(api, ChatApi::GoogleVertex | ChatApi::BedrockConverseStream) {
             base_url.or(default_url)
