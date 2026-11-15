@@ -403,17 +403,6 @@ pub async fn generate_images(
         return result;
     }
 
-    if let Some(on_response) = &options.on_response {
-        let info = ImagesResponseInfo {
-            status: status.as_u16(),
-            headers: response.headers,
-        };
-        if let Err(error) = on_response(info, model.clone()).await {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
-    }
-
     let response: Value = match serde_json::from_str(&response_body) {
         Ok(response) => response,
         Err(error) => {
@@ -425,20 +414,23 @@ pub async fn generate_images(
             return result;
         }
     };
-    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
-        fail_or_abort(
-            &mut result,
-            options,
-            format!("OpenRouter Images error: {}", format_api_error(error)),
-        );
-        return result;
+
+    if let Some(on_response) = &options.on_response {
+        let info = ImagesResponseInfo {
+            status: status.as_u16(),
+            headers: response.headers,
+        };
+        if let Err(error) = on_response(info, model.clone()).await {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
     }
 
     result.response_id = response
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if let Some(usage) = response.get("usage") {
+    if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
         result.usage = Some(parse_usage(usage, &model.cost));
     }
 
@@ -835,6 +827,13 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
     let value = url.strip_prefix("data:")?;
     let (metadata, data) = value.split_once(',')?;
     let (mime_type, encoding) = metadata.split_once(';')?;
+    // JavaScript's `/^data:([^;]+);base64,(.+)$/` permits a final line
+    // terminator because `$` may match immediately before it. The captured
+    // base64 data excludes that terminator.
+    let data = ["\n", "\r", "\u{2028}", "\u{2029}"]
+        .into_iter()
+        .find_map(|suffix| data.strip_suffix(suffix))
+        .unwrap_or(data);
     if mime_type.is_empty()
         || encoding != "base64"
         || data.is_empty()
@@ -899,52 +898,23 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
     dollars_per_million * tokens as f64 / 1_000_000.0
 }
 
-fn format_api_error(error: &Value) -> String {
-    if let Some(error) = error.as_str() {
-        return error.to_owned();
-    }
-    let code = error.get("code").and_then(format_error_code);
-    let message = error.get("message").and_then(Value::as_str);
-    match (code, message) {
-        (Some(code), Some(message)) => format!("{code}: {message}"),
-        (Some(code), None) => code,
-        (None, Some(message)) => message.to_owned(),
-        (None, None) => error.to_string(),
-    }
-}
-
-fn format_error_code(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|value| value.to_string()))
-        .or_else(|| value.as_u64().map(|value| value.to_string()))
-}
-
 fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body).ok();
     let error = parsed
         .as_ref()
         .and_then(|value| value.get("error"))
-        .and_then(Value::as_object);
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                "no response body".to_owned()
-            } else {
-                truncate_error_body(body)
-            }
+        .filter(|error| {
+            error.is_object() && !error.as_object().is_some_and(serde_json::Map::is_empty)
         });
-    let code_suffix = error
-        .and_then(|error| error.get("code"))
-        .and_then(format_error_code)
-        .map(|code| format!(" ({code})"))
-        .unwrap_or_default();
-    format!("OpenRouter returned HTTP {status}: {message}{code_suffix}")
+    if let Some(error) = error {
+        // The OpenAI SDK exposes the response's `error` object on APIError.error;
+        // Pi's normalizeProviderError serializes that object and prefixes status.
+        return format!("{status}: {}", truncate_error_body(&error.to_string()));
+    }
+
+    // With no parsed error object, the OpenAI SDK's APIError message is its
+    // status plus the standard no-body marker, which Pi preserves verbatim.
+    format!("{status} status code (no body)")
 }
 
 fn truncate_error_body(body: &str) -> String {
