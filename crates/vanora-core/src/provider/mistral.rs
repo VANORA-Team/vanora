@@ -1269,9 +1269,6 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         });
         calls.last_mut().expect("just pushed tool call")
     };
-    if !wire_id.is_empty() && wire_id != "null" {
-        call.id = wire_id.to_owned();
-    }
     if call.name.is_empty() && !name.is_empty() {
         call.name = name.to_owned();
     }
