@@ -22,6 +22,9 @@ use crate::classifier::{
     ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierStopReason, aborted_result,
     identity_headers, with_signal,
 };
+use crate::classifier_transport::{
+    ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+};
 
 const LABEL: &str = "llama.cpp";
 const CHOICE_LABELS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -202,61 +205,55 @@ fn remove_header(headers: &mut HeaderMap, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Result<Value, String> {
+async fn post(
+    request: &RequestContext<'_>,
+    path: &str,
+    payload: Value,
+    observe: bool,
+) -> Result<Value, String> {
     let endpoint = format!("{}{path}", request.root);
     let endpoint =
         Url::parse(&endpoint).map_err(|error| format!("invalid {LABEL} endpoint: {error}"))?;
+    // Pi only runs the request hooks for `/completion`; tokenization and template
+    // rendering are implementation details of this classifier API.
+    let mut options = request.options.clone();
+    if !observe {
+        options.on_payload = None;
+        options.on_response = None;
+    }
+    let payload = prepare_classifier_payload(request.model, &options, payload)
+        .await
+        .map_err(|error| error.message)?;
     let max_retries = request.options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
 
     loop {
-        let mut builder = request
-            .client
-            .post(endpoint.clone())
-            .headers(request.headers.clone())
-            .json(&payload);
-        if let Some(timeout) = request.options.timeout {
-            builder = builder.timeout(timeout);
-        }
-
         // Pi's retryProviderRequest retries HTTP errors that carry status and
         // headers. Fetch failures, timeouts, and response decoding failures do
         // not carry that shape and are returned immediately.
-        let response = builder.send().await.map_err(|error| {
-            if error.is_timeout() && request.options.timeout.is_some() {
-                timeout_message(request.options.timeout, &error)
-            } else {
-                error.to_string()
-            }
+        let error = match post_classifier_json(
+            &request.client,
+            LABEL,
+            endpoint.as_str(),
+            &request.headers,
+            request.model,
+            &options,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => return Ok(body),
+            Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
+            Err(error) => return Err(error.message),
+        };
+        let response = error.response.ok_or_else(|| {
+            "llama.cpp returned an HTTP error without response metadata".to_owned()
         })?;
-
-        if response.status().is_success() {
-            let body = response.text().await.map_err(|error| {
-                if error.is_timeout() && request.options.timeout.is_some() {
-                    timeout_message(request.options.timeout, &error)
-                } else {
-                    error.to_string()
-                }
-            })?;
-            return serde_json::from_str(&body).map_err(|error| error.to_string());
-        }
-
-        let status = response.status();
-        let retry_after = retry_after(response.headers());
-        let retry_override = response
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response.text().await.map_err(|error| {
-            if error.is_timeout() && request.options.timeout.is_some() {
-                timeout_message(request.options.timeout, &error)
-            } else {
-                error.to_string()
-            }
-        })?;
-
-        let message = format_http_error(status, &body);
+        let status = StatusCode::from_u16(response.status)
+            .map_err(|error| format!("invalid {LABEL} response status: {error}"))?;
+        let retry_after = retry_after(&response.headers);
+        let retry_override = response.headers.get("x-should-retry").map(String::as_str);
+        let message = format_http_error(status, error.body.as_deref().unwrap_or_default());
         let should_retry = match retry_override.as_deref() {
             Some("true") => true,
             Some("false") => false,
@@ -274,16 +271,6 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
         .await?;
         retry_index += 1;
     }
-}
-
-fn duration_millis(duration: Duration) -> u128 {
-    duration.as_millis()
-}
-
-fn timeout_message(timeout: Option<Duration>, error: &reqwest::Error) -> String {
-    timeout
-        .map(|timeout| format!("Request timed out after {}ms", duration_millis(timeout)))
-        .unwrap_or_else(|| error.to_string())
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
@@ -329,10 +316,10 @@ fn is_retryable(status: StatusCode) -> bool {
         || status.is_server_error()
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
+        .map(String::as_str)
         .and_then(parse_finite_float)
     {
         return Some(Duration::from_secs_f64(
@@ -340,8 +327,8 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         ));
     }
     headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
+        .get("retry-after")
+        .map(String::as_str)
         .and_then(|value| {
             parse_finite_float(value)
                 .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
@@ -638,6 +625,7 @@ async fn tokenize(request: &RequestContext<'_>, content: &str) -> Result<Vec<f64
             "add_special": false,
             "parse_special": false,
         }),
+        false,
     )
     .await?;
     let tokens = body
@@ -719,6 +707,7 @@ async fn render_prompt(request: &RequestContext<'_>, content: &str) -> Result<St
             ],
             "chat_template_kwargs": {"enable_thinking": false},
         }),
+        false,
     )
     .await?;
     let prompt = body
@@ -750,6 +739,7 @@ async fn next_token_logprobs(
             "cache_prompt": true,
             "temperature": 0,
         }),
+        true,
     )
     .await?;
     let first = body
