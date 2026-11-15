@@ -7,13 +7,13 @@ use anyhow::Result;
 
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
-    SubagentConfig, ToolCommandExecutor, ToolWorkspace,
+    SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
     model::{Message, ToolCall},
     provider::ProviderClient,
     tools,
 };
 
-pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for substantial multi-step work: set it, update progress, and complete it when finished. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
+pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as their current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
@@ -25,6 +25,7 @@ pub(crate) async fn run_prompt<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
+    todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     prompt: String,
     cancellation: &CancellationToken,
@@ -32,6 +33,7 @@ pub(crate) async fn run_prompt<F>(
     allowed_tools: Option<&HashSet<String>>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -47,6 +49,7 @@ where
         interaction,
         session_allowed_tools,
         goal,
+        todos,
         subagent_config,
         Some(prompt),
         cancellation,
@@ -54,6 +57,7 @@ where
         allowed_tools,
         persist,
         persist_goal,
+        persist_todos,
         None,
         sink,
     )
@@ -70,6 +74,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
+    todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     prompt: Option<String>,
     cancellation: &CancellationToken,
@@ -77,6 +82,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     allowed_tools: Option<&HashSet<String>>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     queue: &AgentQueueHandle,
     sink: &mut F,
 ) -> Result<bool>
@@ -93,6 +99,7 @@ where
         interaction,
         session_allowed_tools,
         goal,
+        todos,
         subagent_config,
         prompt,
         cancellation,
@@ -100,6 +107,7 @@ where
         allowed_tools,
         persist,
         persist_goal,
+        persist_todos,
         Some(queue),
         sink,
     )
@@ -117,6 +125,7 @@ async fn run_prompt_inner<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
+    todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     prompt: Option<String>,
     cancellation: &CancellationToken,
@@ -124,6 +133,7 @@ async fn run_prompt_inner<F>(
     allowed_tools: Option<&HashSet<String>>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
     sink: &mut F,
 ) -> Result<bool>
@@ -288,6 +298,7 @@ where
             }
 
             let previous_goal = goal.clone();
+            let previous_todos = todos.clone();
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
@@ -300,6 +311,7 @@ where
                     interaction,
                     session_allowed_tools,
                     goal,
+                    todos,
                     subagent_config,
                     cancellation,
                     allowed_tools,
@@ -324,6 +336,13 @@ where
                 if let Err(error) = persist_goal(goal) {
                     *goal = previous_goal;
                     result.content = format!("tool error: could not persist goal state: {error:#}");
+                    result.is_error = true;
+                }
+            }
+            if call.name == "todo" && *todos != previous_todos {
+                if let Err(error) = persist_todos(todos) {
+                    *todos = previous_todos;
+                    result.content = format!("tool error: could not persist TODO state: {error:#}");
                     result.is_error = true;
                 }
             }

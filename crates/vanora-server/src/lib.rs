@@ -762,6 +762,8 @@ fn handle_idle_command(
                 message_count: agent.message_count(),
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
+                todos: serde_json::to_value(agent.todo_state())
+                    .map_err(|error| format!("serialize TODO state: {error}"))?,
             };
             let data = serde_json::to_value(state)
                 .map_err(|error| format!("serialize session state: {error}"))?;

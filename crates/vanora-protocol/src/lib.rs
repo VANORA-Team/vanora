@@ -230,6 +230,8 @@ pub struct RpcSessionState {
     pub message_count: usize,
     #[serde(default)]
     pub goal: Value,
+    #[serde(default)]
+    pub todos: Value,
 }
 
 /// Result data for `get_messages`. Message values remain opaque to avoid

@@ -309,6 +309,7 @@ fn handle_idle_command(
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 message_count: agent.message_count(),
                 goal: serde_json::to_value(agent.goal_state())?,
+                todos: serde_json::to_value(agent.todo_state())?,
             };
             write_response(
                 output,

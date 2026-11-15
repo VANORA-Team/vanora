@@ -15,6 +15,7 @@ mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
 pub mod subagents;
+pub mod todo;
 mod tool_command;
 mod tool_fs;
 pub mod tools;
@@ -54,6 +55,7 @@ pub use subagent_runtime::{
     execute_subagent_invocation,
 };
 pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
+pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
     ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
@@ -571,6 +573,7 @@ pub struct AgentSession {
     permission_mode: PermissionMode,
     interaction: Option<InteractionClient>,
     goal: GoalState,
+    todos: TodoState,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
     queue: AgentQueueHandle,
@@ -604,6 +607,7 @@ impl AgentSession {
             permission_mode: config.permission_mode,
             interaction: None,
             goal: GoalState::default(),
+            todos: TodoState::default(),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
             queue: AgentQueueHandle::new(),
@@ -630,6 +634,7 @@ impl AgentSession {
         let snapshot = store.continue_active(id)?;
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
+        let mut todos = TodoState::default();
         for entry in snapshot.active_branch()? {
             match entry.kind.as_str() {
                 "message" => {
@@ -642,6 +647,11 @@ impl AgentSession {
                         format!("decode persisted goal state entry {}", entry.id)
                     })?;
                 }
+                "todo_state" => {
+                    todos = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted TODO state entry {}", entry.id)
+                    })?;
+                }
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
@@ -649,6 +659,7 @@ impl AgentSession {
         let mut session = Self::new(config)?;
         session.messages = messages;
         session.goal = goal;
+        session.todos = todos;
         session.persistence = Some(Persistence { store, id });
         Ok(session)
     }
@@ -692,6 +703,11 @@ impl AgentSession {
     /// Return the serializable current goal state.
     pub fn goal_state(&self) -> &GoalState {
         &self.goal
+    }
+
+    /// Return this conversation's serializable TODO list.
+    pub fn todo_state(&self) -> &TodoState {
+        &self.todos
     }
 
     /// Return cloneable queue, cancellation, and idle controls for this
@@ -751,6 +767,7 @@ impl AgentSession {
                 permission_mode,
                 interaction,
                 goal,
+                todos,
                 session_allowed_tools,
                 subagent_config,
                 ..
@@ -773,6 +790,16 @@ impl AgentSession {
                 }
                 Ok(())
             };
+            let mut persist_todos = |todos: &TodoState| -> Result<()> {
+                if let Some(persistence) = persistence {
+                    persistence.store.append(
+                        persistence.id,
+                        "todo_state",
+                        serde_json::to_value(todos)?,
+                    )?;
+                }
+                Ok(())
+            };
 
             let mut next_prompt = Some(prompt);
             loop {
@@ -786,6 +813,7 @@ impl AgentSession {
                     interaction.as_ref(),
                     session_allowed_tools,
                     goal,
+                    todos,
                     subagent_config,
                     next_prompt.take(),
                     cancellation,
@@ -793,6 +821,7 @@ impl AgentSession {
                     None,
                     &mut persist,
                     &mut persist_goal,
+                    &mut persist_todos,
                     &queue,
                     sink,
                 )

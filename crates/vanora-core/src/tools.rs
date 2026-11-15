@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
     AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
-    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig,
+    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig, TodoState,
     model::{ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::execute_subagent_invocation,
@@ -118,6 +118,29 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["set","update","complete","get"]},"title":{"type":"string"},"description":{"type":["string","null"]},"progress":{"type":"string"},"summary":{"type":["string","null"]}},"required":["action"],"additionalProperties":false}),
         },
         ToolSpec {
+            name: "todo",
+            description: "Manage the session's persistent TODO checklist. Add items with a title and optional details, list all items, update an item's title/details/status, remove an item, or clear the list. Status values are pending, in_progress, completed, and blocked. Keep this checklist for actionable steps; use goal for the overall objective.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "update", "remove", "clear"]},
+                    "id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"},
+                    "details": {"type": ["string", "null"]},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"properties": {"action": {"const": "add"}}, "required": ["title"], "not": {"anyOf": [{"required": ["id"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "list"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "update"}}, "required": ["id"], "anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]},
+                    {"properties": {"action": {"const": "remove"}}, "required": ["id"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}}
+                ],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "subagent",
             description: "List configured subagents, or run one agent on a task, multiple agents in parallel, or a sequential chain. List agents first when their IDs are unknown. Project-defined agents require user confirmation before execution. Child agents use their definition's tools and instructions and cannot start further subagents.",
             input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list"]},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"chain":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"agentScope":{"type":"string","enum":["user","project","both"]}},"oneOf":[{"required":["action"],"properties":{"action":{"const":"list"}}},{"required":["agent","task"],"not":{"required":["action"]}},{"required":["tasks"],"not":{"required":["action"]}},{"required":["chain"],"not":{"required":["action"]}}],"additionalProperties":false}),
@@ -155,6 +178,7 @@ pub(crate) async fn execute(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
+    todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
@@ -183,6 +207,7 @@ pub(crate) async fn execute(
         "process" => run_process(&call.input, root, command_executor.as_ref()).await,
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
+        "todo" => todos.execute(&call.input),
         "subagent" => {
             return match Box::pin(run_subagents(
                 &call.input,
@@ -608,9 +633,11 @@ async fn run_one_subagent(
 
     let mut messages = Vec::new();
     let mut child_goal = GoalState::default();
+    let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
     let mut no_persist_message = |_message: &crate::model::Message| Ok(());
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
+    let mut no_persist_todos = |_todos: &TodoState| Ok(());
     let mut sink = |_event| Ok(());
     let child_workspace = workspace.scoped_to(&child_root).await?;
     let cancelled = crate::agent::run_prompt(
@@ -623,6 +650,7 @@ async fn run_one_subagent(
         interaction,
         &mut session_allowed_tools,
         &mut child_goal,
+        &mut child_todos,
         config,
         task.task,
         cancellation,
@@ -630,6 +658,7 @@ async fn run_one_subagent(
         Some(&allowed_tools),
         &mut no_persist_message,
         &mut no_persist_goal,
+        &mut no_persist_todos,
         &mut sink,
     )
     .await?;
