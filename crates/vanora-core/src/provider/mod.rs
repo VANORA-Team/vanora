@@ -5,6 +5,7 @@ mod azure_responses;
 mod bedrock;
 mod catalog;
 mod completions;
+mod credentials;
 mod google_genai;
 mod google_vertex;
 mod mistral;
@@ -36,6 +37,7 @@ use crate::{
 };
 
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
+pub use credentials::read_pi_credential_token;
 
 pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()

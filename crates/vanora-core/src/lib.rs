@@ -48,7 +48,9 @@ pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
 };
-pub use provider::{ProviderApi, ProviderKind, ProviderSpec, all_providers};
+pub use provider::{
+    ProviderApi, ProviderKind, ProviderSpec, all_providers, read_pi_credential_token,
+};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
 };

@@ -249,17 +249,18 @@ fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .or_else(|| env::var("VANORA_PROVIDER").ok())
         .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
-    let api_key = args
-        .api_key
-        .clone()
-        .or_else(|| {
-            provider
-                .api_key_env()
-                .iter()
-                .find_map(|name| env::var(name).ok())
-        })
-        .or_else(|| env::var("VANORA_API_KEY").ok())
-        .unwrap_or_default();
+    let api_key = if let Some(api_key) = args.api_key.clone() {
+        api_key
+    } else if let Some(api_key) = vanora_core::read_pi_credential_token(provider.id())? {
+        api_key
+    } else {
+        provider
+            .api_key_env()
+            .iter()
+            .find_map(|name| env::var(name).ok())
+            .or_else(|| env::var("VANORA_API_KEY").ok())
+            .unwrap_or_default()
+    };
     let google_cloud_project = args
         .google_cloud_project
         .clone()

@@ -604,7 +604,7 @@ async fn main() -> Result<()> {
         provider,
         api: args.api,
         model: args.model.clone(),
-        api_key: provider_api_key(provider, args.api_key),
+        api_key: provider_api_key(provider, args.api_key)?,
         base_url: args.base_url,
         google_cloud_project: args
             .google_cloud_project
@@ -1755,9 +1755,12 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
-fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> String {
+fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> Result<String> {
     if let Some(value) = explicit {
-        return value;
+        return Ok(value);
+    }
+    if let Some(value) = vanora_core::read_pi_credential_token(provider.id())? {
+        return Ok(value);
     }
     // Use the environment names already declared by the provider catalog.
     // Providers that authenticate through ambient cloud credentials may have
@@ -1765,13 +1768,13 @@ fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> String 
     // core adapter to validate against the selected API.
     for variable in provider.api_key_env() {
         if let Ok(value) = env::var(variable) {
-            return value;
+            return Ok(value);
         }
     }
     if let Ok(value) = env::var("VANORA_API_KEY") {
-        return value;
+        return Ok(value);
     }
-    String::new()
+    Ok(String::new())
 }
 
 fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {
