@@ -102,7 +102,11 @@ impl AzureOpenAiResponsesProvider {
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": normalize_responses_id(call_id),
-                        "output": content
+                        "output": if content.trim().is_empty() {
+                            "(no tool output)"
+                        } else {
+                            content.as_str()
+                        }
                     }));
                 }
             }
@@ -585,13 +589,17 @@ where
 }
 
 fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {
-    id.split_once('|')
-        .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+    let mut parts = id.split('|');
+    let call_id = parts.next().unwrap_or(id);
+    (call_id, parts.next())
 }
 
 fn normalize_responses_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
+    // Pi applies a JavaScript regex before slicing, so supplementary Unicode
+    // characters become two replacement underscores (one per UTF-16 unit).
+    id.encode_utf16()
+        .map(|unit| {
+            let character = char::from_u32(unit as u32).unwrap_or('_');
             if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
                 character
             } else {
