@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions API streaming adapter.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, ToolChoice, UserAgentMode,
+    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -191,6 +191,30 @@ impl OpenAiCompletionsProvider {
         if let Some(tool_choice) = &options.tool_choice {
             request_body["tool_choice"] = completions_tool_choice(tool_choice);
         }
+
+        let model_record = crate::model_catalog::find_model(&self.provider, &self.model);
+        let supports_reasoning = model_record
+            .as_ref()
+            .is_some_and(|record| record.capabilities.reasoning);
+        let thinking_level_map = model_record
+            .as_ref()
+            .and_then(|record| record.thinking_level_map.as_ref());
+        let reasoning_level = options.reasoning.and_then(|requested| {
+            clamp_completions_reasoning(requested, supports_reasoning, thinking_level_map)
+        });
+        let max_output_tokens = model_record.as_ref().map(|record| record.max_output_tokens);
+        apply_completions_reasoning_options(
+            &mut request_body,
+            &self.provider,
+            &self.base_url,
+            self.compat.as_ref(),
+            supports_reasoning,
+            thinking_level_map,
+            reasoning_level,
+            options,
+            max_output_tokens,
+        );
+
         if let Some(sampling_params) = &options.sampling_params {
             // Pi applies arbitrary request sampling values last, so they can
             // intentionally override the named fields above.
@@ -785,6 +809,351 @@ fn completions_tool_choice(choice: &ToolChoice) -> Value {
             "function": {"name": name}
         }),
     }
+}
+
+fn apply_completions_reasoning_options(
+    request_body: &mut Value,
+    provider: &str,
+    base_url: &str,
+    compat: Option<&Value>,
+    supports_reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    reasoning_level: Option<&'static str>,
+    options: &ProviderRequestOptions,
+    model_max_output_tokens: Option<u64>,
+) {
+    let thinking_format = compat
+        .and_then(|compat| compat.get("thinkingFormat"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| detected_thinking_format(provider, base_url));
+    let supports_reasoning_effort = compat
+        .and_then(|compat| compat.get("supportsReasoningEffort"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| detected_reasoning_effort_support(provider, base_url));
+    let mapped_effort = reasoning_level.and_then(|level| {
+        thinking_level_map
+            .and_then(|map| map.get(level))
+            .and_then(Option::as_deref)
+            .or(Some(level))
+    });
+    let thinking_budget = reasoning_level.and_then(|level| {
+        let requested_budget = thinking_budget_for_level(level, options.thinking_budgets.as_ref());
+        let ceiling = request_body
+            .get("max_tokens")
+            .or_else(|| request_body.get("max_completion_tokens"))
+            .and_then(Value::as_u64)
+            .or(model_max_output_tokens)?;
+        Some(requested_budget.min(ceiling.saturating_sub(1024).min(u64::from(u32::MAX)) as u32))
+    });
+
+    if supports_reasoning {
+        match thinking_format {
+            "zai" => {
+                request_body["thinking"] = if reasoning_level.is_some() {
+                    json!({"type": "enabled", "clear_thinking": false})
+                } else {
+                    json!({"type": "disabled"})
+                };
+                if reasoning_level.is_some() && supports_reasoning_effort {
+                    if let Some(effort) = mapped_effort {
+                        request_body["reasoning_effort"] = json!(effort);
+                    }
+                }
+            }
+            "qwen" => {
+                request_body["enable_thinking"] = json!(reasoning_level.is_some());
+                if reasoning_level.is_some() && supports_reasoning_effort {
+                    if let Some(effort) = mapped_effort {
+                        request_body["reasoning_effort"] = json!(effort);
+                    }
+                }
+            }
+            "qwen-chat-template" => {
+                request_body["chat_template_kwargs"] = json!({
+                    "enable_thinking": reasoning_level.is_some(),
+                    "preserve_thinking": true
+                });
+            }
+            "chat-template" => {
+                if let Some(values) = resolve_chat_template_values(
+                    compat.and_then(|compat| compat.get("chatTemplateKwargs")),
+                    reasoning_level,
+                    resolve_template_effort(reasoning_level, thinking_level_map),
+                    thinking_budget,
+                ) {
+                    request_body["chat_template_kwargs"] = values;
+                }
+            }
+            "baseten" => {
+                if let Some(values) = resolve_chat_template_values(
+                    compat.and_then(|compat| compat.get("chatTemplateArgs")),
+                    reasoning_level,
+                    resolve_template_effort(reasoning_level, thinking_level_map),
+                    thinking_budget,
+                ) {
+                    request_body["chat_template_args"] = values;
+                }
+                if supports_reasoning_effort {
+                    if let Some(effort) =
+                        resolve_template_effort(reasoning_level, thinking_level_map)
+                    {
+                        request_body["reasoning_effort"] = json!(effort);
+                    }
+                }
+            }
+            "deepseek" => {
+                if reasoning_level.is_some() {
+                    request_body["thinking"] = json!({"type": "enabled"});
+                } else if !thinking_level_map
+                    .and_then(|map| map.get("off"))
+                    .is_some_and(Option::is_none)
+                {
+                    request_body["thinking"] = json!({"type": "disabled"});
+                }
+                if reasoning_level.is_some() && supports_reasoning_effort {
+                    if let Some(effort) = mapped_effort {
+                        request_body["reasoning_effort"] = json!(effort);
+                    }
+                }
+            }
+            "openrouter" => {
+                if let Some(effort) = mapped_effort {
+                    request_body["reasoning"] = json!({"effort": effort});
+                } else if !thinking_level_map
+                    .and_then(|map| map.get("off"))
+                    .is_some_and(Option::is_none)
+                {
+                    let off = thinking_level_map
+                        .and_then(|map| map.get("off"))
+                        .and_then(Option::as_deref)
+                        .unwrap_or("none");
+                    request_body["reasoning"] = json!({"effort": off});
+                }
+            }
+            "ant-ling" => {
+                if let Some(level) = reasoning_level
+                    && let Some(Some(effort)) = thinking_level_map.and_then(|map| map.get(level))
+                {
+                    request_body["reasoning"] = json!({"effort": effort});
+                }
+            }
+            "together" => {
+                request_body["reasoning"] = json!({"enabled": reasoning_level.is_some()});
+                if reasoning_level.is_some() && supports_reasoning_effort {
+                    if let Some(effort) = mapped_effort {
+                        request_body["reasoning_effort"] = json!(effort);
+                    }
+                }
+            }
+            "string-thinking" => {
+                if let Some(effort) = mapped_effort {
+                    request_body["thinking"] = json!(effort);
+                } else if !thinking_level_map
+                    .and_then(|map| map.get("off"))
+                    .is_some_and(Option::is_none)
+                {
+                    let off = thinking_level_map
+                        .and_then(|map| map.get("off"))
+                        .and_then(Option::as_deref)
+                        .unwrap_or("none");
+                    request_body["thinking"] = json!(off);
+                }
+            }
+            // The default and explicit "openai" formats use reasoning_effort.
+            _ => {
+                if let Some(effort) = mapped_effort.filter(|_| supports_reasoning_effort) {
+                    request_body["reasoning_effort"] = json!(effort);
+                } else if supports_reasoning_effort
+                    && let Some(off) = thinking_level_map
+                        .and_then(|map| map.get("off"))
+                        .and_then(Option::as_deref)
+                {
+                    request_body["reasoning_effort"] = json!(off);
+                }
+            }
+        }
+    }
+
+    let thinking_token_budget_field = compat
+        .and_then(|compat| compat.get("thinkingTokenBudgetField"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            compat
+                .and_then(|compat| compat.get("supportsThinkingTokenBudget"))
+                .and_then(Value::as_bool)
+                .filter(|enabled| *enabled)
+                .map(|_| "thinking_token_budget")
+        });
+    if let (Some(field), Some(budget)) = (thinking_token_budget_field, thinking_budget)
+        && budget > 0
+    {
+        request_body[field] = json!(budget);
+    }
+}
+
+fn clamp_completions_reasoning(
+    requested: ThinkingLevel,
+    model_supports_reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<&'static str> {
+    if !model_supports_reasoning {
+        return None;
+    }
+    let levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    let requested_index = levels
+        .iter()
+        .position(|level| *level == thinking_level_key(requested))?;
+    let is_supported = |level: &str| match thinking_level_map.and_then(|map| map.get(level)) {
+        Some(None) => false,
+        Some(Some(_)) => true,
+        None => !matches!(level, "xhigh" | "max"),
+    };
+    levels
+        .iter()
+        .skip(requested_index)
+        .copied()
+        .find(|level| is_supported(level))
+        .or_else(|| {
+            levels[..requested_index]
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| is_supported(level))
+        })
+}
+
+fn thinking_level_key(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn thinking_budget_for_level(level: &str, budgets: Option<&crate::ThinkingBudgets>) -> u32 {
+    let (level, default) = match level {
+        "minimal" => ("minimal", 1_024),
+        "low" => ("low", 2_048),
+        "medium" => ("medium", 8_192),
+        "high" | "xhigh" | "max" => ("high", 16_384),
+        _ => return 0,
+    };
+    budgets
+        .and_then(|budgets| match level {
+            "minimal" => budgets.minimal,
+            "low" => budgets.low,
+            "medium" => budgets.medium,
+            "high" => budgets.high,
+            _ => None,
+        })
+        .unwrap_or(default)
+}
+
+fn resolve_template_effort<'a>(
+    reasoning_level: Option<&'static str>,
+    thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
+) -> Option<&'a str> {
+    match reasoning_level {
+        Some(level) => thinking_level_map
+            .and_then(|map| map.get(level))
+            .and_then(Option::as_deref)
+            .or(Some(level)),
+        None => thinking_level_map
+            .and_then(|map| map.get("off"))
+            .and_then(Option::as_deref),
+    }
+}
+
+fn resolve_chat_template_values(
+    configured: Option<&Value>,
+    reasoning_level: Option<&str>,
+    mapped_effort: Option<&str>,
+    thinking_budget: Option<u32>,
+) -> Option<Value> {
+    let configured = configured?.as_object()?;
+    let mut resolved = serde_json::Map::new();
+    for (name, value) in configured {
+        if let Some(template) = value.as_object() {
+            if reasoning_level.is_none()
+                && template
+                    .get("omitWhenOff")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let variable = template.get("$var").and_then(Value::as_str);
+            let resolved_value = match variable {
+                Some("thinking.enabled") => Some(json!(reasoning_level.is_some())),
+                Some("thinking.effort") => mapped_effort
+                    .map(|effort| json!(effort))
+                    .or_else(|| reasoning_level.map(|level| json!(level))),
+                Some("thinking.budget") => thinking_budget.map(|budget| json!(budget)),
+                _ => Some(value.clone()),
+            };
+            if let Some(value) = resolved_value {
+                resolved.insert(name.clone(), value);
+            }
+        } else {
+            resolved.insert(name.clone(), value.clone());
+        }
+    }
+    (!resolved.is_empty()).then_some(Value::Object(resolved))
+}
+
+fn detected_thinking_format(provider: &str, base_url: &str) -> &'static str {
+    let provider = provider.to_ascii_lowercase();
+    let base_url = base_url.to_ascii_lowercase();
+    let is_zai = provider == "zai"
+        || provider == "zai-coding-cn"
+        || base_url.contains("api.z.ai")
+        || base_url.contains("open.bigmodel.cn");
+    if provider == "deepseek" || base_url.contains("deepseek.com") {
+        "deepseek"
+    } else if is_zai {
+        "zai"
+    } else if provider == "together"
+        || base_url.contains("api.together.ai")
+        || base_url.contains("api.together.xyz")
+    {
+        "together"
+    } else if provider == "ant-ling" || base_url.contains("api.ant-ling.com") {
+        "ant-ling"
+    } else if provider == "openrouter" || base_url.contains("openrouter.ai") {
+        "openrouter"
+    } else {
+        "openai"
+    }
+}
+
+fn detected_reasoning_effort_support(provider: &str, base_url: &str) -> bool {
+    let provider = provider.to_ascii_lowercase();
+    let base_url = base_url.to_ascii_lowercase();
+    let is_grok = provider == "xai" || base_url.contains("api.x.ai");
+    let is_zai = provider == "zai"
+        || provider == "zai-coding-cn"
+        || base_url.contains("api.z.ai")
+        || base_url.contains("open.bigmodel.cn");
+    let is_moonshot = provider == "moonshotai"
+        || provider == "moonshotai-cn"
+        || base_url.contains("api.moonshot.");
+    let is_together = provider == "together"
+        || base_url.contains("api.together.ai")
+        || base_url.contains("api.together.xyz");
+    let is_cloudflare_ai_gateway =
+        provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
+    let is_nvidia = provider == "nvidia" || base_url.contains("integrate.api.nvidia.com");
+    let is_ant_ling = provider == "ant-ling" || base_url.contains("api.ant-ling.com");
+    !(is_grok
+        || is_zai
+        || is_moonshot
+        || is_together
+        || is_cloudflare_ai_gateway
+        || is_nvidia
+        || is_ant_ling)
 }
 
 fn uses_legacy_max_tokens_field(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
