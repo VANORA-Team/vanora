@@ -11,8 +11,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use globset::{GlobBuilder, GlobMatcher};
+use regex::RegexBuilder;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::{
     AgentScope, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -33,6 +35,9 @@ const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_GREP_LINE_CHARS: usize = 500;
+const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
@@ -49,6 +54,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "read",
             description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Long lines are shortened.",
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "find",
+            description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.",
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+        },
+        ToolSpec {
+            name: "ls",
+            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB.",
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}),
         },
         ToolSpec {
             name: "bash",
@@ -154,6 +174,9 @@ pub(crate) async fn execute(
 
     let result = match call.name.as_str() {
         "read" => read_file(&call.input, workspace).await,
+        "grep" => grep_files(&call.input, workspace, cancellation).await,
+        "find" => find_files(&call.input, workspace, cancellation).await,
+        "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace).await,
         "edit" => edit_file(&call.input, workspace).await,
         "bash" => run_shell(&call.input, root, command_executor.as_ref()).await,
@@ -743,6 +766,601 @@ async fn read_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     }
 
     Ok(truncation.content)
+}
+
+async fn list_directory(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let input_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
+    let path = workspace
+        .file_system
+        .resolve_existing(&workspace.root, input_path)
+        .await?;
+    if !workspace.file_system.is_directory(&path).await? {
+        bail!("Not a directory: {input_path}");
+    }
+    let effective_limit = integer_arg(input, "limit")?.unwrap_or(500).max(1) as usize;
+    let mut entries = workspace.file_system.read_directory(&path).await?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+
+    let mut results = Vec::new();
+    let mut entry_limit_reached = false;
+    let mut total_bytes = 0usize;
+    for entry in entries {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        if results.len() >= effective_limit {
+            entry_limit_reached = true;
+            break;
+        }
+        let name = if entry.is_directory {
+            format!("{}/", entry.name)
+        } else {
+            entry.name
+        };
+        total_bytes =
+            total_bytes.saturating_add(name.len() + if results.is_empty() { 0 } else { 1 });
+        results.push(name);
+    }
+    if results.is_empty() {
+        return Ok("(empty directory)".to_owned());
+    }
+
+    let mut output = results.join("\n");
+    let byte_truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
+    truncate_to_bytes(&mut output, MAX_SEARCH_OUTPUT_BYTES);
+    let mut notices = Vec::new();
+    if entry_limit_reached {
+        notices.push(format!(
+            "{effective_limit} entries limit reached. Use limit={} for more",
+            effective_limit.saturating_mul(2)
+        ));
+    }
+    if byte_truncated {
+        notices.push(format!(
+            "{} limit reached",
+            format_size(MAX_SEARCH_OUTPUT_BYTES)
+        ));
+    }
+    append_notices(&mut output, &notices);
+    Ok(output)
+}
+
+async fn find_files(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let pattern = string_arg(input, "pattern")?;
+    let input_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
+    let root = workspace
+        .file_system
+        .resolve_existing(&workspace.root, input_path)
+        .await?;
+    if !workspace.file_system.is_directory(&root).await? {
+        bail!("Not a directory: {input_path}");
+    }
+    let (matcher, match_basename) = find_glob_matcher(pattern)?;
+    let effective_limit = integer_arg(input, "limit")?.unwrap_or(1000).max(1) as usize;
+    let walk = workspace
+        .file_system
+        .walk_entries(&root, MAX_SEARCH_WALK_ENTRIES)
+        .await?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+
+    let mut results = Vec::new();
+    let mut result_limit_reached = false;
+    let mut total_bytes = 0usize;
+    for entry in walk.entries {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let candidate = if match_basename {
+            entry
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry.relative_path)
+        } else {
+            &entry.relative_path
+        };
+        if !matcher.is_match(candidate) {
+            continue;
+        }
+        if results.len() == effective_limit {
+            result_limit_reached = true;
+            break;
+        }
+        total_bytes = total_bytes
+            .saturating_add(entry.relative_path.len() + if results.is_empty() { 0 } else { 1 });
+        results.push(entry.relative_path);
+    }
+    if results.is_empty() {
+        if walk.truncated {
+            return Ok(format!(
+                "No files found matching pattern\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern]"
+            ));
+        }
+        return Ok("No files found matching pattern".to_owned());
+    }
+
+    let mut output = results.join("\n");
+    let byte_truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
+    truncate_to_bytes(&mut output, MAX_SEARCH_OUTPUT_BYTES);
+    let mut notices = Vec::new();
+    if result_limit_reached {
+        notices.push(format!(
+            "{effective_limit} results limit reached. Use limit={} for more, or refine pattern",
+            effective_limit.saturating_mul(2)
+        ));
+    }
+    if byte_truncated {
+        notices.push(format!(
+            "{} limit reached",
+            format_size(MAX_SEARCH_OUTPUT_BYTES)
+        ));
+    }
+    if walk.truncated {
+        notices.push(format!(
+            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern"
+        ));
+    }
+    append_notices(&mut output, &notices);
+    Ok(output)
+}
+
+async fn grep_files(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let raw_pattern = string_arg(input, "pattern")?;
+    let literal = input
+        .get("literal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ignore_case = input
+        .get("ignoreCase")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pattern = if literal {
+        regex::escape(raw_pattern)
+    } else {
+        raw_pattern.to_owned()
+    };
+    let matcher = RegexBuilder::new(&pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .context("invalid grep regular expression")?;
+    let glob = input
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(compile_grep_glob)
+        .transpose()?;
+    let context = integer_arg(input, "context")?.unwrap_or(0).min(10_000) as usize;
+    let effective_limit = integer_arg(input, "limit")?.unwrap_or(100).max(1) as usize;
+    let input_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
+    let search_path = workspace
+        .file_system
+        .resolve_existing(&workspace.root, input_path)
+        .await?;
+    let path_is_directory = workspace.file_system.is_directory(&search_path).await?;
+    let (files, walk_truncated) = if path_is_directory {
+        let walk = workspace
+            .file_system
+            .walk_entries(&search_path, MAX_SEARCH_WALK_ENTRIES)
+            .await?;
+        let files = walk
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.is_directory)
+            .filter(|entry| {
+                glob.as_ref().is_none_or(|glob| {
+                    let candidate = if glob.match_basename {
+                        entry
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.relative_path)
+                    } else {
+                        &entry.relative_path
+                    };
+                    glob.matcher.is_match(candidate) != glob.negated
+                })
+            })
+            .map(|entry| (entry.path, entry.relative_path))
+            .collect::<Vec<_>>();
+        (files, walk.truncated)
+    } else {
+        let display = workspace
+            .file_system
+            .display_path(&workspace.root, &search_path);
+        let basename = display
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&display)
+            .to_owned();
+        if glob
+            .as_ref()
+            .is_some_and(|glob| glob.matcher.is_match(&basename) == glob.negated)
+        {
+            (Vec::new(), false)
+        } else {
+            (vec![(search_path, basename)], false)
+        }
+    };
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+
+    let mut output = SearchOutput::default();
+    let mut match_count = 0usize;
+    let mut match_limit_reached = false;
+    let mut lines_truncated = false;
+    let mut stop_search = false;
+    let mut last_match_path = String::new();
+    let mut last_match_trailing_end = 0u64;
+
+    'files: for (file_path, display_path) in files {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let file = workspace
+            .file_system
+            .open_read(&file_path)
+            .await
+            .with_context(|| format!("read {display_path}"))?;
+        let mut reader = BufReader::new(file.reader);
+        let is_binary = reader
+            .fill_buf()
+            .await
+            .with_context(|| format!("read {display_path}"))?
+            .iter()
+            .take(1024)
+            .any(|byte| *byte == 0);
+        if is_binary {
+            continue;
+        }
+        let mut line_buffer = Vec::new();
+        let mut line_number = 0u64;
+        let mut last_output_line = 0u64;
+        let mut trailing_end = 0u64;
+        let mut before_context = std::collections::VecDeque::<(u64, String)>::new();
+        let mut pending_context = Vec::<(u64, String)>::new();
+        let mut confirming_context = false;
+
+        loop {
+            line_buffer.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut line_buffer)
+                .await
+                .with_context(|| format!("read {display_path}"))?;
+            if bytes_read == 0 {
+                break;
+            }
+            line_number = line_number.saturating_add(1);
+            if line_buffer.last() == Some(&b'\n') {
+                line_buffer.pop();
+                if line_buffer.last() == Some(&b'\r') {
+                    line_buffer.pop();
+                }
+            }
+            let line = String::from_utf8_lossy(&line_buffer).into_owned();
+            let is_match = matcher.is_match(&line);
+            let context_line = if context > 0 {
+                truncate_grep_line(&line).0
+            } else {
+                String::new()
+            };
+
+            if confirming_context {
+                output.push_grep_line(
+                    &display_path,
+                    line_number,
+                    &line,
+                    false,
+                    &mut lines_truncated,
+                );
+                last_output_line = line_number;
+                if line_number >= last_match_trailing_end {
+                    stop_search = true;
+                    break;
+                }
+                continue;
+            }
+
+            if match_count >= effective_limit && is_match {
+                match_limit_reached = true;
+                if display_path == last_match_path && line_number <= trailing_end {
+                    for (number, text) in pending_context.drain(..) {
+                        output.push_grep_line(
+                            &display_path,
+                            number,
+                            &text,
+                            false,
+                            &mut lines_truncated,
+                        );
+                        last_output_line = number;
+                    }
+                    if line_number > last_output_line {
+                        output.push_grep_line(
+                            &display_path,
+                            line_number,
+                            &context_line,
+                            false,
+                            &mut lines_truncated,
+                        );
+                        last_output_line = line_number;
+                    }
+                    confirming_context = true;
+                    if line_number >= last_match_trailing_end {
+                        stop_search = true;
+                        break;
+                    }
+                    continue;
+                }
+                stop_search = true;
+                break 'files;
+            }
+
+            if is_match {
+                for (number, text) in pending_context.drain(..) {
+                    output.push_grep_line(
+                        &display_path,
+                        number,
+                        &text,
+                        false,
+                        &mut lines_truncated,
+                    );
+                    last_output_line = number;
+                }
+                if context > 0 {
+                    for (number, text) in &before_context {
+                        if *number > last_output_line && *number < line_number {
+                            output.push_grep_line(
+                                &display_path,
+                                *number,
+                                text,
+                                false,
+                                &mut lines_truncated,
+                            );
+                            last_output_line = *number;
+                        }
+                    }
+                }
+                output.push_grep_line(
+                    &display_path,
+                    line_number,
+                    &line,
+                    true,
+                    &mut lines_truncated,
+                );
+                last_output_line = line_number;
+                match_count += 1;
+                trailing_end = line_number.saturating_add(context as u64);
+                last_match_path.clone_from(&display_path);
+                last_match_trailing_end = trailing_end;
+            } else if match_count > 0
+                && display_path == last_match_path
+                && line_number <= trailing_end
+            {
+                pending_context.push((line_number, context_line.clone()));
+            } else if !pending_context.is_empty() {
+                for (number, text) in pending_context.drain(..) {
+                    output.push_grep_line(
+                        &display_path,
+                        number,
+                        &text,
+                        false,
+                        &mut lines_truncated,
+                    );
+                    last_output_line = number;
+                }
+            }
+
+            if context > 0 {
+                before_context.push_back((line_number, context_line));
+                while before_context.len() > context {
+                    before_context.pop_front();
+                }
+            }
+            if match_count >= effective_limit
+                && display_path == last_match_path
+                && line_number > trailing_end
+            {
+                for (number, text) in pending_context.drain(..) {
+                    output.push_grep_line(
+                        &display_path,
+                        number,
+                        &text,
+                        false,
+                        &mut lines_truncated,
+                    );
+                    last_output_line = number;
+                }
+            }
+        }
+        for (number, text) in pending_context.drain(..) {
+            output.push_grep_line(&display_path, number, &text, false, &mut lines_truncated);
+            last_output_line = number;
+        }
+        let _ = last_output_line;
+        if stop_search {
+            break;
+        }
+    }
+
+    if match_count == 0 {
+        if walk_truncated {
+            return Ok(format!(
+                "No matches found\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob]"
+            ));
+        }
+        return Ok("No matches found".to_owned());
+    }
+    let (mut text, byte_truncated) = output.finish();
+    let mut notices = Vec::new();
+    if match_limit_reached {
+        notices.push(format!(
+            "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
+            effective_limit.saturating_mul(2)
+        ));
+    }
+    if byte_truncated {
+        notices.push(format!(
+            "{} limit reached",
+            format_size(MAX_SEARCH_OUTPUT_BYTES)
+        ));
+    }
+    if lines_truncated {
+        notices.push(format!(
+            "Some lines truncated to {MAX_GREP_LINE_CHARS} chars. Use read tool to see full lines"
+        ));
+    }
+    if walk_truncated {
+        notices.push(format!(
+            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob"
+        ));
+    }
+    append_notices(&mut text, &notices);
+    Ok(text)
+}
+
+struct SearchGlob {
+    matcher: GlobMatcher,
+    match_basename: bool,
+    negated: bool,
+}
+
+fn compile_grep_glob(pattern: &str) -> Result<SearchGlob> {
+    let (negated, raw_pattern) = pattern
+        .strip_prefix('!')
+        .map_or((false, pattern), |pattern| (true, pattern));
+    let pattern = normalize_glob_pattern(raw_pattern);
+    let match_basename = !pattern.contains('/');
+    let matcher = GlobBuilder::new(&pattern)
+        .literal_separator(true)
+        .build()
+        .context("invalid grep glob pattern")?
+        .compile_matcher();
+    Ok(SearchGlob {
+        matcher,
+        match_basename,
+        negated,
+    })
+}
+
+fn find_glob_matcher(pattern: &str) -> Result<(GlobMatcher, bool)> {
+    let pattern = normalize_glob_pattern(pattern);
+    if Path::new(&pattern).is_absolute() {
+        bail!("find pattern must be relative to the search directory");
+    }
+    let match_basename = !pattern.contains('/');
+    let ignore_case = pattern.to_lowercase() == pattern;
+    let matcher = GlobBuilder::new(&pattern)
+        .literal_separator(true)
+        .case_insensitive(ignore_case)
+        .build()
+        .context("invalid find glob pattern")?
+        .compile_matcher();
+    Ok((matcher, match_basename))
+}
+
+fn normalize_glob_pattern(pattern: &str) -> String {
+    let pattern = if cfg!(windows) {
+        pattern.replace('\\', "/")
+    } else {
+        pattern.to_owned()
+    };
+    pattern.trim_start_matches("./").to_owned()
+}
+
+#[derive(Default)]
+struct SearchOutput {
+    lines: Vec<String>,
+    total_bytes: usize,
+}
+
+impl SearchOutput {
+    fn push_grep_line(
+        &mut self,
+        path: &str,
+        line_number: u64,
+        text: &str,
+        is_match: bool,
+        lines_truncated: &mut bool,
+    ) {
+        let (text, truncated) = truncate_grep_line(text);
+        *lines_truncated |= truncated;
+        let separator = if is_match { ':' } else { '-' };
+        self.push(format!("{path}{separator}{line_number}{separator} {text}"));
+    }
+
+    fn push(&mut self, line: String) {
+        let separator_bytes = if self.lines.is_empty() { 0 } else { 1 };
+        if self.total_bytes.saturating_sub(1) <= MAX_SEARCH_OUTPUT_BYTES {
+            self.lines.push(line.clone());
+        }
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(line.len())
+            .saturating_add(separator_bytes);
+    }
+
+    fn finish(self) -> (String, bool) {
+        let mut text = self.lines.join("\n");
+        let truncated = self.total_bytes > MAX_SEARCH_OUTPUT_BYTES;
+        truncate_to_bytes(&mut text, MAX_SEARCH_OUTPUT_BYTES);
+        (text, truncated)
+    }
+}
+
+fn truncate_grep_line(line: &str) -> (String, bool) {
+    const SUFFIX: &str = "... [truncated]";
+    if line
+        .strip_suffix(SUFFIX)
+        .is_some_and(|head| head.encode_utf16().count() == MAX_GREP_LINE_CHARS)
+    {
+        return (line.to_owned(), true);
+    }
+    let mut head = String::new();
+    let mut units = 0;
+    for ch in line.chars() {
+        let char_units = ch.len_utf16();
+        if units + char_units > MAX_GREP_LINE_CHARS {
+            return (format!("{head}{SUFFIX}"), true);
+        }
+        units += char_units;
+        head.push(ch);
+    }
+    (head, false)
+}
+
+fn truncate_to_bytes(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let mut boundary = limit;
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text.truncate(boundary);
+}
+
+fn append_notices(output: &mut String, notices: &[String]) {
+    if !notices.is_empty() {
+        output.push_str("\n\n[");
+        output.push_str(&notices.join(". "));
+        output.push(']');
+    }
 }
 
 struct ReadTruncation {

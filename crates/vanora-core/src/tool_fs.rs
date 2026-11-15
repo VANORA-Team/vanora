@@ -45,7 +45,30 @@ pub struct ToolReadFile {
     pub size_at_open: Option<u64>,
 }
 
-/// Filesystem operations required by Pi's read, write, and edit tools.
+/// A direct child returned by a directory listing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolDirectoryEntry {
+    pub name: String,
+    pub is_directory: bool,
+}
+
+/// An entry discovered while walking a workspace for `find` or `grep`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolWalkEntry {
+    pub path: ToolPath,
+    /// Path from the walk root, with `/` separators.
+    pub relative_path: String,
+    pub is_directory: bool,
+}
+
+/// A bounded set of descendants returned by a workspace walk.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ToolWalkResult {
+    pub entries: Vec<ToolWalkEntry>,
+    pub truncated: bool,
+}
+
+/// Filesystem operations required by Vanora's built-in file and search tools.
 ///
 /// The root is the configured tool workspace. Implementations must keep all
 /// resolved paths inside that workspace and enforce symlink policy themselves.
@@ -80,6 +103,45 @@ pub trait ToolFileSystem: Send + Sync {
 
     /// Open a file as a bounded stream.
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile>;
+
+    /// Whether a resolved path is a directory.
+    ///
+    /// Backends that support Vanora's search and listing tools should
+    /// implement this metadata operation.
+    fn is_directory<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, bool> {
+        Box::pin(async move {
+            let _ = path;
+            bail!("this tool filesystem does not support path metadata")
+        })
+    }
+
+    /// List the direct children of a resolved directory. Implementations may
+    /// skip children whose metadata cannot be read, matching Pi's `ls` tool.
+    fn read_directory<'a>(
+        &'a self,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, Vec<ToolDirectoryEntry>> {
+        Box::pin(async move {
+            let _ = path;
+            bail!("this tool filesystem does not support directory listing")
+        })
+    }
+
+    /// Walk visible and hidden entries below a resolved directory, applying
+    /// the backend's ignore-file policy and returning at most `max_entries`.
+    /// Set `truncated` when additional eligible entries were not returned.
+    /// Do not follow symlinks outside the workspace.
+    fn walk_entries<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+    ) -> ToolFileSystemFuture<'a, ToolWalkResult> {
+        Box::pin(async move {
+            let _ = root;
+            let _ = max_entries;
+            bail!("this tool filesystem does not support workspace search")
+        })
+    }
 
     /// Read an existing UTF-8 text file for exact-match editing.
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String>;
@@ -227,6 +289,97 @@ impl ToolFileSystem for LocalToolFileSystem {
                 reader: Box::new(file),
                 size_at_open,
             })
+        })
+    }
+
+    fn is_directory<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, bool> {
+        Box::pin(async move {
+            let path = local_path(path);
+            let metadata = fs::metadata(&path)
+                .await
+                .with_context(|| format!("inspect {}", path.display()))?;
+            Ok(metadata.is_dir())
+        })
+    }
+
+    fn read_directory<'a>(
+        &'a self,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, Vec<ToolDirectoryEntry>> {
+        Box::pin(async move {
+            let path = local_path(path);
+            let mut reader = fs::read_dir(&path)
+                .await
+                .with_context(|| format!("read directory {}", path.display()))?;
+            let mut entries = Vec::new();
+            while let Some(entry) = reader
+                .next_entry()
+                .await
+                .with_context(|| format!("read directory {}", path.display()))?
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_directory = match entry.metadata().await {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(_) => continue,
+                };
+                entries.push(ToolDirectoryEntry { name, is_directory });
+            }
+            Ok(entries)
+        })
+    }
+
+    fn walk_entries<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+    ) -> ToolFileSystemFuture<'a, ToolWalkResult> {
+        Box::pin(async move {
+            let root = local_path(root);
+            let walk_root = root.clone();
+            tokio::task::spawn_blocking(move || {
+                let walker = ignore::WalkBuilder::new(&walk_root)
+                    .hidden(false)
+                    .git_ignore(true)
+                    .git_global(true)
+                    .git_exclude(true)
+                    .ignore(true)
+                    .parents(true)
+                    .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+                    .build();
+                let mut result = ToolWalkResult::default();
+                for entry in walker.flatten() {
+                    if entry.path() == walk_root {
+                        continue;
+                    }
+                    let Some(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    // Do not follow or expose symlinks during recursive search:
+                    // a link can point outside the configured workspace.
+                    if !file_type.is_file() && !file_type.is_dir() {
+                        continue;
+                    }
+                    if result.entries.len() >= max_entries {
+                        result.truncated = true;
+                        break;
+                    }
+                    let is_directory = file_type.is_dir();
+                    let relative_path = entry
+                        .path()
+                        .strip_prefix(&walk_root)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    result.entries.push(ToolWalkEntry {
+                        path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
+                        relative_path,
+                        is_directory,
+                    });
+                }
+                result
+            })
+            .await
+            .context("workspace search worker failed")
         })
     }
 

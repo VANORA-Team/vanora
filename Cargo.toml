@@ -19,4 +19,7 @@ aws-sdk-bedrockruntime = "=1.155.0"
 aws-smithy-runtime-api = "=1.21.0"
 google-cloud-auth = "=1.19.0"
 aws-smithy-types = "=1.9.4"
+globset = "=0.4.20"
+ignore = "=0.4.33"
+regex = "=1.13.1"
 

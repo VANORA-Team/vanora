@@ -16,4 +16,7 @@ aws-sdk-bedrockruntime.workspace = true
 aws-smithy-runtime-api.workspace = true
 google-cloud-auth.workspace = true
 aws-smithy-types.workspace = true
+globset.workspace = true
+ignore.workspace = true
+regex.workspace = true
 

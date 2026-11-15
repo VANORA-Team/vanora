@@ -60,8 +60,8 @@ pub use tool_command::{
     ToolCommandSessionStatus,
 };
 pub use tool_fs::{
-    LocalToolFileSystem, ToolFileSystem, ToolFileSystemFuture, ToolPath, ToolReadFile,
-    ToolWorkspace,
+    LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath,
+    ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
 pub use vanora_session::{SessionId, SessionMetadata, SessionStore};
 
