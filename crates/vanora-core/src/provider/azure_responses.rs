@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
-    Client, Url,
+    Client, Response, Url,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
 };
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::{check_response, openai_responses_usage, stream_sse};
+use super::{check_response, openai_responses_usage};
 
 /// Azure OpenAI Responses API client.
 ///
@@ -224,96 +224,66 @@ impl AzureOpenAiResponsesProvider {
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
-        let stream_result = stream_sse(response, |event| {
-            if event == "[DONE]" {
-                return Ok(());
-            }
-            let payload: Value =
-                serde_json::from_str(event).context("parse Azure OpenAI Responses stream event")?;
-            match payload.get("type").and_then(Value::as_str) {
-                Some("response.created") => {
-                    response_id = payload
-                        .get("response")
-                        .and_then(|response| response.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+        let stream_result = async {
+            let mut event_stream = AzureResponsesSseReader::new(response);
+            while let Some(event) = event_stream.next_event().await? {
+                if event == "[DONE]" {
+                    continue;
                 }
-                Some("response.output_item.added") => {
-                    if let Some(item) = payload.get("item")
-                        && item.get("type").and_then(Value::as_str) == Some("function_call")
-                    {
-                        let index = event_index(&payload)?;
-                        merge_partial_tool_call(partial_calls.entry(index).or_default(), item);
+                let payload: Value = serde_json::from_str(&event)
+                    .context("parse Azure OpenAI Responses stream event")?;
+                if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                    hook(&payload, &call_context).await?;
+                }
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("response.created") => {
+                        response_id = payload
+                            .get("response")
+                            .and_then(|response| response.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
                     }
-                }
-                Some("response.output_text.delta") | Some("response.refusal.delta") => {
-                    let index = event_index(&payload)?;
-                    if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        text_by_index.entry(index).or_default().push_str(delta);
-                        text_delta_indexes.insert(index);
-                        on_text(delta)?;
-                    }
-                }
-                Some("response.function_call_arguments.delta") => {
-                    let index = event_index(&payload)?;
-                    let delta = payload
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .context("Azure Responses tool argument delta is missing delta")?;
-                    partial_calls
-                        .entry(index)
-                        .or_default()
-                        .arguments
-                        .push_str(delta);
-                }
-                Some("response.function_call_arguments.done") => {
-                    let index = event_index(&payload)?;
-                    let arguments = payload
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .context("Azure Responses completed tool arguments are missing")?;
-                    partial_calls.entry(index).or_default().arguments = arguments.to_owned();
-                }
-                Some("response.output_item.done") => {
-                    let index = event_index(&payload)?;
-                    if let Some(item) = payload.get("item") {
-                        match item.get("type").and_then(Value::as_str) {
-                            Some("function_call") => {
-                                let partial = partial_calls.remove(&index);
-                                calls.insert(index, response_tool_call(item, partial.as_ref())?);
-                            }
-                            Some("message") => {
-                                set_final_text(
-                                    index,
-                                    response_message_text(item),
-                                    &mut text_by_index,
-                                    &text_delta_indexes,
-                                    &mut finalized_text_indexes,
-                                    on_text,
-                                )?;
-                            }
-                            _ => {}
+                    Some("response.output_item.added") => {
+                        if let Some(item) = payload.get("item")
+                            && item.get("type").and_then(Value::as_str) == Some("function_call")
+                        {
+                            let index = event_index(&payload)?;
+                            merge_partial_tool_call(partial_calls.entry(index).or_default(), item);
                         }
                     }
-                }
-                Some("response.completed") | Some("response.incomplete") => {
-                    let event_type = payload
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .expect("matched terminal response event");
-                    let response = payload
-                        .get("response")
-                        .context("Azure Responses terminal event is missing its response")?;
-                    if let Some(id) = response.get("id").and_then(Value::as_str) {
-                        response_id = Some(id.to_owned());
+                    Some("response.output_text.delta") | Some("response.refusal.delta") => {
+                        let index = event_index(&payload)?;
+                        if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                            && !delta.is_empty()
+                        {
+                            text_by_index.entry(index).or_default().push_str(delta);
+                            text_delta_indexes.insert(index);
+                            on_text(delta)?;
+                        }
                     }
-                    if let Some(raw_usage) = response.get("usage") {
-                        usage = openai_responses_usage(raw_usage);
+                    Some("response.function_call_arguments.delta") => {
+                        let index = event_index(&payload)?;
+                        let delta = payload
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .context("Azure Responses tool argument delta is missing delta")?;
+                        partial_calls
+                            .entry(index)
+                            .or_default()
+                            .arguments
+                            .push_str(delta);
                     }
-                    if let Some(output) = response.get("output").and_then(Value::as_array) {
-                        for (index, item) in output.iter().enumerate() {
+                    Some("response.function_call_arguments.done") => {
+                        let index = event_index(&payload)?;
+                        let arguments = payload
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .context("Azure Responses completed tool arguments are missing")?;
+                        partial_calls.entry(index).or_default().arguments = arguments.to_owned();
+                    }
+                    Some("response.output_item.done") => {
+                        let index = event_index(&payload)?;
+                        if let Some(item) = payload.get("item") {
                             match item.get("type").and_then(Value::as_str) {
                                 Some("function_call") => {
                                     let partial = partial_calls.remove(&index);
@@ -330,63 +300,102 @@ impl AzureOpenAiResponsesProvider {
                                         on_text,
                                     )?;
                                 }
-                                _ => {
-                                    // Reasoning and non-function output items cannot be
-                                    // represented by the current shared Message/Completion.
-                                }
+                                _ => {}
                             }
                         }
                     }
-
-                    let status = response.get("status").and_then(Value::as_str);
-                    let incomplete_reason = response
-                        .get("incomplete_details")
-                        .and_then(|details| details.get("reason"))
-                        .and_then(Value::as_str);
-                    let status = status.unwrap_or(if event_type == "response.incomplete" {
-                        "incomplete"
-                    } else {
-                        "completed"
-                    });
-                    stop_reason = Some(match status {
-                        "completed" => "stop".to_owned(),
-                        "incomplete" if incomplete_reason == Some("max_output_tokens") => {
-                            "length".to_owned()
+                    Some("response.completed") | Some("response.incomplete") => {
+                        let event_type = payload
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .expect("matched terminal response event");
+                        let response = payload
+                            .get("response")
+                            .context("Azure Responses terminal event is missing its response")?;
+                        if let Some(id) = response.get("id").and_then(Value::as_str) {
+                            response_id = Some(id.to_owned());
                         }
-                        "incomplete" => bail!(
-                            "Azure OpenAI Responses response incomplete: {}",
-                            incomplete_reason.unwrap_or("provider did not include a reason")
-                        ),
-                        "failed" | "cancelled" => bail!(
-                            "Azure OpenAI Responses {status}: {}",
-                            response_error(response)
-                        ),
-                        "in_progress" | "queued" => "stop".to_owned(),
-                        other => bail!("unknown Azure OpenAI Responses status {other:?}"),
-                    });
-                    if stop_reason.as_deref() == Some("stop") && !calls.is_empty() {
-                        stop_reason = Some("toolUse".to_owned());
+                        if let Some(raw_usage) = response.get("usage") {
+                            usage = openai_responses_usage(raw_usage);
+                        }
+                        if let Some(output) = response.get("output").and_then(Value::as_array) {
+                            for (index, item) in output.iter().enumerate() {
+                                match item.get("type").and_then(Value::as_str) {
+                                    Some("function_call") => {
+                                        let partial = partial_calls.remove(&index);
+                                        calls.insert(
+                                            index,
+                                            response_tool_call(item, partial.as_ref())?,
+                                        );
+                                    }
+                                    Some("message") => {
+                                        set_final_text(
+                                            index,
+                                            response_message_text(item),
+                                            &mut text_by_index,
+                                            &text_delta_indexes,
+                                            &mut finalized_text_indexes,
+                                            on_text,
+                                        )?;
+                                    }
+                                    _ => {
+                                        // Reasoning and non-function output items cannot be
+                                        // represented by the current shared Message/Completion.
+                                    }
+                                }
+                            }
+                        }
+
+                        let status = response.get("status").and_then(Value::as_str);
+                        let incomplete_reason = response
+                            .get("incomplete_details")
+                            .and_then(|details| details.get("reason"))
+                            .and_then(Value::as_str);
+                        let status = status.unwrap_or(if event_type == "response.incomplete" {
+                            "incomplete"
+                        } else {
+                            "completed"
+                        });
+                        stop_reason = Some(match status {
+                            "completed" => "stop".to_owned(),
+                            "incomplete" if incomplete_reason == Some("max_output_tokens") => {
+                                "length".to_owned()
+                            }
+                            "incomplete" => bail!(
+                                "Azure OpenAI Responses response incomplete: {}",
+                                incomplete_reason.unwrap_or("provider did not include a reason")
+                            ),
+                            "failed" | "cancelled" => bail!(
+                                "Azure OpenAI Responses {status}: {}",
+                                response_error(response)
+                            ),
+                            "in_progress" | "queued" => "stop".to_owned(),
+                            other => bail!("unknown Azure OpenAI Responses status {other:?}"),
+                        });
+                        if stop_reason.as_deref() == Some("stop") && !calls.is_empty() {
+                            stop_reason = Some("toolUse".to_owned());
+                        }
+                        terminal = true;
                     }
-                    terminal = true;
+                    Some("response.failed") | Some("response.cancelled") => {
+                        let response = payload.get("response").unwrap_or(&payload);
+                        bail!(
+                            "Azure OpenAI Responses {}: {}",
+                            payload["type"].as_str().unwrap_or("failed"),
+                            response_error(response)
+                        );
+                    }
+                    Some("error") => {
+                        bail!(
+                            "Azure OpenAI Responses stream error: {}",
+                            response_error(&payload)
+                        );
+                    }
+                    _ => {}
                 }
-                Some("response.failed") | Some("response.cancelled") => {
-                    let response = payload.get("response").unwrap_or(&payload);
-                    bail!(
-                        "Azure OpenAI Responses {}: {}",
-                        payload["type"].as_str().unwrap_or("failed"),
-                        response_error(response)
-                    );
-                }
-                Some("error") => {
-                    bail!(
-                        "Azure OpenAI Responses stream error: {}",
-                        response_error(&payload)
-                    );
-                }
-                _ => {}
             }
             Ok(())
-        });
+        };
         {
             tokio::pin!(stream_result);
             if let Some(signal) = options.signal.as_ref() {
@@ -421,6 +430,75 @@ impl AzureOpenAiResponsesProvider {
             response_id,
         })
     }
+}
+
+/// Reads SSE frames one at a time so async provider event hooks run before the
+/// adapter normalizes each parsed Responses event.
+struct AzureResponsesSseReader {
+    response: Response,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl AzureResponsesSseReader {
+    fn new(response: Response) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    async fn next_event(&mut self) -> Result<Option<String>> {
+        loop {
+            if let Some((frame_end, delimiter_len)) = find_azure_sse_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(data) = azure_sse_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(data));
+                }
+                continue;
+            }
+            if self.finished {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
+                self.buffer.clear();
+                return Ok(azure_sse_frame_data(&frame));
+            }
+            match self
+                .response
+                .chunk()
+                .await
+                .context("read Azure OpenAI Responses stream")?
+            {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => self.finished = true,
+            }
+        }
+    }
+}
+
+fn find_azure_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            return Some((index, 4));
+        }
+        if buffer.get(index..index + 2) == Some(b"\n\n") {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn azure_sse_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
 }
 
 fn azure_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
