@@ -415,7 +415,12 @@ pub async fn generate_images(
         return result;
     }
 
-    let response: Value = match serde_json::from_str(&response_body) {
+    // OpenAI's SDK parses the response through Fetch's JSON body decoder, which strips a UTF-8
+    // BOM before calling JSON.parse. Match it for successful OpenRouter image responses.
+    let json_response = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&response_body);
+    let response: Value = match serde_json::from_str(json_response) {
         Ok(response) => response,
         Err(error) => {
             fail_or_abort(
