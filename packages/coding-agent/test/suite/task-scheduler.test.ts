@@ -2391,6 +2391,246 @@ describe("orchestrator task scheduling", () => {
 	});
 });
 
+describe("legacy reviewer assignment restore migration", () => {
+	it("normalizes removed reviewer links and evidence into the current packet in memory", async () => {
+		const { root, scheduler: original } = await setup();
+		const legacy = {
+			id: "legacy-reviewer",
+			ownerId: root.session.sessionId,
+			assignmentPacket: {
+				role: "reviewer",
+				reviewedAssignmentId: "worker-7",
+				target: "Review the worker's implementation.",
+				scope: ["src/example.ts"],
+				acceptance: ["Behavior matches the expected result."],
+				evidenceRequirements: ["Cite the concrete result."],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			},
+			reviewTargetAssignmentId: "worker-7",
+			reviewTargetAttempt: 2,
+			request: {
+				role: "reviewer",
+				task: "Review the worker's implementation.",
+				assignmentPacket: {
+					role: "reviewer",
+					reviewedAssignmentId: "worker-7",
+					target: "Review the worker's implementation.",
+					scope: ["src/example.ts"],
+					acceptance: ["Behavior matches the expected result."],
+					evidenceRequirements: ["Cite the concrete result."],
+					deliverable: "passed_issues_found_or_incomplete_with_evidence",
+				},
+			},
+			status: "completed",
+			attempt: 1,
+			message: "Review the worker's implementation.",
+			reviewEvidence: [{ claim: "The result is correct.", validationCallId: "call-7" }],
+			validationCallId: "call-7",
+		};
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, legacy);
+		const entryCount = root.sessionManager.getEntryCount();
+		const restored = new TaskScheduler({
+			host: original.host,
+			root: root.session,
+			settingsManager: root.settingsManager,
+			getWorkerTools: () => [],
+		});
+		try {
+			const task = restored.inspect("legacy-reviewer");
+			expect(task.status).toBe("completed");
+			expect(task.assignmentPacket).toEqual({
+				role: "reviewer",
+				target: "Review the worker's implementation.",
+				scope: ["src/example.ts"],
+				acceptance: ["Behavior matches the expected result."],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			});
+			expect(task.request.assignmentPacket).toEqual(task.assignmentPacket);
+			expect(task.reviewEvidence).toEqual(["The result is correct."]);
+			expect(task.request.context?.[0]).toContain("worker-7");
+			expect(task.request.context?.[0]).toContain("attempt: 2");
+			expect(task.request.context?.[0]).toContain("Cite the concrete result.");
+			expect(task.request.context?.[0]).toContain("call-7");
+			expect("reviewTargetAssignmentId" in task).toBe(false);
+			expect("reviewTargetAttempt" in task).toBe(false);
+			expect("validationCallId" in task).toBe(false);
+			expect(root.sessionManager.getEntryCount()).toBe(entryCount);
+			expect(root.sessionManager.getEntries().at(-1)).toMatchObject({ data: legacy });
+		} finally {
+			await restored.dispose();
+		}
+	});
+
+	it("migrates legacy review records to current review fields without replaying them", async () => {
+		const { root, scheduler: original } = await setup();
+		const legacy = {
+			id: "legacy-reviewed-worker",
+			ownerId: root.session.sessionId,
+			request: { role: "worker", task: "Implement the reviewed change." },
+			status: "completed",
+			attempt: 2,
+			message: "Implementation completed.",
+			review: {
+				reviewerAssignmentId: "legacy-reviewer-12",
+				reviewedAttempt: 2,
+				outcome: "passed",
+				scope: ["src/example.ts"],
+				evidence: [{ claim: "The validation passed.", validationCallId: "validation-12" }],
+				validationCallId: "validation-12",
+				recordedAt: "2026-11-10T17:00:00.000Z",
+			},
+		};
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, legacy);
+		const entryCount = root.sessionManager.getEntryCount();
+		const restored = new TaskScheduler({
+			host: original.host,
+			root: root.session,
+			settingsManager: root.settingsManager,
+			getWorkerTools: () => [],
+		});
+		try {
+			const task = restored.inspect("legacy-reviewed-worker");
+			expect(task).toMatchObject({
+				status: "completed",
+				attempt: 2,
+				reviewOutcome: "passed",
+				reviewScope: ["src/example.ts"],
+				reviewEvidence: ["The validation passed."],
+			});
+			expect(task.request.context?.[0]).toContain("legacy-reviewer-12");
+			expect(task.request.context?.[0]).toContain("attempt 2");
+			expect(task.request.context?.[0]).toContain("2026-11-10T17:00:00.000Z");
+			expect(task.request.context?.[0]).toContain("validation-12");
+			expect("review" in task).toBe(false);
+			expect(root.sessionManager.getEntryCount()).toBe(entryCount);
+			expect(root.sessionManager.getEntries().at(-1)).toMatchObject({ data: legacy });
+		} finally {
+			await restored.dispose();
+		}
+	});
+
+	it("rejects malformed legacy reviewer packets", async () => {
+		const { root, scheduler: original } = await setup();
+		const base = {
+			id: "legacy-reviewer-invalid",
+			ownerId: root.session.sessionId,
+			assignmentPacket: {
+				role: "reviewer",
+				reviewedAssignmentId: "worker-7",
+				target: "Review the worker's implementation.",
+				scope: ["src/example.ts"],
+				acceptance: ["Behavior matches the expected result."],
+				evidenceRequirements: ["Cite the concrete result."],
+				deliverable: "passed_issues_found_or_incomplete_with_evidence",
+			},
+			request: { role: "reviewer", task: "Review the worker's implementation." },
+			status: "completed",
+			attempt: 1,
+			message: "Review the worker's implementation.",
+		};
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, {
+			...base,
+			assignmentPacket: { ...base.assignmentPacket, evidenceRequirements: [] },
+		});
+		expect(
+			() =>
+				new TaskScheduler({
+					host: original.host,
+					root: root.session,
+					settingsManager: root.settingsManager,
+					getWorkerTools: () => [],
+				}),
+		).toThrow("Invalid persisted scheduler task");
+	});
+
+	it("rejects malformed legacy review records", async () => {
+		const { root, scheduler: original } = await setup();
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, {
+			id: "legacy-review-invalid",
+			ownerId: root.session.sessionId,
+			request: { role: "worker", task: "Implement the reviewed change." },
+			status: "completed",
+			attempt: 1,
+			message: "Implementation completed.",
+			review: {
+				reviewedAttempt: 1,
+				outcome: "passed",
+				scope: ["src/example.ts"],
+				evidence: [{ claim: "The validation passed." }],
+				recordedAt: "2026-11-10T17:00:00.000Z",
+			},
+		});
+		expect(
+			() =>
+				new TaskScheduler({
+					host: original.host,
+					root: root.session,
+					settingsManager: root.settingsManager,
+					getWorkerTools: () => [],
+				}),
+		).toThrow("Invalid persisted scheduler task");
+	});
+
+	it("rejects conflicting flattened and nested legacy review outcomes", async () => {
+		const { root, scheduler: original } = await setup();
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, {
+			id: "legacy-review-conflict",
+			ownerId: root.session.sessionId,
+			request: { role: "worker", task: "Implement the reviewed change." },
+			status: "completed",
+			attempt: 1,
+			message: "Implementation completed.",
+			reviewOutcome: "issues_found",
+			review: {
+				reviewerAssignmentId: "legacy-reviewer-12",
+				reviewedAttempt: 1,
+				outcome: "passed",
+				scope: ["src/example.ts"],
+				evidence: [{ claim: "The validation passed." }],
+				recordedAt: "2026-11-10T17:00:00.000Z",
+			},
+		});
+		expect(
+			() =>
+				new TaskScheduler({
+					host: original.host,
+					root: root.session,
+					settingsManager: root.settingsManager,
+					getWorkerTools: () => [],
+				}),
+		).toThrow("Invalid persisted scheduler task");
+	});
+
+	it("rejects a legacy review for a different assignment attempt", async () => {
+		const { root, scheduler: original } = await setup();
+		root.sessionManager.appendCustomEntry(TASK_ENTRY, {
+			id: "legacy-review-stale-attempt",
+			ownerId: root.session.sessionId,
+			request: { role: "worker", task: "Implement the reviewed change." },
+			status: "completed",
+			attempt: 1,
+			message: "Implementation completed.",
+			review: {
+				reviewerAssignmentId: "legacy-reviewer-12",
+				reviewedAttempt: 2,
+				outcome: "passed",
+				scope: ["src/example.ts"],
+				evidence: [{ claim: "The validation passed." }],
+				recordedAt: "2026-11-10T17:00:00.000Z",
+			},
+		});
+		expect(
+			() =>
+				new TaskScheduler({
+					host: original.host,
+					root: root.session,
+					settingsManager: root.settingsManager,
+					getWorkerTools: () => [],
+				}),
+		).toThrow("Invalid persisted scheduler task");
+	});
+});
+
 describe("legacy task group restore migration", () => {
 	function legacyAssignment(
 		ownerId: string,

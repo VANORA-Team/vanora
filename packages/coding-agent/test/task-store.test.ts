@@ -36,6 +36,80 @@ function storeWithTask(lease: string[] = ["src/ui/footer.ts"]) {
 	};
 }
 
+function legacyV1Entry(seq: number, ops: unknown[]) {
+	return {
+		type: "custom",
+		customType: STORE_ENTRY,
+		data: { v: 1, ownerId: "root-session", seq, ops },
+	};
+}
+
+function legacyGateEntries(
+	kind: "landing_request" | "landing_land",
+	options: {
+		answer?: string;
+		taskPhase?: string;
+		landingState?: string;
+		checkedAt?: number;
+		requestedAt?: number;
+		missingTask?: boolean;
+		missingLanding?: boolean;
+		pendingId?: string;
+	} = {},
+): unknown[] {
+	const landingId = "pr-2";
+	const taskId = "t-1";
+	const task = {
+		id: taskId,
+		requestId: "r-1",
+		title: "恢复旧 session",
+		phase: options.taskPhase ?? "integrating",
+		priority: 0,
+		frozenAt: 1,
+		expectation: expectation(),
+		lease: [],
+		landings: [landingId],
+		leadAssignmentId: "lead-1",
+		createdAt: 1,
+	};
+	const landing = {
+		id: landingId,
+		taskId,
+		worktreeId: "wt-1",
+		state: options.landingState ?? "checked",
+		checkedAt: options.checkedAt ?? 2,
+		...(options.requestedAt === undefined
+			? kind === "landing_land"
+				? { requestedAt: 3 }
+				: {}
+			: { requestedAt: options.requestedAt }),
+	};
+	const item = {
+		id: options.pendingId ?? "p-3",
+		taskId,
+		category: "acceptance",
+		kind,
+		landingId,
+		question: `旧 gate：landing ${landingId}`,
+		options: [
+			{ id: "o1", label: "批准", effect: "继续旧合并流程" },
+			{ id: "o2", label: "修改", effect: "退回 lead 修改" },
+		],
+		blocking: "task",
+		blocksWhat: ["合入主线"],
+		createdAt: 4,
+		...(options.answer === undefined ? {} : { answer: options.answer, answeredAt: 5 }),
+	};
+	return [
+		legacyV1Entry(1, [
+			{ op: "put", kind: "request", record: { id: "r-1", text: "恢复旧 session", status: "open", createdAt: 1 } },
+			...(!options.missingTask ? [{ op: "put", kind: "task", record: task }] : []),
+			...(!options.missingLanding ? [{ op: "put", kind: "landing", record: landing }] : []),
+		]),
+		legacyV1Entry(2, [{ op: "put", kind: "pending", record: item }]),
+	];
+}
+
 describe("leases", () => {
 	it("treats a shared file as a conflict", () => {
 		expect(leasesConflict(["src/a.ts", "src/b.ts"], ["src/b.ts"])).toBe(true);
@@ -327,6 +401,158 @@ describe("TaskStore persistence", () => {
 		});
 		expect(Number.parseInt(next.id.slice(2), 10)).toBeGreaterThan(Number.parseInt(task.id.slice(2), 10));
 		expect(saved.lastSeq()).toBe(batchesBefore + 1);
+	});
+
+	it.each(["landing_request", "landing_land"] as const)(
+		"migrates an open v1 %s into a current delivery decision",
+		(kind) => {
+			const entries = legacyGateEntries(kind);
+			const writes: number[] = [];
+			const restored = TaskStore.restore(entries, "root-session", (seq) => writes.push(seq));
+			const pending = restored.openPending()[0]!;
+
+			expect(pending.id).toBe("p-3");
+			expect(pending.kind).toBe("delivery");
+			expect("landingId" in pending).toBe(false);
+			expect(pending.question).toContain("自动接纳、rebase 并合入主线");
+			expect(pending.question).toContain("landing pr-2");
+			expect(pending.options.find((option) => option.label === "批准")?.effect).toContain("自动接纳");
+			expect(restored.requireTask("t-1").phase).toBe("integrating");
+			expect(restored.requireLanding("pr-2").state).toBe("checked");
+			const restoredKinds = [...restored.openPending(), ...restored.answeredPending()].map(
+				(item) => item.kind as string | undefined,
+			);
+			expect(restoredKinds).not.toContain("landing_request");
+			expect(restoredKinds).not.toContain("landing_land");
+			// Restore converts state in memory; it writes no batch and starts no landing work.
+			expect(writes).toEqual([]);
+			const answered = restored.answerPending(pending.id, "批准");
+			expect(answered).toMatchObject({ kind: "delivery", answer: "批准" });
+			expect(writes).toEqual([3]);
+		},
+	);
+
+	it("migrates a checked legacy landing whose review was invalidated while the gate was open", () => {
+		const restored = TaskStore.restore(legacyGateEntries("landing_land", { checkedAt: 0 }), "root-session");
+		expect(restored.openPending()[0]?.kind).toBe("delivery");
+		expect(restored.requireLanding("pr-2").checkedAt).toBe(0);
+	});
+
+	it.each(["landing_request", "landing_land"] as const)("keeps an answered v1 %s as inert history", (kind) => {
+		const entries = legacyGateEntries(kind, {
+			answer: "批准",
+			taskPhase: kind === "landing_land" ? "done" : "integrating",
+			landingState: kind === "landing_land" ? "merged" : "requested",
+			requestedAt: 6,
+		});
+		const writes: number[] = [];
+		const restored = TaskStore.restore(entries, "root-session", (seq) => writes.push(seq));
+		const answered = restored.answeredPending("t-1")[0]!;
+
+		expect(answered.answer).toBe("批准");
+		expect(answered.kind).toBeUndefined();
+		expect(answered.question).toContain("landing pr-2");
+		expect(restored.requireTask("t-1").phase).toBe(kind === "landing_land" ? "done" : "integrating");
+		expect(restored.requireLanding("pr-2").state).toBe(kind === "landing_land" ? "merged" : "requested");
+		expect(writes).toEqual([]);
+	});
+
+	it.each(["landing_request", "landing_land"] as const)("keeps a deleted v1 %s absent after full replay", (kind) => {
+		const entries = legacyGateEntries(kind);
+		entries.push(legacyV1Entry(3, [{ op: "del", kind: "pending", id: "p-3" }]));
+		const restored = TaskStore.restore(entries, "root-session");
+
+		expect(restored.openPending()).toEqual([]);
+		expect(restored.answeredPending()).toEqual([]);
+	});
+
+	it("replays mixed v1 and v2 batches before migrating the final snapshot", () => {
+		const entries = legacyGateEntries("landing_request");
+		entries.push({
+			type: "custom",
+			customType: STORE_ENTRY,
+			data: {
+				v: STORE_VERSION,
+				ownerId: "root-session",
+				seq: 3,
+				ops: [
+					{
+						op: "put",
+						kind: "pending",
+						record: {
+							id: "p-4",
+							category: "acceptance",
+							question: "当前全局问题",
+							options: [],
+							blocking: "global",
+							createdAt: 6,
+							kind: "question",
+							answer: "已处理",
+							answeredAt: 7,
+							// v2 records do not carry the legacy field.
+						},
+					},
+				],
+			},
+		});
+		const restored = TaskStore.restore(entries, "root-session");
+
+		expect(restored.openPending().find((item) => item.id === "p-3")?.kind).toBe("delivery");
+		expect(restored.answeredPending().find((item) => item.id === "p-4")?.kind).toBe("question");
+	});
+
+	it("does not reuse historical batch or record sequences after legacy replay", () => {
+		const entries = legacyGateEntries("landing_request", { pendingId: "p-99" });
+		entries.push(legacyV1Entry(4, [{ op: "del", kind: "pending", id: "p-99" }]));
+		const writes: number[] = [];
+		const restored = TaskStore.restore(entries, "root-session", (seq) => writes.push(seq));
+
+		expect(writes).toEqual([]);
+		const next = restored.addRequest("new request", 10);
+		expect(next.id).toBe("r-100");
+		expect(writes).toEqual([5]);
+	});
+
+	it("fails clearly for legacy gate states the current delivery router cannot represent", () => {
+		expect(() => TaskStore.restore(legacyGateEntries("landing_request", { requestedAt: 3 }), "root-session")).toThrow(
+			/inconsistent with landing_request/,
+		);
+		expect(() => TaskStore.restore(legacyGateEntries("landing_land", { requestedAt: 0 }), "root-session")).toThrow(
+			/inconsistent with landing_land/,
+		);
+		expect(() =>
+			TaskStore.restore(legacyGateEntries("landing_request", { taskPhase: "active" }), "root-session"),
+		).toThrow(/expected integrating/);
+		expect(() =>
+			TaskStore.restore(legacyGateEntries("landing_request", { landingState: "rebased" }), "root-session"),
+		).toThrow(/expected checked/);
+		expect(() =>
+			TaskStore.restore(legacyGateEntries("landing_request", { missingLanding: true }), "root-session"),
+		).toThrow(/landing pr-2 does not exist/);
+		expect(() =>
+			TaskStore.restore(legacyGateEntries("landing_request", { missingTask: true }), "root-session"),
+		).toThrow(/task t-1 does not exist/);
+	});
+
+	it("rejects malformed legacy batches, unknown legacy kinds and old kinds in v2", () => {
+		const unknownKind = legacyGateEntries("landing_request");
+		const unknownEntry = unknownKind[1] as { data: { ops: { record: Record<string, unknown> }[] } };
+		unknownEntry.data.ops[0]!.record.kind = "landing_merge";
+		expect(() => TaskStore.restore(unknownKind, "root-session")).toThrow(/persisted task store entry is invalid/);
+
+		const malformed = legacyGateEntries("landing_request");
+		const malformedEntry = malformed[1] as { data: { ops: { record: Record<string, unknown> }[] } };
+		malformedEntry.data.ops[0]!.record.question = 4;
+		expect(() => TaskStore.restore(malformed, "root-session")).toThrow(/persisted task store entry is invalid/);
+
+		const v2WithLegacyKind = legacyGateEntries("landing_request").map((entry) => {
+			const batch = entry as { data: { v: number } };
+			batch.data.v = STORE_VERSION;
+			return entry;
+		});
+		expect(() => TaskStore.restore(v2WithLegacyKind, "root-session")).toThrow(
+			/persisted task store entry is invalid/,
+		);
 	});
 
 	it("rolls back and refuses later writes when persistence fails", () => {

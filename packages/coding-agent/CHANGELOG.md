@@ -4,8 +4,8 @@
 
 ### Breaking Changes
 
-- Reviewer verdict evidence is plain prose: `orchestrator_report` no longer takes `{claim, validationCallId}` objects, and reviewer packets drop `reviewedAssignmentId` and `evidenceRequirements`. Sessions persisted with object-shaped reviewer evidence no longer restore.
-- Removed the `orchestrator_approve` tool and the `landing_request`/`landing_land` pending kinds. A delivery approval now runs the whole merge itself; persisted sessions holding either kind of pending item no longer restore.
+- Reviewer verdict evidence is plain prose: `orchestrator_report` no longer takes `{claim, validationCallId}` objects, and reviewer packets drop `reviewedAssignmentId` and `evidenceRequirements`. Persisted object-shaped evidence and legacy per-assignment review records migrate to the current format on restore.
+- Removed the `orchestrator_approve` tool and the `landing_request`/`landing_land` pending kinds. A delivery approval now runs the whole merge itself; open v1 landing gates migrate to current delivery decisions, while answered gates remain history. Legacy per-assignment reviewer snapshots migrate to current reviewer packets on restore.
 - Removed the orchestration dispatch/message count fuses and the `limits` option (`maxDispatches`, `maxMessages`) from `createOrchestrator`. The counters capped lifetime volume, not the loops they were meant to stop — a long-lived session legitimately reached 256 dispatches and was then permanently refused everything, restart included, with no mechanism for the user to proceed. Loop-shaped runaways stay covered by per-task mechanisms: one active attempt per child, one rerun per death, capped rate-limit reruns, supervisor escalation.
 - Removed Bun runtime and package-manager support, including Bun standalone executable releases. Use Node.js with npm, pnpm, or Yarn.
 - Removed goal token and elapsed-time accounting. `/goal` and `AgentSession.setGoal()` no longer accept goal budgets.

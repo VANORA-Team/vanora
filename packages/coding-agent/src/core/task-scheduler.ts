@@ -92,6 +92,43 @@ export const ReviewerAssignmentPacketSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+const LegacyReviewerAssignmentPacketSchema = Type.Object(
+	{
+		role: AGENT_ROLE_SCHEMAS.reviewer,
+		reviewedAssignmentId: Type.String({ minLength: 1 }),
+		target: Type.String({ minLength: 1, maxLength: 2000 }),
+		scope: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
+		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { minItems: 1, maxItems: 50 }),
+		evidenceRequirements: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), {
+			minItems: 1,
+			maxItems: 50,
+		}),
+		deliverable: Type.Literal("passed_issues_found_or_incomplete_with_evidence"),
+	},
+	{ additionalProperties: false },
+);
+type LegacyReviewerAssignmentPacket = Static<typeof LegacyReviewerAssignmentPacketSchema>;
+const LegacyReviewEvidenceSchema = Type.Object(
+	{
+		claim: Type.String({ minLength: 1, maxLength: 4000 }),
+		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+	},
+	{ additionalProperties: false },
+);
+const LegacyReviewRecordSchema = Type.Object(
+	{
+		reviewerAssignmentId: Type.String({ minLength: 1 }),
+		reviewedAttempt: Type.Integer({ minimum: 1 }),
+		outcome: StringEnum(["passed", "issues_found", "incomplete"] as const),
+		scope: Type.Array(Type.String()),
+		evidence: Type.Array(LegacyReviewEvidenceSchema),
+		validationCallId: Type.Optional(Type.String({ minLength: 1 })),
+		recordedAt: Type.String({ minLength: 1 }),
+	},
+	{ additionalProperties: false },
+);
+type LegacyReviewRecord = Static<typeof LegacyReviewRecordSchema>;
+
 /** A lead runs one task from the user-confirmed context and root scout findings supplied at startup. */
 export const LeadAssignmentPacketSchema = Type.Object(
 	{
@@ -297,10 +334,159 @@ export type TaskDelegationResult = Assignment & { reused?: true; duplicateOf?: s
  * value is repaired to `interrupted`, so an obsolete status label cannot make a task unreadable or
  * crash restoration. Every other schema violation stays fatal to the caller.
  */
+function normalizeLegacyReviewerPacket(
+	value: unknown,
+): { packet: unknown; legacy?: LegacyReviewerAssignmentPacket } | undefined {
+	if (typeof value !== "object" || value === null || !("role" in value) || value.role !== "reviewer")
+		return { packet: value };
+	const hasLegacyFields = "reviewedAssignmentId" in value || "evidenceRequirements" in value;
+	if (!hasLegacyFields) return { packet: value };
+	if (!Value.Check(LegacyReviewerAssignmentPacketSchema, value)) return undefined;
+	const legacy = value as LegacyReviewerAssignmentPacket;
+	const {
+		reviewedAssignmentId: _reviewedAssignmentId,
+		evidenceRequirements: _evidenceRequirements,
+		...packet
+	} = legacy;
+	return { packet, legacy };
+}
+
+/** Convert removed reviewer snapshot fields and verdict records into the current assignment model. */
+function migrateLegacyAssignmentSnapshot(data: unknown): unknown | undefined {
+	if (typeof data !== "object" || data === null) return data;
+	const source = data as Record<string, unknown>;
+	const assignmentPacket = normalizeLegacyReviewerPacket(source.assignmentPacket);
+	if (!assignmentPacket) return undefined;
+	const request =
+		typeof source.request === "object" && source.request !== null
+			? (source.request as Record<string, unknown>)
+			: undefined;
+	const requestPacket = normalizeLegacyReviewerPacket(request?.assignmentPacket);
+	if (!requestPacket) return undefined;
+	const legacyPackets = [assignmentPacket.legacy, requestPacket.legacy].filter(
+		(packet): packet is LegacyReviewerAssignmentPacket => packet !== undefined,
+	);
+	if (new Set(legacyPackets.map((packet) => packet.reviewedAssignmentId)).size > 1) return undefined;
+	const isLegacyReview = legacyPackets.length > 0;
+	const hasLegacyTarget = "reviewTargetAssignmentId" in source || "reviewTargetAttempt" in source;
+	const hasLegacyValidationId = "validationCallId" in source;
+	const hasLegacyReviewRecord = "review" in source;
+	const legacyReviewRecord = source.review;
+	if (hasLegacyReviewRecord && !Value.Check(LegacyReviewRecordSchema, legacyReviewRecord)) return undefined;
+	const legacyReview = hasLegacyReviewRecord ? (legacyReviewRecord as LegacyReviewRecord) : undefined;
+	const reviewEvidence = source.reviewEvidence;
+	const legacyEvidence = Array.isArray(reviewEvidence)
+		? reviewEvidence.map((item) => (typeof item === "object" && item !== null ? item : undefined))
+		: [];
+	const hasLegacyEvidence = legacyEvidence.some((item) => item !== undefined);
+	if (!isLegacyReview && !hasLegacyTarget && !hasLegacyValidationId && !hasLegacyEvidence && !hasLegacyReviewRecord)
+		return data;
+
+	const targetId = source.reviewTargetAssignmentId;
+	if (
+		targetId !== undefined &&
+		(typeof targetId !== "string" ||
+			targetId.length === 0 ||
+			legacyPackets.some((packet) => packet.reviewedAssignmentId !== targetId))
+	)
+		return undefined;
+	const targetAttempt = source.reviewTargetAttempt;
+	if (targetAttempt !== undefined && (!Number.isInteger(targetAttempt) || (targetAttempt as number) < 1))
+		return undefined;
+	const validationCallId = source.validationCallId;
+	if (validationCallId !== undefined && (typeof validationCallId !== "string" || validationCallId.length === 0))
+		return undefined;
+
+	const evidenceLinks: string[] = [];
+	const normalizedEvidence: unknown = Array.isArray(reviewEvidence)
+		? reviewEvidence.map((item, index) => {
+				if (typeof item === "string") return item;
+				if (!Value.Check(LegacyReviewEvidenceSchema, item)) return undefined;
+				const evidence = item as { claim: string; validationCallId?: string };
+				if (evidence.validationCallId) evidenceLinks.push(`${index + 1}: ${evidence.validationCallId}`);
+				return evidence.claim;
+			})
+		: reviewEvidence;
+	if (Array.isArray(normalizedEvidence) && normalizedEvidence.some((item) => item === undefined)) return undefined;
+	const legacyReviewEvidence = legacyReview?.evidence.map((item, index) => {
+		if (item.validationCallId) evidenceLinks.push(`${index + 1}: ${item.validationCallId}`);
+		return item.claim;
+	});
+	if (legacyReview) {
+		if (source.attempt !== legacyReview.reviewedAttempt) return undefined;
+		if (source.reviewOutcome !== undefined && source.reviewOutcome !== legacyReview.outcome) return undefined;
+		if (source.reviewScope !== undefined && JSON.stringify(source.reviewScope) !== JSON.stringify(legacyReview.scope))
+			return undefined;
+		if (
+			normalizedEvidence !== undefined &&
+			JSON.stringify(normalizedEvidence) !== JSON.stringify(legacyReviewEvidence)
+		)
+			return undefined;
+	}
+
+	const evidenceRequirements = [...new Set(legacyPackets.flatMap((packet) => packet.evidenceRequirements))];
+	const legacyTargetId = targetId ?? legacyPackets[0]?.reviewedAssignmentId;
+	const noteParts = [
+		...(legacyTargetId === undefined ? [] : [`Legacy reviewer target assignment: ${legacyTargetId}.`]),
+		...(targetAttempt === undefined ? [] : [`Legacy reviewer target attempt: ${targetAttempt}.`]),
+		...(evidenceRequirements.length === 0
+			? []
+			: [`Legacy reviewer evidence requirements: ${JSON.stringify(evidenceRequirements)}.`]),
+		...(evidenceLinks.length === 0
+			? []
+			: [`Legacy review evidence validation links (evidence order): ${JSON.stringify(evidenceLinks)}.`]),
+		...(validationCallId === undefined ? [] : [`Legacy reviewer validation call: ${validationCallId}.`]),
+		...(legacyReview === undefined
+			? []
+			: [
+					`Legacy review record: reviewer assignment ${legacyReview.reviewerAssignmentId}, attempt ${legacyReview.reviewedAttempt}, recorded at ${legacyReview.recordedAt}.`,
+					...(legacyReview.validationCallId === undefined
+						? []
+						: [`Legacy review validation call: ${legacyReview.validationCallId}.`]),
+				]),
+	];
+	const context = request?.context;
+	if (noteParts.length > 0 && context !== undefined && (!Array.isArray(context) || context.length >= 50))
+		return undefined;
+	if (noteParts.length > 0 && Array.isArray(context) && context.some((item) => typeof item !== "string"))
+		return undefined;
+	const note = noteParts.join(" ");
+	const normalizedRequest = request
+		? {
+				...request,
+				...(requestPacket.legacy ? { assignmentPacket: requestPacket.packet } : {}),
+				...(note ? { context: [...((context as string[] | undefined) ?? []), note] } : {}),
+			}
+		: undefined;
+	const {
+		reviewTargetAssignmentId: _reviewTargetAssignmentId,
+		reviewTargetAttempt: _reviewTargetAttempt,
+		validationCallId: _validationCallId,
+		review: _review,
+		...current
+	} = source;
+	return {
+		...current,
+		...(assignmentPacket.legacy ? { assignmentPacket: assignmentPacket.packet } : {}),
+		...(normalizedRequest ? { request: normalizedRequest } : {}),
+		...(legacyReview
+			? {
+					reviewOutcome: legacyReview.outcome,
+					reviewScope: legacyReview.scope,
+					reviewEvidence: legacyReviewEvidence,
+				}
+			: hasLegacyEvidence
+				? { reviewEvidence: normalizedEvidence }
+				: {}),
+	};
+}
+
 function readAssignmentSnapshot(data: unknown): { task: Assignment; repaired: boolean } | undefined {
-	if (Value.Check(AssignmentSchema, data)) return { task: structuredClone(data), repaired: false };
-	if (typeof data !== "object" || data === null || !("status" in data)) return undefined;
-	const repaired = { ...(data as Record<string, unknown>), status: "interrupted" };
+	const migrated = migrateLegacyAssignmentSnapshot(data);
+	if (migrated === undefined) return undefined;
+	if (Value.Check(AssignmentSchema, migrated)) return { task: structuredClone(migrated), repaired: false };
+	if (typeof migrated !== "object" || migrated === null || !("status" in migrated)) return undefined;
+	const repaired = { ...(migrated as Record<string, unknown>), status: "interrupted" };
 	if (!Value.Check(AssignmentSchema, repaired)) return undefined;
 	return { task: structuredClone(repaired) as Assignment, repaired: true };
 }

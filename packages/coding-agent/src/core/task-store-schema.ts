@@ -3,7 +3,7 @@ import { Type } from "typebox";
 
 /** The custom entry type a task store persists to; one entry per committed change. */
 export const STORE_ENTRY = "vanora.task-store";
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 
 export const RequestSchema = Type.Object({
 	id: Type.String({ minLength: 1 }),
@@ -220,18 +220,20 @@ export const StoreRecordKind = Type.Union([
 	Type.Literal("landing"),
 ]);
 
-const StoreOpSchema = Type.Object({
-	op: Type.Union([Type.Literal("put"), Type.Literal("del")]),
-	kind: StoreRecordKind,
-	record: Type.Optional(Type.Union([RequestSchema, TaskSchema, SubtaskSchema, PendingItemSchema, LandingSchema])),
-	id: Type.Optional(Type.String()),
-});
+const StoreOpSchema = Type.Union([
+	Type.Object({
+		op: Type.Literal("put"),
+		kind: StoreRecordKind,
+		record: Type.Union([RequestSchema, TaskSchema, SubtaskSchema, PendingItemSchema, LandingSchema]),
+	}),
+	Type.Object({ op: Type.Literal("del"), kind: StoreRecordKind, id: Type.String({ minLength: 1 }) }),
+]);
 
 /** One committed change: a batch of operations applied together, written after they succeed. */
 export const StoreBatchSchema = Type.Object({
-	v: Type.Integer(),
+	v: Type.Literal(STORE_VERSION),
 	ownerId: Type.String({ minLength: 1 }),
-	seq: Type.Integer(),
+	seq: Type.Integer({ minimum: 1 }),
 	ops: Type.Array(StoreOpSchema, { minItems: 1 }),
 });
 

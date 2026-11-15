@@ -2,10 +2,18 @@
 
 import { minimatch } from "minimatch";
 import { Value } from "typebox/value";
-import { RECORD_SCHEMAS, STORE_ENTRY, StoreBatchSchema } from "./task-store-schema.ts";
+import {
+	LEGACY_STORE_VERSION_V1,
+	type LegacyPendingItemV1,
+	LegacyPendingItemV1Schema,
+	LegacyStoreBatchV1Schema,
+	type LegacyStoreOpV1,
+} from "./task-store-legacy-v1.ts";
+import { RECORD_SCHEMAS, STORE_ENTRY, STORE_VERSION, StoreBatchSchema } from "./task-store-schema.ts";
 import {
 	admitsTask,
 	type BoundViolation,
+	CONFIRM_ANSWERS,
 	type Expectation,
 	expectationProblems,
 	type Landing,
@@ -63,6 +71,194 @@ interface Snapshot {
 	landings: Map<string, Landing>;
 }
 
+type RestorePendingItem = PendingItem | LegacyPendingItemV1;
+type RestoreStoreOp = StoreOp | Extract<LegacyStoreOpV1, { op: "put"; kind: "pending" }>;
+
+interface RestoreSnapshot {
+	requests: Map<string, Request>;
+	tasks: Map<string, Task>;
+	subtasks: Map<string, Subtask>;
+	pending: Map<string, RestorePendingItem>;
+	landings: Map<string, Landing>;
+}
+
+interface RestoreBatch {
+	version: number;
+	seq: number;
+	ops: readonly RestoreStoreOp[];
+}
+
+function emptyRestoreSnapshot(): RestoreSnapshot {
+	return {
+		requests: new Map(),
+		tasks: new Map(),
+		subtasks: new Map(),
+		pending: new Map(),
+		landings: new Map(),
+	};
+}
+
+function replayRestoreOps(snapshot: RestoreSnapshot, ops: readonly RestoreStoreOp[], version: number): void {
+	for (const op of ops) {
+		if (op.op === "put") {
+			const valid =
+				version === LEGACY_STORE_VERSION_V1 && op.kind === "pending"
+					? Value.Check(LegacyPendingItemV1Schema, op.record)
+					: Value.Check(RECORD_SCHEMAS[op.kind], op.record);
+			if (!valid) throw new Error(`A persisted task store entry is invalid`);
+			switch (op.kind) {
+				case "request":
+					snapshot.requests.set(op.record.id, op.record);
+					break;
+				case "task":
+					snapshot.tasks.set(op.record.id, op.record);
+					break;
+				case "subtask":
+					snapshot.subtasks.set(op.record.id, op.record);
+					break;
+				case "pending":
+					snapshot.pending.set(op.record.id, op.record);
+					break;
+				case "landing":
+					snapshot.landings.set(op.record.id, op.record);
+					break;
+			}
+			continue;
+		}
+		if (!op.id) throw new Error(`A persisted task store entry is invalid`);
+		switch (op.kind) {
+			case "request":
+				snapshot.requests.delete(op.id);
+				break;
+			case "task":
+				snapshot.tasks.delete(op.id);
+				break;
+			case "subtask":
+				snapshot.subtasks.delete(op.id);
+				break;
+			case "pending":
+				snapshot.pending.delete(op.id);
+				break;
+			case "landing":
+				snapshot.landings.delete(op.id);
+				break;
+		}
+	}
+}
+
+function persistedId(op: RestoreStoreOp): string {
+	return op.op === "put" ? op.record.id : op.id;
+}
+
+function migrationError(item: LegacyPendingItemV1, message: string): never {
+	throw new Error(`Task-store v1 migration failed for pending ${item.id}: ${message}`);
+}
+
+function requireLegacyLandingAssociation(
+	item: LegacyPendingItemV1,
+	snapshot: RestoreSnapshot,
+): { task: Task; landing: Landing } {
+	if (!item.taskId) migrationError(item, "the task association is missing");
+	if (!item.landingId) migrationError(item, "the landing association is missing");
+	const task = snapshot.tasks.get(item.taskId);
+	if (!task) migrationError(item, `task ${item.taskId} does not exist in the final snapshot`);
+	const landing = snapshot.landings.get(item.landingId);
+	if (!landing) migrationError(item, `landing ${item.landingId} does not exist in the final snapshot`);
+	if (landing.taskId !== task.id || !task.landings.includes(landing.id))
+		migrationError(item, `landing ${landing.id} is not associated with task ${task.id}`);
+	if (new Set(task.landings).size !== task.landings.length)
+		migrationError(item, `task ${task.id} has duplicate landing references`);
+	for (const taskLandingId of task.landings) {
+		const taskLanding = snapshot.landings.get(taskLandingId);
+		if (!taskLanding || taskLanding.taskId !== task.id)
+			migrationError(item, `task ${task.id} references missing or unrelated landing ${taskLandingId}`);
+	}
+	for (const taskLanding of snapshot.landings.values()) {
+		if (taskLanding.taskId === task.id && !task.landings.includes(taskLanding.id))
+			migrationError(item, `landing ${taskLanding.id} is missing from task ${task.id}'s landing list`);
+	}
+	return { task, landing };
+}
+
+function requireCurrentPending(item: PendingItem): PendingItem {
+	if (!Value.Check(RECORD_SCHEMAS.pending, item)) throw new Error("A persisted task store entry is invalid");
+	return item;
+}
+
+function migrateLegacyPending(item: RestorePendingItem, snapshot: RestoreSnapshot): PendingItem {
+	if (item.kind !== "landing_request" && item.kind !== "landing_land") {
+		if ("landingId" in item) migrationError(item as LegacyPendingItemV1, "landingId is present on a non-legacy gate");
+		return requireCurrentPending(item as PendingItem);
+	}
+
+	const landingId = item.landingId;
+	if (!landingId) migrationError(item, "the landing association is missing");
+	const { task, landing } = requireLegacyLandingAssociation(item, snapshot);
+	if ((item.answer === undefined) !== (item.answeredAt === undefined))
+		migrationError(item, "answer and answeredAt must either both be present or both be absent");
+	const { kind: legacyKind, landingId: _legacyLandingId, ...rest } = item;
+	const questionWithLanding = item.question.includes(landingId)
+		? item.question
+		: `${item.question}\n旧 landing 关联：${landingId}`;
+
+	if (item.answer !== undefined) {
+		// Answered v1 gates are history. Their answer already ran under the old lifecycle and must
+		// never pass through today's delivery router during restore.
+		return requireCurrentPending({ ...rest, question: questionWithLanding });
+	}
+
+	if (task.phase !== "integrating") migrationError(item, `task ${task.id} is ${task.phase}, expected integrating`);
+	if (!task.leadAssignmentId)
+		migrationError(item, `task ${task.id} has no lead assignment for current delivery routing`);
+	if (landing.state !== "checked") migrationError(item, `landing ${landing.id} is ${landing.state}, expected checked`);
+	if (legacyKind === "landing_request" && landing.requestedAt)
+		migrationError(item, `landing ${landing.id} was already admitted, inconsistent with landing_request`);
+	if (legacyKind === "landing_land" && !landing.requestedAt)
+		migrationError(item, `landing ${landing.id} was not admitted, inconsistent with landing_land`);
+	const activeLandings = [...snapshot.landings.values()].filter(
+		(candidate) => candidate.taskId === task.id && candidate.state !== "merged",
+	);
+	if (activeLandings.length !== 1 || activeLandings[0]?.id !== landing.id)
+		migrationError(
+			item,
+			`task ${task.id} has multiple active landings and current delivery routing cannot identify one`,
+		);
+	if (
+		!item.options.some((option) => {
+			const label = option.label.trim().toLowerCase();
+			return CONFIRM_ANSWERS.has(label) || label.startsWith("批准：");
+		})
+	)
+		migrationError(item, "no approval option can be handled by current delivery routing");
+
+	const options = item.options.map((option) => {
+		const label = option.label.trim().toLowerCase();
+		return CONFIRM_ANSWERS.has(label) || label.startsWith("批准：")
+			? { ...option, effect: "批准交付后自动接纳、rebase 并合入主线" }
+			: option;
+	});
+	return requireCurrentPending({
+		...rest,
+		kind: "delivery",
+		question: `旧版 ${legacyKind}（landing ${landingId}）已迁移为当前交付审批。批准后会自动接纳、rebase 并合入主线；其他回答会把任务交回 lead 修改。\n原问题：${item.question}`,
+		options,
+	});
+}
+
+function checkMigratedPending(items: readonly PendingItem[]): void {
+	const openByTask = new Map<string, string>();
+	for (const item of items) {
+		if (item.answer !== undefined || !item.taskId) continue;
+		const previous = openByTask.get(item.taskId);
+		if (previous) {
+			throw new Error(
+				`Task-store v1 migration failed: task ${item.taskId} has multiple open decisions (${previous}, ${item.id})`,
+			);
+		}
+		openByTask.set(item.taskId, item.id);
+	}
+}
+
 export class TaskStore {
 	private requests = new Map<string, Request>();
 	private tasks = new Map<string, Task>();
@@ -87,8 +283,8 @@ export class TaskStore {
 		ownerId: string,
 		persist?: (seq: number, ops: readonly StoreOp[]) => void,
 	): TaskStore {
-		const batches: { seq: number; ops: readonly StoreOp[] }[] = [];
-		let lastSeq = 0;
+		const batches: RestoreBatch[] = [];
+		let maxRecordSequence = 0;
 		for (const entry of entries) {
 			if (
 				typeof entry !== "object" ||
@@ -109,18 +305,50 @@ export class TaskStore {
 			) {
 				continue;
 			}
-			if (!Value.Check(StoreBatchSchema, data)) throw new Error("A persisted task store entry is invalid");
-			const batch = data as { ownerId: string; seq: number; ops: readonly StoreOp[] };
-			if (batch.seq > lastSeq) lastSeq = batch.seq;
-			batches.push({ seq: batch.seq, ops: batch.ops });
+			if (!("v" in data)) throw new Error("A persisted task store entry is invalid");
+			if (data.v === STORE_VERSION) {
+				if (!Value.Check(StoreBatchSchema, data)) throw new Error("A persisted task store entry is invalid");
+				const batch = data as { seq: number; ops: readonly StoreOp[] };
+				batches.push({ version: STORE_VERSION, seq: batch.seq, ops: batch.ops });
+			} else if (data.v === LEGACY_STORE_VERSION_V1) {
+				if (!Value.Check(LegacyStoreBatchV1Schema, data))
+					throw new Error("A persisted task store entry is invalid");
+				const batch = data as { seq: number; ops: readonly LegacyStoreOpV1[] };
+				batches.push({ version: LEGACY_STORE_VERSION_V1, seq: batch.seq, ops: batch.ops });
+			} else {
+				throw new Error(`A persisted task store entry has unsupported version ${String(data.v)}`);
+			}
 		}
 		batches.sort((a, b) => a.seq - b.seq);
 		const store = new TaskStore(persist);
+		const needsMigration = batches.some((batch) => batch.version === LEGACY_STORE_VERSION_V1);
+		const legacySnapshot = needsMigration ? emptyRestoreSnapshot() : undefined;
+		let maxPersistSeq = 0;
+		let previousSeq = 0;
 		for (const batch of batches) {
-			store.persistSeq = batch.seq;
-			store.replay(batch.ops);
+			if (batch.seq === previousSeq) throw new Error(`A persisted task store sequence is duplicated: ${batch.seq}`);
+			previousSeq = batch.seq;
+			maxPersistSeq = Math.max(maxPersistSeq, batch.seq);
+			for (const op of batch.ops) {
+				const match = /-(\d+)$/.exec(persistedId(op));
+				if (match) maxRecordSequence = Math.max(maxRecordSequence, Number(match[1]));
+			}
+			if (legacySnapshot) replayRestoreOps(legacySnapshot, batch.ops, batch.version);
+			else store.replay(batch.ops as readonly StoreOp[]);
 		}
-		store.recoverSequence();
+		store.persistSeq = maxPersistSeq;
+		if (legacySnapshot) {
+			const migratedPending = [...legacySnapshot.pending.values()].map((item) =>
+				migrateLegacyPending(item, legacySnapshot),
+			);
+			checkMigratedPending(migratedPending);
+			for (const record of legacySnapshot.requests.values()) store.write({ op: "put", kind: "request", record });
+			for (const record of legacySnapshot.tasks.values()) store.write({ op: "put", kind: "task", record });
+			for (const record of legacySnapshot.subtasks.values()) store.write({ op: "put", kind: "subtask", record });
+			for (const record of migratedPending) store.write({ op: "put", kind: "pending", record });
+			for (const record of legacySnapshot.landings.values()) store.write({ op: "put", kind: "landing", record });
+		}
+		store.recoverSequence(maxRecordSequence);
 		return store;
 	}
 
@@ -218,7 +446,7 @@ export class TaskStore {
 		}
 	}
 
-	private recoverSequence(): void {
+	private recoverSequence(minimum = 0): void {
 		let max = 0;
 		for (const id of [
 			...this.requests.keys(),
@@ -230,7 +458,7 @@ export class TaskStore {
 			const match = /-(\d+)$/.exec(id);
 			if (match) max = Math.max(max, Number(match[1]));
 		}
-		this.sequence = max;
+		this.sequence = Math.max(max, minimum);
 	}
 
 	addRequest(text: string, now = Date.now()): Request {
