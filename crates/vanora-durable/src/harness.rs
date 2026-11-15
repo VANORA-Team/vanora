@@ -17,8 +17,9 @@ use tokio::{sync::watch, task::JoinSet};
 use crate::types::signal_memo_name;
 use crate::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
-    SignalDelivery, SignalState, TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError,
-    TaskRecord, TaskState, TaskStatus,
+    GENERATION_TASK_KIND, SignalDelivery, SignalState, SubmissionCreate, SubmissionDispatch,
+    SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskCreate, TaskOptions,
+    TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -114,6 +115,7 @@ pub struct TaskRuntime {
 struct PhaseEffects {
     entries: Vec<EntryRecord>,
     children: Vec<TaskRecord>,
+    submission_settlements: Vec<(SubmissionId, SubmissionSettlement)>,
 }
 
 struct ActivePhase(Arc<AtomicBool>);
@@ -135,6 +137,50 @@ impl TaskRuntime {
         self.store
             .task(self.task_id)?
             .with_context(|| format!("Durable task {} disappeared", self.task_id))
+    }
+
+    /// Read all committed transcript entries in this task's conversation.
+    pub fn entries(&self) -> Result<Vec<EntryRecord>> {
+        let task = self.task()?;
+        self.store.entries(task.conversation_id)
+    }
+
+    /// Read a submission in this task's conversation.
+    pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>> {
+        let task = self.task()?;
+        let Some(submission) = self.store.submission(id)? else {
+            return Ok(None);
+        };
+        if submission.conversation_id != task.conversation_id {
+            bail!("Durable submission {id} belongs to another conversation");
+        }
+        Ok(Some(submission))
+    }
+
+    /// Stage a submission outcome to commit atomically with this task phase.
+    pub fn settle_submission(
+        &self,
+        id: SubmissionId,
+        settlement: SubmissionSettlement,
+    ) -> Result<()> {
+        let mut effects = self.lock_effects()?;
+        self.ensure_active()?;
+        let task = self.task()?;
+        let submission = self
+            .store
+            .submission(id)?
+            .with_context(|| format!("Durable submission {id} does not exist"))?;
+        if submission.conversation_id != task.conversation_id {
+            bail!("Durable submission {id} belongs to another conversation");
+        }
+        if submission.task_id != Some(task.id) {
+            bail!(
+                "Durable task {} is not responsible for submission {id}",
+                task.id
+            );
+        }
+        effects.submission_settlements.push((id, settlement));
+        Ok(())
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -414,6 +460,44 @@ impl Harness {
             background,
             abandon_on_restart,
         })
+    }
+
+    /// Idempotently admit a submission, place its optional transcript entry,
+    /// and schedule the built-in GenerationTask in one SQLite transaction.
+    /// Input and continue submissions are associated with a generation task;
+    /// writes are placed without scheduling generation.
+    pub fn submit(
+        &self,
+        create: SubmissionCreate,
+        placement: Option<EntryDraft>,
+    ) -> Result<SubmissionDispatch> {
+        let definition = match create.kind {
+            crate::SubmissionKind::Input | crate::SubmissionKind::Continue => {
+                if !self.registry.contains(TOOL_TASK_KIND) {
+                    bail!("ToolTask is not registered");
+                }
+                Some(
+                    self.registry
+                        .get(GENERATION_TASK_KIND)
+                        .context("GenerationTask is not registered")?,
+                )
+            }
+            crate::SubmissionKind::Write => None,
+        };
+        let task_definition = definition
+            .as_ref()
+            .map(|definition| (definition.kind().to_owned(), definition.version()));
+        let checkpoint_definition = definition.clone();
+        let initial_checkpoint = move |input: &Value| match checkpoint_definition.as_ref() {
+            Some(definition) => definition.initial_checkpoint(input),
+            None => Ok(Value::Null),
+        };
+        self.store.admit_submission_with_execution(
+            create,
+            placement,
+            task_definition,
+            initial_checkpoint,
+        )
     }
 
     /// Mark a task and its ordinary children for abort, and signal active invocations.
@@ -716,11 +800,17 @@ impl Harness {
             };
             let effects = runtime.take_effects()?;
             drop(phase_guard);
-            let has_effects = !effects.entries.is_empty() || !effects.children.is_empty();
-            let (entries, children) = if phase_succeeded {
-                (effects.entries, effects.children)
+            let has_effects = !effects.entries.is_empty()
+                || !effects.children.is_empty()
+                || !effects.submission_settlements.is_empty();
+            let (entries, children, submission_settlements) = if phase_succeeded {
+                (
+                    effects.entries,
+                    effects.children,
+                    effects.submission_settlements,
+                )
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
             let invalid_transition = matches!(
                 &next,
@@ -760,10 +850,13 @@ impl Harness {
                     },
                 };
             }
-            match self
-                .store
-                .commit_task_phase(task.id, next, entries, children)
-            {
+            match self.store.commit_task_phase(
+                task.id,
+                next,
+                entries,
+                children,
+                submission_settlements,
+            ) {
                 Ok(updated) => *task = updated,
                 Err(error) => {
                     let Some(latest) = self.store.task(task.id)? else {

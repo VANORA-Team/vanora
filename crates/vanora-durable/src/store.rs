@@ -14,10 +14,10 @@ use tokio::sync::watch;
 use crate::types::signal_memo_name;
 use crate::{
     ConversationId, ConversationOwner, ConversationParent, ConversationRecord, DurableTaskId,
-    EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy, ROOT_CONVERSATION_ID, ReplayWake,
-    SignalDelivery, SignalKey, SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord,
-    SubmissionSettlement, SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord,
-    TaskState, TaskStatus,
+    EntryDraft, EntryHead, EntryId, EntryRecord, GENERATION_TASK_KIND, JoinPolicy,
+    ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SubmissionCreate,
+    SubmissionDispatch, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
+    SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -277,10 +277,146 @@ impl DurableStore {
                 answer: None,
                 reason: None,
                 detail: None,
+                task_id: None,
             };
             let seq = next_seq(transaction)?;
             insert_submission(transaction, &record, seq)?;
             Ok(record)
+        })
+    }
+
+    /// Admit a submission and atomically place its entry and create its
+    /// generation task. `request_id` retries return the original submission.
+    ///
+    /// Input submissions require an entry draft and a task definition;
+    /// continuation submissions require a task definition but no entry;
+    /// write submissions require an entry and complete without a task.
+    pub(crate) fn admit_submission_with_execution<F>(
+        &self,
+        create: SubmissionCreate,
+        placement: Option<EntryDraft>,
+        task_definition: Option<(String, u32)>,
+        initial_checkpoint: F,
+    ) -> Result<SubmissionDispatch>
+    where
+        F: FnOnce(&Value) -> Result<Value>,
+    {
+        match create.kind {
+            SubmissionKind::Input | SubmissionKind::Write if placement.is_none() => {
+                bail!("input and write submissions require a transcript entry")
+            }
+            SubmissionKind::Continue if placement.is_some() => {
+                bail!("continue submissions do not create transcript entries")
+            }
+            SubmissionKind::Input | SubmissionKind::Continue if task_definition.is_none() => {
+                bail!("input and continue submissions require a generation task")
+            }
+            SubmissionKind::Write if task_definition.is_some() => {
+                bail!("write submissions do not schedule generation")
+            }
+            _ => {}
+        }
+
+        self.transaction(|transaction| {
+            ensure_conversation(transaction, create.conversation_id)?;
+            let (mut submission, replayed) = if let Some(request_id) = create.request_id.as_deref()
+            {
+                match load_submission_by_request(transaction, create.conversation_id, request_id)? {
+                    Some(record) => {
+                        if record.kind != create.kind || record.payload != create.payload {
+                            bail!("submission request ID was already used with different input");
+                        }
+                        (record, true)
+                    }
+                    None => (new_submission(transaction, create.clone())?, false),
+                }
+            } else {
+                (new_submission(transaction, create.clone())?, false)
+            };
+
+            let mut placed_entry = None;
+            if submission.status == SubmissionStatus::Queued {
+                let draft = placement
+                    .clone()
+                    .context("queued submission has no transcript entry draft")?;
+                let seq = next_seq(transaction)?;
+                let entry =
+                    append_entry_tx(transaction, submission.conversation_id, draft, None, seq)?;
+                submission.entry = Some(entry.id);
+                submission.status = if submission.kind == SubmissionKind::Write {
+                    SubmissionStatus::Done
+                } else {
+                    SubmissionStatus::Placed
+                };
+                let seq = next_seq(transaction)?;
+                update_submission(transaction, &submission, seq)?;
+                placed_entry = Some(entry);
+            } else if let Some(entry_id) = submission.entry {
+                placed_entry = Some(load_entry(transaction, entry_id)?);
+            }
+
+            let mut scheduled_task = None;
+            if matches!(
+                submission.kind,
+                SubmissionKind::Input | SubmissionKind::Continue
+            ) && submission.status == SubmissionStatus::Placed
+            {
+                if let Some(task_id) = submission.task_id {
+                    scheduled_task = Some(load_task(transaction, task_id)?);
+                } else {
+                    let (kind, version) = task_definition
+                        .as_ref()
+                        .context("placed submission has no generation task definition")?;
+                    if kind.trim().is_empty() || *version == 0 {
+                        bail!("generation task definition has an invalid kind or version");
+                    }
+                    let task_id = DurableTaskId::from_raw(next_id(transaction)?);
+                    let task_input = serde_json::json!({ "submissionId": submission.id });
+                    let checkpoint = initial_checkpoint(&task_input)?;
+                    let task = TaskRecord {
+                        id: task_id,
+                        conversation_id: submission.conversation_id,
+                        kind: kind.clone(),
+                        version: *version,
+                        input: task_input,
+                        state: TaskState::Pending {
+                            checkpoint,
+                            wake: None,
+                        },
+                        owner: None,
+                        background: false,
+                        abort_requested: false,
+                        abort_reason: None,
+                        abandon_on_restart: Some(false),
+                        started_at_ms: None,
+                        ended_at_ms: None,
+                        restarts: 0,
+                        memos: Default::default(),
+                    };
+                    let seq = next_seq(transaction)?;
+                    insert_task(transaction, &task, seq)?;
+                    submission.task_id = Some(task_id);
+                    let seq = next_seq(transaction)?;
+                    update_submission(transaction, &submission, seq)?;
+                    scheduled_task = Some(task);
+                }
+            } else if let Some(task_id) = submission.task_id {
+                scheduled_task = Some(load_task(transaction, task_id)?);
+            }
+
+            let entry = if let Some(entry) = placed_entry {
+                Some(entry)
+            } else if let Some(entry_id) = submission.entry {
+                Some(load_entry(transaction, entry_id)?)
+            } else {
+                None
+            };
+            Ok(SubmissionDispatch {
+                submission,
+                entry,
+                task: scheduled_task,
+                replayed,
+            })
         })
     }
 
@@ -362,41 +498,7 @@ impl DurableStore {
         id: SubmissionId,
         settlement: SubmissionSettlement,
     ) -> Result<SubmissionRecord> {
-        self.transaction(|transaction| {
-            let mut submission = load_submission(transaction, id)?;
-            if matches!(
-                submission.status,
-                SubmissionStatus::Done | SubmissionStatus::Unanswered
-            ) {
-                return Ok(submission);
-            }
-            match settlement {
-                SubmissionSettlement::Done { answer } => {
-                    if submission.kind == SubmissionKind::Write
-                        || submission.status != SubmissionStatus::Placed
-                    {
-                        bail!("only a placed input or continue submission can be answered");
-                    }
-                    ensure_entry_in_conversation(transaction, answer, submission.conversation_id)?;
-                    submission.status = SubmissionStatus::Done;
-                    submission.answer = Some(answer);
-                    submission.reason = None;
-                    submission.detail = None;
-                }
-                SubmissionSettlement::Unanswered { reason, detail } => {
-                    if reason.is_empty() {
-                        bail!("unanswered submission reason must not be empty");
-                    }
-                    submission.status = SubmissionStatus::Unanswered;
-                    submission.answer = None;
-                    submission.reason = Some(reason);
-                    submission.detail = detail;
-                }
-            }
-            let seq = next_seq(transaction)?;
-            update_submission(transaction, &submission, seq)?;
-            Ok(submission)
-        })
+        self.transaction(|transaction| settle_submission_tx(transaction, id, settlement))
     }
 
     /// Create a pending task with its first durable checkpoint.
@@ -611,7 +713,7 @@ impl DurableStore {
     /// Persist a task's next checkpoint, wait, sleep, or terminal outcome.
     /// Terminal parents remain `completing` until all owned child tasks settle.
     pub fn commit_task_state(&self, id: DurableTaskId, next: TaskState) -> Result<TaskRecord> {
-        self.commit_task_phase(id, next, Vec::new(), Vec::new())
+        self.commit_task_phase(id, next, Vec::new(), Vec::new(), Vec::new())
     }
 
     /// Park an aborted invocation until its ordinary owned children settle.
@@ -657,6 +759,7 @@ impl DurableStore {
         next: TaskState,
         entries: Vec<EntryRecord>,
         children: Vec<TaskRecord>,
+        submission_settlements: Vec<(SubmissionId, SubmissionSettlement)>,
     ) -> Result<TaskRecord> {
         self.transaction(|transaction| {
             let mut task = load_task(transaction, id)?;
@@ -700,6 +803,20 @@ impl DurableStore {
                     "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(?1, ?2, ?3, ?4)",
                     params![entry.id.get(), entry.conversation_id.get(), seq, encode(entry)?],
                 )?;
+            }
+            let mut settled_submission_ids = std::collections::HashSet::new();
+            for (submission_id, settlement) in submission_settlements {
+                if !settled_submission_ids.insert(submission_id) {
+                    bail!("task phase settled submission {submission_id} more than once");
+                }
+                let submission = load_submission(transaction, submission_id)?;
+                if submission.conversation_id != task.conversation_id {
+                    bail!("task phase settled a submission from another conversation");
+                }
+                settle_submission_tx(transaction, submission_id, settlement)?;
+            }
+            if let TaskState::Terminal { outcome } = &next {
+                settle_generation_submission_tx(transaction, &task, outcome)?;
             }
             match &next {
                 TaskState::Running { .. } => {}
@@ -920,6 +1037,7 @@ impl DurableStore {
                                     })),
                                 },
                             };
+                            settle_generation_submission_tx(transaction, &task, &outcome)?;
                             task.state = if has_live_children(transaction, task.id)? {
                                 TaskState::Completing { outcome }
                             } else {
@@ -1099,6 +1217,122 @@ fn insert_submission(
     Ok(())
 }
 
+fn new_submission(
+    transaction: &Transaction<'_>,
+    create: SubmissionCreate,
+) -> Result<SubmissionRecord> {
+    let id = SubmissionId::from_raw(next_id(transaction)?);
+    let status = if create.kind == SubmissionKind::Continue {
+        SubmissionStatus::Placed
+    } else {
+        SubmissionStatus::Queued
+    };
+    let record = SubmissionRecord {
+        id,
+        conversation_id: create.conversation_id,
+        kind: create.kind,
+        status,
+        request_id: create.request_id,
+        payload: create.payload,
+        entry: None,
+        answer: None,
+        reason: None,
+        detail: None,
+        task_id: None,
+    };
+    let seq = next_seq(transaction)?;
+    insert_submission(transaction, &record, seq)?;
+    Ok(record)
+}
+
+fn settle_submission_tx(
+    transaction: &Transaction<'_>,
+    id: SubmissionId,
+    settlement: SubmissionSettlement,
+) -> Result<SubmissionRecord> {
+    let mut submission = load_submission(transaction, id)?;
+    if matches!(
+        submission.status,
+        SubmissionStatus::Done | SubmissionStatus::Unanswered
+    ) {
+        return Ok(submission);
+    }
+    match settlement {
+        SubmissionSettlement::Done { answer } => {
+            if submission.kind == SubmissionKind::Write
+                || submission.status != SubmissionStatus::Placed
+            {
+                bail!("only a placed input or continue submission can be answered");
+            }
+            ensure_entry_in_conversation(transaction, answer, submission.conversation_id)?;
+            submission.status = SubmissionStatus::Done;
+            submission.answer = Some(answer);
+            submission.reason = None;
+            submission.detail = None;
+        }
+        SubmissionSettlement::Unanswered { reason, detail } => {
+            if reason.is_empty() {
+                bail!("unanswered submission reason must not be empty");
+            }
+            submission.status = SubmissionStatus::Unanswered;
+            submission.answer = None;
+            submission.reason = Some(reason);
+            submission.detail = detail;
+        }
+    }
+    let seq = next_seq(transaction)?;
+    update_submission(transaction, &submission, seq)?;
+    Ok(submission)
+}
+
+fn settle_generation_submission_tx(
+    transaction: &Transaction<'_>,
+    task: &TaskRecord,
+    outcome: &TaskOutcome,
+) -> Result<()> {
+    if task.kind != GENERATION_TASK_KIND {
+        return Ok(());
+    }
+    let Some(submission_id) = task
+        .input
+        .get("submissionId")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .map(SubmissionId::from_raw)
+    else {
+        return Ok(());
+    };
+    let Some(submission) = load_submission_optional(transaction, submission_id)? else {
+        return Ok(());
+    };
+    if submission.task_id != Some(task.id)
+        || submission.conversation_id != task.conversation_id
+        || !matches!(
+            submission.status,
+            SubmissionStatus::Queued | SubmissionStatus::Placed
+        )
+    {
+        return Ok(());
+    }
+
+    let reason = match outcome {
+        TaskOutcome::Completed { .. } => "generation_completed_without_settlement",
+        TaskOutcome::Failed { .. } => "generation_failed",
+        TaskOutcome::Aborted { .. } => "generation_aborted",
+        TaskOutcome::Orphaned { .. } => "generation_orphaned",
+        TaskOutcome::Faulted { .. } => "generation_faulted",
+    };
+    settle_submission_tx(
+        transaction,
+        submission_id,
+        SubmissionSettlement::Unanswered {
+            reason: reason.to_owned(),
+            detail: Some(serde_json::json!({ "taskOutcome": outcome })),
+        },
+    )?;
+    Ok(())
+}
+
 fn update_submission(
     transaction: &Transaction<'_>,
     record: &SubmissionRecord,
@@ -1184,15 +1418,22 @@ fn load_task(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<TaskRec
 }
 
 fn load_submission(transaction: &Transaction<'_>, id: SubmissionId) -> Result<SubmissionRecord> {
+    load_submission_optional(transaction, id)?
+        .with_context(|| format!("Durable submission {id} does not exist"))
+}
+
+fn load_submission_optional(
+    transaction: &Transaction<'_>,
+    id: SubmissionId,
+) -> Result<Option<SubmissionRecord>> {
     let record = transaction
         .query_row(
             "SELECT record FROM submissions WHERE id = ?1",
             [id.get()],
             |row| row.get::<_, String>(0),
         )
-        .optional()?
-        .with_context(|| format!("Durable submission {id} does not exist"))?;
-    decode(&record)
+        .optional()?;
+    record.map(|record| decode(&record)).transpose()
 }
 
 fn load_submission_by_request(

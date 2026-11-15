@@ -4,10 +4,16 @@
 //! session is an interactive coding-agent history, while a Durable harness is
 //! a transactional scheduler whose work can resume after a process restart.
 
+mod execution;
 mod harness;
 mod store;
 mod types;
 
+pub use execution::{
+    DurableToolCall, DurableToolExecutor, DurableToolFuture, DurableToolResult,
+    GENERATION_TASK_KIND, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
+    GenerationTask, TOOL_TASK_KIND, ToolReplayPolicy, ToolTask, submission_task_definitions,
+};
 pub use harness::{
     BlockedTask, Harness, RunSummary, TaskDefinition, TaskFuture, TaskRegistry, TaskRuntime,
 };
@@ -16,8 +22,9 @@ pub use types::{
     ContextEdit, ContextEditAction, ConversationId, ConversationOwner, ConversationParent,
     ConversationRecord, DurableTaskId, EntryDraft, EntryHead, EntryId, EntryRecord, JoinPolicy,
     ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SignalState, SubmissionCreate,
-    SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement, SubmissionStatus,
-    TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    SubmissionDispatch, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
+    SubmissionStatus, TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord,
+    TaskState, TaskStatus,
 };
 
 /// Durable SQLite schema version for newly created stores.

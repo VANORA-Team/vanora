@@ -1,0 +1,430 @@
+//! Native Rust submission execution tasks.
+//!
+//! Generation results and tool results are memoized before their transcript
+//! entries and task transitions commit. A restart therefore reuses committed
+//! results. A crash after an external request or tool effect but before its
+//! memo commits can repeat that operation; Durable does not promise
+//! exactly-once model billing or external side effects. Tool executors receive
+//! a stable idempotency key and declare their replay policy so integrations
+//! can make that boundary explicit.
+
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    DurableTaskId, EntryDraft, EntryHead, EntryRecord, JoinPolicy, SubmissionId,
+    SubmissionSettlement, TaskDefinition, TaskFuture, TaskOptions, TaskOutcome, TaskOutcomeError,
+    TaskRecord, TaskRuntime, TaskState,
+};
+
+/// Persisted task kind for conversation generation.
+pub const GENERATION_TASK_KIND: &str = "vanora.generation";
+/// Persisted task kind for one generation-produced tool call.
+pub const TOOL_TASK_KIND: &str = "vanora.tool";
+
+/// One normalized result from a generation pass.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GenerationStep {
+    /// Finish the submission with one assistant transcript entry.
+    Answer { entry: EntryDraft, result: Value },
+    /// Record an assistant tool-call entry, run each tool as a child task, then
+    /// invoke generation again with their transcript entries and outcomes.
+    ToolCalls {
+        entry: EntryDraft,
+        calls: Vec<DurableToolCall>,
+    },
+}
+
+/// One call emitted by a generation pass.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+/// Inputs supplied to one model/generation pass.
+#[derive(Clone, Debug)]
+pub struct GenerationRequest {
+    pub task_id: DurableTaskId,
+    pub submission_id: SubmissionId,
+    pub submission: crate::SubmissionRecord,
+    pub transcript: Vec<EntryRecord>,
+    pub step: u32,
+    pub prior_tool_outcomes: Vec<TaskOutcome>,
+    /// Stable across restart replay of this generation step.
+    pub replay_key: String,
+}
+
+/// Future returned by a generation backend.
+pub type GenerationFuture<'a> = Pin<Box<dyn Future<Output = Result<GenerationStep>> + Send + 'a>>;
+
+/// Adapter seam for a provider-backed or otherwise native Rust generator.
+///
+/// The executor should treat `replay_key` as a provider idempotency key when
+/// the upstream API supports one. Durable stores the returned step before
+/// committing transcript/task changes, but cannot close the crash window
+/// between an upstream response and that memo write.
+pub trait GenerationEngine: Send + Sync + 'static {
+    fn generate<'a>(&'a self, request: GenerationRequest) -> GenerationFuture<'a>;
+}
+
+/// Replay contract declared by a tool executor.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolReplayPolicy {
+    /// The operation has no externally visible side effect and may be repeated.
+    ReplaySafe,
+    /// The executor uses the supplied stable key to deduplicate the effect.
+    Idempotent,
+    /// Re-execution may repeat the side effect after a crash.
+    AtLeastOnce,
+}
+
+/// Result returned by a durable tool adapter.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableToolResult {
+    pub output: Value,
+    pub is_error: bool,
+}
+
+/// Future returned by a Durable tool adapter.
+pub type DurableToolFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<DurableToolResult>> + Send + 'a>>;
+
+/// Adapter seam for a native Rust tool runner.
+pub trait DurableToolExecutor: Send + Sync + 'static {
+    fn replay_policy(&self, tool_name: &str) -> ToolReplayPolicy;
+
+    /// `replay_key` is stable for this persisted tool task. Idempotent
+    /// executors must use it at the external side-effect boundary.
+    fn execute<'a>(&'a self, call: DurableToolCall, replay_key: String) -> DurableToolFuture<'a>;
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct GenerationMemo {
+    step: GenerationStep,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ToolMemo {
+    result: DurableToolResult,
+    replay_policy: ToolReplayPolicy,
+}
+
+/// Built-in task definition that drives one Durable submission through
+/// generation and any tool-call child tasks.
+pub struct GenerationTask {
+    engine: Arc<dyn GenerationEngine>,
+}
+
+impl GenerationTask {
+    pub fn new(engine: Arc<dyn GenerationEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl TaskDefinition for GenerationTask {
+    fn kind(&self) -> &'static str {
+        GENERATION_TASK_KIND
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(&self, _input: &Value) -> Result<Value> {
+        Ok(json!({ "step": 0, "toolTaskIds": [] }))
+    }
+
+    fn run<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+        Box::pin(async move {
+            let submission_id = submission_id_from_task(task)?;
+            let submission = runtime
+                .submission(submission_id)?
+                .with_context(|| format!("generation submission {submission_id} disappeared"))?;
+            if submission.task_id != Some(task.id) {
+                bail!(
+                    "generation task {} is not linked to submission {submission_id}",
+                    task.id
+                );
+            }
+            if submission.status != crate::SubmissionStatus::Placed {
+                match submission.status {
+                    crate::SubmissionStatus::Done => {
+                        return Ok(completed_outcome(json!({
+                            "submissionId": submission_id,
+                            "answerEntryId": submission.answer,
+                        })));
+                    }
+                    crate::SubmissionStatus::Unanswered => {
+                        return Ok(failed_outcome(
+                            "submission was already marked unanswered".to_owned(),
+                        ));
+                    }
+                    _ => bail!("generation submission {submission_id} is not placed"),
+                }
+            }
+
+            let checkpoint = task
+                .state
+                .checkpoint()
+                .context("running GenerationTask has no checkpoint")?;
+            let step = checkpoint
+                .get("step")
+                .and_then(Value::as_u64)
+                .and_then(|step| u32::try_from(step).ok())
+                .context("GenerationTask checkpoint has an invalid step")?;
+            let tool_task_ids = checkpoint
+                .get("toolTaskIds")
+                .cloned()
+                .map(serde_json::from_value::<Vec<DurableTaskId>>)
+                .transpose()?
+                .unwrap_or_default();
+            let prior_tool_outcomes = if tool_task_ids.is_empty() {
+                Vec::new()
+            } else {
+                runtime.outcomes(&tool_task_ids)?
+            };
+            let memo_name = format!("generation.step.{step}");
+            let generated = if let Some(memo) = runtime.memo(&memo_name)? {
+                serde_json::from_value::<GenerationMemo>(memo)?.step
+            } else {
+                let request = GenerationRequest {
+                    task_id: task.id,
+                    submission_id,
+                    submission: submission.clone(),
+                    transcript: runtime.entries()?,
+                    step,
+                    prior_tool_outcomes,
+                    replay_key: format!("vanora-generation-{}-{step}", task.id),
+                };
+                let generated = match self.engine.generate(request).await {
+                    Ok(generated) => generated,
+                    Err(error) => {
+                        let message = format!("generation failed: {error:#}");
+                        runtime.settle_submission(
+                            submission_id,
+                            SubmissionSettlement::Unanswered {
+                                reason: "generation_failed".to_owned(),
+                                detail: Some(json!({ "message": message })),
+                            },
+                        )?;
+                        return Ok(failed_outcome(message));
+                    }
+                };
+                let memo = serde_json::to_value(GenerationMemo {
+                    step: generated.clone(),
+                })?;
+                serde_json::from_value::<GenerationMemo>(runtime.memo_or_store(&memo_name, memo)?)?
+                    .step
+            };
+
+            match generated {
+                GenerationStep::Answer { entry, result } => {
+                    let answer = runtime.append_entry(entry)?;
+                    runtime.settle_submission(
+                        submission_id,
+                        SubmissionSettlement::Done { answer: answer.id },
+                    )?;
+                    Ok(completed_outcome(json!({
+                        "submissionId": submission_id,
+                        "answerEntryId": answer.id,
+                        "result": result,
+                    })))
+                }
+                GenerationStep::ToolCalls { entry, calls } => {
+                    if calls.is_empty() {
+                        bail!("GenerationTask returned an empty tool-call batch");
+                    }
+                    let mut unique_ids = std::collections::HashSet::new();
+                    for call in &calls {
+                        if call.id.trim().is_empty()
+                            || call.name.trim().is_empty()
+                            || !unique_ids.insert(call.id.clone())
+                        {
+                            bail!("GenerationTask returned an invalid or duplicate tool call");
+                        }
+                    }
+
+                    let assistant_entry = runtime.append_entry(entry)?;
+                    let mut child_ids = Vec::with_capacity(calls.len());
+                    for call in calls {
+                        let child = runtime.create_child(
+                            TOOL_TASK_KIND,
+                            json!({
+                                "submissionId": submission_id,
+                                "assistantEntryId": assistant_entry.id,
+                                "call": call,
+                            }),
+                            TaskOptions::default(),
+                        )?;
+                        child_ids.push(child.id);
+                    }
+                    Ok(TaskState::Waiting {
+                        checkpoint: json!({
+                            "step": step.checked_add(1).context("generation step counter overflow")?,
+                            "toolTaskIds": child_ids,
+                        }),
+                        on: child_ids,
+                        policy: JoinPolicy::AllSettled,
+                    })
+                }
+            }
+        })
+    }
+
+    fn abort<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+        Box::pin(async move {
+            if let Ok(submission_id) = submission_id_from_task(task) {
+                runtime.settle_submission(
+                    submission_id,
+                    SubmissionSettlement::Unanswered {
+                        reason: task
+                            .abort_reason
+                            .clone()
+                            .unwrap_or_else(|| "aborted".to_owned()),
+                        detail: None,
+                    },
+                )?;
+            }
+            Ok(TaskState::Terminal {
+                outcome: TaskOutcome::Aborted {
+                    reason: task.abort_reason.clone(),
+                    result: None,
+                },
+            })
+        })
+    }
+}
+
+/// Built-in task definition that executes one generation-produced tool call.
+pub struct ToolTask {
+    executor: Arc<dyn DurableToolExecutor>,
+}
+
+impl ToolTask {
+    pub fn new(executor: Arc<dyn DurableToolExecutor>) -> Self {
+        Self { executor }
+    }
+}
+
+impl TaskDefinition for ToolTask {
+    fn kind(&self) -> &'static str {
+        TOOL_TASK_KIND
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(&self, _input: &Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+
+    fn run<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+        Box::pin(async move {
+            let call: DurableToolCall = serde_json::from_value(
+                task.input
+                    .get("call")
+                    .cloned()
+                    .context("ToolTask has no call input")?,
+            )?;
+            let assistant_entry_id: crate::EntryId = serde_json::from_value(
+                task.input
+                    .get("assistantEntryId")
+                    .cloned()
+                    .context("ToolTask has no assistant entry ID")?,
+            )?;
+            let memo = if let Some(memo) = runtime.memo("tool.result")? {
+                serde_json::from_value::<ToolMemo>(memo)?
+            } else {
+                let replay_policy = if let Some(policy) = runtime.memo("tool.replay_policy")? {
+                    serde_json::from_value::<ToolReplayPolicy>(policy)?
+                } else {
+                    let policy = self.executor.replay_policy(&call.name);
+                    serde_json::from_value::<ToolReplayPolicy>(
+                        runtime
+                            .memo_or_store("tool.replay_policy", serde_json::to_value(policy)?)?,
+                    )?
+                };
+                let replay_key = format!("vanora-tool-{}", task.id);
+                let result = match self.executor.execute(call.clone(), replay_key).await {
+                    Ok(result) => result,
+                    Err(error) => DurableToolResult {
+                        output: json!({ "error": format!("{error:#}") }),
+                        is_error: true,
+                    },
+                };
+                let candidate = serde_json::to_value(ToolMemo {
+                    result,
+                    replay_policy,
+                })?;
+                serde_json::from_value::<ToolMemo>(
+                    runtime.memo_or_store("tool.result", candidate)?,
+                )?
+            };
+
+            let tool_result = json!({
+                "callId": call.id,
+                "name": call.name,
+                "input": call.input,
+                "output": memo.result.output,
+                "isError": memo.result.is_error,
+            });
+            runtime.append_entry(EntryDraft {
+                kind: "tool_result".to_owned(),
+                model: None,
+                data: Some(tool_result.clone()),
+                head: Some(EntryHead::Entry(assistant_entry_id)),
+                edits: Vec::new(),
+            })?;
+            Ok(completed_outcome(json!({
+                "toolResult": tool_result,
+                "replayPolicy": memo.replay_policy,
+            })))
+        })
+    }
+}
+
+fn submission_id_from_task(task: &TaskRecord) -> Result<SubmissionId> {
+    let raw = task
+        .input
+        .get("submissionId")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .context("GenerationTask input has an invalid submission ID")?;
+    Ok(SubmissionId::from_raw(raw))
+}
+
+fn completed_outcome(result: Value) -> TaskState {
+    TaskState::Terminal {
+        outcome: TaskOutcome::Completed { result },
+    }
+}
+
+fn failed_outcome(message: String) -> TaskState {
+    TaskState::Terminal {
+        outcome: TaskOutcome::Failed {
+            error: TaskOutcomeError {
+                message,
+                detail: None,
+            },
+            result: None,
+        },
+    }
+}
+
+/// Convenience factory for the built-in submission task definitions.
+pub fn submission_task_definitions(
+    generation: Arc<dyn GenerationEngine>,
+    tools: Arc<dyn DurableToolExecutor>,
+) -> (GenerationTask, ToolTask) {
+    (GenerationTask::new(generation), ToolTask::new(tools))
+}

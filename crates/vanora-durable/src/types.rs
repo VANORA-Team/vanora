@@ -81,13 +81,15 @@ pub struct ContextEdit {
 
 /// Head selection accepted by a Durable entry draft. `SelfEntry` starts the
 /// active context at the entry being appended, matching Pi Durable's `"self"`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", content = "entryId", rename_all = "snake_case")]
 pub enum EntryHead {
     Entry(EntryId),
     SelfEntry,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntryDraft {
     pub kind: String,
     pub model: Option<Vec<Value>>,
@@ -152,6 +154,9 @@ pub struct SubmissionRecord {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
+    /// Generation or continuation task responsible for completing this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<DurableTaskId>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +165,19 @@ pub struct SubmissionCreate {
     pub kind: SubmissionKind,
     pub request_id: Option<String>,
     pub payload: Option<Value>,
+}
+
+/// Result of admitting a submission and atomically placing/scheduling its work.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionDispatch {
+    pub submission: SubmissionRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskRecord>,
+    /// True when the request ID resolved to an earlier admission.
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
