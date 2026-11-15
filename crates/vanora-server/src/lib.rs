@@ -29,6 +29,7 @@ const EVENT_CAPACITY: usize = 256;
 const COMMAND_CAPACITY: usize = 128;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
+type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
 
 #[derive(Default)]
 struct PendingInteractionState {
@@ -44,7 +45,7 @@ struct PendingInteraction {
 struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
     events: broadcast::Sender<RpcOutputRecord>,
-    pending: PendingInteractions,
+    pending: PendingInteractionRouter,
 }
 
 struct WorkerRequest {
@@ -70,7 +71,9 @@ impl SessionSupervisor {
             .context("server sessions must be persisted")?;
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
-        let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+        let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
+            PendingInteractionState::default(),
+        ))));
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -119,7 +122,7 @@ pub struct SessionHandle {
     session_id: SessionId,
     commands: mpsc::Sender<WorkerRequest>,
     events: broadcast::Sender<RpcOutputRecord>,
-    pending: PendingInteractions,
+    pending: PendingInteractionRouter,
 }
 
 /// Ordered event subscription with pending interactions replayed first.
@@ -154,7 +157,9 @@ impl SessionHandle {
         // Interaction creation sends its event while holding this same lock.
         // Taking the receiver before releasing it makes replay and live delivery
         // gap-free without delivering the same pending request twice.
-        let pending = mutex_lock(&self.pending);
+        let _router_guard = read_lock(&self.pending);
+        let pending_state = Arc::clone(&_router_guard);
+        let pending = mutex_lock(&pending_state);
         let receiver = self.events.subscribe();
         let pending = pending
             .requests
@@ -310,7 +315,7 @@ async fn run_worker(
     mut agent: AgentSession,
     mut commands: mpsc::Receiver<WorkerRequest>,
     events: broadcast::Sender<RpcOutputRecord>,
-    pending: PendingInteractions,
+    pending: PendingInteractionRouter,
 ) {
     let queue = agent.queue_handle();
     let interaction_ids = InteractionIdAllocator::new();
@@ -358,7 +363,7 @@ async fn run_worker(
     }
     queue.abort();
     queue.wait_for_idle().await;
-    close_pending_interactions(&pending, &events);
+    close_pending_interactions(&Arc::clone(&read_lock(&pending)), &events);
     agent.clear_interaction_client();
 }
 
@@ -472,19 +477,21 @@ async fn run_prompt(
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
     events: &broadcast::Sender<RpcOutputRecord>,
-    pending: &PendingInteractions,
+    pending_router: &PendingInteractionRouter,
     interaction_ids: &InteractionIdAllocator,
 ) {
+    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+    *write_lock(pending_router) = Arc::clone(&pending);
     let (interaction_client, interaction_receiver) =
         InteractionClient::channel_with_allocator(interaction_ids.clone());
     agent.set_interaction_client(interaction_client);
     let interaction_task = tokio::spawn(forward_interactions(
         interaction_receiver,
         events.clone(),
-        Arc::clone(pending),
+        Arc::clone(&pending),
     ));
     {
-        let mut state = mutex_lock(pending);
+        let mut state = mutex_lock(&pending);
         state.closed = false;
         state.requests.clear();
     }
@@ -521,11 +528,11 @@ async fn run_prompt(
                     };
                     match request.record {
                         RpcInputRecord::InteractionResponse(message) => {
-                            resolve_interaction(message, pending, events);
+                            resolve_interaction(message, &pending, events);
                             let _ = request.response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
-                            handle_running_command(request, command, queue, pending, events);
+                            handle_running_command(request, command, queue, &pending, events);
                         }
                     }
                 }
@@ -535,7 +542,7 @@ async fn run_prompt(
     drop(sink);
     agent.clear_interaction_client();
     interaction_task.abort();
-    close_pending_interactions(pending, events);
+    close_pending_interactions(&pending, events);
 
     if let Some(response) = response.take() {
         match result {

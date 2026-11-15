@@ -21,10 +21,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Current Vanora wire protocol version. Existing Pi-compatible records do not
-/// carry a version field; this constant versions Vanora-specific extensions to
-/// the protocol without changing the command JSON shape.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Current API version for Vanora-specific protocol extensions. Existing
+/// Pi-compatible JSONL records do not carry a version field, so this constant
+/// is compile-time metadata and is not negotiated on the wire.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Prompt a session, optionally specifying how to queue it during streaming.
 pub const COMMAND_PROMPT: &str = "prompt";
