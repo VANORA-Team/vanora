@@ -1,9 +1,9 @@
 //! Native Amazon Bedrock ConverseStream adapter.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     env,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,14 +35,22 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    BedrockThinkingDisplay, CacheRetention, ClientIdentity, OnResponseHook, ProviderCallContext,
-    ProviderRequestOptions, ProviderResponse, ProviderUsage, ThinkingLevel, ToolChoice,
-    UserAgentMode,
+    BedrockThinkingDisplay, CacheRetention, ClientIdentity, ConstrainedSampling, OnResponseHook,
+    ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage, StrictSampling,
+    ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
+// Bedrock has no sessionId request field; this bounded local set only avoids
+// repeating a rejected preferred-strict attempt for the same conversation.
+const MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS: usize = 10_000;
+const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
+    "The compiled grammar is too large",
+    "Too many strict tools (",
+    "Schemas contains too many parameters with union types (",
+];
 
 /// Bedrock client settings. `api_key` is a bearer token; when it is absent the
 /// AWS SDK default credential chain resolves ambient environment, profile,
@@ -123,114 +131,142 @@ impl BedrockProvider {
                 request_system.push(SystemContentBlock::CachePoint(cache_point(long_cache_ttl)?));
             }
         }
-        let tool_config = build_tool_config(tools, options.tool_choice.as_ref())?;
-        let mut request = client
-            .converse_stream()
-            .model_id(&self.model)
-            .inference_config(inference_config.clone());
-        if let Some(metadata) = request_metadata.as_ref() {
-            for (key, value) in metadata {
-                request = request.request_metadata(key.clone(), value.clone());
-            }
-        }
-        for message in request_messages.iter().cloned() {
-            request = request.messages(message);
-        }
-        for block in request_system.iter().cloned() {
-            request = request.system(block);
-        }
-        if let Some(tool_config) = tool_config.as_ref() {
-            request = request.tool_config(tool_config.clone());
-        }
-        if let Some(fields) = additional_model_request_fields.as_ref() {
-            request = request.additional_model_request_fields(fields.clone());
-        }
-
-        let payload_override = if let Some(hook) = options.on_payload.as_ref() {
-            let context = bedrock_call_context(&self.model);
-            let mut payload = bedrock_request_payload(
-                &self.model,
-                &request_messages,
-                &request_system,
-                &inference_config,
-                tool_config.as_ref(),
-                additional_model_request_fields.as_ref(),
-                request_metadata.as_ref(),
-            )?;
-            hook(&mut payload, &context).await?;
-            let payload = payload
-                .as_object()
-                .context("Bedrock on_payload hook must return an object")?;
-            let model_id = payload
-                .get("modelId")
-                .and_then(Value::as_str)
-                .filter(|model_id| !model_id.is_empty())
-                .context("Bedrock on_payload hook must preserve a non-empty modelId")?
-                .to_owned();
-            let body_payload = Value::Object(
-                payload
-                    .iter()
-                    .filter(|(key, _)| is_converse_stream_body_field(key))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-            );
-            Some((
-                model_id,
-                serde_json::to_vec(&body_payload).context("encode Bedrock on_payload body")?,
-            ))
-        } else {
-            None
-        };
-
-        if options
-            .signal
+        let supports_strict_mode = model_record
             .as_ref()
-            .is_some_and(|signal| signal.is_cancelled())
-        {
-            bail!("Bedrock request was aborted");
-        }
+            .and_then(|record| record.compat.as_ref())
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut disable_preferred_strict_tools =
+            has_exceeded_strict_tool_limits(options.session_id.as_deref());
+        let (mut response, response_headers) = loop {
+            let (tool_config, has_preferred_strict_tools) = build_tool_config(
+                tools,
+                options.tool_choice.as_ref(),
+                supports_strict_mode,
+                disable_preferred_strict_tools,
+            )?;
+            let mut request = client
+                .converse_stream()
+                .model_id(&self.model)
+                .inference_config(inference_config.clone());
+            if let Some(metadata) = request_metadata.as_ref() {
+                for (key, value) in metadata {
+                    request = request.request_metadata(key.clone(), value.clone());
+                }
+            }
+            for message in request_messages.iter().cloned() {
+                request = request.messages(message);
+            }
+            for block in request_system.iter().cloned() {
+                request = request.system(block);
+            }
+            if let Some(tool_config) = tool_config.as_ref() {
+                request = request.tool_config(tool_config.clone());
+            }
+            if let Some(fields) = additional_model_request_fields.as_ref() {
+                request = request.additional_model_request_fields(fields.clone());
+            }
 
-        let response_headers = Arc::new(Mutex::new(None));
-        let mut customized = request.customize();
-        if options.on_response.is_some() {
-            customized =
-                customized.interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
-        }
-        if let Some((model_id, body)) = payload_override {
-            customized = customized.map_request(move |mut request: HttpRequest| {
-                rewrite_bedrock_model_path(&mut request, &model_id)?;
-                *request.body_mut() = SdkBody::from(body.clone());
-                request
-                    .headers_mut()
-                    .try_insert("content-length", body.len().to_string().as_str())
-                    .map_err(anyhow::Error::from)?;
-                Ok::<_, anyhow::Error>(request)
-            });
-        }
-        let custom_headers = request_headers(options.headers.as_ref(), options.identity.as_ref());
-        if !custom_headers.is_empty() {
-            customized = customized.map_request(move |mut request: HttpRequest| {
-                for (name, value) in &custom_headers {
-                    if is_reserved_header(name) {
-                        continue;
-                    }
+            let payload_override = if let Some(hook) = options.on_payload.as_ref() {
+                let context = bedrock_call_context(&self.model);
+                let mut payload = bedrock_request_payload(
+                    &self.model,
+                    &request_messages,
+                    &request_system,
+                    &inference_config,
+                    tool_config.as_ref(),
+                    additional_model_request_fields.as_ref(),
+                    request_metadata.as_ref(),
+                )?;
+                hook(&mut payload, &context).await?;
+                let payload = payload
+                    .as_object()
+                    .context("Bedrock on_payload hook must return an object")?;
+                let model_id = payload
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .filter(|model_id| !model_id.is_empty())
+                    .context("Bedrock on_payload hook must preserve a non-empty modelId")?
+                    .to_owned();
+                let body_payload = Value::Object(
+                    payload
+                        .iter()
+                        .filter(|(key, _)| is_converse_stream_body_field(key))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                );
+                Some((
+                    model_id,
+                    serde_json::to_vec(&body_payload).context("encode Bedrock on_payload body")?,
+                ))
+            } else {
+                None
+            };
+
+            if options
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled())
+            {
+                bail!("Bedrock request was aborted");
+            }
+
+            let response_headers = Arc::new(Mutex::new(None));
+            let mut customized = request.customize();
+            if options.on_response.is_some() {
+                customized =
+                    customized.interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
+            }
+            if let Some((model_id, body)) = payload_override {
+                customized = customized.map_request(move |mut request: HttpRequest| {
+                    rewrite_bedrock_model_path(&mut request, &model_id)?;
+                    *request.body_mut() = SdkBody::from(body.clone());
                     request
                         .headers_mut()
-                        .try_insert(name.as_str(), value.as_str())
+                        .try_insert("content-length", body.len().to_string().as_str())
                         .map_err(anyhow::Error::from)?;
-                }
-                Ok::<_, anyhow::Error>(request)
-            });
-        }
-        let send = customized.send();
-        let mut response = if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => bail!("Bedrock request was aborted"),
-                result = send => result.map_err(|error| format_bedrock_error(&error))?,
+                    Ok::<_, anyhow::Error>(request)
+                });
             }
-        } else {
-            send.await.map_err(|error| format_bedrock_error(&error))?
+            let custom_headers =
+                request_headers(options.headers.as_ref(), options.identity.as_ref());
+            if !custom_headers.is_empty() {
+                customized = customized.map_request(move |mut request: HttpRequest| {
+                    for (name, value) in &custom_headers {
+                        if is_reserved_header(name) {
+                            continue;
+                        }
+                        request
+                            .headers_mut()
+                            .try_insert(name.as_str(), value.as_str())
+                            .map_err(anyhow::Error::from)?;
+                    }
+                    Ok::<_, anyhow::Error>(request)
+                });
+            }
+            let send = customized.send();
+            let result = if let Some(signal) = options.signal.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Bedrock request was aborted"),
+                    result = send => result,
+                }
+            } else {
+                send.await
+            };
+            match result {
+                Ok(response) => break (response, response_headers),
+                Err(error)
+                    if !disable_preferred_strict_tools
+                        && has_preferred_strict_tools
+                        && is_strict_tool_limit_error(&error) =>
+                {
+                    disable_preferred_strict_tools = true;
+                    mark_strict_tool_limits_exceeded(options.session_id.as_deref());
+                }
+                Err(error) => return Err(format_bedrock_error(&error)),
+            }
         };
         if let Some(hook) = options.on_response.as_ref() {
             let response = response_headers
@@ -828,17 +864,51 @@ fn supports_prompt_caching(
 fn build_tool_config(
     tools: &[ToolSpec],
     tool_choice: Option<&ToolChoice>,
-) -> Result<Option<ToolConfiguration>> {
+    supports_strict_mode: bool,
+    disable_preferred_strict_tools: bool,
+) -> Result<(Option<ToolConfiguration>, bool)> {
     if tools.is_empty() || tool_choice == Some(&ToolChoice::None) {
-        return Ok(None);
+        return Ok((None, false));
     }
     let mut config = ToolConfiguration::builder();
+    let mut has_preferred_strict_tools = false;
     for tool in tools {
-        let schema = value_to_document(tool.input_schema.clone());
-        let specification = ToolSpecification::builder()
+        let (schema, strict, is_preferred) = match tool.constrained_sampling.as_ref() {
+            Some(ConstrainedSampling::JsonSchema { strict }) => {
+                let is_preferred = matches!(strict, StrictSampling::Prefer);
+                if !supports_strict_mode {
+                    if matches!(strict, StrictSampling::Require) {
+                        bail!(
+                            "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
+                            tool.name
+                        );
+                    }
+                    (tool.input_schema.clone(), false, false)
+                } else if disable_preferred_strict_tools && is_preferred {
+                    (tool.input_schema.clone(), false, false)
+                } else {
+                    match make_strict_json_schema(&tool.input_schema) {
+                        Ok(schema) => (schema, true, is_preferred),
+                        Err(_) if is_preferred => (tool.input_schema.clone(), false, false),
+                        Err(error) => bail!(
+                            "Tool {:?} requires JSON-schema constrained sampling, but {}.",
+                            tool.name,
+                            error
+                        ),
+                    }
+                }
+            }
+            None => (tool.input_schema.clone(), false, false),
+        };
+        has_preferred_strict_tools |= strict && is_preferred;
+        let mut specification_builder = ToolSpecification::builder()
             .name(tool.name)
             .description(tool.description)
-            .input_schema(ToolInputSchema::Json(schema))
+            .input_schema(ToolInputSchema::Json(value_to_document(schema)));
+        if strict {
+            specification_builder = specification_builder.strict(true);
+        }
+        let specification = specification_builder
             .build()
             .with_context(|| format!("build Bedrock tool {}", tool.name))?;
         config = config.tools(Tool::ToolSpec(specification));
@@ -857,10 +927,70 @@ fn build_tool_config(
         };
         config = config.tool_choice(bedrock_choice);
     }
-    config
+    let config = config
         .build()
         .map(Some)
-        .context("build Bedrock tool configuration")
+        .context("build Bedrock tool configuration")?;
+    Ok((config, has_preferred_strict_tools))
+}
+
+#[derive(Default)]
+struct StrictToolLimitSessions {
+    known: HashSet<String>,
+    oldest_first: VecDeque<String>,
+}
+
+fn strict_tool_limit_sessions() -> &'static Mutex<StrictToolLimitSessions> {
+    static SESSIONS: OnceLock<Mutex<StrictToolLimitSessions>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(StrictToolLimitSessions::default()))
+}
+
+fn has_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
+    session_id.is_some_and(|session_id| {
+        strict_tool_limit_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .known
+            .contains(session_id)
+    })
+}
+
+fn mark_strict_tool_limits_exceeded(session_id: Option<&str>) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let mut sessions = strict_tool_limit_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !sessions.known.insert(session_id.to_owned()) {
+        return;
+    }
+    sessions.oldest_first.push_back(session_id.to_owned());
+    // Rust has no provider session-resource cleanup callback yet, so cap the
+    // state and evict the oldest key if hosts omit explicit lifecycle cleanup.
+    if sessions.known.len() > MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS
+        && let Some(oldest) = sessions.oldest_first.pop_front()
+    {
+        sessions.known.remove(&oldest);
+    }
+}
+
+fn is_strict_tool_limit_error(
+    error: &aws_smithy_runtime_api::client::result::SdkError<
+        aws_sdk_bedrockruntime::operation::converse_stream::ConverseStreamError,
+        aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+    >,
+) -> bool {
+    let Some(service_error) = error.as_service_error() else {
+        return false;
+    };
+    if !service_error.is_validation_exception() {
+        return false;
+    }
+    let message = service_error.to_string();
+    STRICT_TOOL_LIMIT_ERROR_MESSAGES
+        .iter()
+        .any(|fragment| message.contains(fragment))
 }
 
 fn request_headers(

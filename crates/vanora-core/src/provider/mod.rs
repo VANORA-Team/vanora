@@ -557,6 +557,7 @@ impl ProviderClient {
                 "thinking_display",
                 "interleaved_thinking",
                 "cache_retention",
+                "session_id",
             ],
             Self::Mistral(_) => &[
                 "api_key",
