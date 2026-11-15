@@ -13,6 +13,7 @@ mod openai;
 mod openai_codex;
 mod pi_messages;
 pub mod request;
+mod strict_tool_limits;
 
 use std::str::FromStr;
 

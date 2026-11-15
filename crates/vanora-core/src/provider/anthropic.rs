@@ -1,7 +1,7 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +22,11 @@ use crate::{
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
+use super::strict_tool_limits::{
+    has_exceeded as has_exceeded_strict_tool_limits,
+    mark_exceeded as mark_strict_tool_limits_exceeded,
+};
+
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const CLAUDE_CODE_VERSION: &str = "2.1.322";
 const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
@@ -30,7 +35,6 @@ const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
-const MAX_STRICT_LIMIT_SESSIONS: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
     "message_start",
     "message_delta",
@@ -79,49 +83,6 @@ enum AnthropicThreadFallback {
 
 static ANTHROPIC_THREAD_STATE: OnceLock<Mutex<HashMap<String, AnthropicThreadState>>> =
     OnceLock::new();
-static ANTHROPIC_STRICT_LIMIT_SESSIONS: OnceLock<Mutex<AnthropicStrictLimitSessions>> =
-    OnceLock::new();
-
-#[derive(Default)]
-struct AnthropicStrictLimitSessions {
-    sessions: HashSet<String>,
-    insertion_order: VecDeque<String>,
-}
-
-fn anthropic_strict_limit_sessions() -> &'static Mutex<AnthropicStrictLimitSessions> {
-    ANTHROPIC_STRICT_LIMIT_SESSIONS
-        .get_or_init(|| Mutex::new(AnthropicStrictLimitSessions::default()))
-}
-
-fn anthropic_session_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
-    let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) else {
-        return false;
-    };
-    anthropic_strict_limit_sessions()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .sessions
-        .contains(session_id)
-}
-
-fn mark_anthropic_strict_tool_limits_exceeded(session_id: Option<&str>) {
-    let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) else {
-        return;
-    };
-    let mut state = anthropic_strict_limit_sessions()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !state.sessions.insert(session_id.to_owned()) {
-        return;
-    }
-    state.insertion_order.push_back(session_id.to_owned());
-    while state.sessions.len() > MAX_STRICT_LIMIT_SESSIONS {
-        if let Some(oldest) = state.insertion_order.pop_front() {
-            state.sessions.remove(&oldest);
-        }
-    }
-}
-
 fn anthropic_thread_state() -> &'static Mutex<HashMap<String, AnthropicThreadState>> {
     ANTHROPIC_THREAD_STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -440,7 +401,7 @@ impl AnthropicProvider {
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
         let disable_preferred_strict_tools =
-            anthropic_session_exceeded_strict_tool_limits(options.session_id.as_deref());
+            has_exceeded_strict_tool_limits(options.session_id.as_deref());
         let mut preferred_fallback_schemas = Vec::with_capacity(tools.len());
         let mut has_preferred_strict_tools = false;
         let mut tool_definitions = Vec::with_capacity(tools.len());
@@ -698,7 +659,7 @@ impl AnthropicProvider {
                 )?
             {
                 strict_fallback_used = true;
-                mark_anthropic_strict_tool_limits_exceeded(options.session_id.as_deref());
+                mark_strict_tool_limits_exceeded(options.session_id.as_deref());
                 request_body = fallback_full_body;
                 if let Some(hook) = options.on_payload.as_ref() {
                     hook(&mut request_body, &call_context).await?;

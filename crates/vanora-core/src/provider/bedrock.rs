@@ -1,9 +1,9 @@
 //! Native Amazon Bedrock ConverseStream adapter.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     env,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -42,10 +42,12 @@ use crate::{
     model_catalog::{ModelRecord, find_model},
 };
 
+use super::strict_tool_limits::{
+    has_exceeded as has_exceeded_strict_tool_limits,
+    mark_exceeded as mark_strict_tool_limits_exceeded,
+};
+
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
-// Bedrock has no sessionId request field; this bounded local set only avoids
-// repeating a rejected preferred-strict attempt for the same conversation.
-const MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS: usize = 10_000;
 const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
     "The compiled grammar is too large",
     "Too many strict tools (",
@@ -932,47 +934,6 @@ fn build_tool_config(
         .map(Some)
         .context("build Bedrock tool configuration")?;
     Ok((config, has_preferred_strict_tools))
-}
-
-#[derive(Default)]
-struct StrictToolLimitSessions {
-    known: HashSet<String>,
-    oldest_first: VecDeque<String>,
-}
-
-fn strict_tool_limit_sessions() -> &'static Mutex<StrictToolLimitSessions> {
-    static SESSIONS: OnceLock<Mutex<StrictToolLimitSessions>> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(StrictToolLimitSessions::default()))
-}
-
-fn has_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
-    session_id.is_some_and(|session_id| {
-        strict_tool_limit_sessions()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .known
-            .contains(session_id)
-    })
-}
-
-fn mark_strict_tool_limits_exceeded(session_id: Option<&str>) {
-    let Some(session_id) = session_id else {
-        return;
-    };
-    let mut sessions = strict_tool_limit_sessions()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !sessions.known.insert(session_id.to_owned()) {
-        return;
-    }
-    sessions.oldest_first.push_back(session_id.to_owned());
-    // Rust has no provider session-resource cleanup callback yet, so cap the
-    // state and evict the oldest key if hosts omit explicit lifecycle cleanup.
-    if sessions.known.len() > MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS
-        && let Some(oldest) = sessions.oldest_first.pop_front()
-    {
-        sessions.known.remove(&oldest);
-    }
 }
 
 fn is_strict_tool_limit_error(
