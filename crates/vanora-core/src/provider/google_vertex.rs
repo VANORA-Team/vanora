@@ -16,7 +16,11 @@ use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
 use reqwest::{Client, Response, Url};
 use serde_json::{Map, Value, json};
 
-use crate::model::{Completion, Message, ToolCall, ToolSpec};
+use crate::{
+    ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    model::{Completion, Message, ToolCall, ToolSpec},
+    model_catalog::{ModelRecord, find_model},
+};
 
 use super::{google_usage, stream_sse};
 
@@ -100,18 +104,44 @@ impl GoogleVertexProvider {
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let contents = google_contents(messages, &self.model)?;
+        validate_vertex_options(options, tools)?;
+        let model_record = find_model("google-vertex", &self.model);
         let mut body = Map::new();
-        body.insert("contents".to_owned(), json!(contents));
+        body.insert(
+            "contents".to_owned(),
+            json!(google_contents(messages, &self.model)?),
+        );
         if !system.is_empty() {
             body.insert(
                 "systemInstruction".to_owned(),
                 json!({"parts": [{"text": system}]}),
+            );
+        }
+        let mut generation_config = Map::new();
+        if let Some(temperature) = options.temperature {
+            if !temperature.is_finite() {
+                bail!("Google Vertex temperature must be a finite number");
+            }
+            generation_config.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(thinking_config) =
+            google_thinking_config(&self.model, model_record.as_ref(), options)?
+        {
+            generation_config.insert("thinkingConfig".to_owned(), thinking_config);
+        }
+        if !generation_config.is_empty() {
+            body.insert(
+                "generationConfig".to_owned(),
+                Value::Object(generation_config),
             );
         }
         if !tools.is_empty() {
@@ -127,6 +157,17 @@ impl GoogleVertexProvider {
                     }).collect::<Vec<_>>()
                 }]),
             );
+            if let Some(mode) = google_tool_choice(options.tool_choice.as_ref())? {
+                body.insert(
+                    "toolConfig".to_owned(),
+                    json!({"functionCallingConfig": {"mode": mode}}),
+                );
+            }
+        } else if matches!(
+            options.tool_choice.as_ref(),
+            Some(ToolChoice::Function { .. })
+        ) {
+            bail!("Google Vertex does not support selecting a named function with tool_choice");
         }
 
         // Pi disables automatic continuation in the SDK. A direct REST request
@@ -337,6 +378,278 @@ impl GoogleVertexProvider {
         url.query_pairs_mut().append_pair("alt", "sse");
         Ok(url)
     }
+}
+
+fn validate_vertex_options(options: &ProviderRequestOptions, tools: &[ToolSpec]) -> Result<()> {
+    if options
+        .temperature
+        .is_some_and(|temperature| !temperature.is_finite())
+    {
+        bail!("Google Vertex temperature must be a finite number");
+    }
+    if options
+        .sampling_params
+        .as_ref()
+        .is_some_and(|values| !values.is_empty())
+    {
+        bail!("Google Vertex does not support arbitrary sampling_params");
+    }
+    if options
+        .transport
+        .is_some_and(|transport| transport != super::PreferredTransport::Sse)
+    {
+        bail!("Google Vertex only supports the SSE transport");
+    }
+    if matches!(
+        options.tool_choice.as_ref(),
+        Some(ToolChoice::Function { .. })
+    ) {
+        bail!(
+            "Google Vertex supports tool_choice auto, none, and required, but not named functions"
+        );
+    }
+    if options.tool_choice == Some(ToolChoice::Required) && tools.is_empty() {
+        bail!("Google Vertex tool_choice required needs at least one declared tool");
+    }
+    Ok(())
+}
+
+fn google_tool_choice(choice: Option<&ToolChoice>) -> Result<Option<&'static str>> {
+    match choice {
+        None => Ok(None),
+        Some(ToolChoice::Auto) => Ok(Some("AUTO")),
+        Some(ToolChoice::None) => Ok(Some("NONE")),
+        Some(ToolChoice::Required) => Ok(Some("ANY")),
+        Some(ToolChoice::Function { .. }) => {
+            bail!("Google Vertex does not support selecting a named function with tool_choice")
+        }
+    }
+}
+
+fn google_thinking_config(
+    model_id: &str,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> Result<Option<Value>> {
+    let has_custom_budgets = options.thinking_budgets.as_ref().is_some_and(|budgets| {
+        budgets.minimal.is_some()
+            || budgets.low.is_some()
+            || budgets.medium.is_some()
+            || budgets.high.is_some()
+    });
+    let Some(requested_level) = options.reasoning else {
+        if has_custom_budgets {
+            bail!("Google Vertex thinking_budgets requires an explicit reasoning level");
+        }
+        let Some(model) = model.filter(|model| model.capabilities.reasoning) else {
+            return Ok(None);
+        };
+        return disabled_google_thinking_config(model_id, model).map(Some);
+    };
+
+    let model = model.context("Google Vertex reasoning requires model capability metadata")?;
+    if !model.capabilities.reasoning {
+        bail!(
+            "Google Vertex model {:?} does not support reasoning",
+            model_id
+        );
+    }
+    let level = clamp_google_thinking_level(model_id, model, requested_level)?;
+    let wire_level = resolve_google_thinking_level(model_id, model, level)?;
+
+    if uses_google_thinking_level(model_id) {
+        if has_custom_budgets {
+            bail!("Google Vertex thinking_budgets is not supported by models using thinkingLevel");
+        }
+        return Ok(Some(json!({
+            "includeThoughts": true,
+            "thinkingLevel": wire_level.to_ascii_uppercase(),
+        })));
+    }
+
+    let budget = google_thinking_budget(model_id, wire_level, options);
+    Ok(Some(json!({
+        "includeThoughts": true,
+        "thinkingBudget": budget,
+    })))
+}
+
+fn disabled_google_thinking_config(model_id: &str, model: &ModelRecord) -> Result<Value> {
+    if !uses_google_thinking_level(model_id)
+        || model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|mapping| mapping.get("off"))
+            .is_none_or(Option::is_some)
+    {
+        return Ok(json!({"thinkingBudget": 0}));
+    }
+
+    let first_available = [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::Xhigh,
+        ThinkingLevel::Max,
+    ]
+    .into_iter()
+    .find(|level| google_level_is_supported(model, *level))
+    .context("Google Vertex model has no supported thinking level")?;
+    let wire_level = resolve_google_thinking_level(model_id, model, first_available)?;
+    Ok(json!({"thinkingLevel": wire_level.to_ascii_uppercase()}))
+}
+
+fn clamp_google_thinking_level(
+    model_id: &str,
+    model: &ModelRecord,
+    requested: ThinkingLevel,
+) -> Result<ThinkingLevel> {
+    let levels = [
+        None,
+        Some(ThinkingLevel::Minimal),
+        Some(ThinkingLevel::Low),
+        Some(ThinkingLevel::Medium),
+        Some(ThinkingLevel::High),
+        Some(ThinkingLevel::Xhigh),
+        Some(ThinkingLevel::Max),
+    ];
+    let requested_index = levels
+        .iter()
+        .position(|level| *level == Some(requested))
+        .context("invalid Google Vertex thinking level")?;
+    for level in levels.iter().skip(requested_index).flatten() {
+        if google_level_is_supported(model, *level) {
+            return Ok(*level);
+        }
+    }
+    for level in levels.iter().take(requested_index).rev().flatten() {
+        if google_level_is_supported(model, *level) {
+            return Ok(*level);
+        }
+    }
+    bail!(
+        "Google Vertex model {model_id:?} has no compatible level for reasoning effort {requested:?}"
+    )
+}
+
+fn google_level_is_supported(model: &ModelRecord, level: ThinkingLevel) -> bool {
+    let key = thinking_level_key(level);
+    match model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|mapping| mapping.get(key))
+    {
+        Some(None) => false,
+        Some(Some(_)) => true,
+        None => !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max),
+    }
+}
+
+fn resolve_google_thinking_level(
+    model_id: &str,
+    model: &ModelRecord,
+    level: ThinkingLevel,
+) -> Result<String> {
+    let mapped = model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|mapping| mapping.get(thinking_level_key(level)))
+        .and_then(Option::as_deref)
+        .unwrap_or(thinking_level_key(level));
+    let normalized = mapped.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "minimal" | "low" | "medium" | "high") {
+        return Ok(normalized);
+    }
+    bail!(
+        "unsupported Google thinking level mapping for google-vertex/{model_id}: {level:?} -> {mapped}"
+    )
+}
+
+fn thinking_level_key(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+fn google_thinking_budget(
+    model_id: &str,
+    resolved_level: &str,
+    options: &ProviderRequestOptions,
+) -> i64 {
+    let custom = options
+        .thinking_budgets
+        .as_ref()
+        .and_then(|budgets| match resolved_level {
+            "minimal" => budgets.minimal,
+            "low" => budgets.low,
+            "medium" => budgets.medium,
+            "high" => budgets.high,
+            _ => None,
+        });
+    if let Some(budget) = custom {
+        return i64::from(budget);
+    }
+
+    if model_id.contains("2.5-pro") {
+        return match resolved_level {
+            "minimal" => 128,
+            "low" => 2_048,
+            "medium" => 8_192,
+            _ => 32_768,
+        };
+    }
+    if model_id.contains("2.5-flash") {
+        return match resolved_level {
+            "minimal" => 128,
+            "low" => 2_048,
+            "medium" => 8_192,
+            _ => 24_576,
+        };
+    }
+    // Pi uses -1 for dynamic thinking when the model accepts a token budget
+    // but does not have a provider-specific default budget table.
+    -1
+}
+
+fn uses_google_thinking_level(model_id: &str) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    let gemini_three = id.strip_prefix("gemini-3").is_some_and(|tail| {
+        if let Some(versioned_family) = tail.strip_prefix('.') {
+            let Some((minor, family)) = versioned_family.split_once('-') else {
+                return false;
+            };
+            !minor.is_empty()
+                && minor.chars().all(|character| character.is_ascii_digit())
+                && (family == "pro"
+                    || family.starts_with("pro-")
+                    || family == "flash"
+                    || family.starts_with("flash-"))
+        } else if let Some(family) = tail.strip_prefix('-') {
+            family == "pro"
+                || family.starts_with("pro-")
+                || family == "flash"
+                || family.starts_with("flash-")
+        } else {
+            false
+        }
+    });
+    let gemini_four_or_later = id
+        .strip_prefix("gemini-")
+        .and_then(|tail| tail.split_once('-').map(|(major, _)| major))
+        .and_then(|major| major.split('.').next())
+        .is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 4));
+    gemini_three
+        || gemini_four_or_later
+        || id == "gemini-flash-latest"
+        || id == "gemini-flash-lite-latest"
+        || id.contains("gemma4")
+        || id.contains("gemma-4")
 }
 
 async fn check_vertex_response(response: Response) -> Result<Response> {
