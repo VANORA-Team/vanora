@@ -11,4 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 pi-session = { path = "../pi-session" }
+aws-config.workspace = true
+aws-sdk-bedrockruntime.workspace = true
+aws-smithy-runtime-api.workspace = true
+google-cloud-auth.workspace = true
+aws-smithy-types.workspace = true
 

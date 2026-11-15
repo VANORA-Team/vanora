@@ -28,6 +28,14 @@ struct Args {
     #[arg(long)]
     base_url: Option<String>,
 
+    /// Google Cloud project ID for Vertex AI ADC.
+    #[arg(long)]
+    google_cloud_project: Option<String>,
+
+    /// Google Cloud location for Vertex AI ADC.
+    #[arg(long)]
+    google_cloud_location: Option<String>,
+
     /// Native chat API to use when a provider exposes more than one.
     #[arg(long)]
     api: Option<ProviderApi>,
@@ -88,12 +96,21 @@ async fn run_cli() -> Result<()> {
         .unwrap_or_default();
     let prompt = read_prompt(args.prompt)?;
     let session_store = SessionStore::project(&args.tool_dir);
+    let google_cloud_project = args
+        .google_cloud_project
+        .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
+        .or_else(|| env::var("GCLOUD_PROJECT").ok());
+    let google_cloud_location = args
+        .google_cloud_location
+        .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok());
     let config = RunConfig {
         provider,
         api: args.api,
         model: args.model,
         api_key,
         base_url: args.base_url,
+        google_cloud_project,
+        google_cloud_location,
         tool_dir: args.tool_dir,
     };
     let mut agent = if args.no_session {

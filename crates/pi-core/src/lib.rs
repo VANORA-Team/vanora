@@ -22,6 +22,10 @@ pub struct RunConfig {
     pub model: String,
     pub api_key: String,
     pub base_url: Option<String>,
+    /// Google Cloud project used by Google Vertex when using ADC.
+    pub google_cloud_project: Option<String>,
+    /// Google Cloud location used by Google Vertex when using ADC.
+    pub google_cloud_location: Option<String>,
     pub tool_dir: PathBuf,
 }
 
@@ -86,6 +90,8 @@ impl AgentSession {
             &config.model,
             config.api_key,
             config.base_url,
+            config.google_cloud_project,
+            config.google_cloud_location,
         )?;
         Ok(Self {
             provider,

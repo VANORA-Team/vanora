@@ -1,9 +1,8 @@
 //! Terminal frontend for the headless Pi runtime.
 //!
-//! `pi-core` currently exposes one non-persistent run at a time. This frontend
-//! edits one prompt, streams that run into a scrollable transcript, and exits
-//! after the user closes the screen. A persistent chat UI can be added when the
-//! core exposes session state across calls.
+//! A persistent `AgentSession` lives in a background task. This frontend edits
+//! prompts, streams agent events into a scrollable transcript, and keeps the
+//! conversation open until the user closes the screen.
 
 use std::{
     env,
@@ -21,7 +20,7 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use pi_core::{AgentEvent, ProviderKind, RunConfig};
+use pi_core::{AgentEvent, AgentSession, ProviderApi, ProviderKind, RunConfig, all_providers};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 
@@ -44,6 +43,26 @@ struct Args {
     #[arg(long)]
     base_url: Option<String>,
 
+    /// Google Cloud project ID for Vertex AI ADC.
+    #[arg(long)]
+    google_cloud_project: Option<String>,
+
+    /// Google Cloud location for Vertex AI ADC.
+    #[arg(long)]
+    google_cloud_location: Option<String>,
+
+    /// Native chat API. Required when the selected provider exposes multiple APIs.
+    #[arg(long)]
+    api: Option<ProviderApi>,
+
+    /// Provider credential. Falls back to the provider-specific environment variables.
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Resume a session stored under the current project's .pi-rust directory.
+    #[arg(long)]
+    resume: Option<pi_core::SessionId>,
+
     /// Working directory exposed to file tools and used for shell commands.
     #[arg(long, default_value = ".")]
     tool_dir: PathBuf,
@@ -57,13 +76,68 @@ struct Args {
 enum RunState {
     Editing,
     Running,
-    Finished,
-    Failed,
-    Interrupted,
+    Cancelling,
+    Unavailable,
+}
+
+struct SessionSettings {
+    provider: ProviderKind,
+    api: Option<ProviderApi>,
+    model: String,
+    api_key: String,
+    base_url: Option<String>,
+    google_cloud_project: Option<String>,
+    google_cloud_location: Option<String>,
+    tool_dir: PathBuf,
+    store: pi_core::SessionStore,
+}
+
+impl SessionSettings {
+    fn run_config(&self) -> RunConfig {
+        RunConfig {
+            provider: self.provider,
+            api: self.api,
+            model: self.model.clone(),
+            api_key: self.api_key.clone(),
+            base_url: self.base_url.clone(),
+            google_cloud_project: self.google_cloud_project.clone(),
+            google_cloud_location: self.google_cloud_location.clone(),
+            tool_dir: self.tool_dir.clone(),
+        }
+    }
+
+    fn create_session(&self) -> Result<AgentSession> {
+        AgentSession::create(self.run_config(), self.store.clone())
+    }
+}
+
+enum UiEvent {
+    Agent(AgentEvent),
+    Interrupted {
+        previous_session_id: Option<String>,
+        session_id: Option<String>,
+    },
+    PromptFinished {
+        error: Option<String>,
+        previous_session_id: Option<String>,
+        session_id: Option<String>,
+    },
+    SessionUnavailable {
+        message: String,
+        previous_session_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelCommand {
+    Idle,
+    User,
+    Shutdown,
 }
 
 struct App {
     provider_label: String,
+    api_label: Option<String>,
     model_label: String,
     prompt: String,
     cursor: usize,
@@ -71,21 +145,29 @@ struct App {
     status: String,
     state: RunState,
     scroll_from_bottom: usize,
-    saw_agent_error: bool,
 }
 
 impl App {
-    fn new(provider: &ProviderKind, model: String, prompt: String) -> Self {
+    fn new(
+        provider: ProviderKind,
+        api: Option<ProviderApi>,
+        model: String,
+        prompt: String,
+        session_id: Option<String>,
+    ) -> Self {
+        let transcript = session_id.as_deref().map_or_else(String::new, |id| {
+            format!("[session id: {}]\n\n", sanitize_terminal_text(id))
+        });
         Self {
             provider_label: sanitize_single_line(provider.name()),
+            api_label: api.map(|api| api.to_string()),
             model_label: sanitize_terminal_text(&model),
             cursor: prompt.chars().count(),
             prompt,
-            transcript: String::new(),
+            transcript,
             status: "Enter to send · Ctrl+C to quit".to_owned(),
             state: RunState::Editing,
             scroll_from_bottom: 0,
-            saw_agent_error: false,
         }
     }
 
@@ -140,14 +222,14 @@ impl App {
                     "\n[agent error] {}\n",
                     sanitize_terminal_text(&message)
                 ));
-                self.status = "Agent failed · press Esc or q to close".to_owned();
-                self.state = RunState::Failed;
-                self.saw_agent_error = true;
+                self.status = "Request failed · recovering session…".to_owned();
                 self.follow_output();
             }
             AgentEvent::AgentEnd => {
-                self.status = "Completed · press Esc or q to close".to_owned();
-                self.state = RunState::Finished;
+                if !self.transcript.ends_with('\n') {
+                    self.transcript.push('\n');
+                }
+                self.status = "Response complete".to_owned();
             }
             // Keep this frontend source-compatible as the headless core adds
             // richer structured lifecycle, usage, and reasoning events.
@@ -155,8 +237,86 @@ impl App {
         }
     }
 
+    fn handle_worker_event(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::PromptFinished {
+                error,
+                previous_session_id,
+                session_id,
+            } => {
+                self.prompt.clear();
+                self.cursor = 0;
+                self.state = RunState::Editing;
+                if error.is_some() {
+                    if let Some(message) = &error {
+                        self.transcript.push_str(&format!(
+                            "\n[request failed] {}\n",
+                            sanitize_terminal_text(message)
+                        ));
+                    }
+                    self.append_previous_session(previous_session_id);
+                }
+                if let Some(id) = session_id {
+                    self.transcript.push_str(&format!(
+                        "\n[session id: {}]\n\n",
+                        sanitize_terminal_text(&id)
+                    ));
+                    self.follow_output();
+                }
+                self.status = match error {
+                    Some(_) => {
+                        "Request failed · session restarted; enter another prompt".to_owned()
+                    }
+                    None => "Completed · enter another prompt".to_owned(),
+                };
+            }
+            UiEvent::Interrupted {
+                previous_session_id,
+                session_id,
+            } => {
+                self.prompt.clear();
+                self.cursor = 0;
+                self.transcript
+                    .push_str("\n[interrupted; session restarted]\n");
+                self.append_previous_session(previous_session_id);
+                if let Some(id) = session_id {
+                    self.transcript.push_str(&format!(
+                        "[session id: {}]\n\n",
+                        sanitize_terminal_text(&id)
+                    ));
+                }
+                self.follow_output();
+                self.state = RunState::Editing;
+                self.status = "Interrupted · session restarted; enter another prompt".to_owned();
+            }
+            UiEvent::SessionUnavailable {
+                message,
+                previous_session_id,
+            } => {
+                self.transcript.push_str(&format!(
+                    "\n[session unavailable] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.append_previous_session(previous_session_id);
+                self.follow_output();
+                self.state = RunState::Unavailable;
+                self.status = "Session unavailable · press Esc or q to close".to_owned();
+            }
+        }
+    }
+
     fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
+    }
+
+    fn append_previous_session(&mut self, session_id: Option<String>) {
+        if let Some(id) = session_id {
+            self.transcript.push_str(&format!(
+                "[previous session retained; resume with --resume {}]\n",
+                sanitize_terminal_text(&id)
+            ));
+        }
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -235,42 +395,80 @@ async fn main() -> Result<()> {
         .or_else(|| env::var("PI_PROVIDER").ok())
         .context("select a provider with --provider or PI_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
-    let api_key = provider_api_key(provider)?;
-    let config = RunConfig {
-        provider: provider.clone(),
-        api: None,
+    validate_provider_api(provider, args.api)?;
+    let store = pi_core::SessionStore::project(&args.tool_dir);
+    let settings = SessionSettings {
+        provider,
+        api: args.api,
         model: args.model.clone(),
-        api_key,
+        api_key: provider_api_key(provider, args.api_key),
         base_url: args.base_url,
+        google_cloud_project: args
+            .google_cloud_project
+            .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
+            .or_else(|| env::var("GCLOUD_PROJECT").ok()),
+        google_cloud_location: args
+            .google_cloud_location
+            .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok()),
         tool_dir: args.tool_dir,
+        store: store.clone(),
     };
+    let _terminal = TerminalSession::enter()?;
+    let session = match args.resume {
+        Some(id) => AgentSession::resume(settings.run_config(), store.clone(), id)?,
+        None => AgentSession::create(settings.run_config(), store.clone())?,
+    };
+    let session_id = session.session_id().map(|id| id.to_string());
     let prompt = args.prompt.join(" ");
-    let mut app = App::new(&provider, args.model, prompt);
-    let mut config = Some(config);
-    let mut event_rx: Option<mpsc::UnboundedReceiver<AgentEvent>> = None;
-    let mut run_task: Option<JoinHandle<Result<()>>> = None;
+    let display_api = args.api.or_else(|| {
+        all_providers()
+            .iter()
+            .find(|spec| spec.id == provider.id())
+            .and_then(|spec| spec.chat_apis.first().copied())
+    });
+    let mut app = App::new(provider, display_api, args.model, prompt, session_id);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let mut events_open = true;
+    let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+    let mut worker = Some(tokio::spawn(run_session_worker(
+        session, settings, prompt_rx, cancel_rx, event_tx,
+    )));
     let mut ticker = time::interval(Duration::from_millis(50));
 
-    let _terminal = TerminalSession::enter()?;
     loop {
-        if let (Some(task), Some(receiver)) = (run_task.as_ref(), event_rx.as_mut()) {
-            while let Ok(event) = receiver.try_recv() {
-                app.handle_agent_event(event);
-            }
-            if task.is_finished() {
-                let task = run_task.take().expect("task checked above");
-                event_rx = None;
-                if let Err(error) = task.await.context("join agent task")? {
-                    if !app.saw_agent_error && app.state != RunState::Interrupted {
-                        app.transcript.push_str(&format!(
-                            "\n[agent error] {}\n",
-                            sanitize_terminal_text(&format!("{error:#}"))
-                        ));
-                        app.state = RunState::Failed;
-                        app.status = "Agent failed · press Esc or q to close".to_owned();
-                    }
+        while let Ok(event) = event_rx.try_recv() {
+            app.handle_worker_event(event);
+        }
+        if worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            events_open = false;
+            let task = worker.take().expect("worker checked above");
+            match task.await {
+                Ok(Ok(())) => {
+                    app.state = RunState::Unavailable;
+                    app.status = "Session ended · press Esc or q to close".to_owned();
+                }
+                Ok(Err(error)) => {
+                    app.transcript.push_str(&format!(
+                        "\n[session error] {}\n",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    ));
+                    app.state = RunState::Unavailable;
+                    app.status = "Session unavailable · press Esc or q to close".to_owned();
+                }
+                Err(error) => {
+                    app.transcript.push_str(&format!(
+                        "\n[session task error] {}\n",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    ));
+                    app.state = RunState::Unavailable;
+                    app.status = "Session unavailable · press Esc or q to close".to_owned();
                 }
             }
+            while let Ok(event) = event_rx.try_recv() {
+                app.handle_worker_event(event);
+            }
+            app.follow_output();
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
@@ -283,32 +481,29 @@ async fn main() -> Result<()> {
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
-                            if let Some(config) = config.take() {
-                                app.transcript =
-                                    format!("> {}\n\n", sanitize_terminal_text(&prompt));
+                            if prompt_tx.send(prompt.clone()).is_ok() {
+                                app.transcript.push_str(&format!(
+                                    "> {}\n\n",
+                                    sanitize_terminal_text(&prompt)
+                                ));
                                 app.state = RunState::Running;
                                 app.status = "Starting agent…".to_owned();
                                 app.follow_output();
-                                let (sender, receiver) = mpsc::unbounded_channel();
-                                event_rx = Some(receiver);
-                                run_task = Some(tokio::spawn(async move {
-                                    let mut sink = |event| {
-                                        sender.send(event).map_err(|_| {
-                                            anyhow::anyhow!("TUI event receiver closed")
-                                        })
-                                    };
-                                    pi_core::run(config, prompt, &mut sink).await
-                                }));
+                                app.prompt.clear();
+                                app.cursor = 0;
+                            } else {
+                                app.state = RunState::Unavailable;
+                                app.status =
+                                    "Session unavailable · press Esc or q to close".to_owned();
                             }
                         }
                         Action::Cancel => {
-                            if let Some(task) = run_task.take() {
-                                task.abort();
-                                let _ = task.await;
+                            if cancel_tx.send_replace(CancelCommand::User)
+                                != CancelCommand::Shutdown
+                            {
+                                app.state = RunState::Cancelling;
+                                app.status = "Interrupting current request…".to_owned();
                             }
-                            event_rx = None;
-                            app.state = RunState::Interrupted;
-                            app.status = "Interrupted · press Esc or q to close".to_owned();
                         }
                         Action::None => {}
                     }
@@ -324,24 +519,113 @@ async fn main() -> Result<()> {
 
         tokio::select! {
             _ = ticker.tick() => {}
-            event = async {
-                match event_rx.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            event = event_rx.recv(), if events_open => {
                 if let Some(event) = event {
-                    app.handle_agent_event(event);
+                    app.handle_worker_event(event);
+                } else {
+                    events_open = false;
+                    app.state = RunState::Unavailable;
+                    app.status = "Session unavailable · press Esc or q to close".to_owned();
                 }
             }
         }
     }
 
-    if let Some(task) = run_task.take() {
-        task.abort();
+    cancel_tx.send_replace(CancelCommand::Shutdown);
+    drop(prompt_tx);
+    drop(cancel_tx);
+    if let Some(task) = worker.take() {
         let _ = task.await;
     }
     Ok(())
+}
+
+async fn run_session_worker(
+    mut session: AgentSession,
+    settings: SessionSettings,
+    mut prompt_rx: mpsc::UnboundedReceiver<String>,
+    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    event_tx: mpsc::UnboundedSender<UiEvent>,
+) -> Result<()> {
+    while let Some(prompt) = prompt_rx.recv().await {
+        let sink_tx = event_tx.clone();
+        let mut sink = move |event| {
+            sink_tx
+                .send(UiEvent::Agent(event))
+                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+        };
+        let outcome = tokio::select! {
+            result = session.prompt(prompt, &mut sink) => PromptOutcome::Finished(result),
+            command = cancel_rx.changed() => PromptOutcome::Cancelled(
+                if command.is_ok() { *cancel_rx.borrow() } else { CancelCommand::Shutdown }
+            ),
+        };
+        drop(sink);
+
+        match outcome {
+            PromptOutcome::Finished(Ok(())) => {
+                event_tx
+                    .send(UiEvent::PromptFinished {
+                        error: None,
+                        previous_session_id: None,
+                        session_id: None,
+                    })
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            }
+            PromptOutcome::Finished(Err(error)) => {
+                let message = format!("{error:#}");
+                let previous_session_id = session.session_id().map(|id| id.to_string());
+                let id = reset_session(&mut session, &settings, &event_tx)?;
+                event_tx
+                    .send(UiEvent::PromptFinished {
+                        error: Some(message),
+                        previous_session_id,
+                        session_id: id,
+                    })
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            }
+            PromptOutcome::Cancelled(CancelCommand::User | CancelCommand::Idle) => {
+                let previous_session_id = session.session_id().map(|id| id.to_string());
+                let id = reset_session(&mut session, &settings, &event_tx)?;
+                event_tx
+                    .send(UiEvent::Interrupted {
+                        previous_session_id,
+                        session_id: id,
+                    })
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            }
+            PromptOutcome::Cancelled(CancelCommand::Shutdown) => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+enum PromptOutcome {
+    Finished(Result<()>),
+    Cancelled(CancelCommand),
+}
+
+fn reset_session(
+    session: &mut AgentSession,
+    settings: &SessionSettings,
+    event_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> Result<Option<String>> {
+    let previous_session_id = session.session_id().map(|id| id.to_string());
+    match settings.create_session() {
+        Ok(fresh) => {
+            let id = fresh.session_id().map(|id| id.to_string());
+            *session = fresh;
+            Ok(id)
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = event_tx.send(UiEvent::SessionUnavailable {
+                message,
+                previous_session_id,
+            });
+            Err(error)
+        }
+    }
 }
 
 enum Action {
@@ -355,6 +639,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match app.state {
             RunState::Running => Action::Cancel,
+            RunState::Cancelling => Action::None,
             _ => Action::Quit,
         };
     }
@@ -426,7 +711,19 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             _ => Action::None,
         },
-        RunState::Finished | RunState::Failed | RunState::Interrupted => match key.code {
+        RunState::Cancelling => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::Quit,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        },
+        RunState::Unavailable => match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::Quit,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
@@ -446,7 +743,12 @@ fn draw(app: &App, width: u16, height: u16) -> Result<()> {
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
     let output_rows = usize::from(safe_height.saturating_sub(5).max(1));
-    let header = format!(" Pi · {} / {} ", app.provider_label, app.model_label);
+    let api = app
+        .api_label
+        .as_deref()
+        .map(|api| format!(" · {api}"))
+        .unwrap_or_default();
+    let header = format!(" Pi · {}{} · {} ", app.provider_label, api, app.model_label);
     queue!(
         stdout,
         Clear(ClearType::All),
@@ -593,25 +895,60 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
-fn provider_api_key(provider: ProviderKind) -> Result<String> {
+fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> String {
+    if let Some(value) = explicit {
+        return value;
+    }
     // Use the environment names already declared by the provider catalog.
     // Providers that authenticate through ambient cloud credentials may have
     // no API-key environment names, so an empty key is passed through for the
     // core adapter to validate against the selected API.
     for variable in provider.api_key_env() {
         if let Ok(value) = env::var(variable) {
-            return Ok(value);
+            return value;
         }
     }
     if let Ok(value) = env::var("PI_API_KEY") {
-        return Ok(value);
+        return value;
     }
-    if provider.api_key_env().is_empty() {
-        return Ok(String::new());
+    String::new()
+}
+
+fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {
+    let spec = all_providers()
+        .iter()
+        .find(|spec| spec.id == provider.id())
+        .with_context(|| {
+            format!(
+                "provider {} is missing from the provider catalog",
+                provider.id()
+            )
+        })?;
+    if spec.chat_apis.is_empty() {
+        bail!("provider {} does not expose a chat API", provider.id());
     }
-    bail!(
-        "set {} or PI_API_KEY for {}",
-        provider.api_key_env().join(" or "),
-        provider.name()
-    )
+    if let Some(api) = api {
+        if !spec.chat_apis.contains(&api) {
+            bail!(
+                "provider {} does not use {api}; choose from {}",
+                provider.id(),
+                spec.chat_apis
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    } else if spec.chat_apis.len() > 1 {
+        bail!(
+            "provider {} exposes multiple native chat APIs; select one with --api: {}",
+            provider.id(),
+            spec.chat_apis
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
 }

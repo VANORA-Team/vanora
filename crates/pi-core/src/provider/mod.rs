@@ -2,11 +2,14 @@
 
 mod anthropic;
 mod azure_responses;
+mod bedrock;
 mod catalog;
 mod completions;
 mod google_genai;
+mod google_vertex;
 mod mistral;
 mod openai;
+mod pi_messages;
 
 use std::str::FromStr;
 
@@ -18,11 +21,14 @@ use crate::{
     provider::{
         anthropic::AnthropicProvider,
         azure_responses::AzureOpenAiResponsesProvider,
+        bedrock::BedrockProvider,
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
         google_genai::GoogleGenAiProvider,
+        google_vertex::GoogleVertexProvider,
         mistral::MistralProvider,
         openai::OpenAiProvider,
+        pi_messages::PiMessagesProvider,
     },
 };
 
@@ -65,9 +71,12 @@ pub(crate) enum ProviderClient {
     OpenAiResponses(OpenAiProvider),
     OpenAiCompletions(OpenAiCompletionsProvider),
     AzureResponses(AzureOpenAiResponsesProvider),
+    Bedrock(BedrockProvider),
     Anthropic(AnthropicProvider),
     GoogleGenAi(GoogleGenAiProvider),
+    GoogleVertex(GoogleVertexProvider),
     Mistral(MistralProvider),
+    PiMessages(PiMessagesProvider),
 }
 
 impl ProviderClient {
@@ -77,6 +86,8 @@ impl ProviderClient {
         model: &str,
         api_key: String,
         base_url: Option<String>,
+        google_cloud_project: Option<String>,
+        google_cloud_location: Option<String>,
     ) -> Result<Self> {
         let api = match requested_api {
             Some(api) if kind.0.chat_apis.contains(&api) => api,
@@ -101,44 +112,74 @@ impl ProviderClient {
             .base_url
             .map(str::to_owned)
             .or_else(|| default_base_url(api).map(str::to_owned));
-        let base_url = normalize_base_url(base_url.or(default_url), api)?;
+        let base_url = if matches!(api, ChatApi::GoogleVertex | ChatApi::BedrockConverseStream) {
+            base_url.or(default_url)
+        } else {
+            Some(normalize_base_url(base_url.or(default_url), api)?)
+        };
         let provider = match api {
             ChatApi::OpenAiResponses => Self::OpenAiResponses(OpenAiProvider {
                 client,
                 model: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("OpenAI Responses has a registered endpoint"),
                 api_key,
             }),
             ChatApi::OpenAiCompletions => Self::OpenAiCompletions(OpenAiCompletionsProvider {
                 client,
                 model: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("OpenAI Completions has a registered endpoint"),
                 api_key,
             }),
             ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
                 client,
                 model: model.to_owned(),
                 deployment_name: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("Azure Responses requires an endpoint"),
                 api_version: "v1".to_owned(),
                 api_key,
             }),
+            ChatApi::BedrockConverseStream => Self::Bedrock(BedrockProvider::new(
+                model,
+                base_url,
+                if api_key.is_empty() {
+                    None
+                } else {
+                    Some(api_key)
+                },
+                None,
+                None,
+            )),
             ChatApi::AnthropicMessages => Self::Anthropic(AnthropicProvider {
                 client,
                 model: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("Anthropic has a registered endpoint"),
                 api_key,
             }),
             ChatApi::GoogleGenerativeAi => Self::GoogleGenAi(GoogleGenAiProvider {
                 client,
                 model: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("Google Generative AI has a default endpoint"),
                 api_key,
             }),
+            ChatApi::GoogleVertex => Self::GoogleVertex(GoogleVertexProvider::new(
+                client,
+                model.to_owned(),
+                api_key,
+                base_url,
+                google_cloud_project,
+                google_cloud_location,
+            )?),
             ChatApi::MistralConversations => Self::Mistral(MistralProvider {
                 client,
                 model: model.to_owned(),
-                base_url,
+                base_url: base_url.expect("Mistral has a registered endpoint"),
+                api_key,
+            }),
+            ChatApi::PiMessages => Self::PiMessages(PiMessagesProvider {
+                client,
+                provider: kind.id().to_owned(),
+                model: model.to_owned(),
+                base_url: base_url.expect("Pi Messages has a registered endpoint"),
                 api_key,
             }),
             other => bail!("Pi API {other} is registered but its Rust adapter is not wired yet"),
@@ -166,9 +207,12 @@ impl ProviderClient {
             Self::AzureResponses(provider) => {
                 provider.complete(model, system, tools, on_text).await
             }
+            Self::Bedrock(provider) => provider.complete(model, system, tools, on_text).await,
             Self::Anthropic(provider) => provider.complete(model, system, tools, on_text).await,
             Self::GoogleGenAi(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::GoogleVertex(provider) => provider.complete(model, system, tools, on_text).await,
             Self::Mistral(provider) => provider.complete(model, system, tools, on_text).await,
+            Self::PiMessages(provider) => provider.complete(model, system, tools, on_text).await,
         }
     }
 }
@@ -179,11 +223,11 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
         ChatApi::AnthropicMessages => Some("https://api.anthropic.com"),
         ChatApi::GoogleGenerativeAi => Some("https://generativelanguage.googleapis.com/v1beta"),
         ChatApi::MistralConversations => Some("https://api.mistral.ai"),
+        ChatApi::PiMessages => Some("https://radius.pi.dev"),
         ChatApi::AzureOpenAiResponses
         | ChatApi::OpenAiCodexResponses
-        | ChatApi::BedrockConverseStream
         | ChatApi::GoogleVertex
-        | ChatApi::PiMessages => None,
+        | ChatApi::BedrockConverseStream => None,
     }
 }
 
