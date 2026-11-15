@@ -885,6 +885,17 @@ impl OpenAiCodexResponsesProvider {
         account_id: &str,
         session_id: Option<&str>,
     ) -> Arc<Mutex<CodexWebSocketState>> {
+        // Pi only caches a WebSocket when the caller supplied a session ID.
+        // Without one it creates a fresh request ID and closes that socket at
+        // the end of the call; sharing the `None` cache entry would accidentally
+        // reuse both the connection and its request ID across unrelated calls.
+        if session_id.is_none() {
+            return Arc::new(Mutex::new(CodexWebSocketState {
+                session_id: next_codex_session_id(),
+                ..CodexWebSocketState::default()
+            }));
+        }
+
         let key = CodexWebSocketCacheKey {
             provider_key: self.api_key.as_ptr() as usize,
             credential_fingerprint: Sha256::digest(api_key.as_bytes()).into(),
@@ -1419,32 +1430,58 @@ fn codex_duration_from_millis(milliseconds: f64) -> Option<Duration> {
 }
 
 fn codex_retry_after_http_date(value: &str) -> Option<Duration> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1_i64,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
+        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<i64>().ok()?;
+            let month = codex_http_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<i64>().ok()?,
+                codex_http_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<i64>().ok()?,
+            codex_http_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
+        )
     };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut time_parts = parts.next()?.split(':');
+
+    let mut time_parts = time.split(':');
     let hour = time_parts.next()?.parse::<i64>().ok()?;
     let minute = time_parts.next()?.parse::<i64>().ok()?;
     let second = time_parts.next()?.parse::<i64>().ok()?;
-    if parts.next()? != "GMT"
-        || parts.next().is_some()
-        || time_parts.next().is_some()
+    if time_parts.next().is_some()
         || !(1601..=9999).contains(&year)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
@@ -1471,6 +1508,24 @@ fn codex_retry_after_http_date(value: &str) -> Option<Duration> {
         .ok()?
         .as_secs_f64();
     codex_duration_from_millis(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+fn codex_http_month(value: &str) -> Option<i64> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
 }
 
 fn codex_sse_fallback_active(session_id: Option<&str>) -> bool {
