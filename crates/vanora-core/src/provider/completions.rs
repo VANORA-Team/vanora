@@ -201,6 +201,19 @@ impl OpenAiCompletionsProvider {
             .api_key
             .as_ref()
             .map_or(self.api_key.as_str(), |value| value.expose_secret());
+        let api_key = if api_key.is_empty() {
+            if has_nonempty_auth_header(options) {
+                // Pi initializes the OpenAI SDK with this fallback when a
+                // caller supplies proxy authentication through custom headers.
+                // A caller Authorization header overrides it; Cloudflare's
+                // cf-aig-authorization header is sent alongside it.
+                "unused"
+            } else {
+                bail!("No API key for provider: {}", self.provider);
+            }
+        } else {
+            api_key
+        };
         let headers = completions_headers(
             &self.provider,
             &self.base_url,
@@ -333,6 +346,18 @@ impl OpenAiCompletionsProvider {
             response_id,
         })
     }
+}
+
+fn has_nonempty_auth_header(options: &ProviderRequestOptions) -> bool {
+    options.headers.as_ref().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            (name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("cf-aig-authorization"))
+                && value
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
+    })
 }
 
 fn completions_tool_choice(choice: &ToolChoice) -> Value {
