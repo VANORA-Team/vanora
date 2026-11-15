@@ -6,7 +6,8 @@
 //! the model to generate free-form output.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -215,27 +216,31 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
         let response = match builder.send().await {
             Ok(response) => response,
             Err(error) => {
-                // pi-ai retries HTTP errors and explicit request timeouts. Other
-                // transport failures are ordinary fetch errors and are returned.
-                if error.is_timeout() && request.options.timeout.is_some() && !error.is_builder() {
-                    let message = timeout_message(request.options.timeout, &error);
-                    if retry_index >= max_retries {
-                        return Err(message);
-                    }
-                    retry_sleep(retry_index, None, request.options.max_retry_delay, &message)
-                        .await?;
-                    retry_index += 1;
-                    continue;
+                // pi-ai retries fetch failures without an HTTP status, including
+                // connection failures and timeouts.
+                let message = if error.is_timeout() && request.options.timeout.is_some() {
+                    timeout_message(request.options.timeout, &error)
+                } else {
+                    error.to_string()
+                };
+                if retry_index >= max_retries {
+                    return Err(message);
                 }
-                return Err(error.to_string());
+                retry_sleep(retry_index, None, request.options.max_retry_delay, &message).await?;
+                retry_index += 1;
+                continue;
             }
         };
 
         if response.status().is_success() {
             let body = match response.text().await {
                 Ok(body) => body,
-                Err(error) if error.is_timeout() && request.options.timeout.is_some() => {
-                    let message = timeout_message(request.options.timeout, &error);
+                Err(error) => {
+                    let message = if error.is_timeout() && request.options.timeout.is_some() {
+                        timeout_message(request.options.timeout, &error)
+                    } else {
+                        format!("read {LABEL} response: {error}")
+                    };
                     if retry_index >= max_retries {
                         return Err(message);
                     }
@@ -244,10 +249,20 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
                     retry_index += 1;
                     continue;
                 }
-                Err(error) => return Err(format!("read {LABEL} response: {error}")),
             };
-            return serde_json::from_str(&body)
-                .map_err(|error| format!("parse {LABEL} response: {error}"));
+            match serde_json::from_str(&body) {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let message = format!("parse {LABEL} response: {error}");
+                    if retry_index >= max_retries {
+                        return Err(message);
+                    }
+                    retry_sleep(retry_index, None, request.options.max_retry_delay, &message)
+                        .await?;
+                    retry_index += 1;
+                }
+            }
+            continue;
         }
 
         let status = response.status();
@@ -256,11 +271,15 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
             .headers()
             .get("x-should-retry")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase);
+            .map(str::to_owned);
         let body = match response.text().await {
             Ok(body) => body,
-            Err(error) if error.is_timeout() && request.options.timeout.is_some() => {
-                let message = timeout_message(request.options.timeout, &error);
+            Err(error) => {
+                let message = if error.is_timeout() && request.options.timeout.is_some() {
+                    timeout_message(request.options.timeout, &error)
+                } else {
+                    error.to_string()
+                };
                 if retry_index >= max_retries {
                     return Err(message);
                 }
@@ -268,7 +287,6 @@ async fn post(request: &RequestContext<'_>, path: &str, payload: Value) -> Resul
                 retry_index += 1;
                 continue;
             }
-            Err(error) => return Err(error.to_string()),
         };
 
         let message = format_http_error(status, &body);
@@ -423,7 +441,11 @@ async fn retry_sleep(
 ) -> Result<(), String> {
     let delay = server_delay.unwrap_or_else(|| {
         let seconds = (0.5 * 2_f64.powi(retry_index.min(4) as i32)).min(8.0);
-        Duration::from_secs_f64(seconds)
+        let mut hasher = RandomState::new().build_hasher();
+        retry_index.hash(&mut hasher);
+        SystemTime::now().hash(&mut hasher);
+        let jitter = (hasher.finish() as f64 / u64::MAX as f64) * 0.25;
+        Duration::from_secs_f64(seconds * (1.0 - jitter))
     });
     let max_delay = configured_max_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
     if server_delay.is_some() && !max_delay.is_zero() && delay > max_delay {
@@ -725,7 +747,7 @@ async fn render_prompt(request: &RequestContext<'_>, content: &str) -> Result<St
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{LABEL} did not return a prompt"))?;
     if let Some(prompt) = prompt.strip_suffix("<think>") {
-        Ok(format!("{prompt}<think></think>"))
+        Ok(format!("{prompt}</think>"))
     } else {
         Ok(prompt.to_owned())
     }
