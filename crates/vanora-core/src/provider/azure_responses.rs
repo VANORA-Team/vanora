@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,12 +18,15 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    ClientAttribution, ClientIdentity, ProviderCallContext, ProviderRequestOptions,
-    ProviderResponse, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::{check_response, openai_responses_usage};
+use super::openai_responses_usage;
+
+const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 /// Azure OpenAI Responses API client.
 ///
@@ -178,42 +181,18 @@ impl AzureOpenAiResponsesProvider {
         let defaults = azure_request_headers(&base_url, api_key, options.identity.as_ref())?;
         let body =
             serde_json::to_vec(&request_body).context("encode Azure OpenAI Responses request")?;
-        let mut request_builder = self.client.post(endpoint).body(body);
-        if let Some(timeout_ms) = options.timeout_ms {
-            request_builder = request_builder.timeout(Duration::from_millis(timeout_ms));
-        }
-        let mut request = request_builder
-            .build()
-            .context("build Azure OpenAI Responses request")?;
-        apply_azure_request_headers(request.headers_mut(), defaults, options.headers.as_ref())?;
-        let send = self.client.execute(request);
-        let response = if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
-                response = send => response,
-            }
-        } else {
-            send.await
-        }
-        .context("send Azure OpenAI Responses request")?;
-        let metadata = ProviderResponse {
-            status: response.status().as_u16(),
-            headers: response
-                .headers()
-                .iter()
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_owned(), value.to_owned()))
-                })
-                .collect(),
-        };
+        let response =
+            send_azure_responses_request(&self.client, &endpoint, &defaults, &body, options)
+                .await?;
+        let metadata = response.metadata();
         if let Some(hook) = options.on_response.as_ref() {
             hook(&metadata, &call_context).await?;
         }
-        let response = check_response(response).await?;
+        if !(200..300).contains(&response.status()) {
+            let status = response.status();
+            let response_body = response.read_all_body(options.signal.as_ref()).await?;
+            bail!("provider returned HTTP {status}: {response_body}");
+        }
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
         let mut text_delta_indexes = BTreeSet::<usize>::new();
@@ -432,16 +411,356 @@ impl AzureOpenAiResponsesProvider {
     }
 }
 
+enum AzureResponsesResponse {
+    Reqwest(Response),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: Option<Instant>,
+    },
+}
+
+impl AzureResponsesResponse {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Reqwest(response) => response.status().as_u16(),
+            Self::Injected { response, .. } => response.metadata.status,
+        }
+    }
+
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+            Self::Injected { response, .. } => response.metadata.clone(),
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Reqwest(response) => response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            Self::Injected { response, .. } => response
+                .metadata
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    fn is_retryable(&self) -> bool {
+        if (200..300).contains(&self.status()) {
+            return false;
+        }
+        match self.header("x-should-retry").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => matches!(self.status(), 408 | 409 | 429) || self.status() >= 500,
+        }
+    }
+
+    async fn next_chunk(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<Vec<u8>>> {
+        let next = async {
+            match self {
+                Self::Reqwest(response) => response
+                    .chunk()
+                    .await
+                    .context("read Azure OpenAI Responses stream")
+                    .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+                Self::Injected { response, deadline } => {
+                    let next = response.body.next_chunk();
+                    let chunk = if let Some(deadline) = deadline {
+                        tokio::time::timeout_at((*deadline).into(), next)
+                            .await
+                            .context("Azure OpenAI Responses stream timed out")?
+                    } else {
+                        next.await
+                    };
+                    chunk
+                        .transpose()
+                        .context("read injected Azure OpenAI Responses stream")
+                }
+            }
+        };
+        match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                chunk = next => chunk,
+            },
+            None => next.await,
+        }
+    }
+
+    async fn read_all_body(&mut self, signal: Option<&crate::CancellationToken>) -> Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk(signal).await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+async fn send_azure_responses_request(
+    client: &Client,
+    endpoint: &Url,
+    defaults: &HeaderMap,
+    body: &[u8],
+    options: &ProviderRequestOptions,
+) -> Result<AzureResponsesResponse> {
+    let timeout = options.timeout_ms.map(Duration::from_millis);
+    let max_retries = options.max_retries.unwrap_or_default();
+    let mut retry_index = 0;
+
+    loop {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            bail!("Azure OpenAI Responses request was aborted");
+        }
+
+        let mut request_builder = client.post(endpoint.clone()).body(body.to_vec());
+        if let Some(timeout) = timeout {
+            request_builder = request_builder.timeout(timeout);
+        }
+        let mut request = request_builder
+            .build()
+            .context("build Azure OpenAI Responses request")?;
+        apply_azure_request_headers(
+            request.headers_mut(),
+            defaults.clone(),
+            options.headers.as_ref(),
+        )?;
+        let started_at = Instant::now();
+        let (attempt, retryable_send_error) = if let Some(transport) =
+            options.http_transport.as_ref()
+        {
+            let mut wire_headers = BTreeMap::new();
+            for (name, value) in request.headers() {
+                wire_headers.insert(
+                    name.as_str().to_owned(),
+                    value
+                        .to_str()
+                        .with_context(|| format!("invalid Azure OpenAI Responses header {name}"))?
+                        .to_owned(),
+                );
+            }
+            let http_request = ProviderHttpRequest {
+                method: ProviderHttpMethod::Post,
+                url: request.url().to_string(),
+                headers: wire_headers,
+                body: Some(body.to_vec()),
+                timeout_ms: options.timeout_ms,
+            };
+            let send = transport.send(http_request);
+            let send = async {
+                if let Some(timeout) = timeout {
+                    tokio::time::timeout(timeout, send)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Azure OpenAI Responses request timed out"))?
+                } else {
+                    send.await
+                }
+            };
+            let send_result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    result = send => result,
+                },
+                None => send.await,
+            };
+            (
+                send_result.map(|response| AzureResponsesResponse::Injected {
+                    response,
+                    deadline: timeout.and_then(|timeout| started_at.checked_add(timeout)),
+                }),
+                true,
+            )
+        } else {
+            let send = client.execute(request);
+            let send_result = match options.signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    result = send => result,
+                },
+                None => send.await,
+            };
+            let retryable = send_result.as_ref().is_err_and(|error| !error.is_builder());
+            (
+                send_result
+                    .context("send Azure OpenAI Responses request")
+                    .map(AzureResponsesResponse::Reqwest),
+                retryable,
+            )
+        };
+
+        match attempt {
+            Ok(response) if response.is_retryable() && retry_index < max_retries => {
+                let delay = azure_retry_delay(&response, retry_index, options)?;
+                retry_index += 1;
+                drop(response);
+                sleep_azure_retry(delay, options.signal.as_ref()).await?;
+            }
+            Ok(response) => return Ok(response),
+            Err(error) if retryable_send_error && retry_index < max_retries => {
+                let delay = azure_backoff_delay(retry_index);
+                retry_index += 1;
+                sleep_azure_retry(delay, options.signal.as_ref()).await?;
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn azure_retry_delay(
+    response: &AzureResponsesResponse,
+    retry_index: u32,
+    options: &ProviderRequestOptions,
+) -> Result<Duration> {
+    let requested_ms = response
+        .header("retry-after-ms")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .or_else(|| {
+            response.header("retry-after").and_then(|value| {
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| seconds.is_finite())
+                    .map(|seconds| seconds * 1000.0)
+                    .or_else(|| parse_azure_retry_date_ms(&value))
+            })
+        });
+    if let Some(requested_ms) = requested_ms {
+        let max_delay_ms = options
+            .max_retry_delay_ms
+            .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
+        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+            bail!(
+                "server requested {}s retry delay (max: {}s)",
+                (requested_ms / 1000.0).ceil() as u64,
+                max_delay_ms.div_ceil(1000)
+            );
+        }
+        return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
+    }
+    Ok(azure_backoff_delay(retry_index))
+}
+
+fn azure_backoff_delay(retry_index: u32) -> Duration {
+    let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
+    let clock_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let jitter_fraction = f64::from(clock_nanos % 250_000_000) / 1_000_000_000.0;
+    Duration::from_millis((base_ms * (1.0 - jitter_fraction)).ceil() as u64)
+}
+
+fn parse_azure_retry_date_ms(value: &str) -> Option<f64> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1_i64,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut time_parts = parts.next()?.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts.next()?.parse::<i64>().ok()?;
+    if parts.next()? != "GMT"
+        || time_parts.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
+    let year_of_era = year_adjusted - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let target_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+}
+
+async fn sleep_azure_retry(
+    duration: Duration,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<()> {
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+            _ = tokio::time::sleep(duration) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }
+    }
+}
+
 /// Reads SSE frames one at a time so async provider event hooks run before the
 /// adapter normalizes each parsed Responses event.
 struct AzureResponsesSseReader {
-    response: Response,
+    response: AzureResponsesResponse,
     buffer: Vec<u8>,
     finished: bool,
 }
 
 impl AzureResponsesSseReader {
-    fn new(response: Response) -> Self {
+    fn new(response: AzureResponsesResponse) -> Self {
         Self {
             response,
             buffer: Vec::new(),
@@ -467,12 +786,7 @@ impl AzureResponsesSseReader {
                 self.buffer.clear();
                 return Ok(azure_sse_frame_data(&frame));
             }
-            match self
-                .response
-                .chunk()
-                .await
-                .context("read Azure OpenAI Responses stream")?
-            {
+            match self.response.next_chunk(None).await? {
                 Some(chunk) => self.buffer.extend_from_slice(&chunk),
                 None => self.finished = true,
             }
