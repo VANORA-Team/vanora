@@ -26,8 +26,8 @@ use crate::{
 };
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_READ_LINES: usize = 2_000;
+const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
@@ -41,7 +41,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read",
-            description: "Read a text file in the working directory. Optionally choose a 1-based starting line and line limit.",
+            description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.",
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
         },
         ToolSpec {
@@ -607,38 +607,148 @@ fn error_result(message: String) -> ToolResult {
 
 async fn read_file(input: &Value, root: &Path) -> Result<String> {
     let path = existing_path(root, string_arg(input, "path")?)?;
-    let size = fs::metadata(&path)
-        .await
-        .with_context(|| format!("inspect {}", path.display()))?
-        .len();
-    if size > MAX_READ_BYTES as u64 {
-        bail!("file is larger than {MAX_READ_BYTES} bytes; use bash with a narrower command");
-    }
-    let content = fs::read_to_string(&path)
+    let content = fs::read(&path)
         .await
         .with_context(|| format!("read {} as UTF-8 text", path.display()))?;
-    if content.len() > MAX_READ_BYTES {
-        bail!("file is larger than {MAX_READ_BYTES} bytes; use bash with a narrower command");
-    }
+    let content = String::from_utf8_lossy(&content);
+    // JavaScript's String.split("\n") retains a final empty item after a trailing newline.
+    let lines = content.split('\n').collect::<Vec<_>>();
+    let total_file_lines = lines.len();
     let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1) as usize;
-    let limit = integer_arg(input, "limit")?
-        .unwrap_or(MAX_READ_LINES as u64)
-        .max(1)
-        .min(MAX_READ_LINES as u64) as usize;
-    let mut lines = content
-        .lines()
-        .enumerate()
-        .skip(offset - 1)
-        .take(limit + 1)
-        .peekable();
-    let mut output = String::new();
-    for (index, line) in lines.by_ref().take(limit) {
-        output.push_str(&format!("{}\t{}\n", index + 1, line));
+    let start_line = offset - 1;
+    if start_line >= total_file_lines {
+        bail!("Offset {offset} is beyond end of file ({total_file_lines} lines total)");
     }
-    if lines.peek().is_some() {
-        output.push_str("[read output truncated at the requested line limit]\n");
+
+    let end_line = integer_arg(input, "limit")?
+        .map(|limit| {
+            start_line
+                .saturating_add(limit as usize)
+                .min(total_file_lines)
+        })
+        .unwrap_or(total_file_lines);
+    let selected_content = lines[start_line..end_line].join("\n");
+    let truncation = truncate_read_head(&selected_content);
+    let start_line_display = start_line + 1;
+
+    if truncation.first_line_exceeds_limit {
+        return Ok(format!(
+            "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
+            format_size(truncation.first_line_bytes),
+            format_size(MAX_READ_OUTPUT_BYTES),
+            string_arg(input, "path")?,
+            MAX_READ_OUTPUT_BYTES,
+        ));
     }
-    Ok(output)
+
+    if truncation.truncated {
+        let end_line_display = start_line_display + truncation.output_lines - 1;
+        let next_offset = end_line_display + 1;
+        let notice = if truncation.by_lines {
+            format!(
+                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines}. Use offset={next_offset} to continue.]"
+            )
+        } else {
+            format!(
+                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines} ({} limit). Use offset={next_offset} to continue.]",
+                format_size(MAX_READ_OUTPUT_BYTES)
+            )
+        };
+        return Ok(format!("{}\n\n{notice}", truncation.content));
+    }
+
+    if let Some(limit) = integer_arg(input, "limit")? {
+        let user_end_line = start_line
+            .saturating_add(limit as usize)
+            .min(total_file_lines);
+        if user_end_line < total_file_lines {
+            let remaining = total_file_lines - user_end_line;
+            let next_offset = user_end_line + 1;
+            return Ok(format!(
+                "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
+                truncation.content
+            ));
+        }
+    }
+
+    Ok(truncation.content)
+}
+
+struct ReadTruncation {
+    content: String,
+    truncated: bool,
+    by_lines: bool,
+    output_lines: usize,
+    first_line_exceeds_limit: bool,
+    first_line_bytes: usize,
+}
+
+fn truncate_read_head(content: &str) -> ReadTruncation {
+    // Pi's splitLinesForCounting treats an empty string as zero lines and drops only a trailing
+    // empty item when counting. The untruncated content itself keeps any trailing newline.
+    let mut lines = if content.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect::<Vec<_>>()
+    };
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    let total_bytes = content.len();
+    if lines.len() <= MAX_READ_LINES && total_bytes <= MAX_READ_OUTPUT_BYTES {
+        return ReadTruncation {
+            content: content.to_owned(),
+            truncated: false,
+            by_lines: false,
+            output_lines: lines.len(),
+            first_line_exceeds_limit: false,
+            first_line_bytes: 0,
+        };
+    }
+
+    let first_line_bytes = lines.first().map_or(0, |line| line.len());
+    if first_line_bytes > MAX_READ_OUTPUT_BYTES {
+        return ReadTruncation {
+            content: String::new(),
+            truncated: true,
+            by_lines: false,
+            output_lines: 0,
+            first_line_exceeds_limit: true,
+            first_line_bytes,
+        };
+    }
+
+    let mut output_lines = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut by_lines = true;
+    for (index, line) in lines.iter().enumerate().take(MAX_READ_LINES) {
+        let line_bytes = line.len() + usize::from(index > 0);
+        if output_bytes + line_bytes > MAX_READ_OUTPUT_BYTES {
+            by_lines = false;
+            break;
+        }
+        output_lines.push(*line);
+        output_bytes += line_bytes;
+    }
+
+    ReadTruncation {
+        content: output_lines.join("\n"),
+        truncated: true,
+        by_lines,
+        output_lines: output_lines.len(),
+        first_line_exceeds_limit: false,
+        first_line_bytes,
+    }
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 async fn write_file(input: &Value, root: &Path) -> Result<String> {
