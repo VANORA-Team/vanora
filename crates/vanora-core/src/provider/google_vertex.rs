@@ -806,12 +806,13 @@ fn vertex_retry_delay(
     }
 
     if let Some(value) = vertex_response_header(response, "retry-after") {
-        let seconds = parse_float_prefix(&value);
-        let delay_ms = match seconds {
-            Some(seconds) if seconds.is_finite() => Some(seconds * 1_000.0),
-            _ => http_date_retry_delay_ms(&value),
+        let delay_ms = match parse_float_prefix(&value) {
+            // Pi validates a parsed numeric delay before checking finiteness,
+            // so positive Infinity exceeds the default server-delay limit.
+            Some(seconds) => Some(seconds * 1_000.0),
+            None => http_date_retry_delay_ms(&value),
         }
-        .filter(|delay_ms| delay_ms.is_finite());
+        .filter(|delay_ms| !delay_ms.is_nan());
         if let Some(delay_ms) = delay_ms {
             return checked_vertex_server_delay(delay_ms, max_retry_delay_ms);
         }
