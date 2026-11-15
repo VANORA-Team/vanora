@@ -624,7 +624,7 @@ impl DurableStore {
             match next {
                 TaskState::Terminal { outcome } => {
                     if !outcome.is_success() {
-                        cascade_abort_owned_children(transaction, id, None)?;
+                        cascade_abort_owned_children(transaction, id, None, seq)?;
                     }
                     task.state = if has_live_children(transaction, id)? {
                         TaskState::Completing { outcome }
@@ -649,7 +649,8 @@ impl DurableStore {
             if root.state.is_terminal() {
                 return Ok(0);
             }
-            cascade_abort(transaction, id, None)
+            let seq = next_seq(transaction)?;
+            cascade_abort(transaction, id, None, seq)
         })
     }
 
@@ -722,7 +723,7 @@ impl DurableStore {
 
             let seq = next_seq(transaction)?;
             for dependency in abort_ids {
-                cascade_abort(transaction, dependency, None)?;
+                cascade_abort(transaction, dependency, None, seq)?;
             }
             for (id, state) in &wake_records {
                 let mut task = load_task(transaction, *id)?;
@@ -734,59 +735,68 @@ impl DurableStore {
         })
     }
 
-    /// Recover invocations left `running` by a process exit. Call before
-    /// scheduling after startup; the store's owner lock ensures only one
-    /// process can perform recovery or claim work at a time.
+    /// Recover task invocations left by a process exit. Call before scheduling
+    /// after startup; the store's owner lock ensures only one process can
+    /// perform recovery or claim work at a time.
     pub fn recover_running_tasks(&self, restart_limit: u32) -> Result<usize> {
         if restart_limit == 0 {
             bail!("task restart limit must be positive");
         }
         self.transaction(|transaction| {
-            let mut statement = transaction
-                .prepare("SELECT record FROM tasks WHERE status = 'running' ORDER BY id")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            let mut running = Vec::new();
-            for row in rows {
-                running.push(decode::<TaskRecord>(&row?)?);
-            }
-            drop(statement);
-
+            let tasks = load_tasks_tx(transaction, None)?;
             let seq = next_seq(transaction)?;
             let mut recovered = 0;
-            for mut task in running {
-                let (checkpoint, wake) = match task.state.clone() {
-                    TaskState::Running { checkpoint, wake } => (checkpoint, wake),
-                    _ => continue,
-                };
-                task.restarts = task.restarts.saturating_add(1);
-                let exceeded_restart_limit = task.restarts >= restart_limit;
-                if exceeded_restart_limit {
-                    let outcome = TaskOutcome::Faulted {
-                        error: TaskOutcomeError {
-                            message: format!("task exceeded the restart limit ({restart_limit})"),
-                            detail: None,
-                        },
-                    };
-                    task.state = if has_live_children(transaction, task.id)? {
-                        TaskState::Completing { outcome }
-                    } else {
-                        task.ended_at_ms = Some(now_ms());
-                        TaskState::Terminal { outcome }
-                    };
-                } else if task.abandon_on_restart == Some(true) {
-                    task.abort_requested = true;
-                    task.abort_reason = Some("restart".to_owned());
-                    task.state = TaskState::Pending { checkpoint, wake };
-                } else {
-                    task.state = TaskState::Pending { checkpoint, wake };
+            let mut abort_roots = Vec::new();
+            let mut failed_roots = Vec::new();
+            for mut task in tasks {
+                if task.state.is_terminal() {
+                    continue;
                 }
-                let id = task.id;
-                let should_cascade = task.abort_requested || exceeded_restart_limit;
-                update_task(transaction, &task, seq)?;
-                if should_cascade {
-                    cascade_abort(transaction, id, Some("restart"))?;
+                let had_abort_mark = task.abort_requested;
+                let abandon = task.abandon_on_restart == Some(true) && !had_abort_mark;
+                match task.state.clone() {
+                    TaskState::Running { checkpoint, wake } => {
+                        task.restarts = task.restarts.saturating_add(1);
+                        let exceeded_restart_limit = task.restarts >= restart_limit;
+                        if exceeded_restart_limit {
+                            let outcome = TaskOutcome::Faulted {
+                                error: TaskOutcomeError {
+                                    message: format!(
+                                        "task exceeded the restart limit ({restart_limit})"
+                                    ),
+                                    detail: Some(serde_json::json!({
+                                        "reason": "restart_limit"
+                                    })),
+                                },
+                            };
+                            task.state = if has_live_children(transaction, task.id)? {
+                                TaskState::Completing { outcome }
+                            } else {
+                                task.ended_at_ms = Some(now_ms());
+                                TaskState::Terminal { outcome }
+                            };
+                            failed_roots.push(task.id);
+                        } else {
+                            task.state = TaskState::Pending { checkpoint, wake };
+                            if had_abort_mark || abandon {
+                                abort_roots
+                                    .push((task.id, if abandon { Some("restart") } else { None }));
+                            }
+                        }
+                        update_task(transaction, &task, seq)?;
+                        recovered += 1;
+                    }
+                    _ if had_abort_mark || abandon => {
+                        abort_roots.push((task.id, if abandon { Some("restart") } else { None }));
+                    }
+                    _ => {}
                 }
-                recovered += 1;
+            }
+            for (id, reason) in abort_roots {
+                cascade_abort(transaction, id, reason, seq)?;
+            }
+            for id in failed_roots {
+                cascade_abort_owned_children(transaction, id, None, seq)?;
             }
             settle_completing_tasks_all(transaction, seq)?;
             Ok(recovered)
@@ -1180,15 +1190,17 @@ fn cascade_abort(
     transaction: &Transaction<'_>,
     root: DurableTaskId,
     abort_reason: Option<&str>,
+    seq: i64,
 ) -> Result<usize> {
     let tasks = load_tasks_tx(transaction, None)?;
-    cascade_abort_from(transaction, &tasks, vec![root], abort_reason)
+    cascade_abort_from(transaction, &tasks, vec![root], abort_reason, seq)
 }
 
 fn cascade_abort_owned_children(
     transaction: &Transaction<'_>,
     owner: DurableTaskId,
     abort_reason: Option<&str>,
+    seq: i64,
 ) -> Result<usize> {
     let tasks = load_tasks_tx(transaction, None)?;
     let children = tasks
@@ -1196,7 +1208,7 @@ fn cascade_abort_owned_children(
         .filter(|task| task.owner == Some(owner) && !task.background && !task.state.is_terminal())
         .map(|task| task.id)
         .collect();
-    cascade_abort_from(transaction, &tasks, children, abort_reason)
+    cascade_abort_from(transaction, &tasks, children, abort_reason, seq)
 }
 
 fn cascade_abort_from(
@@ -1204,11 +1216,11 @@ fn cascade_abort_from(
     tasks: &[TaskRecord],
     roots: Vec<DurableTaskId>,
     abort_reason: Option<&str>,
+    seq: i64,
 ) -> Result<usize> {
     let mut pending = roots;
     let mut seen = std::collections::HashSet::new();
     let mut changed = 0;
-    let seq = next_seq(transaction)?;
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
