@@ -1,12 +1,13 @@
 //! Native Amazon Bedrock ConverseStream adapter.
 
-use std::{collections::BTreeMap, env, fmt::Display};
+use std::{collections::BTreeMap, env};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_bedrockruntime::{
     Client,
     config::{Credentials, SharedCredentialsProvider, Token},
+    operation::RequestId,
     types::{
         ContentBlock, ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput,
         InferenceConfiguration, Message as BedrockMessage, StopReason, SystemContentBlock, Tool,
@@ -86,6 +87,7 @@ impl BedrockProvider {
             .send()
             .await
             .map_err(|error| format_bedrock_error(&error))?;
+        let response_id = RequestId::request_id(&response).map(str::to_owned);
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
         let mut stop_reason: Option<StopReason> = None;
@@ -106,16 +108,34 @@ impl BedrockProvider {
                     }
                 }
                 ConverseStreamOutput::ContentBlockStart(event) => {
-                    if let Some(ContentBlockStart::ToolUse(tool_use)) = event.start() {
-                        let index = event.content_block_index();
-                        tool_calls.insert(
-                            index,
-                            PartialToolCall {
-                                id: normalize_tool_call_id(tool_use.tool_use_id()),
-                                name: tool_use.name().to_owned(),
-                                arguments: String::new(),
-                            },
-                        );
+                    match event.start() {
+                        Some(ContentBlockStart::ToolUse(tool_use)) => {
+                            let index = event.content_block_index();
+                            if tool_calls
+                                .insert(
+                                    index,
+                                    PartialToolCall {
+                                        id: normalize_tool_call_id(tool_use.tool_use_id()),
+                                        name: tool_use.name().to_owned(),
+                                        arguments: String::new(),
+                                    },
+                                )
+                                .is_some()
+                            {
+                                bail!("Bedrock reopened tool-use content block {index}");
+                            }
+                        }
+                        // The shared provider-independent message format currently has no
+                        // representation for image or reasoning content blocks. Failing here
+                        // avoids silently dropping content that may be needed on later turns.
+                        Some(ContentBlockStart::Image(_)) => bail!(
+                            "Bedrock image output blocks are unsupported by the shared message format"
+                        ),
+                        Some(ContentBlockStart::ToolResult(_)) => {
+                            bail!("Bedrock returned a tool-result block in an assistant response")
+                        }
+                        Some(_) => bail!("Bedrock returned an unsupported content-block start"),
+                        None => {}
                     }
                 }
                 ConverseStreamOutput::ContentBlockDelta(event) => {
@@ -131,9 +151,16 @@ impl BedrockProvider {
                             })?;
                             partial.arguments.push_str(delta.input());
                         }
-                        // Thinking and image deltas cannot be represented by the
-                        // current provider-independent Message/Completion types.
-                        _ => {}
+                        // These content types cannot be represented by the current shared
+                        // Message/Completion API. Do not fabricate text/tool data for them.
+                        Some(ContentBlockDelta::ReasoningContent(_)) => bail!(
+                            "Bedrock thinking blocks are unsupported by the shared message format"
+                        ),
+                        Some(ContentBlockDelta::Image(_)) => bail!(
+                            "Bedrock image output blocks are unsupported by the shared message format"
+                        ),
+                        Some(_) => bail!("Bedrock returned an unsupported content-block delta"),
+                        None => bail!("Bedrock returned a content-block delta without content"),
                     }
                 }
                 ConverseStreamOutput::MessageStop(event) => {
@@ -141,32 +168,47 @@ impl BedrockProvider {
                 }
                 ConverseStreamOutput::Metadata(event) => {
                     if let Some(raw_usage) = event.usage() {
-                        let reported_input_tokens = u64::try_from(raw_usage.input_tokens())
-                            .context("Bedrock returned a negative input token count")?;
-                        let output_tokens = u64::try_from(raw_usage.output_tokens())
-                            .context("Bedrock returned a negative output token count")?;
-                        let cache_read_tokens = raw_usage
-                            .cache_read_input_tokens()
-                            .and_then(|count| u64::try_from(count).ok())
-                            .unwrap_or_default();
-                        let cache_write_tokens = raw_usage
-                            .cache_write_input_tokens()
-                            .and_then(|count| u64::try_from(count).ok())
-                            .unwrap_or_default();
+                        let reported_input_tokens =
+                            token_count(raw_usage.input_tokens(), "input token count")?;
+                        let output_tokens =
+                            token_count(raw_usage.output_tokens(), "output token count")?;
+                        let cache_read_tokens = optional_token_count(
+                            raw_usage.cache_read_input_tokens(),
+                            "cache-read token count",
+                        )?;
+                        let cache_write_tokens = optional_token_count(
+                            raw_usage.cache_write_input_tokens(),
+                            "cache-write token count",
+                        )?;
+                        let cached_tokens = cache_read_tokens
+                            .checked_add(cache_write_tokens)
+                            .context("Bedrock cache token count overflowed")?;
+                        let input_tokens =
+                            reported_input_tokens.checked_sub(cached_tokens).context(
+                                "Bedrock cache token counts exceed the reported input count",
+                            )?;
+                        let reported_total_tokens =
+                            token_count(raw_usage.total_tokens(), "total token count")?;
+                        let total_tokens = if reported_total_tokens == 0 {
+                            input_tokens
+                                .saturating_add(cached_tokens)
+                                .saturating_add(output_tokens)
+                        } else {
+                            reported_total_tokens
+                        };
+                        // Bedrock reports cache read/write tokens as subsets of the
+                        // reported input count; keep them in their own shared fields.
                         usage = Some(ProviderUsage {
-                            input_tokens: reported_input_tokens
-                                .saturating_sub(cache_read_tokens)
-                                .saturating_sub(cache_write_tokens),
+                            input_tokens,
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
-                            total_tokens: u64::try_from(raw_usage.total_tokens())
-                                .context("Bedrock returned a negative total token count")?,
+                            total_tokens,
                         });
                     }
                 }
                 ConverseStreamOutput::ContentBlockStop(_) => {}
-                _ => {}
+                _ => bail!("Bedrock returned an unsupported ConverseStream event"),
             }
         }
 
@@ -182,7 +224,7 @@ impl BedrockProvider {
             stop_reason: stop_reason
                 .as_ref()
                 .map(|reason| reason.as_str().to_owned()),
-            response_id: None,
+            response_id,
         })
     }
 
@@ -472,24 +514,48 @@ fn map_stop_reason(reason: Option<&StopReason>) -> Result<()> {
     }
 }
 
-fn format_bedrock_error(error: &impl Display) -> anyhow::Error {
-    let message = error.to_string();
-    let prefix = if message.contains("InternalServerException") {
-        Some("Internal server error")
-    } else if message.contains("ModelStreamErrorException") {
-        Some("Model stream error")
-    } else if message.contains("ValidationException") {
-        Some("Validation error")
-    } else if message.contains("ThrottlingException") {
-        Some("Throttling error")
-    } else if message.contains("ServiceUnavailableException") {
-        Some("Service unavailable")
-    } else {
-        None
-    };
+fn token_count(value: i32, label: &str) -> Result<u64> {
+    u64::try_from(value).with_context(|| format!("Bedrock returned a negative {label}"))
+}
+
+fn optional_token_count(value: Option<i32>, label: &str) -> Result<u64> {
+    value.map_or(Ok(0), |value| token_count(value, label))
+}
+
+fn format_bedrock_error(error: &(dyn std::error::Error + 'static)) -> anyhow::Error {
+    let mut messages = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause_error) = source {
+        let cause = cause_error.to_string();
+        if !cause.is_empty() && !messages.iter().any(|message| message == &cause) {
+            messages.push(cause);
+        }
+        source = cause_error.source();
+    }
+    let message = messages.join(": ");
+    let (code, prefix) = [
+        ("InternalServerException", "Internal server error"),
+        ("ModelStreamErrorException", "Model stream error"),
+        ("ValidationException", "Validation error"),
+        ("ThrottlingException", "Throttling error"),
+        ("ServiceUnavailableException", "Service unavailable"),
+    ]
+    .into_iter()
+    .find(|(code, _)| message.contains(code))
+    .unwrap_or(("", ""));
     match prefix {
-        Some(prefix) if !message.starts_with(prefix) => anyhow!("{prefix}: {message}"),
-        _ => anyhow!(message),
+        "" => anyhow!(message),
+        prefix if message.starts_with(prefix) => anyhow!(message),
+        prefix if message.starts_with(code) => {
+            anyhow!(
+                "{prefix}: {}",
+                message
+                    .trim_start_matches(code)
+                    .trim_start_matches(':')
+                    .trim()
+            )
+        }
+        prefix => anyhow!("{prefix}: {message}"),
     }
 }
 
