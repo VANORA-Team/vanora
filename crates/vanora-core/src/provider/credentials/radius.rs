@@ -1,0 +1,110 @@
+//! Refresh Pi's Radius gateway OAuth credential.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, Url};
+use serde_json::Value;
+
+use super::RefreshedToken;
+
+const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
+const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
+const OAUTH_CLIENT_ID: &str = "pi-gateway";
+const TOKEN_EXPIRY_SKEW_MS: u128 = 60_000;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) async fn request_refresh(
+    refresh_token: &str,
+    gateway: Option<&str>,
+) -> Result<RefreshedToken> {
+    let gateway = gateway
+        .filter(|gateway| !gateway.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var(GATEWAY_ENV).ok())
+        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
+    let gateway = normalize_gateway(&gateway)?;
+    let token_url = gateway
+        .join("/v1/oauth/token")
+        .context("construct Radius OAuth token URL")?;
+    let client = Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("create HTTP client for Pi Radius token refresh")?;
+    let response = client
+        .post(token_url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", OAUTH_CLIENT_ID),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .context("request Pi Radius OAuth token refresh")?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .context("read Pi Radius OAuth refresh response")?;
+    let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let oauth_error = payload.get("error").and_then(Value::as_str);
+        let description = payload.get("error_description").and_then(Value::as_str);
+        let detail = match (oauth_error, description) {
+            (Some(error), Some(description)) => format!("{error}: {description}"),
+            (Some(error), None) => error.to_owned(),
+            (None, Some(description)) => description.to_owned(),
+            (None, None) if !body.is_empty() => body,
+            (None, None) => status
+                .canonical_reason()
+                .unwrap_or(status.as_str())
+                .to_owned(),
+        };
+        bail!("Radius OAuth token refresh failed ({status}): {detail}");
+    }
+
+    let access = require_string(&payload, "access_token")?;
+    let refresh = require_string(&payload, "refresh_token")?;
+    let expires_in = payload
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .context("Radius OAuth refresh response has invalid expires_in")?;
+    let expires = super::now_millis()?
+        .saturating_add((expires_in * 1000.0).round() as u128)
+        .saturating_sub(TOKEN_EXPIRY_SKEW_MS)
+        .try_into()
+        .context("Radius OAuth refresh expiry is out of range")?;
+    let mut token = RefreshedToken::new(access, refresh, expires);
+    if let Some(scope) = payload.get("scope").and_then(Value::as_str) {
+        token
+            .fields
+            .insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    Ok(token)
+}
+
+fn normalize_gateway(value: &str) -> Result<Url> {
+    let value = value.trim();
+    let value = if value.starts_with("http://") || value.starts_with("https://") {
+        value.to_owned()
+    } else {
+        format!("https://{value}")
+    };
+    let url = Url::parse(value.trim_end_matches('/'))
+        .with_context(|| format!("invalid Radius gateway URL: {value}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("Radius gateway URL must use http or https and include a host");
+    }
+    Ok(url)
+}
+
+fn require_string(payload: &Value, field: &str) -> Result<String> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .with_context(|| format!("Radius OAuth refresh response has no {field}"))
+}

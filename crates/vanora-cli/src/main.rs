@@ -258,7 +258,12 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     refresh_runtime_model_catalog(provider.id()).await;
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
-    } else if let Some(api_key) = vanora_core::resolve_pi_credential_token(provider.id()).await? {
+    } else if let Some(api_key) = vanora_core::resolve_pi_credential_token_for_gateway(
+        provider.id(),
+        args.base_url.as_deref(),
+    )
+    .await?
+    {
         api_key
     } else {
         provider

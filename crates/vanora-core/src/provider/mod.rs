@@ -43,7 +43,7 @@ use crate::{
 };
 
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
-pub use credentials::resolve_pi_credential_token;
+pub use credentials::{resolve_pi_credential_token, resolve_pi_credential_token_for_gateway};
 pub use request::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,

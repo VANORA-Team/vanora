@@ -971,7 +971,8 @@ async fn main() -> Result<()> {
             provider,
             api: args.api,
             model: model.clone(),
-            api_key: provider_api_key(provider, args.api_key.clone()).await?,
+            api_key: provider_api_key(provider, args.api_key.clone(), args.base_url.as_deref())
+                .await?,
             base_url: args.base_url.clone(),
             google_cloud_project: args
                 .google_cloud_project
@@ -3061,11 +3062,17 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
-async fn provider_api_key(provider: ProviderKind, explicit: Option<String>) -> Result<String> {
+async fn provider_api_key(
+    provider: ProviderKind,
+    explicit: Option<String>,
+    base_url: Option<&str>,
+) -> Result<String> {
     if let Some(value) = explicit {
         return Ok(value);
     }
-    if let Some(value) = vanora_core::resolve_pi_credential_token(provider.id()).await? {
+    if let Some(value) =
+        vanora_core::resolve_pi_credential_token_for_gateway(provider.id(), base_url).await?
+    {
         return Ok(value);
     }
     // Use the environment names already declared by the provider catalog.

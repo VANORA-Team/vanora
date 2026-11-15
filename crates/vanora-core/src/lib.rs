@@ -61,7 +61,7 @@ pub use provider::{
     ProviderResponse, ProviderResponseBody, ProviderSpec, ProviderTransport,
     ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
     StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode, all_providers,
-    resolve_pi_credential_token,
+    resolve_pi_credential_token, resolve_pi_credential_token_for_gateway,
 };
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,

@@ -21,6 +21,7 @@ mod github_copilot;
 mod kimi_coding;
 mod meta;
 mod openai_chatgpt;
+mod radius;
 mod xai;
 
 const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
@@ -38,6 +39,18 @@ static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Pi OAuth entries are refreshed with their provider-specific token endpoints
 /// and rotated credentials are written back to the same auth file.
 pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
+    resolve_pi_credential_token_for_gateway(provider_id, None).await
+}
+
+/// Resolve a Pi credential while allowing a caller-selected Radius gateway.
+///
+/// `gateway` is only used when a Radius OAuth credential needs refreshing. If
+/// it is absent, the resolver honors `PI_RADIUS_GATEWAY` and then Pi's default
+/// Radius gateway.
+pub async fn resolve_pi_credential_token_for_gateway(
+    provider_id: &str,
+    gateway: Option<&str>,
+) -> Result<Option<String>> {
     let path = pi_auth_path()?;
     let Some(data) = read_auth_data(&path)? else {
         return Ok(None);
@@ -110,9 +123,15 @@ pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<Str
                 } else {
                     None
                 };
-                return refresh_provider_credential(&path, provider_id, refresh, client_id)
-                    .await
-                    .map(Some);
+                return refresh_provider_credential(
+                    &path,
+                    provider_id,
+                    refresh,
+                    client_id,
+                    gateway,
+                )
+                .await
+                .map(Some);
             }
             Ok(Some(access.to_owned()))
         }
@@ -140,6 +159,7 @@ async fn refresh_provider_credential(
     provider_id: &str,
     observed_refresh_token: &str,
     observed_client_id: Option<&str>,
+    radius_gateway: Option<&str>,
 ) -> Result<String> {
     let _lock = AuthFileLock::acquire(path).await?;
     let mut data = read_auth_data(path)?
@@ -190,7 +210,7 @@ async fn refresh_provider_credential(
 
     let refreshed = tokio::time::timeout(
         TOKEN_REQUEST_TIMEOUT,
-        request_provider_refresh(provider_id, current_refresh, credential),
+        request_provider_refresh(provider_id, current_refresh, credential, radius_gateway),
     )
     .await
     .context("Pi OAuth token refresh exceeded the 15-second refresh timeout")??;
@@ -204,6 +224,7 @@ async fn request_provider_refresh(
     provider_id: &str,
     refresh_token: &str,
     credential: &Map<String, Value>,
+    radius_gateway: Option<&str>,
 ) -> Result<RefreshedToken> {
     match provider_id {
         "anthropic" => anthropic::request_refresh(refresh_token).await,
@@ -235,6 +256,7 @@ async fn request_provider_refresh(
                 .insert("accountId".to_owned(), Value::String(account_id));
             Ok(token)
         }
+        "radius" => radius::request_refresh(refresh_token, radius_gateway).await,
         "xai" => xai::request_refresh(refresh_token).await,
         other => bail!("Pi OAuth credential for provider {other:?} has no refresh adapter"),
     }
