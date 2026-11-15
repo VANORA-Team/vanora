@@ -34,6 +34,8 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 const ANTHROPIC_DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
@@ -471,6 +473,26 @@ impl AnthropicProvider {
                 .unwrap_or(model_max_tokens),
             "stream": true
         });
+        let allowed_fallbacks = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("allowedFallbackModels"))
+            .and_then(Value::as_array)
+            .map(|fallbacks| {
+                fallbacks
+                    .iter()
+                    .filter_map(|fallback| {
+                        fallback
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(|model| json!({"model": model}))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|fallbacks| !fallbacks.is_empty());
+        if let Some(fallbacks) = &allowed_fallbacks {
+            request_body["fallbacks"] = json!(fallbacks);
+        }
         apply_generation_options(
             &mut request_body,
             model_max_tokens,
@@ -558,6 +580,18 @@ impl AnthropicProvider {
         }
         if !supports_eager_tool_input_streaming && !tools.is_empty() {
             beta_features.push(FINE_GRAINED_TOOL_STREAMING_BETA.to_owned());
+        }
+        let force_adaptive_thinking = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("forceAdaptiveThinking"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if options.reasoning.is_some() && !force_adaptive_thinking {
+            beta_features.push(INTERLEAVED_THINKING_BETA.to_owned());
+        }
+        if allowed_fallbacks.is_some() {
+            beta_features.push(SERVER_SIDE_FALLBACK_BETA.to_owned());
         }
         if thread_session_id.is_some() {
             beta_features.push(MESSAGE_THREADS_BETA.to_owned());
@@ -963,6 +997,7 @@ impl AnthropicProvider {
         if saw_message_start && !saw_message_stop {
             bail!("Anthropic stream ended before message_stop");
         }
+        let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
         let tool_calls = calls
             .into_iter()
             .map(PartialToolCall::finish)
@@ -974,7 +1009,7 @@ impl AnthropicProvider {
             text,
             tool_calls,
             usage,
-            stop_reason,
+            stop_reason: Some(stop_reason),
             response_id,
         };
         if options.disable_continuation != Some(true)
@@ -1713,16 +1748,14 @@ fn anthropic_retry_delay(
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| parse_anthropic_float_prefix(&value))
         .filter(|value| value.is_finite())
         .or_else(|| {
             response.header("retry-after").and_then(|value| {
-                value
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
+                parse_anthropic_float_prefix(&value)
                     .filter(|seconds| seconds.is_finite())
                     .map(|seconds| seconds * 1000.0)
+                    .filter(|delay_ms| delay_ms.is_finite())
                     .or_else(|| parse_anthropic_retry_date_ms(&value))
             })
         });
@@ -1741,6 +1774,76 @@ fn anthropic_retry_delay(
         return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
     }
     Ok(anthropic_backoff_delay(retry_index))
+}
+
+/// Match JavaScript `Number.parseFloat` for the numeric prefix accepted by Pi's retry helper.
+fn parse_anthropic_float_prefix(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    if value.starts_with("Infinity") || value.starts_with("+Infinity") {
+        return Some(f64::INFINITY);
+    }
+    if value.starts_with("-Infinity") {
+        return Some(f64::NEG_INFINITY);
+    }
+
+    let bytes = value.as_bytes();
+    let mut index = usize::from(
+        bytes
+            .first()
+            .is_some_and(|byte| matches!(*byte, b'+' | b'-')),
+    );
+    let mut has_digit = false;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+        has_digit = true;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+            has_digit = true;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+
+    let mantissa_end = index;
+    if bytes
+        .get(index)
+        .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+    {
+        index += 1;
+        if bytes
+            .get(index)
+            .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+        {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent_start {
+            index = mantissa_end;
+        }
+    }
+    let mut numeric = value[..index].to_owned();
+    let sign_len = usize::from(
+        numeric
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| matches!(*byte, b'+' | b'-')),
+    );
+    if numeric.as_bytes().get(sign_len) == Some(&b'.') {
+        numeric.insert(sign_len, '0');
+    }
+    if let Some(exponent_index) = numeric.find(|character| matches!(character, 'e' | 'E'))
+        && numeric.as_bytes().get(exponent_index - 1) == Some(&b'.')
+    {
+        numeric.insert(exponent_index, '0');
+    }
+    numeric.parse().ok()
 }
 
 fn anthropic_backoff_delay(retry_index: u32) -> Duration {
@@ -1905,8 +2008,9 @@ fn map_stop_reason(reason: &str, _details: Option<&Value>) -> Result<String> {
         "end_turn" | "pause_turn" | "stop_sequence" => Ok("stop".to_owned()),
         "max_tokens" => Ok("length".to_owned()),
         "tool_use" => Ok("toolUse".to_owned()),
-        // Pi represents both cases as an error stop and carries any explanation in
-        // AssistantMessage.errorMessage, which Completion does not currently expose.
+        // Pi maps these to an error stop and stores the refusal explanation in
+        // errorMessage. Completion has no errorMessage field, so preserve the
+        // stop reason without turning a model response into a request failure.
         "refusal" | "sensitive" => Ok("error".to_owned()),
         other => bail!("Unhandled Anthropic stop reason: {other}"),
     }
