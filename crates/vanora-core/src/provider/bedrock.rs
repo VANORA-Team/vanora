@@ -50,6 +50,7 @@ const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 const NON_VISION_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
     "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
+const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
     "The compiled grammar is too large",
     "Too many strict tools (",
@@ -837,24 +838,8 @@ fn supports_prompt_caching(
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
 ) -> bool {
-    let candidates = [model_id, model.map_or("", |record| record.name.as_str())]
-        .iter()
-        .filter(|value| !value.is_empty())
-        .flat_map(|value| {
-            let lower = value.to_ascii_lowercase();
-            let normalized = lower
-                .chars()
-                .map(|character| {
-                    if matches!(character, ' ' | '_' | '.' | ':') {
-                        '-'
-                    } else {
-                        character
-                    }
-                })
-                .collect::<String>();
-            [lower, normalized]
-        })
-        .collect::<Vec<_>>();
+    let candidates =
+        model_match_candidates(&[model_id, model.map_or("", |record| record.name.as_str())]);
     let has_claude_reference = candidates
         .iter()
         .any(|candidate| candidate.contains("claude"));
@@ -1534,11 +1519,12 @@ fn additional_model_request_fields(
         .map(|record| record.capabilities.reasoning)
         .unwrap_or(is_claude || is_gpt_oss || is_gpt);
     if !supports_reasoning {
-        bail!("Bedrock model {model_id:?} does not advertise reasoning support");
+        return Ok(None);
     }
 
     let fields = if is_claude {
-        let display = if is_govcloud_target(model_id, options) {
+        let is_govcloud = is_govcloud_target(model_id, options);
+        let display = if is_govcloud {
             None
         } else {
             Some(
@@ -1552,10 +1538,19 @@ fn additional_model_request_fields(
             if let Some(display) = display {
                 thinking["display"] = json!(bedrock_thinking_display(display));
             }
-            json!({
+            let use_block_binding =
+                !is_govcloud && supports_thinking_block_binding(model_id, model_name);
+            if use_block_binding {
+                thinking["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+            }
+            let mut fields = json!({
                 "thinking": thinking,
                 "output_config": {"effort": map_thinking_effort(model, reasoning, model_id)},
-            })
+            });
+            if use_block_binding {
+                fields["anthropic_beta"] = json!([THINKING_BINDING_CONTROLS_BETA]);
+            }
+            fields
         } else {
             let level = match reasoning {
                 ThinkingLevel::Xhigh | ThinkingLevel::Max => ThinkingLevel::High,
@@ -1581,7 +1576,7 @@ fn additional_model_request_fields(
     } else if is_gpt {
         json!({"reasoning": {"effort": map_gpt_effort(model, reasoning)}})
     } else {
-        bail!("Bedrock model {model_id:?} has no reasoning request-field mapping");
+        return Ok(None);
     };
 
     Ok(Some(value_to_document(fields)))
@@ -1665,20 +1660,35 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
 }
 
 fn model_matches(model_id: &str, model_name: &str, needle: &str) -> bool {
-    [model_id, model_name].iter().any(|value| {
-        value
-            .to_ascii_lowercase()
-            .chars()
-            .map(|character| {
-                if matches!(character, ' ' | '_' | '.' | ':') {
-                    '-'
+    model_match_candidates(&[model_id, model_name])
+        .iter()
+        .any(|candidate| candidate.contains(needle))
+}
+
+/// Match Pi's model candidate normalization: retain the original lower-case
+/// value and collapse runs of whitespace and separators to one hyphen.
+fn model_match_candidates(values: &[&str]) -> Vec<String> {
+    values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .flat_map(|value| {
+            let lower = value.to_lowercase();
+            let mut normalized = String::with_capacity(lower.len());
+            let mut previous_was_separator = false;
+            for character in lower.chars() {
+                if character.is_whitespace() || matches!(character, '_' | '.' | ':') {
+                    if !previous_was_separator {
+                        normalized.push('-');
+                    }
+                    previous_was_separator = true;
                 } else {
-                    character
+                    normalized.push(character);
+                    previous_was_separator = false;
                 }
-            })
-            .collect::<String>()
-            .contains(needle)
-    })
+            }
+            [lower, normalized]
+        })
+        .collect()
 }
 
 fn is_anthropic_claude_model(model_id: &str, model: Option<&ModelRecord>) -> bool {
@@ -1699,6 +1709,14 @@ fn supports_adaptive_thinking(model_id: &str, model_name: &str) -> bool {
         "sonnet-5",
         "haiku-5",
         "fable-5",
+    ]
+    .iter()
+    .any(|pattern| model_matches(model_id, model_name, pattern))
+}
+
+fn supports_thinking_block_binding(model_id: &str, model_name: &str) -> bool {
+    [
+        "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
     ]
     .iter()
     .any(|pattern| model_matches(model_id, model_name, pattern))
@@ -1796,15 +1814,16 @@ fn required_text(content: &str) -> String {
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
+    id.encode_utf16()
+        .take(64)
+        .map(|unit| {
+            let character = char::from_u32(u32::from(unit)).unwrap_or('_');
             if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
                 character
             } else {
                 '_'
             }
         })
-        .take(64)
         .collect()
 }
 
