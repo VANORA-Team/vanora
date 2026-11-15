@@ -44,13 +44,14 @@ use crate::{
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub use credentials::resolve_pi_credential_token;
 pub use request::{
-    CacheRetention, ClientAttribution, ClientIdentity, DeferredFetchOptions, DeferredOptions,
-    DeferredWindow, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
-    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
-    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
-    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
-    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
-    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
+    DeferredFetchOptions, DeferredOptions, DeferredWindow, OnPayloadHook,
+    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderBodySender,
+    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderResponseBody, ProviderTransport, ProviderTransportError, SamplingParams, SecretString,
+    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {
@@ -545,11 +546,16 @@ impl ProviderClient {
                 "on_response",
                 "on_provider_stream_event",
                 "metadata",
+                "bearer_token",
+                "region",
+                "profile",
                 "temperature",
                 "max_tokens",
                 "tool_choice",
                 "reasoning",
                 "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
                 "cache_retention",
             ],
             Self::Mistral(_) => &[

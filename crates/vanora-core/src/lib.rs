@@ -49,14 +49,15 @@ pub use model_catalog::{
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_static_model, static_models,
 };
 pub use provider::{
-    CacheRetention, ClientAttribution, ClientIdentity, DeferredFetchOptions, DeferredOptions,
-    DeferredWindow, OnPayloadHook, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
-    ProviderApi, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
-    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderKind, ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderSpec,
-    ProviderTransport, ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions,
-    StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
-    all_providers, resolve_pi_credential_token,
+    BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
+    DeferredFetchOptions, DeferredOptions, DeferredWindow, OnPayloadHook,
+    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderApi, ProviderBodySender,
+    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderKind, ProviderRequestOptions,
+    ProviderResponse, ProviderResponseBody, ProviderSpec, ProviderTransport,
+    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
+    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode, all_providers,
+    resolve_pi_credential_token,
 };
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,

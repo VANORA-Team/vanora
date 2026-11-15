@@ -195,6 +195,16 @@ pub enum ThinkingLevel {
     Max,
 }
 
+/// How Bedrock returns Anthropic Claude reasoning content.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BedrockThinkingDisplay {
+    /// Return summarized reasoning text.
+    Summarized,
+    /// Redact reasoning content while preserving its signature.
+    Omitted,
+}
+
 /// Token budgets requested for reasoning levels on providers that accept them.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -390,6 +400,8 @@ pub struct ProviderRequestOptions {
     pub signal: Option<CancellationToken>,
     /// Per-request credential override. Its debug output is always redacted.
     pub api_key: Option<SecretString>,
+    /// Bedrock bearer-token override. Its debug output is always redacted.
+    pub bearer_token: Option<SecretString>,
     /// Provider-scoped environment values taking precedence over process values.
     pub env: Option<ProviderEnv>,
     /// Request headers. None removes provider or model defaults with that name.
@@ -442,6 +454,14 @@ pub struct ProviderRequestOptions {
     pub project: Option<String>,
     /// Google Cloud location override for Vertex AI requests.
     pub location: Option<String>,
+    /// Bedrock AWS region override.
+    pub region: Option<String>,
+    /// Bedrock AWS shared-credentials profile override.
+    pub profile: Option<String>,
+    /// Bedrock Claude reasoning display mode.
+    pub thinking_display: Option<BedrockThinkingDisplay>,
+    /// Whether to enable interleaved thinking for token-budget Claude models.
+    pub interleaved_thinking: Option<bool>,
     /// OpenAI service tier, where supported by the selected API.
     pub service_tier: Option<String>,
     /// Provider reasoning summary mode, where supported.
@@ -456,6 +476,10 @@ impl fmt::Debug for ProviderRequestOptions {
             .debug_struct("ProviderRequestOptions")
             .field("signal", &self.signal)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("env", &self.env.as_ref().map(|_| "[REDACTED]"))
             .field("headers", &self.headers.as_ref().map(|_| "[configured]"))
             .field("identity", &self.identity)
@@ -497,9 +521,13 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("debug", &self.debug)
             .field("disable_continuation", &self.disable_continuation)
             .field("deferred", &self.deferred)
-            .field("metadata", &self.metadata)
+            .field("metadata", &self.metadata.as_ref().map(|_| "[REDACTED]"))
             .field("project", &self.project)
             .field("location", &self.location)
+            .field("region", &self.region)
+            .field("profile", &self.profile)
+            .field("thinking_display", &self.thinking_display)
+            .field("interleaved_thinking", &self.interleaved_thinking)
             .field("service_tier", &self.service_tier)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("text_verbosity", &self.text_verbosity)
@@ -535,6 +563,13 @@ impl ProviderRequestOptions {
         }
         if self.api_key.is_some() {
             names.push("api_key");
+        }
+        if self
+            .bearer_token
+            .as_ref()
+            .is_some_and(|token| !token.expose_secret().is_empty())
+        {
+            names.push("bearer_token");
         }
         if self.env.as_ref().is_some_and(|values| !values.is_empty()) {
             names.push("env");
@@ -646,6 +681,26 @@ impl ProviderRequestOptions {
             .is_some_and(|value| !value.is_empty())
         {
             names.push("location");
+        }
+        if self
+            .region
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("region");
+        }
+        if self
+            .profile
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("profile");
+        }
+        if self.thinking_display.is_some() {
+            names.push("thinking_display");
+        }
+        if self.interleaved_thinking.is_some() {
+            names.push("interleaved_thinking");
         }
         if self
             .service_tier

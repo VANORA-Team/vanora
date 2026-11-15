@@ -35,8 +35,9 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    CacheRetention, ClientIdentity, OnResponseHook, ProviderCallContext, ProviderRequestOptions,
-    ProviderResponse, ProviderUsage, ThinkingLevel, ToolChoice, UserAgentMode,
+    BedrockThinkingDisplay, CacheRetention, ClientIdentity, OnResponseHook, ProviderCallContext,
+    ProviderRequestOptions, ProviderResponse, ProviderUsage, ThinkingLevel, ToolChoice,
+    UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
     model_catalog::{ModelRecord, find_model},
 };
@@ -92,6 +93,9 @@ impl BedrockProvider {
             bail!("Bedrock request was aborted");
         }
         let client = if options.api_key.is_some()
+            || options.bearer_token.is_some()
+            || options.region.is_some()
+            || options.profile.is_some()
             || options
                 .env
                 .as_ref()
@@ -399,8 +403,10 @@ async fn build_client(
     provider: &BedrockProvider,
     options: &ProviderRequestOptions,
 ) -> Result<Client> {
-    let configured_profile = nonempty(provider.profile.as_deref())
-        .or_else(|| provider_env_value(options, "AWS_PROFILE"));
+    let configured_profile = nonempty(options.profile.as_deref())
+        .or_else(|| explicit_provider_env_value(options, "AWS_PROFILE"))
+        .or_else(|| nonempty(provider.profile.as_deref()))
+        .or_else(|| read_env("AWS_PROFILE"));
     let (endpoint, region) =
         resolve_endpoint_and_region(provider, configured_profile.is_some(), options);
 
@@ -449,10 +455,17 @@ async fn build_client(
     }
     if !skip_auth {
         let token = options
-            .api_key
+            .bearer_token
             .as_ref()
             .map(|key| key.expose_secret())
             .and_then(|key| nonempty(Some(key)))
+            .or_else(|| {
+                options
+                    .api_key
+                    .as_ref()
+                    .map(|key| key.expose_secret())
+                    .and_then(|key| nonempty(Some(key)))
+            })
             .or_else(|| {
                 provider
                     .api_key
@@ -477,9 +490,12 @@ fn resolve_endpoint_and_region(
 ) -> (Option<String>, Option<String>) {
     let model_region = region_from_model_arn(&provider.model);
     let configured_region = model_region
+        .or_else(|| nonempty(options.region.as_deref()))
+        .or_else(|| explicit_provider_env_value(options, "AWS_REGION"))
+        .or_else(|| explicit_provider_env_value(options, "AWS_DEFAULT_REGION"))
         .or_else(|| nonempty(provider.region.as_deref()))
-        .or_else(|| provider_env_value(options, "AWS_REGION"))
-        .or_else(|| provider_env_value(options, "AWS_DEFAULT_REGION"));
+        .or_else(|| read_env("AWS_REGION"))
+        .or_else(|| read_env("AWS_DEFAULT_REGION"));
     let endpoint_region = provider
         .endpoint
         .as_deref()
@@ -1417,10 +1433,19 @@ fn additional_model_request_fields(
     }
 
     let fields = if is_claude {
+        let display = if is_govcloud_target(model_id, options) {
+            None
+        } else {
+            Some(
+                options
+                    .thinking_display
+                    .unwrap_or(BedrockThinkingDisplay::Summarized),
+            )
+        };
         if supports_adaptive_thinking(model_id, model_name) {
             let mut thinking = json!({"type": "adaptive"});
-            if !is_govcloud_target(model_id, options) {
-                thinking["display"] = Value::String("summarized".to_owned());
+            if let Some(display) = display {
+                thinking["display"] = json!(bedrock_thinking_display(display));
             }
             json!({
                 "thinking": thinking,
@@ -1436,10 +1461,14 @@ fn additional_model_request_fields(
                 "thinking": {
                     "type": "enabled",
                     "budget_tokens": budget,
-                    "display": "summarized",
                 },
             });
-            result["anthropic_beta"] = json!(["interleaved-thinking-2025-05-14"]);
+            if let Some(display) = display {
+                result["thinking"]["display"] = json!(bedrock_thinking_display(display));
+            }
+            if options.interleaved_thinking.unwrap_or(true) {
+                result["anthropic_beta"] = json!(["interleaved-thinking-2025-05-14"]);
+            }
             result
         }
     } else if is_gpt_oss {
@@ -1580,13 +1609,21 @@ fn supports_native_xhigh_effort(model_id: &str, model: Option<&ModelRecord>) -> 
 }
 
 fn is_govcloud_target(model_id: &str, options: &ProviderRequestOptions) -> bool {
-    let configured_region = provider_env_value(options, "AWS_REGION")
+    let configured_region = nonempty(options.region.as_deref())
+        .or_else(|| provider_env_value(options, "AWS_REGION"))
         .or_else(|| provider_env_value(options, "AWS_DEFAULT_REGION"));
     configured_region
         .as_deref()
         .is_some_and(|region| region.to_ascii_lowercase().starts_with("us-gov-"))
         || model_id.to_ascii_lowercase().starts_with("us-gov.")
         || model_id.to_ascii_lowercase().starts_with("arn:aws-us-gov:")
+}
+
+fn bedrock_thinking_display(display: BedrockThinkingDisplay) -> &'static str {
+    match display {
+        BedrockThinkingDisplay::Summarized => "summarized",
+        BedrockThinkingDisplay::Omitted => "omitted",
+    }
 }
 
 fn resolve_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
@@ -1607,6 +1644,14 @@ fn provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<St
         .cloned()
         .and_then(|value| nonempty(Some(&value)))
         .or_else(|| read_env(name))
+}
+
+fn explicit_provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|values| values.get(name))
+        .and_then(|value| nonempty(Some(value)))
 }
 
 fn value_to_document(value: Value) -> Document {
