@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     error::Error as StdError,
     fmt,
+    future::Future,
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -17,7 +18,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use reqwest::{Client, Url, header::HeaderMap};
+use reqwest::{
+    Client, Response, Url,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -35,11 +39,13 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    CacheRetention, ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, StandardUserAgent,
+    ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
-use super::{check_response, openai_responses_usage, stream_sse};
+use super::openai_responses_usage;
 
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
@@ -47,6 +53,9 @@ const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const CODEX_PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const CODEX_WEBSOCKET_CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_MAX_RETRIES: u32 = 0;
+const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(55 * 60);
 const WEBSOCKET_CACHE_RETENTION: Duration = Duration::from_secs(5 * 60);
@@ -130,6 +139,13 @@ impl OpenAiCodexResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("OpenAI Codex request was aborted");
+        }
         let api_key = options
             .api_key
             .as_ref()
@@ -182,15 +198,36 @@ impl OpenAiCodexResponsesProvider {
             options,
         )?;
 
+        let call_context = ProviderCallContext {
+            provider: "openai-codex".to_owned(),
+            api: "openai-codex-responses".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = options.on_payload.as_ref() {
+            await_codex_future(
+                hook(&mut request_body, &call_context),
+                None,
+                options.signal.as_ref(),
+                None,
+            )
+            .await?;
+        }
+
+        let transport_uses_cached_context = !matches!(
+            options.transport,
+            Some(super::PreferredTransport::Websocket)
+        );
         self.complete_websocket_or_sse(
             endpoint,
             request_body,
             api_key,
             &account_id,
             prompt_cache_key.as_deref(),
-            prompt_cache_key.is_some(),
+            prompt_cache_key.is_some() && transport_uses_cached_context,
             messages.len(),
             &self.model_headers,
+            options,
+            &call_context,
             on_text,
         )
         .await
@@ -206,11 +243,28 @@ impl OpenAiCodexResponsesProvider {
         allow_continuation: bool,
         assistant_message_index: usize,
         model_headers: &HeaderMap,
+        options: &ProviderRequestOptions,
+        call_context: &ProviderCallContext,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        if options.transport == Some(super::PreferredTransport::Sse) {
+            return self
+                .complete_sse(
+                    &endpoint,
+                    &request_body,
+                    api_key,
+                    account_id,
+                    session_id,
+                    model_headers,
+                    options,
+                    call_context,
+                    on_text,
+                )
+                .await;
+        }
         for attempt in 0..2 {
             match self
                 .complete_websocket(
@@ -222,6 +276,8 @@ impl OpenAiCodexResponsesProvider {
                     allow_continuation,
                     assistant_message_index,
                     model_headers,
+                    options,
+                    call_context,
                     on_text,
                 )
                 .await
@@ -229,6 +285,13 @@ impl OpenAiCodexResponsesProvider {
                 Ok(completion) => return Ok(completion),
                 Err(failure) if failure.retry_with_full_context && attempt == 0 => continue,
                 Err(failure) if !failure.saw_event => {
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.is_cancelled())
+                    {
+                        return Err(failure.error);
+                    }
                     return self
                         .complete_sse(
                             &endpoint,
@@ -236,6 +299,9 @@ impl OpenAiCodexResponsesProvider {
                             api_key,
                             account_id,
                             session_id,
+                            model_headers,
+                            options,
+                            call_context,
                             on_text,
                         )
                         .await;
@@ -249,6 +315,9 @@ impl OpenAiCodexResponsesProvider {
             api_key,
             account_id,
             session_id,
+            model_headers,
+            options,
+            call_context,
             on_text,
         )
         .await
@@ -264,13 +333,29 @@ impl OpenAiCodexResponsesProvider {
         allow_continuation: bool,
         assistant_message_index: usize,
         model_headers: &HeaderMap,
+        options: &ProviderRequestOptions,
+        call_context: &ProviderCallContext,
         on_text: &mut F,
     ) -> std::result::Result<Completion, WebSocketFailure>
     where
         F: FnMut(&str) -> Result<()>,
     {
         let shared_state = self.shared_websocket_state(api_key, account_id, session_id);
-        let mut state = shared_state.lock().await;
+        let mut state = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => {
+                    return Err(WebSocketFailure {
+                        error: anyhow::anyhow!("OpenAI Codex request was aborted"),
+                        saw_event: false,
+                        retry_with_full_context: false,
+                    });
+                }
+                state = shared_state.lock() => state,
+            }
+        } else {
+            shared_state.lock().await
+        };
         let now = Instant::now();
         if state.socket.is_some()
             && (state
@@ -285,12 +370,18 @@ impl OpenAiCodexResponsesProvider {
 
         if state.socket.is_none() {
             state.continuation = None;
+            let connect_timeout_ms = options
+                .websocket_connect_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(WEBSOCKET_CONNECT_TIMEOUT);
             match connect_codex_websocket(
                 endpoint,
                 api_key,
                 account_id,
                 &state.session_id,
                 model_headers,
+                options,
+                connect_timeout_ms,
             )
             .await
             {
@@ -323,10 +414,22 @@ impl OpenAiCodexResponsesProvider {
                 retry_with_full_context: false,
             });
         };
-        if let Err(error) = socket.send(WebSocketMessage::text(frame.to_string())).await {
+        let send_result = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => Err(anyhow::anyhow!("OpenAI Codex request was aborted")),
+                result = socket.send(WebSocketMessage::text(frame.to_string())) => result.map_err(anyhow::Error::new),
+            }
+        } else {
+            socket
+                .send(WebSocketMessage::text(frame.to_string()))
+                .await
+                .map_err(anyhow::Error::new)
+        };
+        if let Err(error) = send_result {
             clear_websocket_session(&mut state);
             return Err(WebSocketFailure {
-                error: anyhow::Error::new(error).context("send OpenAI Codex WebSocket request"),
+                error: error.context("send OpenAI Codex WebSocket request"),
                 saw_event: false,
                 retry_with_full_context: false,
             });
@@ -336,20 +439,22 @@ impl OpenAiCodexResponsesProvider {
         let mut saw_event = false;
         loop {
             let next = match state.socket.as_mut() {
-                Some(socket) => socket.next().await,
-                None => None,
+                Some(socket) => receive_codex_websocket_message(socket, options).await,
+                None => Ok(None),
             };
-            let message = match next {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => {
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
-                        error: anyhow::Error::new(error)
-                            .context("read OpenAI Codex WebSocket stream"),
+                        error: error.context("read OpenAI Codex WebSocket stream"),
                         saw_event,
                         retry_with_full_context: false,
                     });
                 }
+            };
+            let message = match next {
+                Some(message) => message,
                 None => {
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
@@ -374,11 +479,22 @@ impl OpenAiCodexResponsesProvider {
                 ),
                 WebSocketMessage::Ping(payload) => {
                     if let Some(socket) = state.socket.as_mut() {
-                        if let Err(error) = socket.send(WebSocketMessage::Pong(payload)).await {
+                        let pong = if let Some(signal) = options.signal.as_ref() {
+                            tokio::select! {
+                                biased;
+                                _ = signal.cancelled() => Err(anyhow::anyhow!("OpenAI Codex request was aborted")),
+                                result = socket.send(WebSocketMessage::Pong(payload)) => result.map_err(anyhow::Error::new),
+                            }
+                        } else {
+                            socket
+                                .send(WebSocketMessage::Pong(payload))
+                                .await
+                                .map_err(anyhow::Error::new)
+                        };
+                        if let Err(error) = pong {
                             clear_websocket_session(&mut state);
                             return Err(WebSocketFailure {
-                                error: anyhow::Error::new(error)
-                                    .context("reply to OpenAI Codex WebSocket ping"),
+                                error: error.context("reply to OpenAI Codex WebSocket ping"),
                                 saw_event,
                                 retry_with_full_context: false,
                             });
@@ -422,6 +538,22 @@ impl OpenAiCodexResponsesProvider {
                     });
                 }
             };
+            if let Some(hook) = options.on_provider_stream_event.as_ref()
+                && let Err(error) = await_codex_future(
+                    hook(&payload, call_context),
+                    None,
+                    options.signal.as_ref(),
+                    None,
+                )
+                .await
+            {
+                clear_websocket_session(&mut state);
+                return Err(WebSocketFailure {
+                    error: error.context("OpenAI Codex stream event hook"),
+                    saw_event: true,
+                    retry_with_full_context: false,
+                });
+            }
             if let Some(error) = codex_api_error(&payload) {
                 // Pi's output-start wrapper sees yielded events only. A first
                 // websocket_connection_limit_reached error is thrown before yield,
@@ -498,47 +630,135 @@ impl OpenAiCodexResponsesProvider {
         api_key: &str,
         account_id: &str,
         session_id: Option<&str>,
+        model_headers: &HeaderMap,
+        options: &ProviderRequestOptions,
+        call_context: &ProviderCallContext,
         on_text: &mut F,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let response = self
-            .client
-            .post(endpoint.clone())
-            .bearer_auth(api_key)
-            .header("chatgpt-account-id", account_id)
-            .header("originator", "pi")
-            .header("OpenAI-Beta", "responses=experimental")
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .json(request_body);
-        let request = if let Some(session_id) = session_id {
-            response
-                .header("session-id", session_id)
-                .header("x-client-request-id", session_id)
+        let headers = codex_request_headers(
+            model_headers,
+            options,
+            api_key,
+            account_id,
+            session_id,
+            false,
+        )?;
+        let wire_headers = header_map_to_wire(&headers);
+        let body = serde_json::to_vec(request_body).context("encode OpenAI Codex request")?;
+        let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+        let removes_model_default = options.headers.as_ref().is_some_and(|headers| {
+            headers.iter().any(|(name, value)| {
+                value.is_none()
+                    && model_headers
+                        .keys()
+                        .any(|model_name| model_name.as_str().eq_ignore_ascii_case(name))
+            })
+        });
+        let client = if let Some(env) = options.env.as_ref() {
+            codex_client_with_env(endpoint, env)?
+        } else if removes_model_default {
+            Client::builder()
+                .build()
+                .context("create OpenAI Codex request client")?
         } else {
-            response
+            self.client.clone()
         };
-        let response = request
-            .send()
+
+        for attempt in 0..=max_retries {
+            if options
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled())
+            {
+                bail!("OpenAI Codex request was aborted");
+            }
+            let response = match send_codex_request(
+                &client,
+                options.http_transport.as_ref(),
+                endpoint,
+                &headers,
+                &wire_headers,
+                &body,
+                options,
+            )
             .await
-            .context("send OpenAI Codex Responses SSE request")?;
-        let response = check_response(response).await?;
-        let mut accumulator = CodexStreamAccumulator::default();
-        stream_sse(response, |event| {
-            if event == "[DONE]" {
-                return Ok(());
+            {
+                Ok(response) => response,
+                Err(error)
+                    if attempt < max_retries
+                        && !codex_request_cancelled(options)
+                        && !codex_terminal_rate_limit(&format!("{error:#}")) =>
+                {
+                    codex_retry_sleep(attempt, None, options).await?;
+                    continue;
+                }
+                Err(error) => return Err(error.context("send OpenAI Codex Responses SSE request")),
+            };
+
+            let metadata = response.metadata();
+            if let Some(hook) = options.on_response.as_ref() {
+                if let Err(error) = await_codex_future(
+                    hook(&metadata, call_context),
+                    None,
+                    options.signal.as_ref(),
+                    None,
+                )
+                .await
+                {
+                    if attempt < max_retries
+                        && !codex_request_cancelled(options)
+                        && !codex_terminal_rate_limit(&format!("{error:#}"))
+                    {
+                        codex_retry_sleep(attempt, None, options).await?;
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
-            let payload: Value =
-                serde_json::from_str(event).context("parse OpenAI Codex Responses stream event")?;
-            if let Some(error) = codex_api_error(&payload) {
-                return Err(anyhow::Error::new(error));
+            if !(200..300).contains(&metadata.status) {
+                let body = response.read_body(options.signal.as_ref()).await?;
+                let body_text = String::from_utf8_lossy(&body).into_owned();
+                if attempt < max_retries && codex_retryable_status(metadata.status, &body_text) {
+                    let delay = codex_retry_after_delay(&metadata);
+                    codex_retry_sleep(attempt, delay, options).await?;
+                    continue;
+                }
+                if attempt < max_retries && !codex_terminal_rate_limit(&body_text) {
+                    codex_retry_sleep(attempt, None, options).await?;
+                    continue;
+                }
+                bail!("provider returned HTTP {}: {}", metadata.status, body_text);
             }
-            accumulator.consume(payload, on_text)
-        })
-        .await?;
-        accumulator.finish()
+
+            let mut reader = CodexSseReader::new(response);
+            let mut accumulator = CodexStreamAccumulator::default();
+            while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
+                if event == "[DONE]" {
+                    continue;
+                }
+                let payload: Value = serde_json::from_str(&event)
+                    .context("parse OpenAI Codex Responses stream event")?;
+                if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                    await_codex_future(
+                        hook(&payload, call_context),
+                        None,
+                        options.signal.as_ref(),
+                        None,
+                    )
+                    .await?;
+                }
+                if let Some(error) = codex_api_error(&payload) {
+                    return Err(anyhow::Error::new(error));
+                }
+                accumulator.consume(payload, on_text)?;
+            }
+            return accumulator.finish();
+        }
+
+        bail!("OpenAI Codex SSE request exhausted retries")
     }
 
     fn shared_websocket_state(
@@ -564,6 +784,510 @@ impl OpenAiCodexResponsesProvider {
                 }))
             })
             .clone()
+    }
+}
+
+enum CodexHttpResponse {
+    Reqwest(Response),
+    Injected(ProviderHttpResponse),
+}
+
+impl CodexHttpResponse {
+    fn metadata(&self) -> ProviderResponse {
+        match self {
+            Self::Reqwest(response) => ProviderResponse {
+                status: response.status().as_u16(),
+                headers: response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+                    })
+                    .collect(),
+            },
+            Self::Injected(response) => response.metadata.clone(),
+        }
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Reqwest(response) => response
+                .chunk()
+                .await
+                .context("read OpenAI Codex SSE stream")
+                .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
+            Self::Injected(response) => response
+                .body
+                .next_chunk()
+                .await
+                .transpose()
+                .context("read injected OpenAI Codex SSE stream"),
+        }
+    }
+
+    async fn read_body(&mut self, signal: Option<&crate::CancellationToken>) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let chunk = next_codex_chunk(self, signal).await?;
+            let Some(chunk) = chunk else {
+                return Ok(body);
+            };
+            body.extend_from_slice(&chunk);
+        }
+    }
+}
+
+struct CodexSseReader {
+    response: CodexHttpResponse,
+    buffer: Vec<u8>,
+    finished: bool,
+}
+
+impl CodexSseReader {
+    fn new(response: CodexHttpResponse) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            finished: false,
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            if let Some((frame_end, delimiter_len)) = find_codex_frame_end(&self.buffer) {
+                let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
+                self.buffer.drain(..delimiter_len);
+                if let Some(event) = codex_frame_data(&String::from_utf8_lossy(&frame)) {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            let chunk = next_codex_chunk(&mut self.response, signal).await?;
+            let Some(chunk) = chunk else {
+                self.finished = true;
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = std::mem::take(&mut self.buffer);
+                return Ok(codex_frame_data(&String::from_utf8_lossy(&frame)));
+            };
+            self.buffer.extend_from_slice(&chunk);
+        }
+    }
+}
+
+async fn next_codex_chunk(
+    response: &mut CodexHttpResponse,
+    signal: Option<&crate::CancellationToken>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(signal) = signal {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("OpenAI Codex request was aborted"),
+            chunk = response.next_chunk() => chunk,
+        }
+    } else {
+        response.next_chunk().await
+    }
+}
+
+fn find_codex_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
+            return Some((index, 4));
+        }
+        if buffer.get(index..index + 2) == Some(b"\n\n") {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn codex_frame_data(frame: &str) -> Option<String> {
+    let data = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>();
+    (!data.is_empty()).then(|| data.join("\n"))
+}
+
+async fn send_codex_request(
+    client: &Client,
+    transport: Option<&std::sync::Arc<dyn super::ProviderTransport>>,
+    endpoint: &Url,
+    headers: &HeaderMap,
+    wire_headers: &BTreeMap<String, String>,
+    body: &[u8],
+    options: &ProviderRequestOptions,
+) -> Result<CodexHttpResponse> {
+    let timeout_message = options.timeout_ms.map(|timeout_ms| {
+        format!("OpenAI Codex SSE response headers timed out after {timeout_ms}ms")
+    });
+    if let Some(transport) = transport {
+        let send = transport.send(ProviderHttpRequest {
+            method: ProviderHttpMethod::Post,
+            url: endpoint.to_string(),
+            headers: wire_headers.clone(),
+            body: Some(body.to_vec()),
+            timeout_ms: options.timeout_ms.filter(|timeout_ms| *timeout_ms > 0),
+        });
+        let response = await_codex_future(
+            send,
+            options.timeout_ms,
+            options.signal.as_ref(),
+            timeout_message.as_deref(),
+        )
+        .await?;
+        return Ok(CodexHttpResponse::Injected(response));
+    }
+
+    // Build a client without model defaults: explicit `None` request headers
+    // must remove model headers just as Pi's Headers.delete does.
+    let request = client
+        .post(endpoint.clone())
+        .headers(headers.clone())
+        .body(body.to_vec());
+    let send = async move { request.send().await.map_err(anyhow::Error::from) };
+    let response = await_codex_future(
+        send,
+        options.timeout_ms,
+        options.signal.as_ref(),
+        timeout_message.as_deref(),
+    )
+    .await?;
+    Ok(CodexHttpResponse::Reqwest(response))
+}
+
+fn codex_client_with_env(endpoint: &Url, env: &BTreeMap<String, String>) -> Result<Client> {
+    let scheme = endpoint.scheme();
+    let proxy = codex_env_value(env, &format!("{scheme}_proxy"))
+        .filter(|value| !value.is_empty())
+        .or_else(|| codex_env_value(env, "all_proxy").filter(|value| !value.is_empty()));
+    let no_proxy = codex_env_value(env, "no_proxy").unwrap_or_default();
+    let mut builder = Client::builder().no_proxy();
+    if let Some(proxy) = proxy.filter(|_| !codex_no_proxy_matches(&no_proxy, endpoint)) {
+        let proxy = if proxy.contains("://") {
+            proxy
+        } else {
+            format!("{scheme}://{proxy}")
+        };
+        let proxy_url =
+            Url::parse(&proxy).with_context(|| format!("invalid Codex proxy URL: {proxy}"))?;
+        if !matches!(proxy_url.scheme(), "http" | "https") {
+            bail!("Codex proxy URLs must use http or https");
+        }
+        builder = builder
+            .proxy(reqwest::Proxy::all(proxy_url.as_str()).context("configure Codex HTTP proxy")?);
+    }
+    builder
+        .build()
+        .context("create OpenAI Codex request client")
+}
+
+fn codex_env_value(env: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let upper = name.to_ascii_uppercase();
+    env.get(&lower)
+        .or_else(|| env.get(&upper))
+        .cloned()
+        .or_else(|| std::env::var(&lower).ok())
+        .or_else(|| std::env::var(&upper).ok())
+}
+
+fn codex_no_proxy_matches(no_proxy: &str, endpoint: &Url) -> bool {
+    if no_proxy.trim() == "*" {
+        return true;
+    }
+    let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = endpoint.port_or_known_default().unwrap_or_default();
+    no_proxy
+        .split(|character| matches!(character, ',' | ' ' | '\t' | '\n'))
+        .filter(|entry| !entry.trim().is_empty())
+        .any(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            let (entry_host, entry_port) = if entry.starts_with('[') {
+                match entry.find(']') {
+                    Some(end) => {
+                        let host = &entry[1..end];
+                        let suffix = &entry[end + 1..];
+                        let port = suffix
+                            .strip_prefix(':')
+                            .and_then(|port| port.parse::<u16>().ok());
+                        (host, port)
+                    }
+                    None => (entry.as_str(), None),
+                }
+            } else if entry.matches(':').count() == 1 {
+                let (host, port) = entry.split_once(':').expect("one colon was counted");
+                (host, port.parse::<u16>().ok())
+            } else {
+                (entry.as_str(), None)
+            };
+            if entry_port.is_some_and(|entry_port| entry_port != port) {
+                return false;
+            }
+            let suffix = entry_host
+                .strip_prefix("*.")
+                .or_else(|| entry_host.strip_prefix('.'))
+                .or_else(|| entry_host.strip_prefix('*'))
+                .unwrap_or(entry_host);
+            !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")))
+        })
+}
+
+async fn await_codex_future<T, F>(
+    future: F,
+    timeout_ms: Option<u64>,
+    signal: Option<&crate::CancellationToken>,
+    timeout_message: Option<&str>,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let operation = async {
+        if let Some(timeout_ms) = timeout_ms.filter(|timeout_ms| *timeout_ms > 0) {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), future)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(timeout_message.unwrap_or("OpenAI Codex request timed out"))
+                })?
+        } else {
+            future.await
+        }
+    };
+    if let Some(signal) = signal {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("OpenAI Codex request was aborted"),
+            result = operation => result,
+        }
+    } else {
+        operation.await
+    }
+}
+
+async fn receive_codex_websocket_message(
+    socket: &mut CodexWebSocket,
+    options: &ProviderRequestOptions,
+) -> Result<Option<WebSocketMessage>> {
+    let idle_timeout_ms = options.timeout_ms;
+    let receive = async {
+        let next = if let Some(timeout_ms) = idle_timeout_ms.filter(|timeout_ms| *timeout_ms > 0) {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), socket.next())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("OpenAI Codex WebSocket idle timeout after {timeout_ms}ms")
+                })?
+        } else {
+            socket.next().await
+        };
+        next.transpose()
+            .context("read OpenAI Codex WebSocket stream")
+    };
+    if let Some(signal) = options.signal.as_ref() {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("OpenAI Codex request was aborted"),
+            result = receive => result,
+        }
+    } else {
+        receive.await
+    }
+}
+
+fn codex_request_headers(
+    model_headers: &HeaderMap,
+    options: &ProviderRequestOptions,
+    api_key: &str,
+    account_id: &str,
+    session_id: Option<&str>,
+    websocket: bool,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_codex_header(&mut headers, "originator", "pi")?;
+    insert_codex_header(
+        &mut headers,
+        "user-agent",
+        &codex_user_agent(options.identity.as_ref()),
+    )?;
+    for (name, value) in model_headers {
+        headers.insert(name.clone(), value.clone());
+    }
+    if let Some(overrides) = options.headers.as_ref() {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid Codex request header name {name:?}"))?;
+            if let Some(value) = value {
+                headers.insert(
+                    name.clone(),
+                    HeaderValue::from_str(value).with_context(|| {
+                        format!("invalid value for Codex request header {name}")
+                    })?,
+                );
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+    insert_codex_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
+    insert_codex_header(&mut headers, "chatgpt-account-id", account_id)?;
+    if websocket {
+        headers.remove("accept");
+        headers.remove("content-type");
+        insert_codex_header(&mut headers, "openai-beta", CODEX_WEBSOCKET_BETA)?;
+        if let Some(session_id) = session_id {
+            insert_codex_header(&mut headers, "session-id", session_id)?;
+            insert_codex_header(&mut headers, "x-client-request-id", session_id)?;
+        }
+    } else {
+        insert_codex_header(&mut headers, "openai-beta", "responses=experimental")?;
+        insert_codex_header(&mut headers, "accept", "text/event-stream")?;
+        insert_codex_header(&mut headers, "content-type", "application/json")?;
+        if let Some(session_id) = session_id {
+            insert_codex_header(&mut headers, "session-id", session_id)?;
+            insert_codex_header(&mut headers, "x-client-request-id", session_id)?;
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_codex_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid Codex header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for Codex header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn header_map_to_wire(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn codex_user_agent(identity: Option<&ClientIdentity>) -> String {
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => format!(
+            "vanora/{} ({}; rust; {})",
+            identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    }
+}
+
+fn codex_request_cancelled(options: &ProviderRequestOptions) -> bool {
+    options
+        .signal
+        .as_ref()
+        .is_some_and(|signal| signal.is_cancelled())
+}
+
+fn codex_retryable_status(status: u16, body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    if status == 429 && codex_terminal_rate_limit(&body) {
+        return false;
+    }
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+        || [
+            "rate limit",
+            "rate_limit",
+            "ratelimit",
+            "overloaded",
+            "service unavailable",
+            "upstream connect",
+            "connection refused",
+        ]
+        .iter()
+        .any(|needle| body.contains(needle))
+}
+
+fn codex_terminal_rate_limit(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    [
+        "usage limit",
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+    ]
+    .iter()
+    .any(|needle| body.contains(needle))
+}
+
+fn codex_retry_after_delay(metadata: &ProviderResponse) -> Option<Duration> {
+    let retry_after_ms = metadata
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("retry-after-ms"))
+        .map(|(_, value)| value.as_str());
+    if let Some(delay_ms) = retry_after_ms.and_then(|value| value.parse::<u64>().ok()) {
+        return Some(Duration::from_millis(delay_ms));
+    }
+    let retry_after = metadata
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.as_str());
+    retry_after
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+}
+
+async fn codex_retry_sleep(
+    attempt: u32,
+    requested_delay: Option<Duration>,
+    options: &ProviderRequestOptions,
+) -> Result<()> {
+    let delay =
+        requested_delay.unwrap_or_else(|| BASE_RETRY_DELAY.saturating_mul(1u32 << attempt.min(31)));
+    if requested_delay.is_some() {
+        let maximum = options
+            .max_retry_delay_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_MAX_RETRY_DELAY);
+        if !maximum.is_zero() && delay > maximum {
+            bail!(
+                "Codex server requested a retry delay of {}ms (maximum: {}ms)",
+                delay.as_millis(),
+                maximum.as_millis()
+            );
+        }
+    }
+    if let Some(signal) = options.signal.as_ref() {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => bail!("OpenAI Codex request was aborted"),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+        Ok(())
     }
 }
 
@@ -916,6 +1640,8 @@ async fn connect_codex_websocket(
     account_id: &str,
     session_id: &str,
     model_headers: &HeaderMap,
+    options: &ProviderRequestOptions,
+    connect_timeout: Duration,
 ) -> Result<CodexWebSocket> {
     let mut endpoint = endpoint.clone();
     let websocket_scheme = match endpoint.scheme() {
@@ -930,45 +1656,33 @@ async fn connect_codex_websocket(
         .as_str()
         .into_client_request()
         .context("build OpenAI Codex WebSocket handshake")?;
-    let headers = request.headers_mut();
-    for (name, value) in model_headers {
-        let name = HeaderName::from_bytes(name.as_str().as_bytes())
-            .context("encode Codex model header name")?;
-        let value =
-            HeaderValue::from_bytes(value.as_bytes()).context("encode Codex model header value")?;
-        headers.insert(name, value);
-    }
-    // Pi removes HTTP-only defaults before building the WebSocket handshake.
-    headers.remove("accept");
-    headers.remove("content-type");
-    headers.remove("openai-beta");
-    headers.insert(
-        "authorization",
-        HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .context("encode Codex WebSocket authorization header")?,
-    );
-    headers.insert(
-        "chatgpt-account-id",
-        HeaderValue::from_str(account_id).context("encode Codex account ID header")?,
-    );
-    headers.insert("originator", HeaderValue::from_static("pi"));
-    headers.insert(
-        "openai-beta",
-        HeaderValue::from_static(CODEX_WEBSOCKET_BETA),
-    );
-    headers.insert(
-        "session-id",
-        HeaderValue::from_str(session_id).context("encode Codex session ID header")?,
-    );
-    headers.insert(
-        "x-client-request-id",
-        HeaderValue::from_str(session_id).context("encode Codex request ID header")?,
-    );
+    *request.headers_mut() = codex_request_headers(
+        model_headers,
+        options,
+        api_key,
+        account_id,
+        Some(session_id),
+        true,
+    )?;
 
-    let (socket, _) = timeout(WEBSOCKET_CONNECT_TIMEOUT, connect_async(request))
-        .await
-        .map_err(|_| anyhow::anyhow!("Codex WebSocket connection timed out"))?
-        .context("connect to OpenAI Codex WebSocket endpoint")?;
+    let connect = async move {
+        let connected = if connect_timeout.is_zero() {
+            connect_async(request).await.map_err(anyhow::Error::from)
+        } else {
+            timeout(connect_timeout, connect_async(request))
+                .await
+                .map_err(|_| anyhow::anyhow!("Codex WebSocket connection timed out"))?
+                .map_err(anyhow::Error::from)
+        }?;
+        Ok(connected.0)
+    };
+    let socket = await_codex_future(
+        connect,
+        None,
+        options.signal.as_ref(),
+        Some("OpenAI Codex request was aborted"),
+    )
+    .await?;
     Ok(socket)
 }
 
