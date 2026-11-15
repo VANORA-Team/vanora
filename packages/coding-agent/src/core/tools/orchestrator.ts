@@ -34,6 +34,7 @@ type SubtaskRole = Subtask["role"];
 /** One validation fact recorded on an assignment; evidence is graded against these. */
 export interface ValidationFact {
 	callId: string;
+	profile: "check" | "diff-check" | "test";
 	termination: string;
 	exitCode: number | null;
 	snapshotStable: boolean;
@@ -403,7 +404,7 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 		name: "orchestrator_read",
 		label: "Orchestrator read",
 		description:
-			"Read orchestration state. `resource` is `tasks`, `subtasks`, `pending`, `merges` (branches landing on the mainline, in landing order, each with its state and the step it is on), `health` (supervisor facts: what is stuck and where), or a `task/<id>` page with its expectation, subtasks and open decision. Lists page by `offset` and `limit`. A lead sees only its own task.",
+			"Read orchestration state. `resource` is `tasks`, `subtasks`, `pending`, `merges` (branches landing on the mainline, in landing order, each with its state and the step it is on), `health` (supervisor facts: what is stuck and where), or a `task/<id>` page with its expectation, subtasks, their recorded validation calls (including call ids), and open decision. Lists page by `offset` and `limit`. A lead sees only its own task.",
 		exposure: "model-only",
 		parameters: Type.Object(
 			{
@@ -419,7 +420,12 @@ export function createOrchestratorReadTool(host: OrchestratorToolHost) {
 			/** Subtask records with the one-line objective that says what the id is working on. */
 			const withObjective = (subtask: Subtask) => {
 				const objective = host.subtaskObjective?.(subtask.id);
-				return objective ? { ...subtask, objective } : subtask;
+				const validations = subtask.assignmentId ? host.assignmentValidations?.(subtask.assignmentId) : undefined;
+				return {
+					...subtask,
+					...(objective ? { objective } : {}),
+					...(validations?.length ? { validations } : {}),
+				};
 			};
 			if (taskId) {
 				const task = requireTaskInScope(host, taskId);

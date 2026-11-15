@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { FauxResponseFactory, FauxResponseStep, ToolCall } from "vanora/ai/compat";
+import type { FauxResponseFactory, FauxResponseStep } from "vanora/ai/compat";
 import { fauxAssistantMessage, fauxToolCall } from "vanora/ai/compat";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRole } from "../../src/core/agent-roles.ts";
@@ -118,19 +118,6 @@ const reviewerVerdictFactory: FauxResponseFactory = () =>
 		],
 		{ stopReason: "toolUse" },
 	);
-
-/** The last validation tool call in a child harness's own transcript. */
-function lastValidationCallId(child: Harness): string {
-	let callId: string | undefined;
-	for (const message of child.session.messages) {
-		if (message.role !== "assistant") continue;
-		for (const block of message.content) {
-			if (block.type === "toolCall" && block.name === "validation") callId = (block as ToolCall).id;
-		}
-	}
-	if (!callId) throw new Error("No validation tool call in the child transcript");
-	return callId;
-}
 
 type CommandTool = ToolDefinition<any, unknown>;
 
@@ -393,8 +380,17 @@ describe("orchestrator e2e", () => {
 				}),
 			).rejects.toThrow("is not on this task's subtasks");
 
-			// Deliver cites the reviewer's validation call; only the user records the exit.
-			const validationCallId = lastValidationCallId(childOf(orchestrator, reviewerAssignmentId));
+			// The lead reads the recorded validation call id from its task page; only the user records the exit.
+			const taskPage = (await call(lead, "orchestrator_read", "read-validation", {
+				resource: `task/${taskId}`,
+			})) as ToolResult & {
+				subtasks: { assignmentId?: string; validations?: { callId: string; profile: string }[] }[];
+			};
+			const reviewerValidations = taskPage.subtasks.find(
+				(subtask) => subtask.assignmentId === reviewerAssignmentId,
+			)?.validations;
+			const validationCallId = reviewerValidations?.find((fact) => fact.profile === "diff-check")?.callId;
+			if (!validationCallId) throw new Error("The task page did not expose the reviewer's validation call id");
 			const delivered = await call(lead, "orchestrator_deliver", "deliver", {
 				taskId,
 				summary: "保存按钮显示 Save",

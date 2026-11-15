@@ -130,8 +130,8 @@ function frozenTask(done: { claim: string; check: "test" | "manual" }[]) {
 	store.setSubtaskAssignment(reviewer.id, "as-r");
 	store.setTaskReview(task.id, { verdict: "passed", subtaskId: reviewer.id, assignmentId: "as-r" });
 	const facts: ValidationFact[] = [
-		{ callId: "v-pass", termination: "exited", exitCode: 0, snapshotStable: true },
-		{ callId: "v-fail", termination: "exited", exitCode: 1, snapshotStable: true },
+		{ callId: "v-pass", profile: "test", termination: "exited", exitCode: 0, snapshotStable: true },
+		{ callId: "v-fail", profile: "test", termination: "exited", exitCode: 1, snapshotStable: true },
 	];
 	const host: OrchestratorToolHost = {
 		store,
@@ -934,6 +934,33 @@ describe("orchestrator_read", () => {
 			subtasks: { id: string; objective?: string }[];
 		};
 		expect(details.subtasks[0]).toMatchObject({ id: subtask.id, objective: "把按钮文案改成 Save" });
+	});
+
+	it("exposes recorded validation call ids on a task page", async () => {
+		const { store, task, host } = setup();
+		const subtask = store.addSubtask({ taskId: task.id, role: "reviewer" });
+		store.setSubtaskAssignment(subtask.id, "as-reviewer");
+		const read = createOrchestratorReadTool({
+			...host,
+			assignmentValidations: (assignmentId) =>
+				assignmentId === "as-reviewer"
+					? [
+							{
+								callId: "validation-call-42",
+								profile: "test",
+								termination: "exited",
+								exitCode: 0,
+								snapshotStable: true,
+							},
+						]
+					: [],
+		});
+		const page = (await run(read, { resource: `task/${task.id}` })) as {
+			subtasks: { id: string; validations?: { callId: string; profile: string }[] }[];
+		};
+		expect(page.subtasks[0]?.validations).toMatchObject([
+			{ callId: "validation-call-42", profile: "test", exitCode: 0, snapshotStable: true },
+		]);
 	});
 
 	it("lists landings in landing order with their next step, and health facts", async () => {

@@ -445,7 +445,7 @@ export function createValidationTool(repoPath: string, options: ValidationToolOp
 				content: [
 					{
 						type: "text",
-						text: `validation ${params.profile}: ${result.termination}, exit ${result.exitCode ?? "unknown"}${snapshotStable ? "" : "; worktree changed during validation"}${result.truncated ? "; output truncated" : ""}`,
+						text: `validation call ${toolCallId} (${params.profile}): ${result.termination}, exit ${result.exitCode ?? "unknown"}${snapshotStable ? "" : "; worktree changed during validation"}${result.truncated ? "; output truncated" : ""}`,
 					},
 				],
 				details,

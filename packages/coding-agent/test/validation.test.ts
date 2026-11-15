@@ -70,6 +70,9 @@ describe("controlled validation tool", () => {
 		});
 		const result = await call(tool, { profile: "diff-check" });
 		expect(calls).toHaveLength(1);
+		expect(result.content.map((block) => ("text" in block ? block.text : "")).join("\n")).toContain(
+			"validation call test (diff-check)",
+		);
 		expect(calls[0]).toMatchObject({ executable: "git", args: ["diff", "--check"], options: { shell: false } });
 		expect(calls[0].options.cwd).toBe(repoRoot.replace(/\/$/, ""));
 		const details = getDetails(result);
@@ -471,7 +474,10 @@ describe("controlled validation tool", () => {
 				workingTreeFingerprintBefore: expect.any(String),
 				workingTreeFingerprintAfter: expect.any(String),
 			});
-			expect(result.content[0]).toMatchObject({ type: "text", text: "validation diff-check: exited, exit 0" });
+			expect(result.content[0]).toMatchObject({
+				type: "text",
+				text: "validation call test (diff-check): exited, exit 0",
+			});
 			await expect(call(tool, { profile: "diff-check", worktreeId: "root" })).rejects.toThrow(
 				"worktreeId must match the active task assignment",
 			);
