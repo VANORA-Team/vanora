@@ -15,6 +15,9 @@ use crate::classifier::{
     ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, aborted_result,
     identity_headers, parse_usage, with_signal,
 };
+use crate::classifier_transport::{
+    ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+};
 
 const LABEL: &str = "Cloudflare Workers AI";
 const ACCOUNT_ID_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
@@ -99,73 +102,26 @@ async fn classify_request(
     let client = Client::builder()
         .build()
         .map_err(|error| ClassifierError::new(format!("build {LABEL} HTTP client: {error}")))?;
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| ClassifierError::new(error.message))?;
 
     let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
     let response_body = loop {
-        let mut request = client
-            .post(endpoint.clone())
-            .headers(headers.clone())
-            .json(&payload);
-        if let Some(timeout) = options.timeout {
-            request = request.timeout(timeout);
-        }
-
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                if error.is_timeout() {
-                    if let Some(timeout) = options.timeout {
-                        retry_timed_out_request(
-                            &mut retry_index,
-                            max_retries,
-                            timeout,
-                            options.max_retry_delay,
-                        )
-                        .await
-                        .map_err(ClassifierError::new)?;
-                        continue;
-                    }
-                }
-                return Err(ClassifierError::new(error.to_string()));
-            }
-        };
-
-        if response.status().is_success() {
-            let body_text = match response.text().await {
-                Ok(body) => body,
-                Err(error) if error.is_timeout() => {
-                    if let Some(timeout) = options.timeout {
-                        retry_timed_out_request(
-                            &mut retry_index,
-                            max_retries,
-                            timeout,
-                            options.max_retry_delay,
-                        )
-                        .await
-                        .map_err(ClassifierError::new)?;
-                        continue;
-                    }
-                    return Err(ClassifierError::new(error.to_string()));
-                }
-                Err(error) => return Err(ClassifierError::new(error.to_string())),
-            };
-            match serde_json::from_str::<Value>(&body_text) {
-                Ok(body) => break body,
-                Err(error) => return Err(ClassifierError::new(error.to_string())),
-            }
-        }
-
-        let status = response.status();
-        let retry_after = retry_after(&response.headers());
-        let retry_override = response
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| value.to_str().ok());
-        let retry_override = retry_override.map(str::to_owned);
-        let body_text = match response.text().await {
-            Ok(body) => body.trim().to_owned(),
-            Err(error) if error.is_timeout() => {
+        match post_classifier_json(
+            &client,
+            LABEL,
+            endpoint.as_str(),
+            &headers,
+            model,
+            options,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => break body,
+            Err(error) if error.kind == ClassifierRequestErrorKind::Timeout => {
                 if let Some(timeout) = options.timeout {
                     retry_timed_out_request(
                         &mut retry_index,
@@ -177,24 +133,36 @@ async fn classify_request(
                     .map_err(ClassifierError::new)?;
                     continue;
                 }
-                return Err(ClassifierError::new(error.to_string()));
+                return Err(ClassifierError::new(error.message));
             }
-            Err(error) => return Err(ClassifierError::new(error.to_string())),
-        };
-        let message = format_http_error(status, &body_text);
-        if retry_index >= max_retries || !is_retryable(status, retry_override.as_deref()) {
-            return Err(ClassifierError::new(message));
+            Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => {
+                let Some(response) = error.response.as_ref() else {
+                    return Err(ClassifierError::new(error.message));
+                };
+                let status = match StatusCode::from_u16(response.status) {
+                    Ok(status) => status,
+                    Err(_) => return Err(ClassifierError::new(error.message)),
+                };
+                let retry_after = retry_after(&response.headers);
+                let retry_override = response.headers.get("x-should-retry").map(String::as_str);
+                let body_text = error.body.as_deref().unwrap_or_default().trim();
+                let message = format_http_error(status, body_text);
+                if retry_index >= max_retries || !is_retryable(status, retry_override) {
+                    return Err(ClassifierError::new(message));
+                }
+                let retry_error_message = format!("{LABEL} returned {}", status.as_u16());
+                pause_before_retry(
+                    retry_index,
+                    retry_after,
+                    options.max_retry_delay,
+                    Some(&retry_error_message),
+                )
+                .await
+                .map_err(ClassifierError::new)?;
+                retry_index += 1;
+            }
+            Err(error) => return Err(ClassifierError::new(error.message)),
         }
-        let retry_error_message = format!("{LABEL} returned {}", status.as_u16());
-        pause_before_retry(
-            retry_index,
-            retry_after,
-            options.max_retry_delay,
-            Some(&retry_error_message),
-        )
-        .await
-        .map_err(ClassifierError::new)?;
-        retry_index += 1;
     };
 
     let inner = unwrap_cloudflare_response(&response_body)?;
@@ -620,19 +588,17 @@ async fn retry_timed_out_request(
     Ok(())
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
+        .map(String::as_str)
         .and_then(parse_finite_f64)
     {
         return Some(Duration::from_secs_f64(
             (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
         ));
     }
-    let value = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())?;
+    let value = headers.get("retry-after")?;
     if let Some(seconds) = parse_finite_f64(value) {
         Some(Duration::from_secs_f64(
             seconds.max(0.0).min(u64::MAX as f64 - 1.0),
