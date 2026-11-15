@@ -785,34 +785,76 @@ fn duration_from_seconds(value: f64) -> Option<Duration> {
 }
 
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    let mut fields = value.split_ascii_whitespace();
-    let _weekday = fields.next()?;
-    let day = fields.next()?.parse::<i64>().ok()?;
-    let month = match fields.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+    fn parse_month(value: &str) -> Option<i64> {
+        match value {
+            "Jan" => Some(1),
+            "Feb" => Some(2),
+            "Mar" => Some(3),
+            "Apr" => Some(4),
+            "May" => Some(5),
+            "Jun" => Some(6),
+            "Jul" => Some(7),
+            "Aug" => Some(8),
+            "Sep" => Some(9),
+            "Oct" => Some(10),
+            "Nov" => Some(11),
+            "Dec" => Some(12),
+            _ => None,
+        }
+    }
+
+    let value = value.trim();
+    let (day, month, year, time) = if let Some((_, date_and_time)) = value.split_once(", ") {
+        let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            // Obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<i64>().ok()?;
+            let month = parse_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, year, fields[1])
+        } else {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT.
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<i64>().ok()?,
+                parse_month(fields[1])?,
+                fields[2].parse::<i64>().ok()?,
+                fields[3],
+            )
+        }
+    } else {
+        // ANSI C asctime: Sun Nov  6 08:49:37 1994.
+        let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        (
+            fields[2].parse::<i64>().ok()?,
+            parse_month(fields[1])?,
+            fields[4].parse::<i64>().ok()?,
+            fields[3],
+        )
     };
-    let year = fields.next()?.parse::<i64>().ok()?;
-    let mut time = fields.next()?.split(':');
+
+    let mut time = time.split(':');
     let hour = time.next()?.parse::<i64>().ok()?;
     let minute = time.next()?.parse::<i64>().ok()?;
     let second = time.next()?.parse::<i64>().ok()?;
-    if fields.next()? != "GMT"
-        || fields.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-    {
+    if time.next().is_some() || !(1601..=9999).contains(&year) || !(1..=31).contains(&day) {
         return None;
     }
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
