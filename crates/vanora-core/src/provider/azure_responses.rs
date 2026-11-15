@@ -5,14 +5,21 @@
 //! `model` field, supplies `api-version` as a query parameter, and authenticates
 //! with `api-key`; it is not the standard OpenAI `/v1/responses` endpoint.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Url, header::ACCEPT};
+use reqwest::{
+    Client, Url,
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    ClientAttribution, ClientIdentity, ProviderCallContext, ProviderRequestOptions,
+    ProviderResponse, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec},
 };
 
@@ -132,17 +139,9 @@ impl AzureOpenAiResponsesProvider {
             })
             .collect::<Vec<_>>();
 
-        let deployment = if self.deployment_name.trim().is_empty() {
-            &self.model
-        } else {
-            &self.deployment_name
-        };
-        let api_version = if self.api_version.trim().is_empty() {
-            "v1"
-        } else {
-            &self.api_version
-        };
-        let endpoint = responses_endpoint(&self.base_url, api_version)?;
+        let (base_url, api_version) = azure_request_config(self, options)?;
+        let deployment = azure_request_deployment(self, options);
+        let endpoint = responses_endpoint(&base_url, &api_version)?;
         let mut request_body = json!({
             "model": deployment,
             "input": input,
@@ -165,17 +164,55 @@ impl AzureOpenAiResponsesProvider {
             .as_ref()
             .map(crate::provider::SecretString::expose_secret)
             .unwrap_or(&self.api_key);
-        let response = self
-            .client
-            .post(endpoint)
-            // Azure OpenAI API keys use the `api-key` header. Sending a bearer
-            // token here would silently turn this into the wrong auth scheme.
-            .header("api-key", api_key)
-            .header(ACCEPT, "text/event-stream")
-            .json(&request_body)
-            .send()
-            .await
-            .context("send Azure OpenAI Responses request")?;
+        if api_key.trim().is_empty() {
+            bail!("Azure OpenAI Responses requires an API key");
+        }
+        let call_context = ProviderCallContext {
+            provider: "azure".to_owned(),
+            api: "azure-openai-responses".to_owned(),
+            model: self.model.clone(),
+        };
+        if let Some(hook) = options.on_payload.as_ref() {
+            hook(&mut request_body, &call_context).await?;
+        }
+        let defaults = azure_request_headers(&base_url, api_key, options.identity.as_ref())?;
+        let body =
+            serde_json::to_vec(&request_body).context("encode Azure OpenAI Responses request")?;
+        let mut request_builder = self.client.post(endpoint).body(body);
+        if let Some(timeout_ms) = options.timeout_ms {
+            request_builder = request_builder.timeout(Duration::from_millis(timeout_ms));
+        }
+        let mut request = request_builder
+            .build()
+            .context("build Azure OpenAI Responses request")?;
+        apply_azure_request_headers(request.headers_mut(), defaults, options.headers.as_ref())?;
+        let send = self.client.execute(request);
+        let response = if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                response = send => response,
+            }
+        } else {
+            send.await
+        }
+        .context("send Azure OpenAI Responses request")?;
+        let metadata = ProviderResponse {
+            status: response.status().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                })
+                .collect(),
+        };
+        if let Some(hook) = options.on_response.as_ref() {
+            hook(&metadata, &call_context).await?;
+        }
         let response = check_response(response).await?;
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
@@ -187,7 +224,7 @@ impl AzureOpenAiResponsesProvider {
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
-        stream_sse(response, |event| {
+        let stream_result = stream_sse(response, |event| {
             if event == "[DONE]" {
                 return Ok(());
             }
@@ -349,8 +386,19 @@ impl AzureOpenAiResponsesProvider {
                 _ => {}
             }
             Ok(())
-        })
-        .await?;
+        });
+        {
+            tokio::pin!(stream_result);
+            if let Some(signal) = options.signal.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    result = &mut stream_result => result?,
+                }
+            } else {
+                stream_result.await?;
+            }
+        }
 
         if !terminal {
             bail!("Azure OpenAI Responses stream ended before a terminal response event");
@@ -372,6 +420,191 @@ impl AzureOpenAiResponsesProvider {
             stop_reason,
             response_id,
         })
+    }
+}
+
+fn azure_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|env| env.get(name))
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
+fn azure_request_config(
+    provider: &AzureOpenAiResponsesProvider,
+    options: &ProviderRequestOptions,
+) -> Result<(String, String)> {
+    let base_url = if let Some(base_url) = azure_env_value(options, "AZURE_OPENAI_BASE_URL") {
+        resolve_azure_base_url(Some(base_url), Some(provider.base_url.clone()))?
+    } else if let Some(resource) = azure_env_value(options, "AZURE_OPENAI_RESOURCE_NAME") {
+        resolve_azure_base_url(
+            Some(format!(
+                "https://{}.openai.azure.com/openai/v1",
+                resource.trim()
+            )),
+            Some(provider.base_url.clone()),
+        )?
+    } else {
+        provider.base_url.clone()
+    };
+    let api_version = azure_env_value(options, "AZURE_OPENAI_API_VERSION")
+        .unwrap_or_else(|| provider.api_version.clone());
+    Ok((base_url, api_version))
+}
+
+fn azure_request_deployment(
+    provider: &AzureOpenAiResponsesProvider,
+    options: &ProviderRequestOptions,
+) -> String {
+    let Some(deployment_map) = azure_env_value(options, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP") else {
+        return if provider.deployment_name.trim().is_empty() {
+            provider.model.clone()
+        } else {
+            provider.deployment_name.clone()
+        };
+    };
+    let mut deployment = None;
+    for entry in deployment_map.split(',') {
+        let Some((model, name)) = entry.trim().split_once('=') else {
+            continue;
+        };
+        if model.trim() == provider.model && !name.trim().is_empty() {
+            deployment = Some(name.trim().to_owned());
+        }
+    }
+    deployment.unwrap_or_else(|| provider.model.clone())
+}
+
+fn azure_request_headers(
+    base_url: &str,
+    api_key: &str,
+    identity: Option<&ClientIdentity>,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_azure_header(
+        &mut headers,
+        USER_AGENT.as_str(),
+        &azure_user_agent(identity),
+    )?;
+    // Azure OpenAI API keys use `api-key`; a bearer token would select the
+    // wrong authentication scheme.
+    insert_azure_header(&mut headers, "api-key", api_key)?;
+    insert_azure_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
+    insert_azure_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
+    if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
+        let host = Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+            insert_azure_attribution_headers(&mut headers, attribution, "openrouter")?;
+        } else if host == "integrate.api.nvidia.com" {
+            insert_azure_attribution_headers(&mut headers, attribution, "nvidia")?;
+        } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+            insert_azure_attribution_headers(&mut headers, attribution, "opencode")?;
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_azure_attribution_headers(
+    headers: &mut HeaderMap,
+    attribution: &ClientAttribution,
+    target: &str,
+) -> Result<()> {
+    match target {
+        "openrouter" => {
+            insert_azure_header(headers, "HTTP-Referer", &attribution.url)?;
+            insert_azure_header(headers, "X-OpenRouter-Title", &attribution.name)?;
+            if let Some(categories) = attribution
+                .categories
+                .as_ref()
+                .filter(|categories| !categories.is_empty())
+            {
+                insert_azure_header(headers, "X-OpenRouter-Categories", &categories.join(","))?;
+            }
+        }
+        "nvidia" => {
+            let mut chars = attribution.name.chars();
+            let origin = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            insert_azure_header(headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+        }
+        "opencode" => {
+            insert_azure_header(headers, "x-opencode-client", &attribution.name)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_azure_request_headers(
+    headers: &mut HeaderMap,
+    defaults: HeaderMap,
+    overrides: Option<&crate::ProviderHeaders>,
+) -> Result<()> {
+    // The shared client may carry model headers. Those defaults take priority
+    // over identity headers, matching Pi's model-header-before-request-header
+    // merge order. Replace reqwest's generated UA with Vanora's identity.
+    for (name, value) in &defaults {
+        let should_replace_reqwest_agent = name.as_str() == USER_AGENT.as_str()
+            && headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("reqwest/"));
+        if !headers.contains_key(name) || should_replace_reqwest_agent {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    if let Some(overrides) = overrides {
+        for (name, value) in overrides {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid Azure OpenAI Responses header name {name:?}"))?;
+            if let Some(value) = value {
+                let value = HeaderValue::from_str(value).with_context(|| {
+                    format!("invalid value for Azure OpenAI Responses header {name}")
+                })?;
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_azure_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .with_context(|| format!("invalid Azure OpenAI Responses header name {name:?}"))?;
+    let value = HeaderValue::from_str(value)
+        .with_context(|| format!("invalid value for Azure OpenAI Responses header {name}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn azure_user_agent(identity: Option<&ClientIdentity>) -> String {
+    match identity.and_then(|identity| identity.user_agent.as_ref()) {
+        Some(UserAgentMode::Custom { custom }) => custom.clone(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),
+        Some(UserAgentMode::Standard(StandardUserAgent::Detailed)) | None => {
+            let version = identity
+                .and_then(|identity| identity.version.as_deref())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!(
+                "vanora/{version} ({}; rust; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }
     }
 }
 
@@ -403,27 +636,26 @@ fn apply_azure_generation_options(
         request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
     }
 
-    if !supports_reasoning {
-        return Ok(());
-    }
-    if let Some(requested) = options.reasoning {
-        let effort = clamp_azure_reasoning(requested, thinking_level_map)?;
-        let key = thinking_level_key(effort);
-        let wire_effort = thinking_level_map
-            .and_then(|mapping| mapping.get(key))
-            .and_then(Option::as_deref)
-            .unwrap_or(key);
-        request_body["reasoning"] = json!({"effort": wire_effort, "summary": "auto"});
-        request_body["include"] = json!(["reasoning.encrypted_content"]);
-    } else if !matches!(
-        thinking_level_map.and_then(|mapping| mapping.get("off")),
-        Some(None)
-    ) {
-        let off = thinking_level_map
-            .and_then(|mapping| mapping.get("off"))
-            .and_then(Option::as_deref)
-            .unwrap_or("none");
-        request_body["reasoning"] = json!({"effort": off});
+    if supports_reasoning {
+        if let Some(requested) = options.reasoning {
+            let effort = clamp_azure_reasoning(requested, thinking_level_map)?;
+            let key = thinking_level_key(effort);
+            let wire_effort = thinking_level_map
+                .and_then(|mapping| mapping.get(key))
+                .and_then(Option::as_deref)
+                .unwrap_or(key);
+            request_body["reasoning"] = json!({"effort": wire_effort, "summary": "auto"});
+            request_body["include"] = json!(["reasoning.encrypted_content"]);
+        } else if !matches!(
+            thinking_level_map.and_then(|mapping| mapping.get("off")),
+            Some(None)
+        ) {
+            let off = thinking_level_map
+                .and_then(|mapping| mapping.get("off"))
+                .and_then(Option::as_deref)
+                .unwrap_or("none");
+            request_body["reasoning"] = json!({"effort": off});
+        }
     }
 
     // Pi applies model and request sampling parameters after the named fields,
