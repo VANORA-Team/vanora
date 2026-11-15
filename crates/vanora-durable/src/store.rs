@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::watch;
 
 use crate::types::signal_memo_name;
 use crate::{
@@ -73,6 +74,7 @@ struct Inner {
     // Keep the SQLite connection alive until before the owner lock is released.
     connection: Mutex<Connection>,
     _owner_lock: File,
+    changes: watch::Sender<u64>,
 }
 
 /// SQLite-backed Durable state. A store takes an exclusive process lock for
@@ -157,10 +159,17 @@ impl DurableStore {
         }
         transaction.commit()?;
 
+        let (changes, _) = watch::channel(0);
+
         Ok(Self(Arc::new(Inner {
             connection: Mutex::new(connection),
             _owner_lock: owner_lock,
+            changes,
         })))
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.0.changes.subscribe()
     }
 
     /// Return a stored conversation by its stable ID.
@@ -857,6 +866,9 @@ impl DurableStore {
                 }
             }
 
+            if wake_records.is_empty() && abort_ids.is_empty() {
+                return Ok(0);
+            }
             let seq = next_seq(transaction)?;
             for dependency in abort_ids {
                 cascade_abort(transaction, dependency, None, seq)?;
@@ -953,10 +965,27 @@ impl DurableStore {
     fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous_seq = read_next_seq(&transaction)?;
         let result = operation(&transaction)?;
+        let next_seq = read_next_seq(&transaction)?;
         transaction.commit()?;
+        if next_seq != previous_seq {
+            self.0
+                .changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
         Ok(result)
     }
+}
+
+fn read_next_seq(transaction: &Transaction<'_>) -> Result<i64> {
+    transaction
+        .query_row(
+            "SELECT next_seq FROM durable_metadata WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .context("read Durable commit sequence")
 }
 
 fn append_entry_tx(

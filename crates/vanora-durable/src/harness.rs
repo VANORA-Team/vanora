@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -545,6 +545,53 @@ impl Harness {
         Ok(summary)
     }
 
+    /// Keep scheduling work until the host signals shutdown.
+    ///
+    /// The loop waits without polling when tasks are waiting for a signal or a
+    /// child; timed sleeps arm a timer for the nearest deadline. Shutdown is
+    /// observed between scheduler passes, after any in-flight phase settles.
+    pub async fn run_forever(
+        &self,
+        max_parallelism: usize,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if max_parallelism == 0 {
+            bail!("Durable scheduler parallelism must be positive");
+        }
+        let mut changes = self.store.subscribe_changes();
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            self.run_until_idle(max_parallelism).await?;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let deadline = self
+                .store
+                .tasks(None)?
+                .into_iter()
+                .filter_map(|task| match task.state {
+                    TaskState::Sleeping { until_ms, .. } => until_ms,
+                    _ => None,
+                })
+                .min();
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                _ = wait_for_deadline(deadline) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     fn prepare_task(&self, task: &TaskRecord) -> std::result::Result<PreparedTask, String> {
         let checkpoint = task
             .state
@@ -769,4 +816,12 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_default()
+}
+
+async fn wait_for_deadline(deadline_ms: Option<u64>) {
+    if let Some(deadline_ms) = deadline_ms {
+        tokio::time::sleep(Duration::from_millis(deadline_ms.saturating_sub(now_ms()))).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
