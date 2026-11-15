@@ -178,14 +178,12 @@ impl GoogleVertexProvider {
             || valid_api_key(&self.api_key),
             |key| valid_api_key(key.expose_secret()),
         );
-        let project = self
-            .project
-            .clone()
+        let project = request_option_value(options.project.as_deref())
+            .or_else(|| self.project.clone())
             .or_else(|| request_env_value(options, "GOOGLE_CLOUD_PROJECT"))
             .or_else(|| request_env_value(options, "GCLOUD_PROJECT"));
-        let location = self
-            .location
-            .clone()
+        let location = request_option_value(options.location.as_deref())
+            .or_else(|| self.location.clone())
             .or_else(|| request_env_value(options, "GOOGLE_CLOUD_LOCATION"));
         if api_key.is_none() {
             project
@@ -753,6 +751,13 @@ fn request_env_value(options: &ProviderRequestOptions, name: &str) -> Option<Str
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         })
+}
+
+fn request_option_value(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn valid_api_key(value: &str) -> Option<String> {

@@ -438,6 +438,16 @@ pub struct ProviderRequestOptions {
     pub deferred: Option<DeferredOptions>,
     /// Provider-specific metadata understood by some APIs.
     pub metadata: Option<BTreeMap<String, Value>>,
+    /// Google Cloud project override for Vertex AI requests.
+    pub project: Option<String>,
+    /// Google Cloud location override for Vertex AI requests.
+    pub location: Option<String>,
+    /// OpenAI service tier, where supported by the selected API.
+    pub service_tier: Option<String>,
+    /// Provider reasoning summary mode, where supported.
+    pub reasoning_summary: Option<String>,
+    /// OpenAI Codex text verbosity, where supported.
+    pub text_verbosity: Option<String>,
 }
 
 impl fmt::Debug for ProviderRequestOptions {
@@ -488,6 +498,11 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("disable_continuation", &self.disable_continuation)
             .field("deferred", &self.deferred)
             .field("metadata", &self.metadata)
+            .field("project", &self.project)
+            .field("location", &self.location)
+            .field("service_tier", &self.service_tier)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("text_verbosity", &self.text_verbosity)
             .finish()
     }
 }
@@ -617,6 +632,41 @@ impl ProviderRequestOptions {
             .is_some_and(|values| !values.is_empty())
         {
             names.push("metadata");
+        }
+        if self
+            .project
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            names.push("project");
+        }
+        if self
+            .location
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            names.push("location");
+        }
+        if self
+            .service_tier
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            names.push("service_tier");
+        }
+        if self
+            .reasoning_summary
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            names.push("reasoning_summary");
+        }
+        if self
+            .text_verbosity
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            names.push("text_verbosity");
         }
         names
     }

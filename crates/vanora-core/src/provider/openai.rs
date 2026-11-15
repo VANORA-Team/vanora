@@ -683,6 +683,13 @@ fn apply_responses_options(
     options: &ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
 ) -> Result<()> {
+    if let Some(service_tier) = options
+        .service_tier
+        .as_deref()
+        .filter(|service_tier| !service_tier.is_empty())
+    {
+        request_body["service_tier"] = json!(service_tier);
+    }
     let retention = resolve_responses_cache_retention(options);
     let prompt_cache_key_mode = compat
         .and_then(|compat| compat.get("promptCacheKeyMode"))
@@ -719,11 +726,24 @@ fn apply_responses_options(
     }
 
     if supports_reasoning {
-        let effort = options
-            .reasoning
+        if let Some(summary) = options.reasoning_summary.as_deref() {
+            if !matches!(summary, "auto" | "concise" | "detailed") {
+                bail!("unsupported OpenAI Responses reasoning summary {summary:?}");
+            }
+        }
+        let requested_reasoning = options.reasoning.or_else(|| {
+            options
+                .reasoning_summary
+                .as_ref()
+                .map(|_| ThinkingLevel::Medium)
+        });
+        let effort = requested_reasoning
             .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map));
         if let Some(effort) = effort {
-            request_body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+            request_body["reasoning"] = json!({
+                "effort": effort,
+                "summary": options.reasoning_summary.as_deref().unwrap_or("auto")
+            });
             request_body["include"] = json!(["reasoning.encrypted_content"]);
         } else if provider != "github-copilot"
             && !matches!(
