@@ -63,6 +63,12 @@ pub struct ResolvedProviderAuth {
     pub configured: bool,
 }
 
+enum PiCredentialAuthResolution {
+    Resolved(PiCredentialAuth),
+    Unconfigured,
+    StoredCredentialBlocksAmbient,
+}
+
 /// Resolve request auth using the same sources as the CLI and TUI.
 ///
 /// `allow_generic_api_key` must only be true when the provider is already
@@ -84,18 +90,28 @@ pub async fn resolve_provider_auth(
     }
 
     let mut request_options = ProviderRequestOptions::default();
-    if let Some(auth) = resolve_pi_credential_auth_for_gateway(provider.id(), gateway).await? {
-        if !auth.env.is_empty() {
-            request_options.env = Some(auth.env);
+    match resolve_pi_credential_auth_resolution(provider.id(), gateway).await? {
+        PiCredentialAuthResolution::Resolved(auth) => {
+            if !auth.env.is_empty() {
+                request_options.env = Some(auth.env);
+            }
+            if !auth.headers.is_empty() {
+                request_options.headers = Some(auth.headers);
+            }
+            return Ok(ResolvedProviderAuth {
+                api_key: auth.api_key.unwrap_or_default(),
+                request_options,
+                configured: true,
+            });
         }
-        if !auth.headers.is_empty() {
-            request_options.headers = Some(auth.headers);
+        PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
+            return Ok(ResolvedProviderAuth {
+                api_key: String::new(),
+                request_options,
+                configured: false,
+            });
         }
-        return Ok(ResolvedProviderAuth {
-            api_key: auth.api_key.unwrap_or_default(),
-            request_options,
-            configured: true,
-        });
+        PiCredentialAuthResolution::Unconfigured => {}
     }
 
     if provider.id() == "anthropic"
@@ -211,15 +227,30 @@ pub async fn resolve_pi_credential_auth_for_gateway(
     provider_id: &str,
     gateway: Option<&str>,
 ) -> Result<Option<PiCredentialAuth>> {
+    match resolve_pi_credential_auth_resolution(provider_id, gateway).await? {
+        PiCredentialAuthResolution::Resolved(auth) => Ok(Some(auth)),
+        PiCredentialAuthResolution::Unconfigured
+        | PiCredentialAuthResolution::StoredCredentialBlocksAmbient => Ok(None),
+    }
+}
+
+async fn resolve_pi_credential_auth_resolution(
+    provider_id: &str,
+    gateway: Option<&str>,
+) -> Result<PiCredentialAuthResolution> {
     let path = pi_auth_path()?;
     let Some(data) = read_auth_data(&path)? else {
-        return resolve_ambient_custom_auth(provider_id, None);
+        return Ok(resolve_ambient_custom_auth(provider_id, None)?
+            .map(PiCredentialAuthResolution::Resolved)
+            .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
     let credentials = data
         .as_object()
         .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
     let Some(credential) = credentials.get(provider_id) else {
-        return resolve_ambient_custom_auth(provider_id, None);
+        return Ok(resolve_ambient_custom_auth(provider_id, None)?
+            .map(PiCredentialAuthResolution::Resolved)
+            .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
     let credential = credential.as_object().with_context(|| {
         format!("Pi credential for provider {provider_id:?} must be a JSON object")
@@ -229,13 +260,21 @@ pub async fn resolve_pi_credential_auth_for_gateway(
         .and_then(Value::as_str)
         .with_context(|| format!("Pi credential for provider {provider_id:?} has no type"))?;
 
+    if !provider_supports_credential_type(provider_id, credential_type)? {
+        return Ok(PiCredentialAuthResolution::StoredCredentialBlocksAmbient);
+    }
+
     match credential_type {
         "api_key" => {
             if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
-                return resolve_cloudflare_auth(provider_id, credential);
+                return Ok(resolve_cloudflare_auth(provider_id, credential)?
+                    .map(PiCredentialAuthResolution::Resolved)
+                    .unwrap_or(PiCredentialAuthResolution::Unconfigured));
             }
             if provider_id == "google-vertex" {
-                return resolve_vertex_auth(Some(credential));
+                return Ok(resolve_vertex_auth(Some(credential))?
+                    .map(PiCredentialAuthResolution::Resolved)
+                    .unwrap_or(PiCredentialAuthResolution::Unconfigured));
             }
             let key = credential
                 .get("key")
@@ -245,28 +284,50 @@ pub async fn resolve_pi_credential_auth_for_gateway(
                 .flatten()
                 .filter(|key| !key.is_empty());
             if let Some(api_key) = key {
-                return Ok(Some(PiCredentialAuth {
+                return Ok(PiCredentialAuthResolution::Resolved(PiCredentialAuth {
                     api_key: Some(api_key),
                     env: provider_env_from_credential(credential.get("env")),
                     headers: ProviderHeaders::new(),
                 }));
             }
-            resolve_ambient_custom_auth(provider_id, Some(credential))
+            Ok(resolve_ambient_custom_auth(provider_id, Some(credential))?
+                .map(PiCredentialAuthResolution::Resolved)
+                .unwrap_or(PiCredentialAuthResolution::Unconfigured))
         }
         "oauth" => {
-            // Cloudflare providers expose ApiKeyAuth only. Pi does not fall
-            // back to ambient auth when a stored credential has the wrong type.
-            if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
-                return Ok(None);
-            }
             let token =
                 resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None)
                     .await?;
-            Ok(token.map(|api_key| PiCredentialAuth {
-                api_key: Some(api_key),
-                ..PiCredentialAuth::default()
-            }))
+            Ok(match token {
+                Some(api_key) => PiCredentialAuthResolution::Resolved(PiCredentialAuth {
+                    api_key: Some(api_key),
+                    ..PiCredentialAuth::default()
+                }),
+                None => PiCredentialAuthResolution::StoredCredentialBlocksAmbient,
+            })
         }
+        _ => unreachable!("credential type was validated before resolution"),
+    }
+}
+
+fn provider_supports_credential_type(provider_id: &str, credential_type: &str) -> Result<bool> {
+    // Mirror Pi's built-in provider auth declarations. OpenAI Codex is the only
+    // built-in provider without an API-key handler; the OAuth list is the set
+    // of providers that declare one.
+    match credential_type {
+        "api_key" => Ok(provider_id != "openai-codex"),
+        "oauth" => Ok(matches!(
+            provider_id,
+            "anthropic"
+                | "github-copilot"
+                | "kimi-coding"
+                | "meta"
+                | "openai"
+                | "openai-codex"
+                | "openrouter"
+                | "radius"
+                | "xai"
+        )),
         other => bail!("unsupported Pi credential type {other:?} for provider {provider_id:?}"),
     }
 }
