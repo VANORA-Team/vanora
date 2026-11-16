@@ -1,7 +1,5 @@
 //! Refresh Pi's Radius gateway OAuth credential.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use serde_json::Value;
@@ -12,7 +10,6 @@ const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
 const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
 const OAUTH_CLIENT_ID: &str = "pi-gateway";
 const TOKEN_EXPIRY_SKEW_MS: u128 = 60_000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) async fn request_refresh(
     refresh_token: &str,
@@ -28,7 +25,6 @@ pub(super) async fn request_refresh(
         .join("/v1/oauth/token")
         .context("construct Radius OAuth token URL")?;
     let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi Radius token refresh")?;
     let response = client
@@ -43,26 +39,37 @@ pub(super) async fn request_refresh(
         .await
         .context("request Pi Radius OAuth token refresh")?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .context("read Pi Radius OAuth refresh response")?;
-    let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     if !status.is_success() {
-        let oauth_error = payload.get("error").and_then(Value::as_str);
-        let description = payload.get("error_description").and_then(Value::as_str);
+        // Pi's OAuth helper ignores failures while reading an error body, then
+        // falls back to the numeric HTTP status.
+        let body = response.text().await.unwrap_or_default();
+        let parsed_body = serde_json::from_str::<Value>(&body).ok();
+        let oauth_error = parsed_body
+            .as_ref()
+            .and_then(|payload| payload.get("error"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let description = parsed_body
+            .as_ref()
+            .and_then(|payload| payload.get("error_description"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
         let detail = match (oauth_error, description) {
             (Some(error), Some(description)) => format!("{error}: {description}"),
             (Some(error), None) => error.to_owned(),
             (None, Some(description)) => description.to_owned(),
-            (None, None) if !body.is_empty() => body,
-            (None, None) => status
-                .canonical_reason()
-                .unwrap_or(status.as_str())
-                .to_owned(),
+            (None, None) if parsed_body.is_none() && !body.is_empty() => body,
+            (None, None) => status.as_u16().to_string(),
         };
-        bail!("Radius OAuth token refresh failed ({status}): {detail}");
+        bail!("Radius OAuth token request failed: {detail}");
     }
+
+    let body = response
+        .text()
+        .await
+        .context("read Pi Radius OAuth refresh response")?;
+    let payload: Value =
+        serde_json::from_str(&body).context("parse Pi Radius OAuth refresh response JSON")?;
 
     let access = require_string(&payload, "access_token")?;
     let refresh = require_string(&payload, "refresh_token")?;
@@ -87,7 +94,13 @@ pub(super) async fn request_refresh(
 
 fn normalize_gateway(value: &str) -> Result<Url> {
     let value = value.trim();
-    let value = if value.starts_with("http://") || value.starts_with("https://") {
+    let value = if value
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || value
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
         value.to_owned()
     } else {
         format!("https://{value}")

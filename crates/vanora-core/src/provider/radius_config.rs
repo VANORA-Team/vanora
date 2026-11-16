@@ -1,6 +1,6 @@
 //! Radius account-specific model catalogs fetched from the gateway config API.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
@@ -10,7 +10,6 @@ use crate::model_catalog::{ModelCapabilities, ModelCost, ModelRecord};
 
 const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
 const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// The model endpoint and account-specific models returned by Radius `/v1/config`.
@@ -51,8 +50,9 @@ pub async fn fetch_radius_gateway_config(
     let config_url = gateway
         .join("/v1/config")
         .context("construct Radius gateway config URL")?;
+    // Pi passes the model-refresh abort signal to fetch and leaves timeout
+    // policy to the caller; do not add a second fixed deadline here.
     let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create Radius gateway config HTTP client")?;
     let mut request = client
@@ -72,12 +72,10 @@ pub async fn fetch_radius_gateway_config(
         .context("read Radius gateway config response")?;
     if !status.is_success() {
         let detail = truncate_error_body(&body);
-        let suffix = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        };
-        bail!("Could not load Radius config from {gateway}: {status}{suffix}");
+        bail!(
+            "Could not load Radius config from {gateway}: {}: {detail}",
+            status.as_u16()
+        );
     }
     let value: Value = serde_json::from_str(&body).context("parse Radius gateway config JSON")?;
     parse_radius_gateway_config(value)
@@ -196,7 +194,13 @@ fn parse_radius_model(value: &Value) -> Option<RadiusGatewayModel> {
 
 fn normalize_gateway(value: &str) -> Result<Url> {
     let value = value.trim();
-    let value = if value.starts_with("http://") || value.starts_with("https://") {
+    let value = if value
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || value
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
         value.to_owned()
     } else {
         format!("https://{value}")
@@ -211,14 +215,16 @@ fn normalize_gateway(value: &str) -> Result<Url> {
 
 fn truncate_error_body(body: &str) -> String {
     let body = body.trim();
-    let mut chars = body.chars();
-    let truncated = chars
-        .by_ref()
-        .take(MAX_ERROR_BODY_CHARS)
-        .collect::<String>();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
+    let mut truncated = String::new();
+    let mut utf16_units = 0;
+    for character in body.chars() {
+        let character_units = character.len_utf16();
+        if utf16_units + character_units > MAX_ERROR_BODY_CHARS {
+            truncated.push('…');
+            return truncated;
+        }
+        utf16_units += character_units;
+        truncated.push(character);
     }
+    truncated
 }
