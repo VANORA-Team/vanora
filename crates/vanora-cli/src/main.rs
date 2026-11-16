@@ -457,6 +457,7 @@ async fn refresh_runtime_model_catalog(
 }
 
 async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway: Option<&str>) {
+    let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
     let mut store = BTreeMap::new();
     let mut can_persist = false;
     let store_paths = env::var_os("HOME")
@@ -513,13 +514,13 @@ async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway:
         match load_legacy_radius_gateway_config() {
             Ok(Some(config)) => {
                 let models = radius_gateway_models("radius", &config);
-                let authoritative = !models.is_empty();
+                let authoritative = !models.is_empty() || !use_bundled_catalog;
                 (models, authoritative)
             }
-            Ok(None) => (Vec::new(), false),
+            Ok(None) => (Vec::new(), !use_bundled_catalog),
             Err(error) => {
                 eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
-                (Vec::new(), false)
+                (Vec::new(), !use_bundled_catalog)
             }
         }
     };
@@ -557,6 +558,29 @@ async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway:
             eprintln!("vanora: Radius model catalog refresh failed: {error:#}");
         }
     }
+}
+
+fn radius_gateway_uses_default_catalog(gateway: Option<&str>) -> bool {
+    const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
+    const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
+
+    let gateway = gateway
+        .filter(|gateway| !gateway.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| env::var(GATEWAY_ENV).ok())
+        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
+    let with_scheme = if gateway
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || gateway
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        gateway
+    } else {
+        format!("https://{gateway}")
+    };
+    with_scheme.trim_end_matches('/') == DEFAULT_GATEWAY
 }
 
 fn radius_catalog_checked_at() -> u64 {
