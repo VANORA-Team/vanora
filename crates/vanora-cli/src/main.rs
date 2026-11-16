@@ -140,7 +140,7 @@ async fn run_cli() -> Result<()> {
     run_agent(args).await
 }
 
-async fn run_agent(args: Args) -> Result<()> {
+async fn run_agent(mut args: Args) -> Result<()> {
     let _print_mode = args.print;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     if rpc_mode && !args.prompt.is_empty() {
@@ -152,6 +152,9 @@ async fn run_agent(args: Args) -> Result<()> {
         Some(read_prompt(args.prompt)?)
     };
     let session_store = SessionStore::project(&args.runtime.tool_dir);
+    if let Some(id) = args.runtime.session {
+        restore_session_model_selection(&mut args.runtime, &session_store, id)?;
+    }
     let config = build_run_config(&args.runtime).await?;
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config)?
@@ -208,7 +211,7 @@ async fn run_agent(args: Args) -> Result<()> {
     result
 }
 
-async fn run_server(args: ServeArgs) -> Result<()> {
+async fn run_server(mut args: ServeArgs) -> Result<()> {
     if args.runtime.no_session {
         bail!("server mode requires a persistent session and cannot use --no-session");
     }
@@ -224,6 +227,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     vanora_server::validate_owner_token(&owner_token)?;
 
     let store = SessionStore::project(&args.runtime.tool_dir);
+    if let Some(id) = args.runtime.session {
+        restore_session_model_selection(&mut args.runtime, &store, id)?;
+    }
     let config = build_run_config(&args.runtime).await?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
@@ -249,6 +255,43 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
     vanora_server::serve(listener, sessions, owner_token, grants_database).await
+}
+
+fn restore_session_model_selection(
+    args: &mut RuntimeArgs,
+    store: &SessionStore,
+    id: SessionId,
+) -> Result<()> {
+    // Explicit command-line and environment selection starts a new provider
+    // context. Otherwise a resumed conversation continues with the model that
+    // created its transcript, even if the current default has changed.
+    if args.provider.is_some()
+        || args.model.is_some()
+        || args.api.is_some()
+        || env::var_os("VANORA_PROVIDER").is_some()
+    {
+        return Ok(());
+    }
+
+    let snapshot = store
+        .load(id)
+        .with_context(|| format!("load session {id} model selection"))?;
+    let metadata = &snapshot.metadata.0;
+    let Some(provider) = metadata.get("provider").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let Some(model) = metadata.get("model").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+
+    args.provider = Some(provider.to_owned());
+    args.model = Some(model.to_owned());
+    args.api = metadata
+        .get("api")
+        .and_then(serde_json::Value::as_str)
+        .map(|api| api.parse::<ProviderApi>())
+        .transpose()?;
+    Ok(())
 }
 
 async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {

@@ -969,12 +969,13 @@ impl AgentSession {
     /// Create a persistent conversation in the supplied Vanora session store.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: RunConfig, store: SessionStore) -> Result<Self> {
-        let metadata = SessionMetadata::new(serde_json::json!({
-            "provider": config.provider.id(),
-            "api": config.api.map(ProviderApi::as_str),
-            "model": config.model,
-        }));
         let mut session = Self::new(config)?;
+        let (provider, api, model) = session.provider.history_identity();
+        let metadata = SessionMetadata::new(serde_json::json!({
+            "provider": provider,
+            "api": api,
+            "model": model,
+        }));
         let snapshot = store.create(metadata)?;
         let id = snapshot.id;
         session.persistence = Some(Persistence { store, id });

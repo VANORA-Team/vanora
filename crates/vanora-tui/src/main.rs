@@ -25,8 +25,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, PermissionMode,
-    ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, TodoState, TodoStatus,
-    all_providers,
+    ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId, SessionStore,
+    TodoState, TodoStatus, all_providers,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -937,7 +937,7 @@ impl Drop for TerminalSession {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     let prompt = args.prompt.join(" ");
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
     let (mode, initial_tab, resumed_transcript) = if let Some(server_url) = args.server.as_deref() {
@@ -971,6 +971,10 @@ async fn main() -> Result<()> {
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
             bail!("--server-token, --session, and --new-session require --server");
+        }
+        let store = SessionStore::project(&args.tool_dir);
+        if let Some(id) = args.resume {
+            restore_session_model_selection(&mut args, &store, id)?;
         }
         let provider_name = args
             .provider
@@ -1034,7 +1038,6 @@ async fn main() -> Result<()> {
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
         let api_key = auth.api_key;
         let request_options = auth.request_options;
-        let store = vanora_core::SessionStore::project(&args.tool_dir);
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
             provider,
@@ -3390,6 +3393,40 @@ fn sanitize_single_line(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
+}
+
+fn restore_session_model_selection(
+    args: &mut Args,
+    store: &SessionStore,
+    id: SessionId,
+) -> Result<()> {
+    if args.provider.is_some()
+        || args.model.is_some()
+        || args.api.is_some()
+        || env::var_os("VANORA_PROVIDER").is_some()
+    {
+        return Ok(());
+    }
+
+    let snapshot = store
+        .load(id)
+        .with_context(|| format!("load session {id} model selection"))?;
+    let metadata = &snapshot.metadata.0;
+    let Some(provider) = metadata.get("provider").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let Some(model) = metadata.get("model").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+
+    args.provider = Some(provider.to_owned());
+    args.model = Some(model.to_owned());
+    args.api = metadata
+        .get("api")
+        .and_then(serde_json::Value::as_str)
+        .map(|api| api.parse::<ProviderApi>())
+        .transpose()?;
+    Ok(())
 }
 
 fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {
