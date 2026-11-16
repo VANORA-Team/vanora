@@ -280,6 +280,18 @@ impl GoogleGenAiProvider {
             }
         }
 
+        // The stream reader stops polling once it observes EOF, so a signal
+        // cancelled after the final read would otherwise be missed here. Pi
+        // checks the signal after consuming the SDK stream before accepting its
+        // final stop reason.
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            bail!("Google Generative AI request was aborted");
+        }
+
         let reason = finish_reason
             .as_deref()
             .context("Google Generative AI stream ended without a finish reason")?;
