@@ -6454,10 +6454,16 @@ fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
             && let Some((end, label_start, label_end, href)) = parse_markdown_link(text, cursor)
         {
             let label = &text[label_start..label_end];
-            rendered.push_str(&render_inline_markdown_with_style(
-                label,
-                style | INLINE_LINK,
-            ));
+            let rendered_label = render_inline_markdown_with_style(label, style | INLINE_LINK);
+            if let Some(target) = terminal_hyperlink_target(&href) {
+                rendered.push_str("\x1b]8;;");
+                rendered.push_str(target);
+                rendered.push_str("\x1b\\");
+                rendered.push_str(&rendered_label);
+                rendered.push_str("\x1b]8;;\x1b\\");
+            } else {
+                rendered.push_str(&rendered_label);
+            }
             let comparable_href = href.strip_prefix("mailto:").unwrap_or(&href);
             if label != href && label != comparable_href {
                 append_inline_styled_text(&mut rendered, " (", style);
@@ -6892,6 +6898,38 @@ fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
     }
 }
 
+fn terminal_hyperlink_target(href: &str) -> Option<&str> {
+    if href.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, target) = href.split_once(':')?;
+    if target.is_empty() {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("mailto") {
+        return Some(href);
+    }
+    if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && target.starts_with("//")
+    {
+        return Some(href);
+    }
+    None
+}
+
+fn terminal_hyperlink_sequence_target(sequence: &str) -> Option<Option<&str>> {
+    let body = sequence
+        .strip_prefix("\x1b]8;")?
+        .strip_suffix("\x1b\\")
+        .or_else(|| sequence.strip_suffix('\x07'))?;
+    let (_, target) = body.split_once(';')?;
+    if target.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(target))
+    }
+}
+
 fn is_terminal_style_reset(sequence: &str) -> bool {
     let Some(parameters) = sequence
         .strip_prefix("\x1b[")
@@ -6945,12 +6983,16 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         let mut cursor = 0;
         let mut pending_escape_sequences = String::new();
         let mut active_style_sequence = None;
+        let mut active_hyperlink_sequence = None;
         let mut style_applied_to_text = false;
         while cursor < logical_line.len() {
             let rest = &logical_line[cursor..];
             if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
                 let sequence = &rest[..sequence_len];
-                if is_terminal_style_reset(sequence) {
+                if let Some(target) = terminal_hyperlink_sequence_target(sequence) {
+                    line.push_str(sequence);
+                    active_hyperlink_sequence = target.map(|_| sequence.to_owned());
+                } else if is_terminal_style_reset(sequence) {
                     if style_applied_to_text {
                         line.push_str(sequence);
                     }
@@ -6976,6 +7018,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 if style_applied_to_text {
                     line.push_str("\x1b[0m");
                 }
+                if active_hyperlink_sequence.is_some() {
+                    line.push_str("\x1b]8;;\x1b\\");
+                }
                 wrapped.push(std::mem::take(&mut line));
                 let continuation = if continuation.width() + grapheme_width <= width {
                     continuation
@@ -6985,6 +7030,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 line.push_str(continuation);
                 columns = continuation.width();
                 pending_escape_sequences.clear();
+                if let Some(active_hyperlink_sequence) = &active_hyperlink_sequence {
+                    line.push_str(active_hyperlink_sequence);
+                }
                 if let Some(active_style_sequence) = &active_style_sequence {
                     line.push_str(active_style_sequence);
                 }
@@ -6999,6 +7047,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         }
         if style_applied_to_text {
             line.push_str("\x1b[0m");
+        }
+        if active_hyperlink_sequence.is_some() {
+            line.push_str("\x1b]8;;\x1b\\");
         }
         wrapped.push(line);
     }
@@ -7095,12 +7146,16 @@ fn clip_width(text: &str, width: usize) -> String {
     let mut cursor = 0;
     let mut pending_escape_sequences = String::new();
     let mut active_style_sequence = None;
+    let mut active_hyperlink = false;
     let mut style_applied_to_text = false;
     while cursor < text.len() {
         let rest = &text[cursor..];
         if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
             let sequence = &rest[..sequence_len];
-            if is_terminal_style_reset(sequence) {
+            if let Some(target) = terminal_hyperlink_sequence_target(sequence) {
+                clipped.push_str(sequence);
+                active_hyperlink = target.is_some();
+            } else if is_terminal_style_reset(sequence) {
                 if style_applied_to_text {
                     clipped.push_str(sequence);
                 }
@@ -7134,6 +7189,9 @@ fn clip_width(text: &str, width: usize) -> String {
     }
     if style_applied_to_text {
         clipped.push_str("\x1b[0m");
+    }
+    if active_hyperlink {
+        clipped.push_str("\x1b]8;;\x1b\\");
     }
     clipped
 }
