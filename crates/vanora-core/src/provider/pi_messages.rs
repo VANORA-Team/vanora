@@ -251,6 +251,7 @@ impl PiMessagesProvider {
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
+        let mut error_message = None;
         let mut response_id = None;
         let mut response_model = None;
         let mut provider_thinking_level = None;
@@ -473,50 +474,51 @@ impl PiMessagesProvider {
                         });
                     }
                     usage = event.get("usage").and_then(pi_usage);
-                    // Pi's stream converter keeps an open tool-call block when the
-                    // backend terminates before toolcall_end. Parse its final raw
-                    // argument text as a complete value; malformed or incomplete
-                    // JSON is retained as an arguments error with an empty object.
-                    for (index, partial) in std::mem::take(&mut partial_tools) {
-                        let (input, arguments_error) =
-                            parse_tool_call_arguments(&partial.arguments);
-                        let arguments = input.as_object().cloned().unwrap_or_default();
-                        let id = partial.id;
-                        let name = partial.name;
-                        tool_calls.insert(
-                            index,
-                            ToolCall {
-                                id: id.clone(),
-                                name: name.clone(),
-                                input,
-                                arguments_error: arguments_error.clone(),
-                            },
-                        );
-                        rich_content.insert(
-                            index,
-                            PiAssistantContent::ToolCall(PiToolCall {
-                                id,
-                                name,
-                                arguments,
-                                thought_signature: None,
-                                namespace: None,
-                                arguments_error,
-                            }),
-                        );
-                    }
+                    finish_partial_tool_calls(
+                        &mut partial_tools,
+                        &mut tool_calls,
+                        &mut rich_content,
+                    );
                     terminal = true;
                 }
                 "error" => {
-                    let message = event
-                        .get("errorMessage")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Pi Messages backend reported an error");
                     let reason = event
                         .get("reason")
                         .and_then(Value::as_str)
                         .filter(|reason| matches!(*reason, "error" | "aborted"))
                         .unwrap_or("error");
-                    bail!("Pi Messages backend {reason}: {message}");
+                    stop_reason = Some(reason.to_owned());
+                    error_message = event
+                        .get("errorMessage")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    response_id = event
+                        .get("responseId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    response_model = event
+                        .get("responseModel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    provider_thinking_level = event
+                        .get("providerThinkingLevel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(details) = event.get("rewrite").and_then(Value::as_object) {
+                        diagnostics.push(PiAssistantMessageDiagnostic {
+                            r#type: "pi_messages_rewrite".to_owned(),
+                            timestamp: unix_time_ms(),
+                            error: None,
+                            details: Some(details.clone()),
+                        });
+                    }
+                    usage = event.get("usage").and_then(pi_usage);
+                    finish_partial_tool_calls(
+                        &mut partial_tools,
+                        &mut tool_calls,
+                        &mut rich_content,
+                    );
+                    terminal = true;
                 }
                 // Pi's TypeScript adapter forwards unrecognized event variants;
                 // this completion adapter ignores metadata it cannot represent.
@@ -538,12 +540,49 @@ impl PiMessagesProvider {
             cost_multiplier: None,
             stop_reason,
             response_id,
+            error_message,
             content: rich_content.into_values().collect(),
             response_model,
             provider_thinking_level,
             diagnostics,
             ..Completion::default()
         })
+    }
+}
+
+/// Pi finalizes any still-open tool call when it receives a terminal event,
+/// including an error event. Preserve the best-effort parsed arguments and the
+/// raw-argument error in the completion's ordered content.
+fn finish_partial_tool_calls(
+    partial_tools: &mut BTreeMap<usize, PartialToolCall>,
+    tool_calls: &mut BTreeMap<usize, ToolCall>,
+    rich_content: &mut BTreeMap<usize, PiAssistantContent>,
+) {
+    for (index, partial) in std::mem::take(partial_tools) {
+        let (input, arguments_error) = parse_tool_call_arguments(&partial.arguments);
+        let arguments = input.as_object().cloned().unwrap_or_default();
+        let id = partial.id;
+        let name = partial.name;
+        tool_calls.insert(
+            index,
+            ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                input,
+                arguments_error: arguments_error.clone(),
+            },
+        );
+        rich_content.insert(
+            index,
+            PiAssistantContent::ToolCall(PiToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature: None,
+                namespace: None,
+                arguments_error,
+            }),
+        );
     }
 }
 
