@@ -753,6 +753,7 @@ struct App {
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
     streaming_text_content: Option<StreamingTextContent>,
+    retry_stream_start_offset: Option<usize>,
     assistant_markdown_open: bool,
     state: RunState,
     goal_state: GoalState,
@@ -925,6 +926,7 @@ impl App {
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
+            retry_stream_start_offset: None,
             assistant_markdown_open: false,
             state: RunState::Editing,
             goal_state: GoalState::default(),
@@ -1028,6 +1030,7 @@ impl App {
         match event {
             AgentEvent::AgentStart => {
                 self.streaming_tool_calls.clear();
+                self.retry_stream_start_offset = None;
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
                 self.state = if self.remote_turn_uncertain {
@@ -1041,12 +1044,50 @@ impl App {
                     "Starting agent…".to_owned()
                 };
             }
+            AgentEvent::MessageStart { message } => {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    self.retry_stream_start_offset = Some(self.transcript.text.len());
+                }
+            }
             AgentEvent::Warning { message } => {
                 self.transcript.push_str(&format!(
                     "\n[warning] {}\n",
                     sanitize_terminal_text(&message)
                 ));
                 self.follow_output();
+            }
+            AgentEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => {
+                if let Some(start_offset) = self.retry_stream_start_offset.take() {
+                    self.transcript.text.truncate(start_offset);
+                    self.streaming_text_content = None;
+                    self.streaming_thinking.clear();
+                    self.streaming_tool_calls.clear();
+                    self.assistant_markdown_open = false;
+                }
+                self.status = format!(
+                    "Retrying request {attempt}/{max_attempts} in {} ms…",
+                    delay_ms
+                );
+                self.follow_output();
+            }
+            AgentEvent::AutoRetryEnd {
+                success,
+                final_error,
+                ..
+            } => {
+                self.retry_stream_start_offset = None;
+                self.status = if success {
+                    "Provider request recovered".to_owned()
+                } else {
+                    final_error
+                        .map(|error| format!("Retry failed: {}", sanitize_terminal_text(&error)))
+                        .unwrap_or_else(|| "Retry failed".to_owned())
+                };
             }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {

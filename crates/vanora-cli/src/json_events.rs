@@ -159,11 +159,41 @@ impl PiJsonEventMapper {
                 records.push(record);
             }
             AgentEvent::AgentEnd => {
-                records.push(self.agent_end_record());
+                records.push(self.agent_end_record(false));
             }
             AgentEvent::AgentError { message } => {
                 records.push(serde_json::to_value(AgentEvent::AgentError { message })?);
-                records.push(self.agent_end_record());
+                records.push(self.agent_end_record(false));
+            }
+            AgentEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error_message,
+            } => {
+                records.push(self.agent_end_record(true));
+                records.push(json!({
+                    "type": "auto_retry_start",
+                    "attempt": attempt,
+                    "maxAttempts": max_attempts,
+                    "delayMs": delay_ms,
+                    "errorMessage": error_message,
+                }));
+            }
+            AgentEvent::AutoRetryEnd {
+                success,
+                attempt,
+                final_error,
+            } => {
+                let mut record = json!({
+                    "type": "auto_retry_end",
+                    "success": success,
+                    "attempt": attempt,
+                });
+                if let Some(final_error) = final_error {
+                    record["finalError"] = json!(final_error);
+                }
+                records.push(record);
             }
             other => records.push(serde_json::to_value(other)?),
         }
@@ -268,11 +298,11 @@ impl PiJsonEventMapper {
         *self.content_indices.entry(provider_index).or_insert(next)
     }
 
-    fn agent_end_record(&mut self) -> Value {
+    fn agent_end_record(&mut self, will_retry: bool) -> Value {
         json!({
             "type": "agent_end",
             "messages": std::mem::take(&mut self.messages),
-            "willRetry": false,
+            "willRetry": will_retry,
         })
     }
 

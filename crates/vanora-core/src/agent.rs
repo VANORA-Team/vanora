@@ -5,8 +5,8 @@ mod compaction;
 use std::{cell::Cell, cell::RefCell, path::Path};
 use std::{
     collections::HashSet,
-    sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -15,8 +15,8 @@ use serde_json::Value;
 use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
-    InteractionClient, PermissionMode, ProviderRequestOptions, ProviderUsage, SubagentConfig,
-    TodoState, ToolCommandExecutor, ToolWorkspace,
+    InteractionClient, PermissionMode, ProviderRequestOptions, ProviderResponse, ProviderUsage,
+    SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
@@ -29,12 +29,336 @@ use crate::{
 
 pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as its current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work: define how success will be checked, record progress, and only complete it with concrete evidence. Pause, resume, or clear a goal only when the user explicitly asks. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
+const MAX_AGENT_RETRIES: u32 = 3;
+const RETRY_BASE_DELAY_MS: u64 = 2_000;
+const MAX_AGENT_RETRY_DELAY_MS: u64 = 60_000;
+
+#[derive(Default)]
+struct RetryResponseObservation {
+    response: Option<ProviderResponse>,
+    response_hook_failed: bool,
+}
+
+#[derive(Clone, Default)]
+struct RetryResponseObserver(Arc<Mutex<RetryResponseObservation>>);
+
+impl RetryResponseObserver {
+    fn take(&self) -> RetryResponseObservation {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn record(&self, response: &ProviderResponse) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .response = Some(response.clone());
+    }
+
+    fn mark_response_hook_failed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .response_hook_failed = true;
+    }
+}
+
+fn request_options_with_response_observer(
+    options: &ProviderRequestOptions,
+    observer: RetryResponseObserver,
+) -> ProviderRequestOptions {
+    let mut options = options.clone();
+    let previous_hook = options.on_response.take();
+    options.on_response = Some(Arc::new(move |response, context| {
+        observer.record(response);
+        let observer = observer.clone();
+        let previous_hook = previous_hook.clone();
+        Box::pin(async move {
+            if let Some(previous_hook) = previous_hook {
+                if let Err(error) = previous_hook(response, context).await {
+                    observer.mark_response_hook_failed();
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })
+    }));
+    options
+}
+
+fn retry_delay_ms(
+    error: &anyhow::Error,
+    observation: &RetryResponseObservation,
+    retry_number: u32,
+) -> Option<u64> {
+    let error_text = error
+        .chain()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if observation.response_hook_failed
+        || is_context_overflow_error(error)
+        || is_permanent_provider_limit_error(&error_text)
+    {
+        return None;
+    }
+    let response = observation.response.as_ref();
+    let response_override = response
+        .and_then(|response| {
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-should-retry"))
+        })
+        .and_then(
+            |(_, value)| match value.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+        );
+    let retryable_status = response.is_some_and(|response| is_retryable_status(response.status));
+    let retryable_transport_error = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_timeout() || error.is_connect())
+    });
+    let retryable = match response_override {
+        Some(false) => false,
+        Some(true) => true,
+        None => {
+            retryable_status || retryable_transport_error || is_retryable_error_text(&error_text)
+        }
+    };
+    if !retryable || retry_number == 0 || retry_number > MAX_AGENT_RETRIES {
+        return None;
+    }
+
+    let exponent = retry_number.saturating_sub(1).min(63);
+    let backoff = RETRY_BASE_DELAY_MS
+        .saturating_mul(1_u64 << exponent)
+        .min(MAX_AGENT_RETRY_DELAY_MS);
+    let requested_delay = response
+        .and_then(retry_after_delay_ms)
+        .or_else(|| server_requested_retry_delay_ms(&error_text));
+    if requested_delay.is_some_and(|delay| delay > MAX_AGENT_RETRY_DELAY_MS) {
+        return None;
+    }
+    Some(backoff.max(requested_delay.unwrap_or_default()))
+}
+
+fn server_requested_retry_delay_ms(error_text: &str) -> Option<u64> {
+    let (_, requested) = error_text.split_once("server requested")?;
+    let seconds = requested
+        .trim_start()
+        .split_once('s')?
+        .0
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some((seconds * 1_000.0).ceil().min(u64::MAX as f64) as u64)
+}
+
+fn is_permanent_provider_limit_error(error_text: &str) -> bool {
+    const PERMANENT_LIMIT_PATTERNS: &[&str] = &[
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    ];
+    PERMANENT_LIMIT_PATTERNS
+        .iter()
+        .any(|pattern| error_text.contains(pattern))
+        || contains_numeric_provider_error_code(error_text, 1308)
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 520 | 524)
+}
+
+fn is_retryable_error_text(error_text: &str) -> bool {
+    const RETRYABLE_ERROR_PATTERNS: &[&str] = &[
+        "overloaded",
+        "server_busy",
+        "servers are currently busy",
+        "currently experiencing high demand",
+        "model is at capacity",
+        "rate limit",
+        "too many requests",
+        "service unavailable",
+        "temporarily unavailable",
+        "server error",
+        "internal error",
+        "provider returned error",
+        "exceeded request buffer limit while retrying upstream",
+        "unable to forward upstream",
+        "upstream request failed",
+        "upstream_stream_read_error",
+        "stream was interrupted",
+        "http/2 stream failed",
+        "network error",
+        "connection error",
+        "connection refused",
+        "connection lost",
+        "connection closed",
+        "other side closed",
+        "fetch failed",
+        "getaddrinfo",
+        "econnreset",
+        "econnaborted",
+        "econnrefused",
+        "etimedout",
+        "epipe",
+        "connection reset by peer",
+        "enotfound",
+        "eai_again",
+        "upstream connect",
+        "reset before headers",
+        "socket hang up",
+        "socket connection was closed",
+        "timed out",
+        "timeout",
+        "terminated",
+        "websocket closed",
+        "websocket error",
+        "ended without",
+        "stream ended before message_stop",
+        "stream ended before a terminal response event",
+        "http2 request did not get a response",
+        "stream disconnected before completion",
+        "cut short after the reply had begun",
+        "pending stream has been canceled",
+        "retry delay",
+        "you can retry your request",
+        "try your request again",
+        "please retry your request",
+        "resourceexhausted",
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+    ];
+    RETRYABLE_ERROR_PATTERNS
+        .iter()
+        .any(|pattern| error_text.contains(pattern))
+        || [429, 500, 502, 503, 504, 520, 524]
+            .into_iter()
+            .any(|status| contains_bounded_status(error_text, status))
+}
+
+fn contains_bounded_status(error_text: &str, status: u16) -> bool {
+    let status = status.to_string();
+    error_text.match_indices(&status).any(|(start, matched)| {
+        let before_is_boundary = error_text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_ascii_alphanumeric());
+        let end = start + matched.len();
+        let after_is_boundary = error_text[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !character.is_ascii_alphanumeric());
+        before_is_boundary && after_is_boundary
+    })
+}
+
+fn contains_numeric_provider_error_code(error_text: &str, expected: u32) -> bool {
+    let Some(object_start) = error_text.find('{') else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&error_text[object_start..])
+        .ok()
+        .is_some_and(|details| contains_numeric_code(&details, expected))
+}
+
+fn contains_numeric_code(value: &Value, expected: u32) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (key == "code" && value.as_u64() == Some(u64::from(expected)))
+                || contains_numeric_code(value, expected)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_numeric_code(item, expected)),
+        _ => false,
+    }
+}
+
+fn is_context_overflow_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string();
+        let Some(object_start) = message.find('{') else {
+            return false;
+        };
+        let Ok(details) = serde_json::from_str::<Value>(&message[object_start..]) else {
+            return false;
+        };
+        contains_context_overflow_code(&details)
+    })
+}
+
+fn contains_context_overflow_code(value: &Value) -> bool {
+    const CONTEXT_OVERFLOW_CODES: &[&str] = &[
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "input_too_long",
+        "input_tokens_exceeded",
+        "max_context_length_exceeded",
+        "model_context_window_exceeded",
+        "prompt_too_long",
+        "prompt_tokens_exceeded",
+        "request_too_large",
+    ];
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (matches!(key.as_str(), "code" | "type")
+                && value.as_str().is_some_and(|code| {
+                    CONTEXT_OVERFLOW_CODES
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(code))
+                }))
+                || contains_context_overflow_code(value)
+        }),
+        Value::Array(items) => items.iter().any(contains_context_overflow_code),
+        _ => false,
+    }
+}
+
+fn retry_after_delay_ms(response: &ProviderResponse) -> Option<u64> {
+    let retry_after_ms = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after-ms"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
+    retry_after_ms.or_else(|| {
+        response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+            .map(|seconds| seconds.saturating_mul(1_000))
+    })
+}
+
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     mcp: &McpClientManager,
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
@@ -47,6 +371,7 @@ pub(super) async fn compact_manually(
         &tool_specs,
         cancellation,
         request_options,
+        excluded_messages,
         custom_instructions,
         persist,
     )
@@ -88,7 +413,9 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     let mut codemode_store = CodeModeStore::default();
+    let mut retry_excluded_messages = HashSet::new();
     let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
+    let mut persist_retry_exclusion = |_message_index: usize| Ok(());
     run_prompt_inner(
         provider,
         messages,
@@ -114,6 +441,8 @@ where
         &mut persist_codemode_store,
         None,
         request_options,
+        &mut retry_excluded_messages,
+        &mut persist_retry_exclusion,
         sink,
     )
     .await
@@ -144,6 +473,8 @@ pub(crate) async fn run_prompt_with_queue<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
+    retry_excluded_messages: &mut HashSet<usize>,
+    persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -174,6 +505,8 @@ where
         persist_codemode_store,
         Some(queue),
         request_options,
+        retry_excluded_messages,
+        persist_retry_exclusion,
         sink,
     )
     .await
@@ -205,6 +538,8 @@ async fn run_prompt_inner<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
+    retry_excluded_messages: &mut HashSet<usize>,
+    persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -219,6 +554,7 @@ where
                 && !compaction::is_checkpoint_message(message)
         });
     let mut pending_wire_messages = Vec::new();
+    let mut retry_attempt = 0_u32;
     if let Some(prompt) = prompt {
         let message = prompt.into_message();
         append_message(messages, message.clone(), persist)?;
@@ -274,6 +610,7 @@ where
             &tool_specs,
             cancellation,
             request_options,
+            retry_excluded_messages,
             persist,
         )
         .await?;
@@ -291,7 +628,11 @@ where
             )
             .map(|()| true);
         }
-        let context_messages = compaction::project_context(messages, provider.history_identity());
+        let context_messages = compaction::project_context_excluding(
+            messages,
+            provider.history_identity(),
+            retry_excluded_messages,
+        );
 
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
@@ -308,6 +649,9 @@ where
         let sink_error = RefCell::new(None::<String>);
         let stream_started = Cell::new(false);
         let stream_terminal = Cell::new(false);
+        let retry_response = RetryResponseObserver::default();
+        let observed_request_options =
+            request_options_with_response_observer(request_options, retry_response.clone());
         let completion = {
             let mut on_text = |text: &str| {
                 streamed_text.push_str(text);
@@ -345,7 +689,7 @@ where
                 context_messages.as_slice(),
                 system_prompt,
                 &tool_specs,
-                request_options,
+                &observed_request_options,
                 &mut on_text,
                 &mut on_stream_event,
             );
@@ -382,6 +726,13 @@ where
             )
             .map(|()| true);
         };
+        let retry_delay = completion.as_ref().err().and_then(|error| {
+            let observation = retry_response.take();
+            retry_delay_ms(error, &observation, retry_attempt.saturating_add(1))
+        });
+        if completion.is_ok() {
+            let _ = retry_response.take();
+        }
         let mut completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
@@ -449,6 +800,57 @@ where
             message: assistant_event_value.clone(),
         })?;
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+            if stop_reason.as_deref() == Some("error")
+                && !cancellation.is_cancelled()
+                && let Some(delay_ms) = retry_delay
+            {
+                let failed_message_index = messages.len().saturating_sub(1);
+                persist_retry_exclusion(failed_message_index)?;
+                retry_excluded_messages.insert(failed_message_index);
+                sink(AgentEvent::TurnEnd {
+                    turn,
+                    tool_calls: 0,
+                    usage: usage.clone(),
+                    stop_reason: stop_reason.clone(),
+                    response_id: response_id.clone(),
+                    error_message: error_message.clone(),
+                    message: Some(assistant_event_value),
+                    tool_results: Vec::new(),
+                })?;
+                retry_attempt = retry_attempt.saturating_add(1);
+                sink(AgentEvent::AutoRetryStart {
+                    attempt: retry_attempt,
+                    max_attempts: MAX_AGENT_RETRIES,
+                    delay_ms,
+                    error_message: error_message
+                        .clone()
+                        .unwrap_or_else(|| "provider request failed".to_owned()),
+                })?;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        sink(AgentEvent::AutoRetryEnd {
+                            success: false,
+                            attempt: retry_attempt,
+                            final_error: Some("Request was aborted".to_owned()),
+                        })?;
+                        sink(AgentEvent::AgentCancelled)?;
+                        return Ok(true);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                turn = turn.saturating_add(1);
+                sink(AgentEvent::AgentStart)?;
+                continue;
+            }
+            if retry_attempt > 0 {
+                sink(AgentEvent::AutoRetryEnd {
+                    success: false,
+                    attempt: retry_attempt,
+                    final_error: error_message.clone(),
+                })?;
+                retry_attempt = 0;
+            }
             sink(AgentEvent::TurnEnd {
                 turn,
                 tool_calls: 0,
@@ -460,6 +862,14 @@ where
                 tool_results: Vec::new(),
             })?;
             return Ok(false);
+        }
+        if retry_attempt > 0 {
+            sink(AgentEvent::AutoRetryEnd {
+                success: true,
+                attempt: retry_attempt,
+                final_error: None,
+            })?;
+            retry_attempt = 0;
         }
         if call_count == 0 {
             sink(AgentEvent::TurnEnd {

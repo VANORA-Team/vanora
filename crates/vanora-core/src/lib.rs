@@ -1135,6 +1135,18 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_results: Vec<Value>,
     },
+    AutoRetryStart {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error_message: String,
+    },
+    AutoRetryEnd {
+        success: bool,
+        attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_error: Option<String>,
+    },
     AgentError {
         message: String,
     },
@@ -1200,6 +1212,7 @@ pub struct AgentSession {
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
+    retry_excluded_messages: std::collections::HashSet<usize>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
     interaction: Option<InteractionClient>,
@@ -1252,20 +1265,38 @@ fn decode_persisted_session(
     snapshot: &vanora_session::SessionSnapshot,
 ) -> Result<(
     Vec<model::Message>,
+    std::collections::HashSet<usize>,
     GoalState,
     TodoState,
     codemode::CodeModeStore,
 )> {
     let mut messages = Vec::new();
+    let mut message_entry_ids = Vec::new();
+    let mut excluded_entry_ids = std::collections::HashSet::new();
     let mut goal = GoalState::default();
     let mut todos = TodoState::default();
     let mut codemode_store = codemode::CodeModeStore::default();
     for entry in snapshot.active_branch()? {
         match entry.kind.as_str() {
-            "message" => messages
-                .push(serde_json::from_value(entry.data.clone()).with_context(|| {
+            "message" => {
+                messages.push(serde_json::from_value(entry.data.clone()).with_context(|| {
                     format!("decode persisted conversation entry {}", entry.id)
-                })?),
+                })?);
+                message_entry_ids.push(entry.id);
+            }
+            "context_edit" => {
+                if let Some(entry_ids) = entry.data.get("excludeEntryIds").and_then(Value::as_array)
+                {
+                    for value in entry_ids {
+                        let value = value.as_str().with_context(|| {
+                            format!("context edit entry {} has a non-string target ID", entry.id)
+                        })?;
+                        excluded_entry_ids.insert(value.parse::<EntryId>().with_context(|| {
+                            format!("context edit entry {} has an invalid target ID", entry.id)
+                        })?);
+                    }
+                }
+            }
             "goal_state" => {
                 goal = serde_json::from_value(entry.data.clone())
                     .with_context(|| format!("decode persisted goal state entry {}", entry.id))?;
@@ -1285,7 +1316,18 @@ fn decode_persisted_session(
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
-    Ok((messages, goal, todos, codemode_store))
+    let retry_excluded_messages = message_entry_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry_id)| excluded_entry_ids.contains(entry_id).then_some(index))
+        .collect();
+    Ok((
+        messages,
+        retry_excluded_messages,
+        goal,
+        todos,
+        codemode_store,
+    ))
 }
 
 /// A cloneable reader for a persistent session's most recently saved state.
@@ -1501,7 +1543,8 @@ impl SessionReadHandle {
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
-        let mut last_assistant_candidate = None;
+        let mut assistant_candidates = Vec::new();
+        let mut excluded_entry_ids = std::collections::HashSet::new();
 
         for entry in snapshot.active_branch()? {
             match entry.kind.as_str() {
@@ -1516,11 +1559,35 @@ impl SessionReadHandle {
                     {
                         let trimmed = text.trim();
                         if stop_reason.as_deref() == Some("stop") || !trimmed.is_empty() {
-                            last_assistant_candidate =
-                                Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+                            assistant_candidates.push((
+                                entry.id,
+                                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                            ));
                         }
                     }
                     messages.push(serde_json::to_value(message)?);
+                }
+                "context_edit" => {
+                    if let Some(entry_ids) =
+                        entry.data.get("excludeEntryIds").and_then(Value::as_array)
+                    {
+                        for value in entry_ids {
+                            let value = value.as_str().with_context(|| {
+                                format!(
+                                    "context edit entry {} has a non-string target ID",
+                                    entry.id
+                                )
+                            })?;
+                            excluded_entry_ids.insert(value.parse::<EntryId>().with_context(
+                                || {
+                                    format!(
+                                        "context edit entry {} has an invalid target ID",
+                                        entry.id
+                                    )
+                                },
+                            )?);
+                        }
+                    }
                 }
                 "goal_state" => {
                     goal = serde_json::from_value(entry.data.clone()).with_context(|| {
@@ -1547,6 +1614,11 @@ impl SessionReadHandle {
             .iter()
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let last_assistant_text = assistant_candidates
+            .into_iter()
+            .rev()
+            .find(|(entry_id, _)| !excluded_entry_ids.contains(entry_id))
+            .and_then(|(_, text)| text);
         let mut fork_messages = Vec::new();
         for entry in &snapshot.entries {
             if entry.kind != "message" {
@@ -1613,7 +1685,7 @@ impl SessionReadHandle {
             entries,
             tree,
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
-            last_assistant_text: last_assistant_candidate.flatten(),
+            last_assistant_text,
         })
     }
 }
@@ -1654,6 +1726,7 @@ impl AgentSession {
             tool_workspace,
             command_executor,
             messages: Vec::new(),
+            retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
             permission_mode: config.permission_mode,
             interaction: None,
@@ -1895,10 +1968,12 @@ impl AgentSession {
         };
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && requested_selection != persisted_selection;
-        let (messages, goal, todos, codemode_store) = decode_persisted_session(&snapshot)?;
+        let (messages, retry_excluded_messages, goal, todos, codemode_store) =
+            decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config)?;
         session.messages = messages;
+        session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;
         session.todos = todos;
         session.codemode_store = codemode_store;
@@ -1951,6 +2026,7 @@ impl AgentSession {
         self.command_executor.reset_sessions();
         self.queue.clear_queue();
         self.messages.clear();
+        self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();
         self.codemode_store.clear();
@@ -2024,8 +2100,10 @@ impl AgentSession {
         };
         let branch = store.create_branch(source_id, fork_at)?;
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
-        let (messages, goal, todos, codemode_store) = decode_persisted_session(&branch)?;
+        let (messages, retry_excluded_messages, goal, todos, codemode_store) =
+            decode_persisted_session(&branch)?;
         self.messages = messages;
+        self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
         self.todos = todos;
         self.codemode_store = codemode_store;
@@ -2183,6 +2261,7 @@ impl AgentSession {
                 tool_workspace,
                 command_executor,
                 messages,
+                retry_excluded_messages,
                 persistence,
                 permission_mode,
                 interaction,
@@ -2201,10 +2280,30 @@ impl AgentSession {
                 sink(AgentEvent::Warning { message })?;
             }
             let persistence = persistence.as_ref();
+            let last_persisted_message_entry = std::cell::Cell::new(None);
             let mut persist = |message: &model::Message| -> Result<()> {
                 if let Some(persistence) = persistence {
                     let data = serde_json::to_value(message)?;
-                    persistence.store.append(persistence.id, "message", data)?;
+                    let entry = persistence.store.append(persistence.id, "message", data)?;
+                    last_persisted_message_entry.set(Some(entry.id));
+                } else {
+                    last_persisted_message_entry.set(None);
+                }
+                Ok(())
+            };
+            let mut persist_retry_exclusion = |_message_index: usize| -> Result<()> {
+                if let Some(persistence) = persistence {
+                    let entry_id = last_persisted_message_entry.get().ok_or_else(|| {
+                        anyhow::anyhow!("retry exclusion has no persisted assistant entry ID")
+                    })?;
+                    persistence.store.append(
+                        persistence.id,
+                        "context_edit",
+                        serde_json::json!({
+                            "excludeEntryIds": [entry_id.to_string()],
+                            "reason": "auto_retry",
+                        }),
+                    )?;
                 }
                 Ok(())
             };
@@ -2269,6 +2368,8 @@ impl AgentSession {
                     &mut persist_codemode_store,
                     &queue,
                     request_options,
+                    retry_excluded_messages,
+                    &mut persist_retry_exclusion,
                     sink,
                 )
                 .await?;
@@ -2353,6 +2454,7 @@ impl AgentSession {
             &self.mcp,
             &cancellation,
             &self.request_options,
+            &self.retry_excluded_messages,
             custom_instructions,
             &mut persist,
         )
