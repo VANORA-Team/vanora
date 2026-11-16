@@ -29,7 +29,7 @@ use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentSession, AssistantStreamEvent, CancellationToken, GoalState, GoalStatus,
     ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, ProviderUsage,
-    RunConfig, SessionId, SessionStore, ThinkingLevel, TodoState, TodoStatus,
+    RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -140,16 +140,16 @@ enum ThinkingArg {
 }
 
 impl ThinkingArg {
-    fn apply(self, options: &mut ProviderRequestOptions) {
-        options.reasoning = match self {
-            Self::Off => None,
-            Self::Minimal => Some(ThinkingLevel::Minimal),
-            Self::Low => Some(ThinkingLevel::Low),
-            Self::Medium => Some(ThinkingLevel::Medium),
-            Self::High => Some(ThinkingLevel::High),
-            Self::Xhigh => Some(ThinkingLevel::Xhigh),
-            Self::Max => Some(ThinkingLevel::Max),
-        };
+    fn selection(self) -> ThinkingSelection {
+        match self {
+            Self::Off => ThinkingSelection::Off,
+            Self::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+            Self::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+            Self::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+            Self::High => ThinkingSelection::Level(ThinkingLevel::High),
+            Self::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+            Self::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+        }
     }
 }
 
@@ -181,6 +181,7 @@ struct SessionSettings {
     model: String,
     api_key: String,
     request_options: ProviderRequestOptions,
+    thinking_selection: ThinkingSelection,
     base_url: Option<String>,
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
@@ -206,6 +207,7 @@ impl SessionSettings {
             agent_user_dir: self.agent_user_dir.clone(),
             agent_project_dir: self.agent_project_dir.clone(),
             request_options: self.request_options.clone(),
+            thinking_selection: self.thinking_selection,
             permission_mode: self.permission_mode.into(),
             mcp: self.mcp.clone(),
         }
@@ -1983,10 +1985,11 @@ async fn main() -> Result<()> {
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
         let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
-        let mut request_options = auth.request_options;
-        if let Some(thinking) = args.thinking {
-            thinking.apply(&mut request_options);
-        }
+        let request_options = auth.request_options;
+        let thinking_selection = args
+            .thinking
+            .map(ThinkingArg::selection)
+            .unwrap_or(ThinkingSelection::Unspecified);
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
             provider: provider.clone(),
@@ -1994,6 +1997,7 @@ async fn main() -> Result<()> {
             model: model.clone(),
             api_key,
             request_options: request_options.clone(),
+            thinking_selection,
             base_url,
             google_cloud_project: args
                 .google_cloud_project
