@@ -3204,7 +3204,14 @@ impl AgentSession {
         self.queue.start(cancellation.clone())?;
         let _run_guard = QueueRunGuard(self.queue.clone());
 
-        self.mcp.connect().await?;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                let _ = self.mcp.take_diagnostics();
+                anyhow::bail!("Compaction cancelled");
+            }
+            result = self.mcp.connect() => result?,
+        }
         let _ = self.mcp.take_diagnostics();
         let persistence = self.persistence.as_ref();
         let read_snapshot = &self.read_snapshot;

@@ -45,7 +45,7 @@ use vanora_core::{
     },
 };
 use vanora_protocol::{
-    InteractionKind as RpcInteractionKind, InteractionRequestMessage,
+    CompactResult, InteractionKind as RpcInteractionKind, InteractionRequestMessage,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, PermissionDecision as RpcPermissionDecision, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
@@ -315,6 +315,12 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    ManualCompactionFinished {
+        command: String,
+        result: Option<CompactResult>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -507,10 +513,17 @@ struct AgentSettingRequest {
 }
 
 #[derive(Clone)]
+struct ManualCompactionRequest {
+    command: String,
+    custom_instructions: Option<String>,
+}
+
+#[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
     Thinking(ThinkingLevelRequest),
     Agent(AgentSettingRequest),
+    Compact(ManualCompactionRequest),
 }
 
 struct PendingRemotePrompt {
@@ -1071,9 +1084,9 @@ fn handle_tui_model_command(
         app.status = "View-only guest · model changes are disabled".to_owned();
         return true;
     }
-    if app.has_pending_session_setting() {
+    if app.has_pending_session_operation() {
         app.status =
-            "Wait for the current session setting to finish before switching models".to_owned();
+            "Wait for the current session operation to finish before switching models".to_owned();
         return true;
     }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
@@ -1205,8 +1218,9 @@ fn handle_tui_thinking_command(
         app.status = "View-only guest · thinking level changes are disabled".to_owned();
         return true;
     }
-    if app.has_pending_session_setting() {
-        app.status = "Wait for the current session setting to finish before changing it".to_owned();
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before changing it".to_owned();
         return true;
     }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
@@ -1316,8 +1330,9 @@ fn handle_tui_agent_setting_command(
         app.status = format!("View-only guest · {} changes are disabled", setting.label());
         return true;
     }
-    if app.has_pending_session_setting() {
-        app.status = "Wait for the current session setting to finish before changing it".to_owned();
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before changing it".to_owned();
         return true;
     }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
@@ -1340,6 +1355,52 @@ fn handle_tui_agent_setting_command(
         }
         Err(_) => {
             app.status = "Session unavailable · setting change was not sent".to_owned();
+        }
+    }
+    true
+}
+
+fn parse_tui_manual_compaction_command(prompt: &str) -> Option<ManualCompactionRequest> {
+    let command = prompt.trim();
+    let rest = command.strip_prefix("/compact")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let instructions = rest.trim();
+    Some(ManualCompactionRequest {
+        command: command.to_owned(),
+        custom_instructions: (!instructions.is_empty()).then(|| instructions.to_owned()),
+    })
+}
+
+fn handle_tui_manual_compaction_command(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    prompt: &str,
+) -> bool {
+    let Some(request) = parse_tui_manual_compaction_command(prompt) else {
+        return false;
+    };
+    if app.is_view_only() {
+        app.status = "View-only guest · manual compaction is disabled".to_owned();
+        return true;
+    }
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before compacting".to_owned();
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status = "Manual compaction is available after the current turn settles".to_owned();
+        return true;
+    }
+    match setting_tx.send(SessionSettingRequest::Compact(request)) {
+        Ok(()) => {
+            app.manual_compaction_pending = true;
+            app.status = "Compacting context… · Esc or Ctrl+C to interrupt".to_owned();
+        }
+        Err(_) => {
+            app.status = "Session unavailable · manual compaction was not sent".to_owned();
         }
     }
     true
@@ -1474,6 +1535,8 @@ struct App {
     auto_retry_enabled: bool,
     agent_setting_pending: Option<AutoAgentSetting>,
     agent_setting_uncertain: HashSet<AutoAgentSetting>,
+    manual_compaction_pending: bool,
+    manual_compaction_uncertain: bool,
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
@@ -1737,6 +1800,8 @@ impl App {
             auto_retry_enabled: true,
             agent_setting_pending: None,
             agent_setting_uncertain: HashSet::new(),
+            manual_compaction_pending: false,
+            manual_compaction_uncertain: false,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -1748,7 +1813,7 @@ impl App {
             pending_images: Vec::new(),
             prompt,
             transcript,
-            status: "Enter to send · /model switch · /think reasoning · /auto-compact · /auto-retry · /image attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -1826,13 +1891,14 @@ impl App {
         self.agent_setting_uncertain.remove(&setting);
     }
 
-    fn has_pending_session_setting(&self) -> bool {
+    fn has_pending_session_operation(&self) -> bool {
         self.model_switch_pending
             || self.thinking_switch_pending
             || self.agent_setting_pending.is_some()
+            || self.manual_compaction_pending
     }
 
-    fn with_uncertain_session_setting_status(&self, mut status: String) -> String {
+    fn with_uncertain_session_status(&self, mut status: String) -> String {
         if self.model_switch_uncertain {
             status.push_str(" · last model switch result is uncertain");
         }
@@ -1841,6 +1907,9 @@ impl App {
         }
         for setting in &self.agent_setting_uncertain {
             status.push_str(&format!(" · last {} change is uncertain", setting.label()));
+        }
+        if self.manual_compaction_uncertain {
+            status.push_str(" · last manual compaction result is uncertain");
         }
         status
     }
@@ -2517,6 +2586,63 @@ impl App {
                     );
                 }
             }
+            UiEvent::ManualCompactionFinished {
+                command,
+                result,
+                error,
+                uncertain,
+            } => {
+                self.manual_compaction_pending = false;
+                self.manual_compaction_uncertain = uncertain;
+                if let Some(result) = result {
+                    self.state = RunState::Editing;
+                    self.manual_compaction_uncertain = false;
+                    self.status = format!(
+                        "Context compacted · ~{} → ~{} tokens estimated · {} messages retained",
+                        format_token_count(result.tokens_before),
+                        format_token_count(result.estimated_tokens_after),
+                        result.retained_messages
+                    );
+                    if let Some(summary) = result.summary.filter(|summary| !summary.is_empty()) {
+                        self.finish_assistant_markdown();
+                        self.transcript.push_str("\n[manual compaction summary]\n");
+                        self.transcript.begin_markdown();
+                        self.transcript.push_str(&summary);
+                        self.transcript.end_markdown();
+                        self.transcript.push('\n');
+                        self.follow_output();
+                    }
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.state = if uncertain {
+                        RunState::Uncertain
+                    } else {
+                        RunState::Editing
+                    };
+                    let label = if uncertain {
+                        "Compaction result is uncertain"
+                    } else {
+                        "Manual compaction failed"
+                    };
+                    let message = sanitize_terminal_text(
+                        error.as_deref().unwrap_or("unknown compaction error"),
+                    );
+                    self.status = format!("{label} · {message}");
+                    let transcript_label = if uncertain {
+                        "manual compaction result uncertain"
+                    } else {
+                        "manual compaction failed"
+                    };
+                    self.transcript
+                        .push_str(&format!("\n[{transcript_label}] {message}\n"));
+                    self.follow_output();
+                }
+            }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
@@ -2597,6 +2723,7 @@ impl App {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
                 self.agent_setting_pending = None;
+                self.manual_compaction_pending = false;
                 self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
@@ -2613,7 +2740,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model switch · /think reasoning · /auto-compact · /auto-retry · /image attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -2658,7 +2785,10 @@ impl App {
                         | RunState::Cancelling
                         | RunState::Uncertain
                 ) {
-                    self.status = if self.remote_turn_uncertain {
+                    self.status = if self.manual_compaction_uncertain {
+                        "Compaction result uncertain · Ctrl+C to abort/reconcile the session"
+                            .to_owned()
+                    } else if self.remote_turn_uncertain {
                         "Turn state uncertain · Ctrl+C to abort/recover · transient output may be missing"
                             .to_owned()
                     } else {
@@ -2701,11 +2831,12 @@ impl App {
                     self.remote_turn_uncertain = false;
                     if self.pending_interactions.is_empty() {
                         self.state = RunState::Editing;
-                        self.status = if success {
+                        let status = if success {
                             "Shared session idle · another client completed a prompt".to_owned()
                         } else {
                             "Shared session idle · another client prompt failed".to_owned()
                         };
+                        self.status = self.with_uncertain_session_status(status);
                     } else {
                         self.update_interaction_status();
                     }
@@ -2718,11 +2849,12 @@ impl App {
                 self.prompt.clear();
                 self.cursor = 0;
                 self.state = RunState::Editing;
-                self.status = Self::completed_status();
+                self.status = self.with_uncertain_session_status(Self::completed_status());
             }
             UiEvent::RemotePromptRecovered => {
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
+                self.manual_compaction_uncertain = false;
                 if self.pending_interactions.is_empty() {
                     self.state = RunState::Editing;
                     self.status =
@@ -2735,6 +2867,7 @@ impl App {
                 self.abandon_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
+                self.manual_compaction_uncertain = false;
                 self.state = RunState::Editing;
                 self.status = "Interrupted · enter another prompt".to_owned();
             }
@@ -2771,7 +2904,7 @@ impl App {
                 } else {
                     message
                 };
-                self.status = self.with_uncertain_session_setting_status(status);
+                self.status = self.with_uncertain_session_status(status);
             }
             UiEvent::RemoteReconnected {
                 status,
@@ -2791,7 +2924,7 @@ impl App {
                 } else {
                     status
                 };
-                self.status = self.with_uncertain_session_setting_status(status);
+                self.status = self.with_uncertain_session_status(status);
             }
             UiEvent::RemoteEventsResyncing { active_prompt } => {
                 self.pending_interactions.clear();
@@ -2809,14 +2942,15 @@ impl App {
                 } else {
                     "Server event gap · refreshing transcript and run state…".to_owned()
                 };
-                self.status = self.with_uncertain_session_setting_status(status);
+                self.status = self.with_uncertain_session_status(status);
             }
             UiEvent::RemoteAuthorizationFailed(message) => {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
                 self.agent_setting_pending = None;
+                self.manual_compaction_pending = false;
                 self.state = RunState::Unavailable;
-                self.status = self.with_uncertain_session_setting_status(format!(
+                self.status = self.with_uncertain_session_status(format!(
                     "Remote access rejected · refresh the grant/token, then close this tab · {}",
                     sanitize_terminal_text(&message)
                 ));
@@ -2825,8 +2959,9 @@ impl App {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
                 self.agent_setting_pending = None;
+                self.manual_compaction_pending = false;
                 self.state = RunState::Unavailable;
-                self.status = self.with_uncertain_session_setting_status(format!(
+                self.status = self.with_uncertain_session_status(format!(
                     "Incompatible server protocol · update the Vanora client or server · {}",
                     sanitize_terminal_text(&message)
                 ));
@@ -3737,6 +3872,7 @@ async fn main() -> Result<()> {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
                         tab.app.agent_setting_pending = None;
+                        tab.app.manual_compaction_pending = false;
                         tab.app.state = RunState::Unavailable;
                         tab.app.status = "Session ended · close this tab to continue".to_owned();
                     }
@@ -3744,6 +3880,7 @@ async fn main() -> Result<()> {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
                         tab.app.agent_setting_pending = None;
+                        tab.app.manual_compaction_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3756,6 +3893,7 @@ async fn main() -> Result<()> {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
                         tab.app.agent_setting_pending = None;
+                        tab.app.manual_compaction_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session task error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3790,9 +3928,9 @@ async fn main() -> Result<()> {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            if tabs[active_tab].app.has_pending_session_setting() {
+                            if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
-                                    "Wait for the current session setting to finish before submitting"
+                                    "Wait for the current session operation to finish before submitting"
                                         .to_owned();
                             } else if handle_tui_model_command(
                                 &mut tabs[active_tab].app,
@@ -3805,6 +3943,19 @@ async fn main() -> Result<()> {
                                 &setting_tx,
                                 &prompt,
                             ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_manual_compaction_command(
+                                &mut tabs[active_tab].app,
+                                &setting_tx,
+                                &prompt,
+                            ) {
+                                if tabs[active_tab].app.manual_compaction_pending {
+                                    tabs[active_tab].cancel_tx.send_replace(CancelCommand::Idle);
+                                    tabs[active_tab].app.state = RunState::Running;
+                                    tabs[active_tab].app.status =
+                                        "Compacting context… · Esc or Ctrl+C to interrupt"
+                                            .to_owned();
+                                }
                                 tabs[active_tab].app.follow_output();
                             } else if handle_tui_thinking_command(
                                 &mut tabs[active_tab].app,
@@ -4847,6 +4998,17 @@ async fn run_remote_session_worker(
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::Compact(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::ManualCompactionFinished {
+                                command: request.command,
+                                result: None,
+                                error: Some(
+                                    "connection was lost while compacting; reconnect and press Ctrl+C to reconcile the session"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            }));
+                        }
                     }
                 }
                 let status = remote_reconnect_status(
@@ -5082,6 +5244,18 @@ async fn run_remote_session_connection(
                                 .send_record(RpcInputRecord::Command(RpcCommand::SetThinkingLevel {
                                     id: Some(id),
                                     level,
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::Compact(request) => {
+                            pending_settings.insert(
+                                id.clone(),
+                                SessionSettingRequest::Compact(request.clone()),
+                            );
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::Compact {
+                                    id: Some(id),
+                                    custom_instructions: request.custom_instructions,
                                 }))
                                 .await?;
                         }
@@ -5462,6 +5636,50 @@ async fn run_remote_session_connection(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response) if response.command == "compact" => {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Compact(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let (result, error) = if !response.success {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote compaction error".to_owned()
+                                    })),
+                                )
+                            } else {
+                                match response.data {
+                                    Some(data) => match serde_json::from_value::<CompactResult>(data) {
+                                        Ok(result) => (Some(result), None),
+                                        Err(error) => (
+                                            None,
+                                            Some(format!("decode remote compaction result: {error}")),
+                                        ),
+                                    },
+                                    None => (
+                                        None,
+                                        Some("server returned no compaction result".to_owned()),
+                                    ),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ManualCompactionFinished {
+                                    command: request.command,
+                                    result,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            request_remote_session_stats(
+                                tab_id,
+                                &mut writer,
+                                next_command_id,
+                                &mut latest_stats_id,
+                            )
+                            .await?;
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -6087,6 +6305,28 @@ fn handle_remote_record(
     Ok(())
 }
 
+fn compact_result_from_core(result: vanora_core::ManualCompactionResult) -> CompactResult {
+    let usage = result.usage.map(|usage| {
+        json!({
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "cacheReadTokens": usage.cache_read_tokens,
+            "cacheWriteTokens": usage.cache_write_tokens,
+            "totalTokens": usage.total_tokens,
+            "cost": usage.cost,
+            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
+            "reasoningTokens": usage.reasoning_tokens,
+        })
+    });
+    CompactResult {
+        summary: result.summary,
+        tokens_before: result.tokens_before,
+        estimated_tokens_after: result.estimated_tokens_after,
+        retained_messages: result.retained_messages,
+        usage,
+    }
+}
+
 async fn run_session_worker(
     tab_id: usize,
     mut session: AgentSession,
@@ -6163,6 +6403,47 @@ async fn run_session_worker(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::Compact(request) => {
+                            let queue = session.queue_handle();
+                            let mut compact_future =
+                                Box::pin(session.compact(request.custom_instructions.as_deref()));
+                            let result = loop {
+                                tokio::select! {
+                                    biased;
+                                    result = &mut compact_future => break result,
+                                    command = cancel_rx.changed() => {
+                                        let command = if command.is_ok() {
+                                            *cancel_rx.borrow_and_update()
+                                        } else {
+                                            CancelCommand::Shutdown
+                                        };
+                                        match command {
+                                            CancelCommand::User => queue.abort(),
+                                            CancelCommand::Shutdown => {
+                                                queue.abort();
+                                                let _ = compact_future.as_mut().await;
+                                                return Ok(());
+                                            }
+                                            CancelCommand::Idle => {}
+                                        }
+                                    }
+                                }
+                            };
+                            drop(compact_future);
+                            let (result, error) = match result {
+                                Ok(result) => (Some(compact_result_from_core(result)), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ManualCompactionFinished {
+                                    command: request.command,
+                                    result,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            send_agent_state(tab_id, &session, &event_tx)?;
                         }
                     }
                 } else {
@@ -6494,6 +6775,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 if parse_tui_model_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
+                    || parse_tui_manual_compaction_command(&prompt).is_some()
                 {
                     Action::Submit(prompt)
                 } else {
