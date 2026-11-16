@@ -8,7 +8,7 @@ use std::{
     process::{Output, Stdio},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -156,6 +156,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                         request.timeout.as_secs()
                     )
                 })??;
+            // Match Pi's bash lifecycle: after the shell exits, a 100 ms quiet
+            // window ends collection even if a deliberately backgrounded child
+            // still holds a pipe. Successful completion leaves that child
+            // running; timeout or cancellation keeps this guard armed and kills
+            // only the command's process group.
             termination_guard.disarm();
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
@@ -272,11 +277,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
             let session = self.get_session(id).await?;
-            let already_exited = session.state.lock().await.exit_code.is_some();
-            if !already_exited {
-                let _ = session.terminate.send(());
-                wait_for_session_exit(&session, Duration::from_secs(1)).await;
-            }
+            // The shell leader can exit while same-group background children
+            // still hold the output pipes. Terminate the command group even in
+            // that state, then give the readers a bounded chance to drain.
+            session.terminate_process_tree();
+            wait_for_session_termination(&session, Duration::from_secs(1)).await;
             Ok(snapshot(id, &session).await)
         })
     }
@@ -336,7 +341,7 @@ impl Drop for StartedSessionGuard {
             return;
         }
 
-        self.session.terminate_abandoned_process_tree();
+        self.session.terminate_process_tree();
         let id = self.id.clone();
         let session = Arc::clone(&self.session);
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -363,7 +368,6 @@ struct LocalCommandSession {
     notify: Notify,
     terminate: mpsc::UnboundedSender<()>,
     process_id: Option<u32>,
-    child_running: AtomicBool,
 }
 
 struct LocalCommandSessionState {
@@ -400,18 +404,10 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
-            child_running: AtomicBool::new(true),
         }
     }
 
     fn terminate_process_tree(&self) {
-        if !self.child_running.load(Ordering::Acquire) {
-            return;
-        }
-        self.terminate_abandoned_process_tree();
-    }
-
-    fn terminate_abandoned_process_tree(&self) {
         if let Some(process_id) = self.process_id
             && terminate_process_tree(process_id)
         {
@@ -480,7 +476,6 @@ fn spawn_child_waiter(
                 }
             }
         };
-        session.child_running.store(false, Ordering::Release);
         let mut state = session.state.lock().await;
         state.exit_code = Some(status.ok().and_then(|status| status.code()));
         drop(state);
@@ -610,8 +605,10 @@ fn terminate_process_tree(process_id: u32) -> bool {
         fn kill(pid: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
     }
 
-    // Every shell is spawned into a fresh process group, so this only reaches
-    // the command and descendants created by that shell.
+    // Every shell is spawned into a fresh process group. Its PGID remains the
+    // shell PID after the leader exits while same-group descendants remain, so
+    // this targets only that command group. Descendants that deliberately leave
+    // the group are outside this boundary and are not followed into other groups.
     unsafe { kill(-process_group_id, 9) == 0 }
 }
 
@@ -619,6 +616,9 @@ fn terminate_process_tree(process_id: u32) -> bool {
 fn terminate_process_tree(process_id: u32) -> bool {
     use std::os::windows::process::CommandExt;
 
+    // This is best effort after the shell leader exits: taskkill can only walk
+    // descendants that are still discoverable from the supplied PID. Avoid
+    // broad job or session termination that could reach unrelated processes.
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let executable = PathBuf::from(system_root)
         .join("System32")
@@ -657,14 +657,17 @@ async fn wait_for_session_output(session: &LocalCommandSession, wait: Duration) 
     let _ = timeout(wait, notified).await;
 }
 
-async fn wait_for_session_exit(session: &LocalCommandSession, wait: Duration) {
+async fn wait_for_session_termination(session: &LocalCommandSession, wait: Duration) {
     let deadline = Instant::now() + wait;
     loop {
         let notified = session.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if session.state.lock().await.exit_code.is_some() {
-            return;
+        {
+            let state = session.state.lock().await;
+            if state.exit_code.is_some() && state.readers_remaining == 0 {
+                return;
+            }
         }
         if timeout_at(deadline, notified).await.is_err() {
             return;
