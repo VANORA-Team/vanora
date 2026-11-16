@@ -486,13 +486,6 @@ impl OpenAiCompletionsProvider {
             api: "openai-completions".to_owned(),
             model: self.model.clone(),
         };
-        if options
-            .signal
-            .as_ref()
-            .is_some_and(crate::CancellationToken::is_cancelled)
-        {
-            bail!("OpenAI Chat Completions request was aborted");
-        }
         if let Some(hook) = options.on_payload.as_ref() {
             hook(&mut request_body, &call_context).await?;
         }
