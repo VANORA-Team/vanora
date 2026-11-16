@@ -57,12 +57,12 @@ pub use request::{
     AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
     ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
     GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
-    OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderBodySender,
-    ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderResponseBody, ProviderTransport, ProviderTransportError, SamplingParams, SecretString,
-    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
-    ToolChoice, UserAgentMode,
+    OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
+    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
+    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
+    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {

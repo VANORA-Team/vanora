@@ -362,10 +362,30 @@ pub struct ProviderResponse {
 /// A future returned by an asynchronous request hook.
 pub type ProviderHookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
-/// Async hook that can inspect or mutate a provider payload before encoding.
+/// A future returned by the asynchronous provider payload hook.
+pub type OnPayloadHookFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>>> + Send + 'a>>;
+
+/// Async hook that can inspect, mutate, or replace a provider payload before encoding.
+///
+/// Returning `None` keeps the payload as currently mutated. Returning `Some(value)` replaces it;
+/// `Some(Value::Null)` is therefore distinct from keeping the payload unchanged.
 pub type OnPayloadHook = Arc<
-    dyn for<'a> Fn(&'a mut Value, &'a ProviderCallContext) -> ProviderHookFuture<'a> + Send + Sync,
+    dyn for<'a> Fn(&'a mut Value, &'a ProviderCallContext) -> OnPayloadHookFuture<'a> + Send + Sync,
 >;
+
+/// Apply an optional provider payload hook, including a returned replacement value.
+pub(crate) async fn apply_on_payload_hook(
+    hook: Option<&OnPayloadHook>,
+    payload: &mut Value,
+    context: &ProviderCallContext,
+) -> Result<()> {
+    if let Some(hook) = hook
+        && let Some(replacement) = hook(payload, context).await?
+    {
+        *payload = replacement;
+    }
+    Ok(())
+}
 
 /// Async hook called after response headers arrive and before body consumption.
 pub type OnResponseHook = Arc<
