@@ -3255,7 +3255,7 @@ fn session_read_response(
             "get_state",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(RpcSessionState {
-                    session_id: Some(snapshot.session_id.to_string()),
+                    session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
                     session_name: snapshot.session_name.clone(),
                     model: snapshot.model,
                     message_count: snapshot.message_count,

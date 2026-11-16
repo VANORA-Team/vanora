@@ -1356,6 +1356,7 @@ pub struct AgentSession {
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
+    read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
     retry_excluded_messages: std::collections::HashSet<usize>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
@@ -1400,6 +1401,49 @@ pub struct ManualCompactionResult {
 struct Persistence {
     store: SessionStore,
     id: SessionId,
+}
+
+fn empty_session_snapshot(metadata: Value) -> vanora_session::SessionSnapshot {
+    vanora_session::SessionSnapshot {
+        id: SessionId::new(),
+        created_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        metadata: SessionMetadata::new(metadata),
+        entries: Vec::new(),
+        active_leaf: None,
+    }
+}
+
+fn append_session_entry(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    kind: impl Into<String>,
+    data: Value,
+) -> Result<vanora_session::SessionEntry> {
+    if let Some(persistence) = persistence {
+        return Ok(persistence.store.append(persistence.id, kind, data)?);
+    }
+
+    let mut snapshot = read_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = vanora_session::SessionEntry {
+        id: EntryId::new(),
+        parent_id: snapshot.active_leaf,
+        created_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        kind: kind.into(),
+        data,
+    };
+    snapshot.active_leaf = Some(entry.id);
+    snapshot.entries.push(entry.clone());
+    Ok(entry)
 }
 
 struct QueueRunGuard(AgentQueueHandle);
@@ -1481,22 +1525,28 @@ fn decode_persisted_session(
     ))
 }
 
-/// A cloneable reader for a persistent session's most recently saved state.
+/// A cloneable reader for a session's latest saved or in-memory state.
 ///
 /// It can be used while another task mutably owns the corresponding
 /// [`AgentSession`], which lets RPC frontends answer read-only history queries
 /// during a model run without borrowing the agent or blocking its command loop.
 #[derive(Clone)]
 pub struct SessionReadHandle {
-    store: SessionStore,
-    id: SessionId,
+    source: SessionReadSource,
     working_directory: PathBuf,
+}
+
+#[derive(Clone)]
+enum SessionReadSource {
+    Persistent { store: SessionStore, id: SessionId },
+    Memory(Arc<Mutex<vanora_session::SessionSnapshot>>),
 }
 
 /// Cloneable control for reading and changing one session's display name.
 #[derive(Clone)]
 pub struct SessionNameHandle {
     state: Arc<Mutex<SessionNameState>>,
+    read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
 }
 
 #[derive(Default)]
@@ -1529,16 +1579,23 @@ impl SessionNameHandle {
         if let Some((store, id)) = &state.persistence {
             store.set_display_name(*id, name.to_owned())?;
         }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(metadata) = snapshot.metadata.0.as_object_mut() {
+            metadata.insert("name".to_owned(), Value::String(name.to_owned()));
+        }
         state.name = Some(name.to_owned());
         Ok(())
     }
 }
 
-/// A consistent view of the persisted active conversation and complete entry
-/// tree at the time [`SessionReadHandle::load`] read the session file.
+/// A consistent view of the active conversation and complete entry tree at
+/// the time [`SessionReadHandle::load`] captured the session state.
 #[derive(Clone, Debug)]
 pub struct SessionReadSnapshot {
-    pub session_id: SessionId,
+    pub session_id: Option<SessionId>,
     pub session_name: Option<String>,
     pub message_count: usize,
     pub stats: SessionStatsSnapshot,
@@ -1558,7 +1615,7 @@ pub struct SessionReadSnapshot {
     pub last_assistant_text: Option<String>,
 }
 
-/// Statistics that can be verified from persisted message entries across the
+/// Statistics that can be verified from message entries across the
 /// session tree. Compaction-summary usage is not currently persisted, so it is
 /// not included. `session_file` and `context_usage` are `None`: Vanora stores
 /// sessions in its own managed store and this snapshot does not identify an
@@ -1567,7 +1624,7 @@ pub struct SessionReadSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatsSnapshot {
     pub session_file: Option<String>,
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub user_messages: usize,
     pub assistant_messages: usize,
     pub tool_calls: usize,
@@ -1589,9 +1646,12 @@ pub struct SessionStatsTokens {
     pub total: u64,
 }
 
-fn session_stats(snapshot: &vanora_session::SessionSnapshot) -> SessionStatsSnapshot {
+fn session_stats(
+    snapshot: &vanora_session::SessionSnapshot,
+    session_id: Option<SessionId>,
+) -> SessionStatsSnapshot {
     let mut stats = SessionStatsSnapshot {
-        session_id: snapshot.id.to_string(),
+        session_id: session_id.map(|id| id.to_string()),
         ..SessionStatsSnapshot::default()
     };
     for entry in &snapshot.entries {
@@ -1696,7 +1756,7 @@ fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
 }
 
 impl SessionReadSnapshot {
-    /// Return every persisted entry after `since`, in file order. The cursor
+    /// Return every session entry after `since`, in append order. The cursor
     /// must identify an entry in this session; omitting it returns all entries.
     pub fn entries_since(&self, since: Option<&str>) -> Result<Vec<Value>> {
         let start = match since {
@@ -1721,20 +1781,34 @@ impl SessionReadSnapshot {
 }
 
 impl SessionReadHandle {
-    /// Write the complete persisted session tree as a standalone HTML file.
+    fn load_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
+        match &self.source {
+            SessionReadSource::Persistent { store, id } => Ok(store.load(*id)?),
+            SessionReadSource::Memory(snapshot) => Ok(snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+        }
+    }
+
+    /// Write the complete session tree as a standalone HTML file.
     /// A relative output path is resolved from the session working directory.
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
-        let snapshot = self.store.load(self.id)?;
-        let path = resolve_session_export_path(&self.working_directory, self.id, output_path)?;
+        let snapshot = self.load_session_snapshot()?;
+        let path = resolve_session_export_path(&self.working_directory, snapshot.id, output_path)?;
         std::fs::write(&path, export_html::render(&snapshot))
             .with_context(|| format!("write HTML session export at {}", path.display()))?;
         Ok(path)
     }
 
-    /// Load and decode a consistent snapshot of a persisted session.
+    /// Load and decode a consistent snapshot of the current session state.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
-        let snapshot = self.store.load(self.id)?;
-        let stats = session_stats(&snapshot);
+        let snapshot = self.load_session_snapshot()?;
+        let session_id = match &self.source {
+            SessionReadSource::Persistent { id, .. } => Some(*id),
+            SessionReadSource::Memory(_) => None,
+        };
+        let stats = session_stats(&snapshot, session_id);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
         let agent_settings = persisted_agent_settings(&snapshot)?;
         let model = persisted_model_selection(&snapshot)?
@@ -1880,7 +1954,7 @@ impl SessionReadHandle {
             .map(|root| build_session_tree_node(root, &entries, &children))
             .collect();
         Ok(SessionReadSnapshot {
-            session_id: snapshot.id,
+            session_id,
             session_name: snapshot.display_name().map(str::to_owned),
             message_count: messages.len(),
             stats,
@@ -1968,13 +2042,20 @@ impl AgentSession {
         let command_executor = Arc::new(LocalToolCommandExecutor::default());
         let subagent_config = SubagentConfig::from_run_config(&config);
         let provider = subagent_config.provider_client(None)?;
+        let (provider_id, api, model_id) = provider.history_identity();
+        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(serde_json::json!({
+            "provider": provider_id,
+            "api": api,
+            "model": model_id,
+        }))));
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
-        Ok(Self {
+        let mut session = Self {
             provider,
             tool_dir,
             tool_workspace,
             command_executor,
             messages: Vec::new(),
+            read_snapshot,
             retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
             permission_mode: config.permission_mode,
@@ -1995,7 +2076,9 @@ impl AgentSession {
             bash_control: BashControlHandle::default(),
             queue: AgentQueueHandle::new(),
             mcp,
-        })
+        };
+        session.persist_current_thinking_selection()?;
+        Ok(session)
     }
 
     fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
@@ -2009,26 +2092,25 @@ impl AgentSession {
     }
 
     fn persist_current_thinking_selection(&self) -> Result<()> {
-        let (Some(persistence), Some(data)) = (
-            self.persistence.as_ref(),
-            thinking_selection_entry(self.thinking_selection),
-        ) else {
+        let Some(data) = thinking_selection_entry(self.thinking_selection) else {
             return Ok(());
         };
-        persistence
-            .store
-            .append(persistence.id, "thinking_level_change", data)?;
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "thinking_level_change",
+            data,
+        )?;
         Ok(())
     }
 
     fn persist_agent_settings(&self, settings: AgentSettings) -> Result<()> {
-        if let Some(persistence) = self.persistence.as_ref() {
-            persistence.store.append(
-                persistence.id,
-                "agent_settings_change",
-                agent_settings_value(settings),
-            )?;
-        }
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "agent_settings_change",
+            agent_settings_value(settings),
+        )?;
         Ok(())
     }
 
@@ -2095,13 +2177,13 @@ impl AgentSession {
         if self.thinking_selection == selection {
             return Ok(());
         }
-        if let (Some(persistence), Some(data)) = (
-            self.persistence.as_ref(),
-            thinking_selection_entry(selection),
-        ) {
-            persistence
-                .store
-                .append(persistence.id, "thinking_level_change", data)?;
+        if let Some(data) = thinking_selection_entry(selection) {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "thinking_level_change",
+                data,
+            )?;
         }
         self.apply_thinking_selection(selection);
         Ok(())
@@ -2195,13 +2277,12 @@ impl AgentSession {
             return Ok(model_value);
         }
 
-        if let Some(persistence) = self.persistence.as_ref() {
-            persistence.store.append(
-                persistence.id,
-                "model_change",
-                serde_json::json!({ "provider": provider.id(), "modelId": model_id }),
-            )?;
-        }
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "model_change",
+            serde_json::json!({ "provider": provider.id(), "modelId": model_id }),
+        )?;
 
         let mut subagent_config = self.subagent_config.clone();
         subagent_config.provider = provider;
@@ -2356,8 +2437,28 @@ impl AgentSession {
         self.todos = TodoState::default();
         self.codemode_store.clear();
         self.session_allowed_tools.clear();
+        let (provider, api, model) = self.provider.history_identity();
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            empty_session_snapshot(serde_json::json!({
+                "provider": provider,
+                "api": api,
+                "model": model,
+            }));
         self.persistence = new_persistence;
         self.sync_session_name_state(None);
+        if self.persistence.is_none() {
+            self.persist_current_thinking_selection()?;
+            let settings = AgentSettings {
+                auto_compaction_enabled: self.auto_compaction_enabled,
+                auto_retry_enabled: self.auto_retry_enabled,
+            };
+            if settings != AgentSettings::default() {
+                self.persist_agent_settings(settings)?;
+            }
+        }
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
 
@@ -2475,6 +2576,7 @@ impl AgentSession {
     pub fn session_name_control_handle(&self) -> SessionNameHandle {
         SessionNameHandle {
             state: Arc::clone(&self.session_name),
+            read_snapshot: Arc::clone(&self.read_snapshot),
         }
     }
 
@@ -2490,16 +2592,21 @@ impl AgentSession {
             .map(|persistence| (persistence.store.clone(), persistence.id));
     }
 
-    /// Return a reader for the latest persisted state, if this is a persistent
-    /// session. The returned handle remains usable while the agent runs.
+    /// Return a reader for the latest session state. The returned handle
+    /// remains usable while the agent runs, including when history is in memory.
     pub fn session_read_handle(&self) -> Option<SessionReadHandle> {
-        self.persistence
+        let source = self
+            .persistence
             .as_ref()
-            .map(|persistence| SessionReadHandle {
+            .map(|persistence| SessionReadSource::Persistent {
                 store: persistence.store.clone(),
                 id: persistence.id,
-                working_directory: self.tool_dir.clone(),
             })
+            .unwrap_or_else(|| SessionReadSource::Memory(Arc::clone(&self.read_snapshot)));
+        Some(SessionReadHandle {
+            source,
+            working_directory: self.tool_dir.clone(),
+        })
     }
 
     /// Return cloneable control for cancelling a pending retry delay.
@@ -2549,29 +2656,23 @@ impl AgentSession {
         };
         let message = model::Message::User(format!("Ran `{command}`\n```\n{context_output}\n```"));
         let message_index = self.messages.len();
-        let persisted_entry = if let Some(persistence) = self.persistence.as_ref() {
-            Some(persistence.store.append(
-                persistence.id,
-                "message",
-                serde_json::to_value(&message)?,
-            )?)
-        } else {
-            None
-        };
+        let message_entry = append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "message",
+            serde_json::to_value(&message)?,
+        )?;
         self.messages.push(message.clone());
         if exclude_from_context {
-            if let (Some(persistence), Some(entry)) =
-                (self.persistence.as_ref(), persisted_entry.as_ref())
-            {
-                persistence.store.append(
-                    persistence.id,
-                    "context_edit",
-                    serde_json::json!({
-                        "excludeEntryIds": [entry.id.to_string()],
-                        "reason": "rpc_bash_excluded",
-                    }),
-                )?;
-            }
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "context_edit",
+                serde_json::json!({
+                    "excludeEntryIds": [message_entry.id.to_string()],
+                    "reason": "rpc_bash_excluded",
+                }),
+            )?;
             self.retry_excluded_messages.insert(message_index);
         }
         let timestamp = SystemTime::now()
@@ -2712,6 +2813,7 @@ impl AgentSession {
                 tool_workspace,
                 command_executor,
                 messages,
+                read_snapshot,
                 retry_excluded_messages,
                 persistence,
                 permission_mode,
@@ -2731,61 +2833,58 @@ impl AgentSession {
                 sink(AgentEvent::Warning { message })?;
             }
             let persistence = persistence.as_ref();
-            let last_persisted_message_entry = std::cell::Cell::new(None);
+            let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
+            let last_session_message_entry = std::cell::Cell::new(None);
             let mut persist = |message: &model::Message| -> Result<()> {
-                if let Some(persistence) = persistence {
-                    let data = serde_json::to_value(message)?;
-                    let entry = persistence.store.append(persistence.id, "message", data)?;
-                    last_persisted_message_entry.set(Some(entry.id));
-                } else {
-                    last_persisted_message_entry.set(None);
-                }
+                let entry = append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "message",
+                    serde_json::to_value(message)?,
+                )?;
+                last_session_message_entry.set(Some(entry.id));
                 Ok(())
             };
             let mut persist_retry_exclusion = |_message_index: usize| -> Result<()> {
-                if let Some(persistence) = persistence {
-                    let entry_id = last_persisted_message_entry.get().ok_or_else(|| {
-                        anyhow::anyhow!("retry exclusion has no persisted assistant entry ID")
-                    })?;
-                    persistence.store.append(
-                        persistence.id,
-                        "context_edit",
-                        serde_json::json!({
-                            "excludeEntryIds": [entry_id.to_string()],
-                            "reason": "auto_retry",
-                        }),
-                    )?;
-                }
+                let entry_id = last_session_message_entry.get().ok_or_else(|| {
+                    anyhow::anyhow!("retry exclusion has no session assistant entry ID")
+                })?;
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "context_edit",
+                    serde_json::json!({
+                        "excludeEntryIds": [entry_id.to_string()],
+                        "reason": "auto_retry",
+                    }),
+                )?;
                 Ok(())
             };
             let mut persist_goal = |goal: &GoalState| -> Result<()> {
-                if let Some(persistence) = persistence {
-                    persistence.store.append(
-                        persistence.id,
-                        "goal_state",
-                        serde_json::to_value(goal)?,
-                    )?;
-                }
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "goal_state",
+                    serde_json::to_value(goal)?,
+                )?;
                 Ok(())
             };
             let mut persist_todos = |todos: &TodoState| -> Result<()> {
-                if let Some(persistence) = persistence {
-                    persistence.store.append(
-                        persistence.id,
-                        "todo_state",
-                        serde_json::to_value(todos)?,
-                    )?;
-                }
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "todo_state",
+                    serde_json::to_value(todos)?,
+                )?;
                 Ok(())
             };
             let mut persist_codemode_store = |writes: &codemode::StoreWrites| -> Result<()> {
-                if let Some(persistence) = persistence {
-                    persistence.store.append(
-                        persistence.id,
-                        "codemode_store",
-                        serde_json::to_value(writes)?,
-                    )?;
-                }
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "codemode_store",
+                    serde_json::to_value(writes)?,
+                )?;
                 Ok(())
             };
 
@@ -2892,14 +2991,14 @@ impl AgentSession {
         self.mcp.connect().await?;
         let _ = self.mcp.take_diagnostics();
         let persistence = self.persistence.as_ref();
+        let read_snapshot = &self.read_snapshot;
         let mut persist = |message: &model::Message| -> Result<()> {
-            if let Some(persistence) = persistence {
-                persistence.store.append(
-                    persistence.id,
-                    "message",
-                    serde_json::to_value(message)?,
-                )?;
-            }
+            append_session_entry(
+                persistence,
+                read_snapshot,
+                "message",
+                serde_json::to_value(message)?,
+            )?;
             Ok(())
         };
         agent::compact_manually(

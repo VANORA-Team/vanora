@@ -824,29 +824,8 @@ async fn handle_idle_command(
             ),
             Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
         },
-        RpcCommand::GetState { id } => {
-            let queue = queue.snapshot();
-            let state = vanora_protocol::RpcSessionState {
-                session_id: agent.session_id().map(|session_id| session_id.to_string()),
-                session_name: agent.session_name(),
-                model: Some(agent.model_info()?),
-                message_count: agent.message_count(),
-                is_busy: Some(
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
-                ),
-                steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
-                follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
-                thinking_level: rpc_thinking_level(agent.thinking_selection()),
-                auto_compaction_enabled: agent.auto_compaction_enabled(),
-                goal: serde_json::to_value(agent.goal_state())?,
-                todos: serde_json::to_value(agent.todo_state())?,
-            };
-            write_response(
-                output,
-                RpcResponse::success(id, "get_state", Some(serde_json::to_value(state)?)),
-            )
-        }
-        command @ (RpcCommand::GetMessages { .. }
+        command @ (RpcCommand::GetState { .. }
+        | RpcCommand::GetMessages { .. }
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
@@ -1170,7 +1149,7 @@ fn session_read_response(
             "get_state",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(RpcSessionState {
-                    session_id: Some(snapshot.session_id.to_string()),
+                    session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
                     session_name: snapshot.session_name.clone(),
                     model: snapshot.model,
                     message_count: snapshot.message_count,
@@ -1273,7 +1252,6 @@ fn session_read_value(
     reader: Option<&SessionReadHandle>,
     build: impl FnOnce(SessionReadSnapshot) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let reader =
-        reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
+    let reader = reader.ok_or_else(|| anyhow::anyhow!("session history is unavailable"))?;
     build(reader.load()?)
 }

@@ -540,15 +540,16 @@ pub struct GetLastAssistantTextResult {
     pub text: Option<String>,
 }
 
-/// Aggregate counts and usage from all persisted message entries in the session
-/// tree. Compaction-summary usage is not currently persisted by Vanora and is
+/// Aggregate counts and usage from all message entries in the session tree.
+/// Compaction-summary usage is not currently persisted by Vanora and is
 /// therefore excluded. `sessionFile` and `contextUsage` are returned as `null`
 /// because the store has no Pi-compatible file path or context estimate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSessionStatsResult {
     pub session_file: Option<String>,
-    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub user_messages: usize,
     pub assistant_messages: usize,
     pub tool_calls: usize,
