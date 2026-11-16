@@ -34,6 +34,9 @@ const FEDERATION_ADVISORY_REFRESH_MS: u128 = 120 * 1000;
 const FEDERATION_ADVISORY_BACKOFF_MS: u128 = 5 * 1000;
 const MAX_IDENTITY_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 1 << 20;
+const MAX_FEDERATION_ERROR_CHARS: usize = 2000;
+
+static FEDERATION_ERROR_TOKEN_PATTERN: OnceLock<regex::Regex> = OnceLock::new();
 
 #[derive(Clone)]
 struct CachedFederationToken {
@@ -449,7 +452,22 @@ async fn exchange_federation_token(
             .as_deref()
             .map(|value| format!("; request-id={value}"))
             .unwrap_or_default();
-        bail!("Anthropic federation token exchange failed with status {status}{request_id}");
+        let diagnostic = redact_federation_error_body(&response.body, assertion);
+        let hint = if status == 401 {
+            let workspace_hint = if workspace_id.is_none_or(str::is_empty) {
+                " If your federation rule is scoped to multiple workspaces, set the ANTHROPIC_WORKSPACE_ID environment variable or the workspace_id config key."
+            } else {
+                ""
+            };
+            format!(
+                " Ensure your federation rule matches your identity token.{workspace_hint} View your authentication events in the Workload identity page of Claude Console for more details."
+            )
+        } else {
+            String::new()
+        };
+        bail!(
+            "Anthropic federation token exchange failed with status {status}{request_id}: {diagnostic}{hint}"
+        );
     }
     let token_response: Value = serde_json::from_slice(&response.body)
         .context("Anthropic federation token endpoint returned invalid JSON")?;
@@ -477,6 +495,48 @@ async fn exchange_federation_token(
         .context("Anthropic federation token endpoint response has no finite expires_in")?;
     let expires_at_ms = super::now_millis()?.saturating_add((expires_in * 1000.0).round() as u128);
     Ok((access_token, expires_at_ms))
+}
+
+fn redact_federation_error_body(body: &[u8], assertion: &str) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return "non-JSON response body omitted".to_owned();
+    };
+    let Some(object) = value.as_object() else {
+        return "non-object response body omitted".to_owned();
+    };
+
+    let mut safe = serde_json::Map::new();
+    for key in ["error", "error_description", "error_uri"] {
+        let Some(value) = object.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.replace(assertion, "[REDACTED]");
+        let token_pattern = FEDERATION_ERROR_TOKEN_PATTERN.get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)\bBearer\s+\S+|\bsk-ant-[A-Za-z0-9_-]+\b|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+            )
+            .expect("federation error token-redaction pattern is valid")
+        });
+        safe.insert(
+            key.to_owned(),
+            Value::String(token_pattern.replace_all(&value, "[REDACTED]").into_owned()),
+        );
+    }
+    truncate_federation_error(&serde_json::to_string(&Value::Object(safe)).unwrap_or_default())
+}
+
+fn truncate_federation_error(value: &str) -> String {
+    let char_count = value.chars().count();
+    if char_count <= MAX_FEDERATION_ERROR_CHARS {
+        return value.to_owned();
+    }
+    let suffix = format!(
+        "... <{} more chars>",
+        char_count - MAX_FEDERATION_ERROR_CHARS
+    );
+    let prefix_char_count = MAX_FEDERATION_ERROR_CHARS.saturating_sub(suffix.chars().count());
+    let prefix = value.chars().take(prefix_char_count).collect::<String>();
+    format!("{prefix}{suffix}")
 }
 
 fn federation_token_endpoint(base_url: &str) -> Result<String> {
