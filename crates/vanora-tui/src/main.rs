@@ -17,7 +17,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
     execute, queue,
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
@@ -2120,7 +2123,11 @@ impl TerminalSession {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide) {
+        // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
+        // Without it, a multi-line clipboard paste can arrive as ordinary keys,
+        // where Enter would submit the prompt one line at a time.
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste) {
+            let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
             let _ = terminal::disable_raw_mode();
             return Err(error).context("enter alternate screen");
         }
@@ -2131,7 +2138,7 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
