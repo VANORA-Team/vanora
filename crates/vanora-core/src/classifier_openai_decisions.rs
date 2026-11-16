@@ -516,31 +516,14 @@ fn parse_finite_f64(value: &str) -> Option<f64> {
 }
 
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    // HTTP-date's IMF-fixdate form, e.g. "Wed, 21 Oct 2015 07:28:00 GMT".
-    let mut fields = value.split_ascii_whitespace();
-    let _weekday = fields.next()?;
-    let day = fields.next()?.parse::<i64>().ok()?;
-    let month = match fields.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year = fields.next()?.parse::<i64>().ok()?;
-    let mut time = fields.next()?.split(':');
+    // Date.parse in Pi accepts all three HTTP-date forms, including the two
+    // obsolete forms that compliant servers may still use.
+    let (day, month, year, time) = parse_http_date_parts(value)?;
+    let mut time = time.split(':');
     let hour = time.next()?.parse::<i64>().ok()?;
     let minute = time.next()?.parse::<i64>().ok()?;
     let second = time.next()?.parse::<i64>().ok()?;
-    if fields.next()? != "GMT" || fields.next().is_some() || !(1..=31).contains(&day) {
+    if time.next().is_some() || !(1..=31).contains(&day) {
         return None;
     }
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
@@ -564,6 +547,70 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(
         target_seconds.saturating_sub(now_seconds).max(0) as u64,
     ))
+}
+
+fn parse_http_date_parts(value: &str) -> Option<(i64, i64, i64, &str)> {
+    if let Some((_, date_time)) = value.split_once(", ") {
+        let mut fields = date_time.split_ascii_whitespace();
+        let date = fields.next()?;
+        if let Some((day, month_year)) = date.split_once('-') {
+            let (month, year) = month_year.split_once('-')?;
+            if year.len() != 2 {
+                return None;
+            }
+            let year = year.parse::<i64>().ok()?;
+            let year = if year <= 49 { 2000 + year } else { 1900 + year };
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((
+                day.parse::<i64>().ok()?,
+                parse_http_month(month)?,
+                year,
+                time,
+            ))
+        } else {
+            let day = date.parse::<i64>().ok()?;
+            let month = parse_http_month(fields.next()?)?;
+            let year = fields.next()?.parse::<i64>().ok()?;
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((day, month, year, time))
+        }
+    } else {
+        // asctime-date has no timezone token; HTTP defines it as GMT.
+        let mut fields = value.split_ascii_whitespace();
+        let _weekday = fields.next()?;
+        let month = parse_http_month(fields.next()?)?;
+        let day = fields.next()?.parse::<i64>().ok()?;
+        let time = fields.next()?;
+        let year = fields.next()?.parse::<i64>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some((day, month, year, time))
+    }
+}
+
+fn parse_http_month(value: &str) -> Option<i64> {
+    match value {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
