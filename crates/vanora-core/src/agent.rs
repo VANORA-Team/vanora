@@ -173,7 +173,7 @@ fn is_permanent_provider_limit_error(error_text: &str) -> bool {
 }
 
 fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 520 | 524)
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 520 | 524)
 }
 
 fn is_retryable_error_text(error_text: &str) -> bool {
