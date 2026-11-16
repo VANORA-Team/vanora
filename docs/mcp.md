@@ -69,8 +69,12 @@ Current boundaries:
 - The client does not open the separate GET event stream, answer
   server-initiated JSON-RPC requests, or send DELETE to end an HTTP session.
   It supports JSON and SSE responses to its own POST requests.
-- Expired HTTP sessions surface the server's 404 error and are not
-  automatically reinitialized. There is no reconnect or server-status command.
+- A 404 for a POST that carried `Mcp-Session-Id` clears the old session,
+  negotiates a fresh session and protocol version without the old headers,
+  sends `notifications/initialized`, then retries the original POST once. A
+  404 without a session header is not retried; a failed recovery or retry is
+  returned as an error. Session IDs must be non-empty visible ASCII.
+- There is no reconnect or server-status command.
 - MCP servers are not inherited by subagents. A remote TUI does not load its
   local MCP config; the Vanora server loads config for sessions it hosts.
 - A server with invalid configuration, failed initialization, or malformed

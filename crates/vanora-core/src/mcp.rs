@@ -313,14 +313,7 @@ impl McpClient {
         };
 
         let result = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": LATEST_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
-                }),
-            )
+            .request("initialize", initialize_params())
             .await
             .context("initialize MCP connection")?;
         let selected_version = validate_initialize_result(&result)?;
@@ -412,6 +405,14 @@ fn validate_initialize_result(result: &Value) -> Result<&str> {
         bail!("MCP initialize result must include capabilities and serverInfo.name");
     }
     Ok(selected_version)
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": LATEST_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
+    })
 }
 
 /// A dropped stdio request can leave a partial frame in the decoder or a
@@ -655,6 +656,7 @@ struct McpHttpClient {
     next_request_id: u64,
     session_id: Option<String>,
     protocol_version: Option<String>,
+    needs_initialize: bool,
 }
 
 impl McpHttpClient {
@@ -718,14 +720,21 @@ impl McpHttpClient {
             next_request_id: 1,
             session_id: None,
             protocol_version: None,
+            needs_initialize: false,
         })
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        let id = self.next_id();
         let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        match timeout(self.timeout, self.post(&message, Some(id))).await {
+        match timeout(self.timeout, async {
+            if self.needs_initialize {
+                self.reinitialize_session().await?;
+            }
+            self.request_with_recovery(&message, id).await
+        })
+        .await
+        {
             Ok(result) => {
                 result?.context("MCP HTTP response did not contain the requested JSON-RPC response")
             }
@@ -738,7 +747,14 @@ impl McpHttpClient {
 
     async fn notify(&mut self, method: &str) -> Result<()> {
         let message = json!({"jsonrpc":"2.0","method":method});
-        match timeout(self.timeout, self.post(&message, None)).await {
+        match timeout(self.timeout, async {
+            if self.needs_initialize {
+                self.reinitialize_session().await?;
+            }
+            self.notify_with_recovery(&message).await
+        })
+        .await
+        {
             Ok(result) => result.map(|_| ()),
             Err(_) => bail!(
                 "MCP HTTP notification {method:?} timed out after {:.3} seconds",
@@ -747,11 +763,66 @@ impl McpHttpClient {
         }
     }
 
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        id
+    }
+
+    async fn request_with_recovery(&mut self, message: &Value, id: u64) -> Result<Option<Value>> {
+        match self.post(message, Some(id)).await {
+            Err(error) if error.downcast_ref::<McpSessionExpiredError>().is_some() => {
+                self.reinitialize_session().await?;
+                self.post(message, Some(id)).await
+            }
+            result => result,
+        }
+    }
+
+    async fn notify_with_recovery(&mut self, message: &Value) -> Result<Option<Value>> {
+        match self.post(message, None).await {
+            Err(error) if error.downcast_ref::<McpSessionExpiredError>().is_some() => {
+                self.reinitialize_session().await?;
+                self.post(message, None).await
+            }
+            result => result,
+        }
+    }
+
+    async fn reinitialize_session(&mut self) -> Result<()> {
+        // A 404 is recoverable only for a request that carried this session. Start
+        // a completely new protocol handshake without either stale negotiation header.
+        self.session_id = None;
+        self.protocol_version = None;
+        self.needs_initialize = true;
+        let initialize_id = self.next_id();
+        let initialize = json!({
+            "jsonrpc":"2.0",
+            "id":initialize_id,
+            "method":"initialize",
+            "params":initialize_params()
+        });
+        let result = self
+            .post(&initialize, Some(initialize_id))
+            .await
+            .context("reinitialize expired MCP HTTP session")?
+            .context("MCP reinitialize response had no JSON-RPC result")?;
+        let protocol_version = validate_initialize_result(&result)?.to_owned();
+        self.protocol_version = Some(protocol_version);
+        let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        self.post(&initialized, None)
+            .await
+            .context("send notifications/initialized after MCP HTTP session recovery")?;
+        self.needs_initialize = false;
+        Ok(())
+    }
+
     async fn post(&mut self, message: &Value, expected_id: Option<u64>) -> Result<Option<Value>> {
         let body = serde_json::to_vec(message).context("encode MCP HTTP JSON-RPC message")?;
         if body.len() > MAX_MESSAGE_BYTES {
             bail!("MCP HTTP request exceeds {MAX_MESSAGE_BYTES} bytes");
         }
+        let request_had_session = self.session_id.is_some();
         let mut headers = self.headers.clone();
         headers.insert(
             header::ACCEPT,
@@ -794,10 +865,18 @@ impl McpHttpClient {
             let session_id = session_id
                 .to_str()
                 .context("MCP server returned a non-text session id")?;
-            if session_id.is_empty() {
-                bail!("MCP server returned an empty session id");
+            if session_id.is_empty()
+                || session_id
+                    .bytes()
+                    .any(|byte| !(0x21..=0x7e).contains(&byte))
+            {
+                bail!("MCP server returned a session id outside visible ASCII 0x21-0x7e");
             }
             self.session_id = Some(session_id.to_owned());
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND && request_had_session {
+            let detail = format!("MCP HTTP request failed with status {}", response.status());
+            return Err(anyhow::Error::new(McpSessionExpiredError { detail }));
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -807,9 +886,6 @@ impl McpHttpClient {
                 bail!(
                     "{detail}; OAuth authentication is not implemented, configure static HTTP headers if supported by the server"
                 );
-            }
-            if status == reqwest::StatusCode::NOT_FOUND && self.session_id.is_some() {
-                bail!("MCP HTTP session expired (404): {detail}");
             }
             bail!("{detail}");
         }
@@ -1061,6 +1137,19 @@ struct McpRemoteError {
     code: i64,
     message: String,
 }
+
+#[derive(Debug)]
+struct McpSessionExpiredError {
+    detail: String,
+}
+
+impl fmt::Display for McpSessionExpiredError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "MCP HTTP session expired: {}", self.detail)
+    }
+}
+
+impl std::error::Error for McpSessionExpiredError {}
 
 impl fmt::Display for McpRemoteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
