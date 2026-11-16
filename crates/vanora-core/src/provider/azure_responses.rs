@@ -287,6 +287,7 @@ impl AzureOpenAiResponsesProvider {
         }
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
+        let mut active_text_indexes = BTreeSet::<usize>::new();
         let mut text_delta_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
@@ -315,22 +316,28 @@ impl AzureOpenAiResponsesProvider {
                             .map(str::to_owned);
                     }
                     Some("response.output_item.added") => {
-                        if let Some(item) = payload.get("item")
-                            && matches!(
-                                item.get("type").and_then(Value::as_str),
+                        if let Some(item) = payload.get("item") {
+                            let output_type = item.get("type").and_then(Value::as_str);
+                            if output_type == Some("message") {
+                                active_text_indexes.insert(event_index(&payload)?);
+                            } else if matches!(
+                                output_type,
                                 Some("function_call" | "custom_tool_call")
-                            )
-                        {
-                            let index = event_index(&payload)?;
-                            merge_partial_tool_call(
-                                partial_calls.entry(index).or_default(),
-                                item,
-                                &grammar_tool_input_properties,
-                            )?;
+                            ) {
+                                let index = event_index(&payload)?;
+                                merge_partial_tool_call(
+                                    partial_calls.entry(index).or_default(),
+                                    item,
+                                    &grammar_tool_input_properties,
+                                )?;
+                            }
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
                         let index = event_index(&payload)?;
+                        if !active_text_indexes.contains(&index) {
+                            continue;
+                        }
                         if let Some(delta) = payload.get("delta").and_then(Value::as_str)
                             && !delta.is_empty()
                         {
@@ -424,6 +431,7 @@ impl AzureOpenAiResponsesProvider {
                                     );
                                 }
                                 Some("message") => {
+                                    active_text_indexes.remove(&index);
                                     set_final_text(
                                         index,
                                         response_message_text(item),
