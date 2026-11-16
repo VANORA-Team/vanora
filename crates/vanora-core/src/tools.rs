@@ -1846,21 +1846,39 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .map_or(("", raw_content.as_str()), |content| ("\u{feff}", content));
     let normalized = NormalizedFileContent::new(edit_content);
     let content = &normalized.text;
+    let normalized_edits = edits
+        .iter()
+        .map(|(old_text, new_text)| {
+            (
+                normalize_edit_newlines(old_text),
+                normalize_edit_newlines(new_text),
+            )
+        })
+        .collect::<Vec<_>>();
 
-    let mut replacements = Vec::with_capacity(edits.len());
-    for (edit_index, (old_text, new_text)) in edits.iter().enumerate() {
-        let old_text = normalize_edit_newlines(old_text);
+    for (edit_index, (old_text, _)) in normalized_edits.iter().enumerate() {
         if old_text.is_empty() {
             if edits.len() == 1 {
                 bail!("oldText must not be empty in {path_arg}.");
             }
             bail!("edits[{edit_index}].oldText must not be empty in {path_arg}.");
         }
-        let matches = content
-            .match_indices(&old_text)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if matches.is_empty() {
+    }
+
+    let initial_matches = normalized_edits
+        .iter()
+        .map(|(old_text, _)| fuzzy_find_text(content, old_text))
+        .collect::<Vec<_>>();
+    let used_fuzzy_match = initial_matches
+        .iter()
+        .any(|matched| matched.found && matched.used_fuzzy_match);
+    let fuzzy_content = used_fuzzy_match.then(|| normalize_for_fuzzy_match(content));
+    let replacement_base = fuzzy_content.as_deref().unwrap_or(content);
+
+    let mut replacements = Vec::with_capacity(normalized_edits.len());
+    for (edit_index, (old_text, new_text)) in normalized_edits.iter().enumerate() {
+        let matched = fuzzy_find_text(replacement_base, old_text);
+        if !matched.found {
             if edits.len() == 1 {
                 bail!(
                     "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines."
@@ -1870,38 +1888,46 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
                 "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
             );
         }
-        if matches.len() > 1 {
+
+        let occurrences = count_fuzzy_occurrences(replacement_base, old_text);
+        if occurrences > 1 {
             if edits.len() == 1 {
                 bail!(
-                    "Found {} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique.",
-                    matches.len()
+                    "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
                 );
             }
             bail!(
-                "Found {} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique.",
-                matches.len()
+                "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
             );
         }
-        replacements.push((matches[0], old_text.len(), edit_index, new_text.as_str()));
+
+        replacements.push(EditReplacement {
+            match_index: matched.index,
+            match_length: matched.match_length,
+            edit_index,
+            new_text: new_text.clone(),
+        });
     }
 
-    replacements.sort_by_key(|replacement| replacement.0);
+    replacements.sort_by_key(|replacement| replacement.match_index);
     for pair in replacements.windows(2) {
         let previous = &pair[0];
         let current = &pair[1];
-        if previous.0 + previous.1 > current.0 {
+        if previous.match_index + previous.match_length > current.match_index {
             bail!(
                 "edits[{}] and edits[{}] overlap in {path_arg}. Merge them into one edit or target disjoint regions.",
-                previous.2,
-                current.2
+                previous.edit_index,
+                current.edit_index
             );
         }
     }
 
-    let mut new_content = content.to_owned();
-    for (start, length, _, new_text) in replacements.iter().rev() {
-        new_content.replace_range(*start..*start + *length, &normalize_edit_newlines(new_text));
-    }
+    let base_replacements = if used_fuzzy_match {
+        widen_fuzzy_replacements(content, replacement_base, &replacements)?
+    } else {
+        replacements.clone()
+    };
+    let new_content = apply_text_replacements(content, &base_replacements);
     if new_content == *content {
         if edits.len() == 1 {
             bail!("No changes made to {path_arg}. The replacement produced identical content.");
@@ -1914,7 +1940,7 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
             &path,
             format!(
                 "{bom}{}",
-                apply_edit_replacements_to_original(edit_content, &normalized, &replacements)
+                apply_edit_replacements_to_original(edit_content, &normalized, &base_replacements)
             )
             .into_bytes(),
         )
@@ -1931,6 +1957,14 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
 struct NormalizedFileContent {
     text: String,
     original_offsets: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct EditReplacement {
+    match_index: usize,
+    match_length: usize,
+    edit_index: usize,
+    new_text: String,
 }
 
 impl NormalizedFileContent {
@@ -1978,18 +2012,207 @@ fn normalize_edit_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+#[derive(Clone, Copy)]
+struct FuzzyMatch {
+    found: bool,
+    index: usize,
+    match_length: usize,
+    used_fuzzy_match: bool,
+}
+
+fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatch {
+    if let Some(index) = content.find(old_text) {
+        return FuzzyMatch {
+            found: true,
+            index,
+            match_length: old_text.len(),
+            used_fuzzy_match: false,
+        };
+    }
+
+    let fuzzy_content = normalize_for_fuzzy_match(content);
+    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
+    match fuzzy_content.find(&fuzzy_old_text) {
+        Some(index) => FuzzyMatch {
+            found: true,
+            index,
+            match_length: fuzzy_old_text.len(),
+            used_fuzzy_match: true,
+        },
+        None => FuzzyMatch {
+            found: false,
+            index: usize::MAX,
+            match_length: 0,
+            used_fuzzy_match: false,
+        },
+    }
+}
+
+fn normalize_for_fuzzy_match(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let normalized = line.chars().map(normalize_fuzzy_char).collect::<String>();
+            normalized
+                .trim_end_matches(is_javascript_whitespace)
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Pi applies full NFKC before these mappings. This port implements the edit
+// tool's explicit quote, dash, and space mappings; compatibility folding for
+// unrelated characters is intentionally left unsupported without a Unicode
+// normalization dependency.
+fn normalize_fuzzy_char(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' => '\'',
+        '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+fn is_javascript_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000a}'
+            | '\u{000b}'
+            | '\u{000c}'
+            | '\u{000d}'
+            | '\u{0020}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+fn count_fuzzy_occurrences(content: &str, old_text: &str) -> usize {
+    let fuzzy_content = normalize_for_fuzzy_match(content);
+    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
+    if fuzzy_old_text.is_empty() {
+        return fuzzy_content.encode_utf16().count().saturating_sub(1);
+    }
+    fuzzy_content.match_indices(&fuzzy_old_text).count()
+}
+
+fn apply_text_replacements(content: &str, replacements: &[EditReplacement]) -> String {
+    let mut result = content.to_owned();
+    for replacement in replacements.iter().rev() {
+        let start = replacement.match_index;
+        result.replace_range(
+            start..start + replacement.match_length,
+            &replacement.new_text,
+        );
+    }
+    result
+}
+
+fn text_line_spans(content: &str) -> Vec<(usize, usize)> {
+    let mut offset = 0;
+    content
+        .split_inclusive('\n')
+        .map(|line| {
+            let span = (offset, offset + line.len());
+            offset = span.1;
+            span
+        })
+        .collect()
+}
+
+fn replacement_line_range(
+    lines: &[(usize, usize)],
+    replacement: &EditReplacement,
+) -> Result<(usize, usize)> {
+    let replacement_start = replacement.match_index;
+    let replacement_end = replacement.match_index + replacement.match_length;
+    let start_line = lines
+        .iter()
+        .position(|(start, end)| replacement_start >= *start && replacement_start < *end)
+        .context("fuzzy edit match is outside the normalized content")?;
+    let mut end_line = start_line;
+    while end_line < lines.len() && lines[end_line].1 < replacement_end {
+        end_line += 1;
+    }
+    if end_line >= lines.len() {
+        bail!("fuzzy edit range is outside the normalized content");
+    }
+    Ok((start_line, end_line + 1))
+}
+
+fn widen_fuzzy_replacements(
+    original_content: &str,
+    fuzzy_content: &str,
+    replacements: &[EditReplacement],
+) -> Result<Vec<EditReplacement>> {
+    let original_lines = text_line_spans(original_content);
+    let fuzzy_lines = text_line_spans(fuzzy_content);
+    if original_lines.len() != fuzzy_lines.len() {
+        bail!("Cannot preserve unchanged lines because fuzzy matching changed the line count.");
+    }
+
+    let mut groups: Vec<(usize, usize, Vec<EditReplacement>)> = Vec::new();
+    let mut sorted_replacements = replacements.to_vec();
+    sorted_replacements.sort_by_key(|replacement| replacement.match_index);
+    for replacement in sorted_replacements {
+        let (start_line, end_line) = replacement_line_range(&fuzzy_lines, &replacement)?;
+        if let Some((_, current_end, current_replacements)) = groups.last_mut()
+            && start_line < *current_end
+        {
+            *current_end = (*current_end).max(end_line);
+            current_replacements.push(replacement);
+        } else {
+            groups.push((start_line, end_line, vec![replacement]));
+        }
+    }
+
+    let mut widened = Vec::with_capacity(groups.len());
+    for (start_line, end_line, group_replacements) in groups {
+        let fuzzy_start = fuzzy_lines[start_line].0;
+        let fuzzy_end = fuzzy_lines[end_line - 1].1;
+        let mut new_text = fuzzy_content[fuzzy_start..fuzzy_end].to_owned();
+        for replacement in group_replacements.iter().rev() {
+            let start = replacement.match_index - fuzzy_start;
+            new_text.replace_range(
+                start..start + replacement.match_length,
+                &replacement.new_text,
+            );
+        }
+        let original_start = original_lines[start_line].0;
+        let original_end = original_lines[end_line - 1].1;
+        widened.push(EditReplacement {
+            match_index: original_start,
+            match_length: original_end - original_start,
+            edit_index: group_replacements[0].edit_index,
+            new_text,
+        });
+    }
+    Ok(widened)
+}
+
 fn apply_edit_replacements_to_original(
     original: &str,
     normalized: &NormalizedFileContent,
-    replacements: &[(usize, usize, usize, &str)],
+    replacements: &[EditReplacement],
 ) -> String {
     let mut result = original.to_owned();
-    for (start, length, _, new_text) in replacements.iter().rev() {
-        let original_start = normalized.original_offsets[*start];
-        let original_end = normalized.original_offsets[*start + *length];
+    for replacement in replacements.iter().rev() {
+        let original_start = normalized.original_offsets[replacement.match_index];
+        let original_end =
+            normalized.original_offsets[replacement.match_index + replacement.match_length];
         let line_ending = edit_line_ending_at(original, original_start);
-        let replacement = normalize_edit_newlines(new_text).replace('\n', line_ending);
-        result.replace_range(original_start..original_end, &replacement);
+        let new_text = normalize_edit_newlines(&replacement.new_text).replace('\n', line_ending);
+        result.replace_range(original_start..original_end, &new_text);
     }
     result
 }
