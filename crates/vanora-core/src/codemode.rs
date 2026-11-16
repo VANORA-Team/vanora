@@ -5,7 +5,7 @@
 //! so every nested call uses the normal permission and cancellation path.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -21,6 +21,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::{Instant, sleep, sleep_until},
 };
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::{
     CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig, TodoState,
@@ -85,11 +86,65 @@ fn validate_store(store: &CodeModeStore) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ToolManifestEntry {
-    name: &'static str,
+    name: String,
     js_name: String,
-    description: &'static str,
+    description: String,
+    #[serde(skip_serializing)]
+    input_schema: Value,
+}
+
+struct ToolSearchEntry {
+    name: String,
+    js_name: String,
+    description: String,
+    input_schema: Value,
+    search_text: String,
+    namespace: Option<String>,
+}
+
+impl From<&ToolManifestEntry> for ToolSearchEntry {
+    fn from(tool: &ToolManifestEntry) -> Self {
+        let mut parts = vec![tool.description.clone()];
+        let mut seen_refs = HashSet::new();
+        append_schema_search_text(
+            &tool.input_schema,
+            &tool.input_schema,
+            &mut parts,
+            &mut seen_refs,
+        );
+        let namespace = mcp_namespace(&tool.name).map(str::to_owned);
+        Self {
+            name: tool.name.clone(),
+            js_name: tool.js_name.clone(),
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+            search_text: parts
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            namespace,
+        }
+    }
+}
+
+struct IndexedTool<'a> {
+    entry_index: usize,
+    entry: &'a ToolSearchEntry,
+    name_terms: HashSet<String>,
+    local_name_terms: Vec<String>,
+    text_counts: HashMap<String, usize>,
+    text_length: usize,
+    namespace_terms: HashSet<String>,
+}
+
+struct ScoredTool {
+    index: usize,
+    exact: bool,
+    covered: usize,
+    score: f64,
 }
 
 struct NestedToolCall {
@@ -170,7 +225,12 @@ pub(crate) async fn execute(
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
-    definitions.extend(mcp.definitions().iter().cloned());
+    definitions.extend(
+        mcp.definitions()
+            .iter()
+            .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+            .cloned(),
+    );
     let manifest = definitions
         .into_iter()
         // Avoid recursive runtimes. Goal and TODO state is persisted by the
@@ -181,6 +241,7 @@ pub(crate) async fn execute(
             name: tool.name.clone(),
             js_name: to_js_identifier(&tool.name),
             description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
         })
         .collect::<Vec<_>>();
     let available = manifest
@@ -456,6 +517,12 @@ async fn run_script(
     let context = AsyncContext::full(&runtime)
         .await
         .context("create isolated QuickJS context")?;
+    let discovery_tools = Arc::new(
+        manifest
+            .iter()
+            .map(ToolSearchEntry::from)
+            .collect::<Vec<_>>(),
+    );
     let manifest_json = serde_json::to_string(&manifest).context("serialize built-in tool list")?;
     let store_json_literal = serde_json::to_string(&codemode_store_json)
         .context("serialize CodeMode store for JavaScript")?;
@@ -476,7 +543,20 @@ async fn run_script(
                     )
                 }),
             )?;
+            let discovery_tools = Arc::clone(&discovery_tools);
+            let discovery = Function::new(
+                ctx.clone(),
+                move |operation: String, arguments_json: String| {
+                    encode_discovery_response(
+                        &operation,
+                        &arguments_json,
+                        discovery_tools.as_slice(),
+                    )
+                },
+            )?;
             ctx.globals().set("__vanoraCodeModeBridge", bridge)?;
+            ctx.globals()
+                .set("__vanoraCodeModeDiscovery", discovery)?;
             let promise = ctx.eval_promise(source)?;
             tokio::select! {
                 biased;
@@ -579,6 +659,8 @@ fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> 
         r#"(async () => {{
 const __bridge = globalThis.__vanoraCodeModeBridge;
 delete globalThis.__vanoraCodeModeBridge;
+const __discovery = globalThis.__vanoraCodeModeDiscovery;
+delete globalThis.__vanoraCodeModeDiscovery;
 delete globalThis.WebAssembly;
 const __manifest = {manifest_json};
 const __jsonParse = JSON.parse;
@@ -621,6 +703,20 @@ function load(key) {{
     if (typeof key !== "string") throw new TypeError("load key must be a string");
     const serialized = __store.get(key);
     return serialized === undefined ? undefined : __jsonParse(serialized);
+}}
+function __discover(operation, args) {{
+    const result = __jsonParse(__discovery(operation, __jsonStringify(args)));
+    if (!result.ok) throw new TypeError(result.error || "tool discovery failed");
+    return result.value;
+}}
+async function searchTools(query, options = {{}}) {{
+    return __discover("searchTools", [query, options]);
+}}
+async function describeTool(name) {{
+    return __discover("describeTool", [name]);
+}}
+async function describeNamespace(name) {{
+    return __discover("describeNamespace", [name]);
 }}
 const __output = [];
 let __outputSize = 0;
@@ -672,9 +768,9 @@ const __exit = Object.freeze({{}});
 function exit() {{ throw __exit; }}
 let __value;
 const __AsyncFunction = Object.getPrototypeOf(async function() {{}}).constructor;
-const __run = new __AsyncFunction("tools", "ALL_TOOLS", "text", "console", "store", "load", "exit", {code});
+const __run = new __AsyncFunction("tools", "ALL_TOOLS", "searchTools", "describeTool", "describeNamespace", "text", "console", "store", "load", "exit", {code});
 try {{
-    __value = await __run(tools, ALL_TOOLS, text, console, store, load, exit);
+    __value = await __run(tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, text, console, store, load, exit);
 }} catch (error) {{
     if (error !== __exit) {{
         return __jsonStringify({{ ok: false, output: __output, error: __render(error) }});
@@ -688,6 +784,392 @@ return __jsonStringify({{ ok: true, output: __output, storeWrites: {{ set: __sto
         max_store_value_chars = MAX_STORE_VALUE_CHARS,
         max_store_total_chars = MAX_STORE_TOTAL_CHARS,
     )
+}
+
+fn encode_discovery_response(
+    operation: &str,
+    arguments_json: &str,
+    tools: &[ToolSearchEntry],
+) -> String {
+    let response = match discover(operation, arguments_json, tools) {
+        Ok(Some(value)) => serde_json::json!({"ok": true, "value": value}),
+        Ok(None) => serde_json::json!({"ok": true}),
+        Err(error) => serde_json::json!({"ok": false, "error": error}),
+    };
+    serde_json::to_string(&response).unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"could not encode discovery result"}"#.to_owned()
+    })
+}
+
+fn discover(
+    operation: &str,
+    arguments_json: &str,
+    tools: &[ToolSearchEntry],
+) -> std::result::Result<Option<Value>, String> {
+    let arguments: Value = serde_json::from_str(arguments_json)
+        .map_err(|error| format!("tool discovery arguments are invalid JSON: {error}"))?;
+    let arguments = arguments
+        .as_array()
+        .ok_or_else(|| "tool discovery arguments must be an array".to_owned())?;
+
+    match operation {
+        "searchTools" => {
+            let query = arguments
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "searchTools() expects a query string".to_owned())?;
+            let options = arguments
+                .get(1)
+                .filter(|value| !value.is_null())
+                .and_then(Value::as_object);
+            let limit = match options.and_then(|options| options.get("limit")) {
+                None | Some(Value::Null) => 8,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|limit| *limit > 0)
+                    .and_then(|limit| usize::try_from(limit).ok())
+                    .ok_or_else(|| "searchTools() limit must be a positive integer".to_owned())?,
+            };
+            let namespace = match options.and_then(|options| options.get("namespace")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(namespace)) => Some(namespace.as_str()),
+                Some(_) => {
+                    return Err("searchTools() namespace must be a string".to_owned());
+                }
+            };
+            let matches = rank_tools(query, namespace, limit, tools);
+            let results = matches
+                .into_iter()
+                .map(|index| {
+                    let tool = &tools[index];
+                    serde_json::json!({
+                        "name": tool.js_name,
+                        "toolName": tool.name,
+                        "description": tool.description.trim().lines().next().unwrap_or_default(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(Value::Array(results)))
+        }
+        "describeTool" => {
+            let name = arguments
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "describeTool() expects a tool name".to_owned())?;
+            Ok(tools
+                .iter()
+                .find(|tool| tool.name == name || tool.js_name == name)
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.js_name,
+                        "toolName": tool.name,
+                        "description": tool.description,
+                        "inputSchema": tool.input_schema,
+                    })
+                }))
+        }
+        "describeNamespace" => {
+            let name = arguments
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "describeNamespace() expects a namespace name".to_owned())?;
+            let namespace = tools
+                .iter()
+                .filter_map(|tool| tool.namespace.as_deref())
+                .find(|namespace| namespace_matches(namespace, name));
+            let Some(namespace) = namespace else {
+                return Ok(None);
+            };
+            let names = tools
+                .iter()
+                .filter(|tool| tool.namespace.as_deref() == Some(namespace))
+                .map(|tool| tool.js_name.as_str())
+                .collect::<Vec<_>>();
+            Ok(Some(serde_json::json!({
+                "name": namespace,
+                "tools": names,
+            })))
+        }
+        _ => Err(format!("unknown tool discovery operation {operation:?}")),
+    }
+}
+
+fn rank_tools(
+    query: &str,
+    namespace: Option<&str>,
+    limit: usize,
+    tools: &[ToolSearchEntry],
+) -> Vec<usize> {
+    let query_terms = tokenize_search_text(query)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    if query_terms.is_empty() || tools.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let indexed = tools
+        .iter()
+        .enumerate()
+        .filter(|(_, tool)| {
+            namespace.map_or(true, |query| {
+                query.is_empty()
+                    || tool
+                        .namespace
+                        .as_deref()
+                        .is_some_and(|name| namespace_matches(name, query))
+            })
+        })
+        .map(|(index, tool)| {
+            let mut text_counts = HashMap::new();
+            for term in tokenize_search_text(&tool.search_text) {
+                *text_counts.entry(term).or_insert(0usize) += 1;
+            }
+            let local_name = tool.name.rsplit("__").next().unwrap_or(&tool.name);
+            IndexedTool {
+                entry_index: index,
+                entry: tool,
+                name_terms: tokenize_search_text(&tool.name).into_iter().collect(),
+                local_name_terms: tokenize_search_text(local_name)
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                text_length: text_counts.values().copied().sum(),
+                text_counts,
+                namespace_terms: tokenize_search_text(
+                    tool.namespace.as_deref().unwrap_or_default(),
+                )
+                .into_iter()
+                .collect(),
+            }
+        })
+        .collect::<Vec<_>>();
+    if indexed.is_empty() {
+        return Vec::new();
+    }
+
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    const NAME_WEIGHT: f64 = 3.0;
+    const NAMESPACE_WEIGHT: f64 = 0.5;
+    let average_length = indexed
+        .iter()
+        .map(|tool| tool.text_length as f64)
+        .sum::<f64>()
+        / indexed.len() as f64;
+    let average_length = if average_length == 0.0 {
+        1.0
+    } else {
+        average_length
+    };
+    let idf = query_terms
+        .iter()
+        .map(|term| {
+            let frequency = indexed
+                .iter()
+                .filter(|tool| {
+                    tool.name_terms.contains(term)
+                        || tool.text_counts.contains_key(term)
+                        || tool.namespace_terms.contains(term)
+                })
+                .count() as f64;
+            (
+                term.as_str(),
+                (1.0 + (indexed.len() as f64 - frequency + 0.5) / (frequency + 0.5)).ln(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let full_name_bonus = idf.values().sum::<f64>();
+    let normalized_query = normalize_search_name(query);
+    let mut matches = Vec::new();
+
+    for tool in &indexed {
+        let norm = K1 * (1.0 - B + B * tool.text_length as f64 / average_length);
+        let mut score = 0.0;
+        let mut covered = 0;
+        for term in &query_terms {
+            let count = tool.text_counts.get(term).copied().unwrap_or_default() as f64;
+            let weight = (if tool.name_terms.contains(term) {
+                NAME_WEIGHT
+            } else {
+                0.0
+            }) + (if tool.namespace_terms.contains(term) {
+                NAMESPACE_WEIGHT
+            } else {
+                0.0
+            }) + (count * (K1 + 1.0)) / (count + norm);
+            if weight > 0.0 {
+                covered += 1;
+            }
+            score += idf.get(term.as_str()).copied().unwrap_or_default() * weight;
+        }
+        if score == 0.0 {
+            continue;
+        }
+        if !tool.local_name_terms.is_empty()
+            && tool
+                .local_name_terms
+                .iter()
+                .all(|term| query_terms.contains(term))
+        {
+            score += full_name_bonus;
+        }
+        let normalized_name = normalize_search_name(&tool.entry.name);
+        let suffix = format!("__{normalized_query}");
+        let exact =
+            normalized_name == normalized_query || normalized_name.ends_with(suffix.as_str());
+        matches.push(ScoredTool {
+            index: tool.entry_index,
+            exact,
+            covered,
+            score,
+        });
+    }
+
+    matches.sort_by(|left, right| {
+        right
+            .exact
+            .cmp(&left.exact)
+            .then_with(|| right.covered.cmp(&left.covered))
+            .then_with(|| right.score.total_cmp(&left.score))
+    });
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|matched| matched.index)
+        .collect()
+}
+
+fn namespace_matches(namespace: &str, query: &str) -> bool {
+    let query_identifier = to_js_identifier(query);
+    let namespace_identifier = to_js_identifier(namespace);
+    namespace == query
+        || namespace_identifier == query_identifier
+        || format!("mcp__{namespace}") == query
+        || to_js_identifier(&format!("mcp__{namespace}")) == query_identifier
+}
+
+fn normalize_search_name(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn mcp_namespace(name: &str) -> Option<&str> {
+    name.strip_prefix("mcp__")?
+        .split_once("__")
+        .map(|(server, _)| server)
+}
+
+fn append_schema_search_text(
+    schema: &Value,
+    root: &Value,
+    parts: &mut Vec<String>,
+    seen_refs: &mut HashSet<String>,
+) {
+    let Some(object) = schema.as_object() else {
+        return;
+    };
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+        && let Some(pointer) = reference.strip_prefix('#')
+        && seen_refs.insert(reference.to_owned())
+        && let Some(target) = root.pointer(pointer)
+    {
+        append_schema_search_text(target, root, parts, seen_refs);
+    }
+    if let Some(description) = object.get("description").and_then(Value::as_str) {
+        parts.push(description.to_owned());
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            parts.push(name.clone());
+            append_schema_search_text(property, root, parts, seen_refs);
+        }
+    }
+    for key in ["items", "anyOf", "oneOf", "allOf"] {
+        match object.get(key) {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    append_schema_search_text(item, root, parts, seen_refs);
+                }
+            }
+            Some(item) if key == "items" => append_schema_search_text(item, root, parts, seen_refs),
+            _ => {}
+        }
+    }
+}
+
+fn tokenize_search_text(text: &str) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of",
+        "on", "or", "that", "the", "this", "to", "with",
+    ];
+    let normalized = text.nfc().collect::<String>();
+    let characters = normalized.chars().collect::<Vec<_>>();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, words: &mut Vec<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let lowered = std::mem::take(word).to_lowercase();
+        for term in lowered.split_whitespace() {
+            if STOP_WORDS.contains(&term) {
+                continue;
+            }
+            words.push(stem_search_term(term));
+        }
+    };
+    for (index, character) in characters.iter().copied().enumerate() {
+        let previous = index.checked_sub(1).and_then(|index| characters.get(index));
+        let next = characters.get(index + 1);
+        let camel_boundary = character.is_uppercase()
+            && previous.is_some_and(|previous| {
+                previous.is_lowercase()
+                    || previous.is_numeric()
+                    || (previous.is_uppercase() && next.is_some_and(|next| next.is_lowercase()))
+            });
+        if camel_boundary {
+            flush(&mut word, &mut words);
+        }
+        if character.is_alphanumeric() || is_combining_mark(character) {
+            word.push(character);
+        } else {
+            flush(&mut word, &mut words);
+        }
+    }
+    flush(&mut word, &mut words);
+    words
+}
+
+fn stem_search_term(term: &str) -> String {
+    if !term
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return term.to_owned();
+    }
+    if term.len() > 4 && term.ends_with("ies") {
+        return format!("{}y", &term[..term.len() - 3]);
+    }
+    if term.len() > 4
+        && ["ches", "shes", "sses", "xes", "zes"]
+            .iter()
+            .any(|suffix| term.ends_with(suffix))
+    {
+        return term[..term.len() - 2].to_owned();
+    }
+    if term.len() > 3 && term.ends_with('s') && !term.ends_with("ss") {
+        return term[..term.len() - 1].to_owned();
+    }
+    term.to_owned()
 }
 
 fn parse_source(source: &str) -> Result<ParsedSource> {

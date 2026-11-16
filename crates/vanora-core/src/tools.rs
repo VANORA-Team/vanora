@@ -233,7 +233,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode".to_owned(),
-            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, and report with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.".to_owned(),
+            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, find tools with `await searchTools(query, { limit?, namespace? })`, inspect one with `await describeTool(name)`, or list an MCP server's tools with `await describeNamespace(name)`. Report with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.".to_owned(),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
         },
