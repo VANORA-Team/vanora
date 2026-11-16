@@ -147,7 +147,7 @@ impl MistralProvider {
                                         "index": 0,
                                         "function": {
                                             "name": call.name,
-                                            "arguments": call.input.to_string()
+                                            "arguments": mistral_tool_arguments(&call.input)
                                         }
                                     })
                                 })
@@ -248,9 +248,7 @@ impl MistralProvider {
                 .headers(headers)
                 .body(body)
                 .send();
-            let response = await_mistral_headers(send, options, timeout_ms)
-                .await?
-                .context("send Mistral Conversations request")?;
+            let response = await_mistral_headers(send, options, timeout_ms).await??;
             MistralResponse::Reqwest(response)
         };
         let metadata = response.metadata();
@@ -274,15 +272,25 @@ impl MistralProvider {
         let mut text = String::new();
         let mut tool_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
-        let mut usage = None;
+        // pi-ai initializes every assistant response with a zeroed usage
+        // record, even when the provider omits usage from the stream.
+        let mut usage = Some(ProviderUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            total_tokens: 0,
+        });
         let mut response_id = None;
         let mut event_stream = MistralSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
             if event.trim() == "[DONE]" {
                 break;
             }
-            let payload: Value =
-                serde_json::from_str(&event).context("parse Mistral streaming event")?;
+            let payload: Value = serde_json::from_str(&event)?;
             let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
                 bail!("Invalid Mistral streaming event");
             };
@@ -412,14 +420,8 @@ impl MistralResponse {
             Self::Reqwest(response) => response
                 .chunk()
                 .await
-                .context("read Mistral stream")
                 .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-            Self::Injected(response) => response
-                .body
-                .next_chunk()
-                .await
-                .transpose()
-                .context("read Mistral stream"),
+            Self::Injected(response) => response.body.next_chunk().await.transpose(),
         }
     }
 
@@ -1204,4 +1206,11 @@ fn mistral_js_truthy(value: &Value) -> bool {
         Value::String(value) => !value.is_empty(),
         Value::Array(_) | Value::Object(_) => true,
     }
+}
+
+fn mistral_tool_arguments(value: &Value) -> String {
+    if !mistral_js_truthy(value) {
+        return "{}".to_owned();
+    }
+    crate::classifier::js_order_classifier_value(value.clone()).to_string()
 }
