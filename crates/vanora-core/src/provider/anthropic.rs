@@ -956,7 +956,7 @@ impl AnthropicProvider {
             if sse_event == "error" {
                 // Pi throws the SSE data field as-is for `event: error`, even when
                 // it contains valid JSON with a nested `error.message`.
-                bail!("Anthropic stream error: {data}");
+                bail!("{data}");
             }
             if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
@@ -2342,6 +2342,7 @@ where
     let mut buffer = Vec::new();
     let mut event_name = None;
     let mut data_lines = Vec::new();
+    let mut raw_lines = Vec::new();
     let mut first_line = true;
     loop {
         let chunk = response.next_chunk(signal).await?;
@@ -2357,6 +2358,7 @@ where
                 &line,
                 &mut event_name,
                 &mut data_lines,
+                &mut raw_lines,
                 options,
                 call_context,
                 &mut on_event,
@@ -2374,6 +2376,7 @@ where
             &line,
             &mut event_name,
             &mut data_lines,
+            &mut raw_lines,
             options,
             call_context,
             &mut on_event,
@@ -2383,6 +2386,7 @@ where
     dispatch_sse_event(
         &mut event_name,
         &mut data_lines,
+        &mut raw_lines,
         options,
         call_context,
         &mut on_event,
@@ -2418,6 +2422,7 @@ async fn process_sse_line<F>(
     line: &str,
     event_name: &mut Option<String>,
     data_lines: &mut Vec<String>,
+    raw_lines: &mut Vec<String>,
     options: &ProviderRequestOptions,
     call_context: &ProviderCallContext,
     on_event: &mut F,
@@ -2426,8 +2431,17 @@ where
     F: FnMut(&str, &str, &Value) -> Result<()>,
 {
     if line.is_empty() {
-        return dispatch_sse_event(event_name, data_lines, options, call_context, on_event).await;
+        return dispatch_sse_event(
+            event_name,
+            data_lines,
+            raw_lines,
+            options,
+            call_context,
+            on_event,
+        )
+        .await;
     }
+    raw_lines.push(line.to_owned());
     if line.starts_with(':') {
         return Ok(());
     }
@@ -2444,6 +2458,7 @@ where
 async fn dispatch_sse_event<F>(
     event_name: &mut Option<String>,
     data_lines: &mut Vec<String>,
+    raw_lines: &mut Vec<String>,
     options: &ProviderRequestOptions,
     call_context: &ProviderCallContext,
     on_event: &mut F,
@@ -2459,7 +2474,12 @@ where
             on_event(event_name, &data, &Value::Null)?;
         } else if ANTHROPIC_MESSAGE_EVENTS.contains(&event_name) {
             let payload = parse_anthropic_json_with_repair(&data)
-                .with_context(|| format!("parse Anthropic {event_name} stream event"))?;
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Could not parse Anthropic SSE event {event_name}: {error}; data={data}; raw={}",
+                        raw_lines.join("\\n")
+                    )
+                })?;
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, call_context).await?;
             }
@@ -2468,6 +2488,7 @@ where
     }
     *event_name = None;
     data_lines.clear();
+    raw_lines.clear();
     Ok(())
 }
 
