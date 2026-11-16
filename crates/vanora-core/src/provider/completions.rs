@@ -1815,6 +1815,24 @@ fn resolve_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
     if let Some(retention) = options.cache_retention {
         return retention;
     }
+    let vanora_retention = options
+        .env
+        .as_ref()
+        .and_then(|env| env.get("VANORA_CACHE_RETENTION"))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var("VANORA_CACHE_RETENTION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    if let Some(retention) = vanora_retention.as_deref() {
+        return match retention {
+            "none" => CacheRetention::None,
+            "long" => CacheRetention::Long,
+            _ => CacheRetention::Short,
+        };
+    }
     let env_retention = options
         .env
         .as_ref()
