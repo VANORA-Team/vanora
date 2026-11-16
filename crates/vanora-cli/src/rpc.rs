@@ -21,10 +21,10 @@ use vanora_core::{
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
-    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
-    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, parse_input_record,
-    serialize_jsonl_record,
+    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
+    InteractionResolvedType, InteractionResponseMessage, RpcCommand, RpcInputRecord,
+    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -183,7 +183,11 @@ fn spawn_interaction_writer(
     });
 }
 
-fn handle_interaction_response(message: InteractionResponseMessage, pending: &PendingInteractions) {
+fn handle_interaction_response(
+    message: InteractionResponseMessage,
+    pending: &PendingInteractions,
+    output: &Output,
+) -> Result<()> {
     let request = lock(pending).requests.remove(&message.id);
     if let Some(request) = request {
         let response = match message.response {
@@ -207,13 +211,36 @@ fn handle_interaction_response(message: InteractionResponseMessage, pending: &Pe
         if let Err(error) = request.respond(response) {
             eprintln!("vanora: could not deliver RPC interaction response: {error:#}");
         }
+        write_record(
+            output,
+            &RpcOutputRecord::InteractionResolved(InteractionResolvedMessage {
+                message_type: InteractionResolvedType::Resolved,
+                id: message.id,
+            }),
+        )?;
     }
+    Ok(())
 }
 
-fn close_pending_interactions(pending: &PendingInteractions) {
-    let mut state = lock(pending);
-    state.closed = true;
-    state.requests.clear();
+fn close_pending_interactions(pending: &PendingInteractions, output: &Output) -> Result<()> {
+    let ids = {
+        let mut state = lock(pending);
+        state.closed = true;
+        let ids = state.requests.keys().copied().collect::<Vec<_>>();
+        state.requests.clear();
+        ids
+    };
+
+    for id in ids {
+        write_record(
+            output,
+            &RpcOutputRecord::InteractionResolved(InteractionResolvedMessage {
+                message_type: InteractionResolvedType::Resolved,
+                id,
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 fn core_queue_mode(mode: RpcQueueMode) -> QueueMode {
@@ -376,7 +403,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         &mut input_receiver,
                     )
                     .await;
-                    close_pending_interactions(&pending);
+                    close_pending_interactions(&pending, &output)?;
                     agent.clear_interaction_client();
                     let (eof, new_session) = prompt_result?;
                     if let Some(new_session) = new_session {
@@ -899,7 +926,7 @@ async fn run_prompt(
                     next = input.recv(), if !input_closed => {
                         match next {
                             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
-                                handle_interaction_response(message, &pending);
+                                handle_interaction_response(message, &pending, &output)?;
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                                 let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
@@ -914,8 +941,8 @@ async fn run_prompt(
                                     &mut new_session,
                                 )?;
                                 if is_new_session {
-                                    close_pending_interactions(&pending);
                                     queue.abort();
+                                    close_pending_interactions(&pending, &output)?;
                                     input_closed = true;
                                 }
                             }
@@ -923,15 +950,15 @@ async fn run_prompt(
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
                             }
                             Some(InputRecord::ReadError(error)) => {
-                                write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
-                                close_pending_interactions(&pending);
                                 queue.abort();
+                                close_pending_interactions(&pending, &output)?;
+                                write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
                                 eof = true;
                                 input_closed = true;
                             }
                             Some(InputRecord::Eof) | None => {
-                                close_pending_interactions(&pending);
                                 queue.abort();
+                                close_pending_interactions(&pending, &output)?;
                                 eof = true;
                                 input_closed = true;
                             }
@@ -1022,8 +1049,8 @@ fn handle_running_command(
             )
         }
         RpcCommand::Abort { id } => {
-            close_pending_interactions(pending);
             queue.abort();
+            close_pending_interactions(pending, output)?;
             let queue = queue.clone();
             let output = Arc::clone(output);
             tokio::spawn(async move {
