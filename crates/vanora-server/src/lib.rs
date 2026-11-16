@@ -344,7 +344,7 @@ impl SessionManager {
     /// Create a new session containing a branch from an existing session.
     /// `position` defaults to `before` when an entry is supplied. With no
     /// entry, the active leaf is cloned at `at` position.
-    pub fn fork_session(
+    pub async fn fork_session(
         &self,
         source_id: SessionId,
         entry_id: Option<EntryId>,
@@ -405,13 +405,18 @@ impl SessionManager {
                 )
             }
         };
+        // Validate the model selected at the requested fork point before
+        // writing a new session file. Otherwise a missing provider credential
+        // could leave a persisted branch with no attached worker.
+        let config = vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
+            .await
+            .map_err(|error| ForkSessionError::Failed(error.into()))?;
         let branch = self
             .store
             .create_branch(source_id, fork_at)
             .map_err(|error| ForkSessionError::Failed(error.into()))?;
-        let agent =
-            AgentSession::resume(self.config.as_ref().clone(), self.store.clone(), branch.id)
-                .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let agent = AgentSession::resume(config, self.store.clone(), branch.id)
+            .map_err(|error| ForkSessionError::Failed(error.into()))?;
         let session = self
             .supervisor
             .register(agent)
@@ -421,8 +426,23 @@ impl SessionManager {
 
     /// Resume a known persistent session and start its worker if it is not
     /// already attached to this server process.
-    pub fn resume_session(&self, session_id: SessionId) -> Result<SessionHandle> {
-        self.attach_session(session_id).map_err(anyhow::Error::new)
+    pub async fn resume_session(&self, session_id: SessionId) -> Result<SessionHandle> {
+        self.attach_session(session_id)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// Resume a known session using the caller's explicit run configuration.
+    /// This is used when a CLI invocation explicitly selects a provider/model;
+    /// ordinary server attachments continue restoring the branch selection.
+    pub async fn resume_session_with_config(
+        &self,
+        session_id: SessionId,
+        config: RunConfig,
+    ) -> Result<SessionHandle> {
+        self.attach_session_with_config(session_id, Some(config))
+            .await
+            .map_err(anyhow::Error::new)
     }
 
     /// Return persisted session IDs, including sessions whose workers have not
@@ -436,25 +456,38 @@ impl SessionManager {
             .collect())
     }
 
-    fn attach_session(
+    async fn attach_session(
         &self,
         session_id: SessionId,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        self.attach_session_with_config(session_id, None).await
+    }
+
+    async fn attach_session_with_config(
+        &self,
+        session_id: SessionId,
+        config_override: Option<RunConfig>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
         if let Some(session) = self.supervisor.get(session_id) {
             return Ok(session);
         }
 
-        match self.store.load(session_id) {
-            Ok(_) => {}
+        let snapshot = match self.store.load(session_id) {
+            Ok(snapshot) => snapshot,
             Err(SessionError::SessionNotFound(_)) => {
                 return Err(SessionAccessError::NotFound(session_id));
             }
             Err(error) => return Err(SessionAccessError::Failed(error.into())),
-        }
+        };
 
-        let agent =
-            AgentSession::resume(self.config.as_ref().clone(), self.store.clone(), session_id)
-                .map_err(SessionAccessError::Failed)?;
+        let config = match config_override {
+            Some(config) => config,
+            None => vanora_core::restore_session_run_config(self.config.as_ref(), &snapshot)
+                .await
+                .map_err(SessionAccessError::Failed)?,
+        };
+        let agent = AgentSession::resume(config, self.store.clone(), session_id)
+            .map_err(SessionAccessError::Failed)?;
         match self.supervisor.register(agent) {
             Ok(session) => Ok(session),
             Err(error) => self
@@ -1191,6 +1224,7 @@ async fn fork_session(
     let (session, selected_text, selected_images) = state
         .sessions
         .fork_session(source_id, entry_id, request.position)
+        .await
         .map_err(|error| match error {
             ForkSessionError::NotFound => StatusCode::NOT_FOUND,
             ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST,
@@ -1349,6 +1383,7 @@ async fn session_websocket(
     let session = state
         .sessions
         .attach_session(session_id)
+        .await
         .map_err(|error| match error {
             SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
             SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1465,6 +1500,7 @@ fn authorize_rpc_input(
             | RpcCommand::SetSteeringMode { .. }
             | RpcCommand::SetFollowUpMode { .. }
             | RpcCommand::SetThinkingLevel { .. }
+            | RpcCommand::SetModel { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -2056,23 +2092,23 @@ async fn dispatch_requests(
         };
         let fork_response = match &record {
             RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
-                let result = entry_id
-                    .parse::<EntryId>()
-                    .map_err(|error| error.to_string())
-                    .and_then(|entry_id| {
-                        sessions
-                            .fork_session(
-                                session.session_id(),
-                                Some(entry_id),
-                                Some(SessionForkPosition::Before),
-                            )
-                            .map_err(fork_session_error_text)
-                    });
+                let result = match entry_id.parse::<EntryId>() {
+                    Ok(entry_id) => sessions
+                        .fork_session(
+                            session.session_id(),
+                            Some(entry_id),
+                            Some(SessionForkPosition::Before),
+                        )
+                        .await
+                        .map_err(fork_session_error_text),
+                    Err(error) => Err(error.to_string()),
+                };
                 Some(fork_rpc_response(id.clone(), command.clone(), result, true))
             }
             RpcInputRecord::Command(RpcCommand::Clone { .. }) => {
                 let result = sessions
                     .fork_session(session.session_id(), None, Some(SessionForkPosition::At))
+                    .await
                     .map_err(fork_session_error_text);
                 Some(fork_rpc_response(
                     id.clone(),
@@ -2322,7 +2358,8 @@ async fn run_worker(
                     .await;
                 } else {
                     let response =
-                        handle_idle_command(command, &mut agent, &queue, session_reader.as_ref());
+                        handle_idle_command(command, &mut agent, &queue, session_reader.as_ref())
+                            .await;
                     let _ = request.response.send(response);
                 }
             }
@@ -2495,7 +2532,7 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     }
 }
 
-fn handle_idle_command(
+async fn handle_idle_command(
     command: RpcCommand,
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
@@ -2568,10 +2605,19 @@ fn handle_idle_command(
                 ))),
             }
         }
+        RpcCommand::SetModel {
+            id,
+            provider,
+            model_id,
+        } => match agent.set_model(&provider, &model_id).await {
+            Ok(model) => Ok(Some(success(id, "set_model", Some(model)))),
+            Err(error) => Ok(Some(failure(id, "set_model", format!("{error:#}")))),
+        },
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                model: Some(agent.model_info().map_err(|error| format!("{error:#}"))?),
                 message_count: agent.message_count(),
                 is_busy: Some(
                     queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
@@ -2865,6 +2911,12 @@ fn handle_running_command(
             "set_thinking_level",
             "cannot set thinking level while the session is running; retry after it settles",
         ),
+        RpcCommand::SetModel { id, .. } => send_failure(
+            response,
+            id,
+            "set_model",
+            "cannot set model while the session is running; retry after it settles",
+        ),
         RpcCommand::Compact { id, .. } => send_failure(
             response,
             id,
@@ -2909,6 +2961,7 @@ fn session_read_response(
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(RpcSessionState {
                     session_id: Some(snapshot.session_id.to_string()),
+                    model: snapshot.model,
                     message_count: snapshot.message_count,
                     is_busy: queue.map(|queue| {
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()

@@ -332,10 +332,15 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     };
 
     let store = SessionStore::project(&args.runtime.tool_dir);
-    if let Some(id) = args.runtime.session {
+    let explicit_model_selection = args.runtime.provider.is_some()
+        || args.runtime.model.is_some()
+        || args.runtime.api.is_some()
+        || env::var_os("VANORA_PROVIDER").is_some();
+    if !explicit_model_selection && let Some(id) = args.runtime.session {
         restore_session_model_selection(&mut args.runtime, &store, id)?;
     }
     let config = build_run_config(&args.runtime).await?;
+    let resume_config = explicit_model_selection.then(|| config.clone());
     let durable =
         vanora_server::DurableManager::open(args.runtime.tool_dir.join(".vanora/durable.sqlite"))?;
     let listener = tokio::net::TcpListener::bind(args.listen)
@@ -343,7 +348,10 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
     let sessions = vanora_server::SessionManager::new(store, config);
     let session = if let Some(id) = args.runtime.session {
-        sessions.resume_session(id)?
+        match resume_config {
+            Some(config) => sessions.resume_session_with_config(id, config).await?,
+            None => sessions.resume_session(id).await?,
+        }
     } else {
         sessions.create_session()?
     };
@@ -399,19 +407,14 @@ fn restore_session_model_selection(
     let snapshot = store
         .load(id)
         .with_context(|| format!("load session {id} model selection"))?;
-    let metadata = &snapshot.metadata.0;
-    let Some(provider) = metadata.get("provider").and_then(serde_json::Value::as_str) else {
+    let Some(selection) = vanora_core::persisted_model_selection(&snapshot)? else {
         return Ok(());
     };
-    let Some(model) = metadata.get("model").and_then(serde_json::Value::as_str) else {
-        return Ok(());
-    };
-
-    args.provider = Some(provider.to_owned());
-    args.model = Some(model.to_owned());
-    args.api = metadata
-        .get("api")
-        .and_then(serde_json::Value::as_str)
+    args.provider = Some(selection.provider);
+    args.model = Some(selection.model_id);
+    args.api = selection
+        .api
+        .as_deref()
         .map(|api| api.parse::<ProviderApi>())
         .transpose()?;
     Ok(())
@@ -550,6 +553,8 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         api: args.api,
         model,
         api_key,
+        api_key_override: args.api_key.clone(),
+        base_url_override: args.base_url.clone(),
         base_url,
         google_cloud_project,
         google_cloud_location,

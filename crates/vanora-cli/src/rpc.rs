@@ -335,7 +335,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     }
                     session_reader = agent.session_read_handle();
                 } else {
-                    handle_idle_command(command, agent, &queue, &output)?;
+                    handle_idle_command(command, agent, &queue, &output).await?;
                     session_reader = agent.session_read_handle();
                 }
             }
@@ -482,7 +482,7 @@ fn compact_result_value(result: ManualCompactionResult) -> Result<serde_json::Va
     })?)
 }
 
-fn handle_idle_command(
+async fn handle_idle_command(
     command: RpcCommand,
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
@@ -548,6 +548,14 @@ fn handle_idle_command(
                 Err(error) => write_failure(output, id, "set_thinking_level", format!("{error:#}")),
             }
         }
+        RpcCommand::SetModel {
+            id,
+            provider,
+            model_id,
+        } => match agent.set_model(&provider, &model_id).await {
+            Ok(model) => write_response(output, RpcResponse::success(id, "set_model", Some(model))),
+            Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
+        },
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session)
         }
@@ -591,6 +599,7 @@ fn handle_idle_command(
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                model: Some(agent.model_info()?),
                 message_count: agent.message_count(),
                 is_busy: Some(
                     queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
@@ -835,6 +844,12 @@ fn handle_running_command(
             "set_thinking_level",
             "cannot set thinking level while the session is running; retry after it settles",
         ),
+        RpcCommand::SetModel { id, .. } => write_failure(
+            output,
+            id,
+            "set_model",
+            "cannot set model while the session is running; retry after it settles",
+        ),
         RpcCommand::Compact { id, .. } => write_failure(
             output,
             id,
@@ -883,6 +898,7 @@ fn session_read_response(
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(RpcSessionState {
                     session_id: Some(snapshot.session_id.to_string()),
+                    model: snapshot.model,
                     message_count: snapshot.message_count,
                     is_busy: queue.map(|queue| {
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()

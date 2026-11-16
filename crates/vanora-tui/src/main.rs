@@ -183,6 +183,8 @@ struct SessionSettings {
     api: Option<ProviderApi>,
     model: String,
     api_key: String,
+    api_key_override: Option<String>,
+    base_url_override: Option<String>,
     request_options: ProviderRequestOptions,
     thinking_selection: ThinkingSelection,
     base_url: Option<String>,
@@ -203,6 +205,8 @@ impl SessionSettings {
             api: self.api,
             model: self.model.clone(),
             api_key: self.api_key.clone(),
+            api_key_override: self.api_key_override.clone(),
+            base_url_override: self.base_url_override.clone(),
             base_url: self.base_url.clone(),
             google_cloud_project: self.google_cloud_project.clone(),
             google_cloud_location: self.google_cloud_location.clone(),
@@ -2279,6 +2283,8 @@ async fn main() -> Result<()> {
             api: args.api,
             model: model.clone(),
             api_key,
+            api_key_override: args.api_key.clone(),
+            base_url_override: args.base_url.clone(),
             request_options: request_options.clone(),
             thinking_selection,
             base_url,
@@ -6050,19 +6056,14 @@ fn restore_session_model_selection(
     let snapshot = store
         .load(id)
         .with_context(|| format!("load session {id} model selection"))?;
-    let metadata = &snapshot.metadata.0;
-    let Some(provider) = metadata.get("provider").and_then(serde_json::Value::as_str) else {
+    let Some(selection) = vanora_core::persisted_model_selection(&snapshot)? else {
         return Ok(());
     };
-    let Some(model) = metadata.get("model").and_then(serde_json::Value::as_str) else {
-        return Ok(());
-    };
-
-    args.provider = Some(provider.to_owned());
-    args.model = Some(model.to_owned());
-    args.api = metadata
-        .get("api")
-        .and_then(serde_json::Value::as_str)
+    args.provider = Some(selection.provider);
+    args.model = Some(selection.model_id);
+    args.api = selection
+        .api
+        .as_deref()
         .map(|api| api.parse::<ProviderApi>())
         .transpose()?;
     Ok(())

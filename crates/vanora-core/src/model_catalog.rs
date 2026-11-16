@@ -8,6 +8,7 @@ use std::sync::{OnceLock, RwLock};
 
 use crate::classifier::ClassifierModel;
 use crate::images::ImagesModel;
+use serde_json::Value;
 
 const STATIC_CATALOG_JSON: &str = include_str!(
     "model_catalog/pi-catalog-sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1.json"
@@ -118,6 +119,46 @@ pub struct ModelRecord {
     /// adds metadata without requiring a Vanora release first.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ModelRecord {
+    /// Serialize this record as the Pi `Model` object returned by `set_model`.
+    /// Vanora groups capabilities internally, while Pi exposes input
+    /// modalities and reasoning as top-level fields.
+    pub fn to_pi_model_value(&self) -> serde_json::Result<Value> {
+        if let Some(original) = self.original_pi_catalog_entry() {
+            return Ok(original.clone());
+        }
+
+        let mut value = serde_json::to_value(self)?;
+        let object = value
+            .as_object_mut()
+            .expect("a model record serializes as an object");
+        let capabilities = object
+            .remove("capabilities")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        object.insert(
+            "reasoning".to_owned(),
+            capabilities
+                .get("reasoning")
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+        );
+        object.insert(
+            "input".to_owned(),
+            capabilities
+                .get("inputModalities")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        for field in ["baseUrl", "thinkingLevelMap", "promptCache", "inputLimits"] {
+            if object.get(field).is_some_and(Value::is_null) {
+                object.remove(field);
+            }
+        }
+        Ok(value)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

@@ -51,6 +51,8 @@ pub const COMMAND_SET_STEERING_MODE: &str = "set_steering_mode";
 pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
 /// Set the reasoning effort for subsequent model requests.
 pub const COMMAND_SET_THINKING_LEVEL: &str = "set_thinking_level";
+/// Select the provider model for subsequent requests.
+pub const COMMAND_SET_MODEL: &str = "set_model";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -132,6 +134,13 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         level: RpcThinkingLevel,
+    },
+    SetModel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(rename = "modelId")]
+        model_id: String,
     },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +224,7 @@ impl RpcCommand {
             | Self::SetSteeringMode { id, .. }
             | Self::SetFollowUpMode { id, .. }
             | Self::SetThinkingLevel { id, .. }
+            | Self::SetModel { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -240,6 +250,7 @@ impl RpcCommand {
             Self::SetSteeringMode { .. } => COMMAND_SET_STEERING_MODE,
             Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
             Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
+            Self::SetModel { .. } => COMMAND_SET_MODEL,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -360,6 +371,9 @@ pub struct NewSessionResult {
 pub struct RpcSessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The configured model selected on the active branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Value>,
     #[serde(default)]
     pub message_count: usize,
     /// Whether this live session has an active run or queued work. Snapshot-only

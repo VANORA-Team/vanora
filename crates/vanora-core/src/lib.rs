@@ -638,6 +638,11 @@ pub struct RunConfig {
     pub api: Option<ProviderApi>,
     pub model: String,
     pub api_key: String,
+    /// Explicit API key supplied by the caller, retained in memory so a model
+    /// switch within this provider can keep using it. Never persisted.
+    pub api_key_override: Option<String>,
+    /// Explicit provider base URL supplied by the caller. Never persisted.
+    pub base_url_override: Option<String>,
     pub base_url: Option<String>,
     /// Google Cloud project used by Google Vertex when using ADC.
     pub google_cloud_project: Option<String>,
@@ -671,6 +676,105 @@ pub enum ThinkingSelection {
     Level(ThinkingLevel),
 }
 
+/// Model identity selected by the active session branch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedModelSelection {
+    pub provider: String,
+    pub model_id: String,
+    pub api: Option<String>,
+    pub from_model_change: bool,
+}
+
+/// Read the active branch's model selection, falling back to the session's
+/// creation metadata for sessions written before model-change entries existed.
+pub fn persisted_model_selection(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<Option<PersistedModelSelection>> {
+    if let Some(entry) = snapshot
+        .active_branch()?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.kind == "model_change")
+    {
+        let provider = entry
+            .data
+            .get("provider")
+            .and_then(Value::as_str)
+            .with_context(|| format!("model-change entry {} has no provider", entry.id))?;
+        let model_id = entry
+            .data
+            .get("modelId")
+            .and_then(Value::as_str)
+            .with_context(|| format!("model-change entry {} has no modelId", entry.id))?;
+        return Ok(Some(PersistedModelSelection {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            api: entry
+                .data
+                .get("api")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            from_model_change: true,
+        }));
+    }
+
+    let metadata = &snapshot.metadata.0;
+    let (Some(provider), Some(model_id)) = (
+        metadata.get("provider").and_then(Value::as_str),
+        metadata.get("model").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(PersistedModelSelection {
+        provider: provider.to_owned(),
+        model_id: model_id.to_owned(),
+        api: metadata
+            .get("api")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        from_model_change: false,
+    }))
+}
+
+fn model_info_value(provider: &str, model_id: &str, api_override: Option<&str>) -> Result<Value> {
+    let model_config = ModelConfig::load_default()?;
+    if let Some(model) = model_config
+        .chat_models(provider)?
+        .into_iter()
+        .find(|model| model.id == model_id)
+    {
+        let mut value = model.to_pi_model_value()?;
+        if let Some(api) = api_override
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("api".to_owned(), Value::String(api.to_owned()));
+        }
+        return Ok(value);
+    }
+
+    if let Some(model) = model_catalog::find_model(provider, model_id) {
+        let mut value = model.to_pi_model_value()?;
+        if let Some(api) = api_override
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("api".to_owned(), Value::String(api.to_owned()));
+        }
+        return Ok(value);
+    }
+
+    let mut model = serde_json::json!({
+        "id": model_id,
+        "name": model_id,
+        "provider": provider,
+    });
+    if let Some(api) = api_override
+        && let Some(object) = model.as_object_mut()
+    {
+        object.insert("api".to_owned(), Value::String(api.to_owned()));
+    }
+    Ok(model)
+}
+
 fn apply_thinking_selection(
     options: &mut ProviderRequestOptions,
     selection: ThinkingSelection,
@@ -681,6 +785,68 @@ fn apply_thinking_selection(
         ThinkingSelection::Off => None,
         ThinkingSelection::Level(level) => Some(level),
     };
+}
+
+fn provider_env_value(options: &ProviderRequestOptions, names: &[&str]) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|values| names.iter().find_map(|name| values.get(*name)))
+        .filter(|value| !value.is_empty())
+        .cloned()
+}
+
+fn merge_provider_request_options(
+    previous: &ProviderRequestOptions,
+    provider_auth: ProviderRequestOptions,
+) -> ProviderRequestOptions {
+    let mut merged = previous.clone();
+    merged.api_key = provider_auth.api_key;
+    merged.bearer_token = provider_auth.bearer_token;
+    merged.env = provider_auth.env;
+    merged.headers = provider_auth.headers;
+    merged
+}
+
+async fn configured_model_for_selection(
+    model_config: &ModelConfig,
+    provider_id: &str,
+    model_id: &str,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
+    let provider = model_config
+        .provider_kind(provider_id)?
+        .with_context(|| format!("unknown Vanora provider {provider_id:?}"))?;
+    let model = model_config
+        .chat_models(provider_id)?
+        .into_iter()
+        .find(|model| model.id == model_id)
+        .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+    let api = model.api.parse::<ProviderApi>()?;
+    if !provider.chat_apis().contains(&api) {
+        anyhow::bail!("provider {} does not use chat API {api}", provider.id());
+    }
+
+    let configured = configured_chat_models_with_config(
+        Some(provider.clone()),
+        None,
+        explicit_api_key,
+        base_url,
+        Some(model_config),
+    )
+    .await?;
+    let available = configured
+        .into_iter()
+        .next()
+        .with_context(|| format!("No API key for {provider_id}/{model_id}"))?;
+    let model = available
+        .models
+        .into_iter()
+        .find(|candidate| candidate.id == model_id)
+        .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+    let auth = apply_configured_model_auth(&available.provider, model_id, available.auth).await?;
+    Ok((available.provider, model, auth))
 }
 
 fn thinking_selection_entry(selection: ThinkingSelection) -> Option<Value> {
@@ -744,6 +910,8 @@ pub(crate) struct SubagentConfig {
     pub api: Option<ProviderApi>,
     pub model: String,
     pub api_key: String,
+    pub api_key_override: Option<String>,
+    pub base_url_override: Option<String>,
     pub base_url: Option<String>,
     pub google_cloud_project: Option<String>,
     pub google_cloud_location: Option<String>,
@@ -759,6 +927,8 @@ impl SubagentConfig {
             api: config.api,
             model: config.model.clone(),
             api_key: config.api_key.clone(),
+            api_key_override: config.api_key_override.clone(),
+            base_url_override: config.base_url_override.clone(),
             base_url: config.base_url.clone(),
             google_cloud_project: config.google_cloud_project.clone(),
             google_cloud_location: config.google_cloud_location.clone(),
@@ -782,6 +952,136 @@ impl SubagentConfig {
             self.google_cloud_location.clone(),
         )
     }
+}
+
+/// Prepare a run configuration for resuming a persisted session branch.
+/// Model-change entries take precedence over the session header, and only the
+/// selected model identity is persisted; provider credentials are resolved
+/// again from the active runtime configuration.
+pub async fn restore_session_run_config(
+    base: &RunConfig,
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<RunConfig> {
+    let Some(selection) = persisted_model_selection(snapshot)? else {
+        return Ok(base.clone());
+    };
+    let same_provider = base.provider.id() == selection.provider;
+    if !selection.from_model_change
+        && same_provider
+        && base.model == selection.model_id
+        && selection
+            .api
+            .as_deref()
+            .is_none_or(|api| base.api.map(|current| current.as_str()) == Some(api))
+    {
+        return Ok(base.clone());
+    }
+
+    let model_config = ModelConfig::load_default()?;
+    let explicit_api_key = same_provider
+        .then(|| base.api_key_override.clone())
+        .flatten();
+    let base_url_override = same_provider
+        .then_some(base.base_url_override.as_deref())
+        .flatten();
+    let (provider, model, auth) = configured_model_for_selection(
+        &model_config,
+        &selection.provider,
+        &selection.model_id,
+        explicit_api_key,
+        base_url_override,
+    )
+    .await?;
+    let api = selection
+        .api
+        .as_deref()
+        .unwrap_or(&model.api)
+        .parse::<ProviderApi>()?;
+    if !provider.chat_apis().contains(&api) {
+        anyhow::bail!("provider {} does not use chat API {api}", provider.id());
+    }
+    let project_from_auth = auth
+        .request_options
+        .env
+        .as_ref()
+        .and_then(|values| {
+            values
+                .get("GOOGLE_CLOUD_PROJECT")
+                .or_else(|| values.get("GCLOUD_PROJECT"))
+        })
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let location_from_auth = auth
+        .request_options
+        .env
+        .as_ref()
+        .and_then(|values| values.get("GOOGLE_CLOUD_LOCATION"))
+        .filter(|value| !value.is_empty())
+        .cloned();
+
+    let mut config = base.clone();
+    config.provider = provider;
+    config.api = Some(api);
+    config.model = model.id;
+    config.api_key = auth.api_key;
+    config.api_key_override = if same_provider {
+        base.api_key_override.clone()
+    } else {
+        None
+    };
+    config.base_url_override = if same_provider {
+        base.base_url_override.clone()
+    } else {
+        None
+    };
+    config.base_url = config.base_url_override.clone().or(auth.base_url);
+    config.google_cloud_project = if same_provider {
+        base.google_cloud_project.clone().or(project_from_auth)
+    } else {
+        project_from_auth
+    }
+    .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+    .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+    config.google_cloud_location = if same_provider {
+        base.google_cloud_location.clone().or(location_from_auth)
+    } else {
+        location_from_auth
+    }
+    .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+    let configured_reasoning = auth.request_options.reasoning;
+    config.request_options =
+        merge_provider_request_options(&base.request_options, auth.request_options);
+    apply_thinking_selection(
+        &mut config.request_options,
+        config.thinking_selection,
+        configured_reasoning,
+    );
+    Ok(config)
+}
+
+/// Prepare and validate a new fork at `fork_at` without writing the branch
+/// first. This lets callers catch model/auth, provider-client, tool-directory,
+/// and persisted-entry errors before creating a child session.
+pub async fn restore_fork_run_config(
+    base: &RunConfig,
+    source: &vanora_session::SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<RunConfig> {
+    let entries = match fork_at {
+        Some(entry_id) => source.branch_to(entry_id)?.into_iter().cloned().collect(),
+        None => Vec::new(),
+    };
+    let preview = vanora_session::SessionSnapshot {
+        id: source.id,
+        created_at_ms: source.created_at_ms,
+        metadata: source.metadata.clone(),
+        entries,
+        active_leaf: fork_at,
+    };
+    let config = restore_session_run_config(base, &preview).await?;
+    decode_persisted_session(&preview)?;
+    let _probe = AgentSession::new(config.clone())?;
+    Ok(config)
 }
 
 /// Structured lifecycle and output events emitted by the headless agent runtime.
@@ -981,7 +1281,7 @@ fn decode_persisted_session(
                     })?;
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
-            "thinking_level_change" => {}
+            "thinking_level_change" | "model_change" => {}
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
@@ -1006,6 +1306,8 @@ pub struct SessionReadSnapshot {
     pub session_id: SessionId,
     pub message_count: usize,
     pub stats: SessionStatsSnapshot,
+    /// Pi-shaped model information selected on the active branch.
+    pub model: Option<Value>,
     /// Explicit thinking choice on the active branch, if one was persisted.
     pub thinking_selection: ThinkingSelection,
     pub goal: Value,
@@ -1186,6 +1488,16 @@ impl SessionReadHandle {
         let snapshot = self.store.load(self.id)?;
         let stats = session_stats(&snapshot);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
+        let model = persisted_model_selection(&snapshot)?
+            .as_ref()
+            .map(|selection| {
+                model_info_value(
+                    &selection.provider,
+                    &selection.model_id,
+                    selection.api.as_deref(),
+                )
+            })
+            .transpose()?;
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
@@ -1226,7 +1538,7 @@ impl SessionReadHandle {
                             format!("decode persisted CodeMode store entry {}", entry.id)
                         })?;
                 }
-                "thinking_level_change" => {}
+                "thinking_level_change" | "model_change" => {}
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
@@ -1292,6 +1604,7 @@ impl SessionReadHandle {
             session_id: snapshot.id,
             message_count: messages.len(),
             stats,
+            model,
             thinking_selection,
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
@@ -1410,6 +1723,134 @@ impl AgentSession {
         }
         self.apply_thinking_selection(selection);
         Ok(())
+    }
+
+    /// Switch subsequent requests to a configured chat model.
+    ///
+    /// The credential is resolved from the current Vanora/Pi provider auth
+    /// sources each time. Only provider/model identity is written to the
+    /// active session branch, and persistence succeeds before the runtime
+    /// swaps its current provider client.
+    pub async fn set_model(&mut self, provider_id: &str, model_id: &str) -> Result<Value> {
+        let queue = self.queue.snapshot();
+        if queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty() {
+            anyhow::bail!("cannot set model while the session is running");
+        }
+
+        let current_provider_id = self.provider.history_identity().0;
+        let same_provider = current_provider_id == provider_id;
+        let explicit_api_key = same_provider
+            .then(|| self.subagent_config.api_key_override.clone())
+            .flatten();
+        let base_url_override = same_provider
+            .then_some(self.subagent_config.base_url_override.as_deref())
+            .flatten();
+        let model_config = ModelConfig::load_default()?;
+        let (provider, model, auth) = configured_model_for_selection(
+            &model_config,
+            provider_id,
+            model_id,
+            explicit_api_key,
+            base_url_override,
+        )
+        .await?;
+        let api = model.api.parse::<ProviderApi>()?;
+        if !provider.chat_apis().contains(&api) {
+            anyhow::bail!("provider {} does not use chat API {api}", provider.id());
+        }
+        let base_url = if same_provider {
+            self.subagent_config
+                .base_url_override
+                .clone()
+                .or(auth.base_url.clone())
+        } else {
+            auth.base_url.clone()
+        };
+        let configured_reasoning = auth.request_options.reasoning;
+        let mut request_options =
+            merge_provider_request_options(&self.request_options, auth.request_options);
+        apply_thinking_selection(
+            &mut request_options,
+            self.thinking_selection,
+            configured_reasoning,
+        );
+        let project_from_auth = provider_env_value(
+            &request_options,
+            &["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"],
+        );
+        let location_from_auth = provider_env_value(&request_options, &["GOOGLE_CLOUD_LOCATION"]);
+        let google_cloud_project = if same_provider {
+            self.subagent_config
+                .google_cloud_project
+                .clone()
+                .or(project_from_auth)
+        } else {
+            project_from_auth
+        }
+        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+        .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+        let google_cloud_location = if same_provider {
+            self.subagent_config
+                .google_cloud_location
+                .clone()
+                .or(location_from_auth)
+        } else {
+            location_from_auth
+        }
+        .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+        let provider_client = provider::ProviderClient::new(
+            provider.clone(),
+            Some(api),
+            model_id,
+            auth.api_key.clone(),
+            base_url.clone(),
+            google_cloud_project.clone(),
+            google_cloud_location.clone(),
+        )?;
+        let model_value = model.to_pi_model_value()?;
+        let identity = self.provider.history_identity();
+        if identity.0 == provider.id() && identity.1 == api.as_str() && identity.2 == model_id {
+            return Ok(model_value);
+        }
+
+        if let Some(persistence) = self.persistence.as_ref() {
+            persistence.store.append(
+                persistence.id,
+                "model_change",
+                serde_json::json!({ "provider": provider.id(), "modelId": model_id }),
+            )?;
+        }
+
+        let mut subagent_config = self.subagent_config.clone();
+        subagent_config.provider = provider;
+        subagent_config.api = Some(api);
+        subagent_config.model = model_id.to_owned();
+        subagent_config.api_key = auth.api_key;
+        if !same_provider {
+            subagent_config.api_key_override = None;
+        }
+        subagent_config.base_url = base_url;
+        subagent_config.base_url_override = if same_provider {
+            self.subagent_config.base_url_override.clone()
+        } else {
+            None
+        };
+        subagent_config.google_cloud_project = google_cloud_project;
+        subagent_config.google_cloud_location = google_cloud_location;
+        subagent_config.request_options = request_options.clone();
+
+        self.provider = provider_client;
+        self.subagent_config = subagent_config;
+        self.configured_reasoning = configured_reasoning;
+        self.request_options = request_options;
+        Ok(model_value)
+    }
+
+    /// Return the Pi-shaped description of the model selected for this
+    /// session's subsequent requests.
+    pub fn model_info(&self) -> Result<Value> {
+        let (provider, api, model) = self.provider.history_identity();
+        model_info_value(provider, model, Some(api))
     }
 
     /// Create a persistent conversation in the supplied Vanora session store.
