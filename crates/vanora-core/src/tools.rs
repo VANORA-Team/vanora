@@ -2907,8 +2907,11 @@ fn validate_process_fields(input: &Value, allowed: &[&str]) -> Result<()> {
 }
 
 fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> String {
-    let mut bytes = snapshot.stdout;
-    bytes.extend_from_slice(&snapshot.stderr);
+    let bytes = snapshot.combined_output.unwrap_or_else(|| {
+        let mut bytes = snapshot.stdout;
+        bytes.extend_from_slice(&snapshot.stderr);
+        bytes
+    });
     let combined = String::from_utf8_lossy(&bytes);
     let (mut output, truncation) = truncate_bash_tail(&combined);
     if let Some(notice) = truncation.notice() {

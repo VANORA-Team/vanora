@@ -1,7 +1,7 @@
 //! Process execution boundary used by the built-in shell and process tools.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -76,6 +76,9 @@ pub struct ToolCommandSessionSnapshot {
     pub id: String,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Output in the order the executor observed it across stdout and stderr.
+    /// Executors that cannot retain a combined order may leave this unavailable.
+    pub combined_output: Option<Vec<u8>>,
     pub stdout_truncated_bytes: usize,
     pub stderr_truncated_bytes: usize,
     pub status: ToolCommandSessionStatus,
@@ -434,8 +437,9 @@ struct LocalCommandSession {
 }
 
 struct LocalCommandSessionState {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    output_chunks: VecDeque<SessionOutputChunk>,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
     stdout_truncated_bytes: usize,
     stderr_truncated_bytes: usize,
     readers_remaining: usize,
@@ -444,8 +448,13 @@ struct LocalCommandSessionState {
 
 impl LocalCommandSessionState {
     fn has_buffered_output(&self) -> bool {
-        !self.stdout.is_empty() || !self.stderr.is_empty()
+        !self.output_chunks.is_empty()
     }
+}
+
+struct SessionOutputChunk {
+    stream: OutputStream,
+    bytes: Vec<u8>,
 }
 
 impl LocalCommandSession {
@@ -457,8 +466,9 @@ impl LocalCommandSession {
         Self {
             stdin: Mutex::new(Some(stdin)),
             state: Mutex::new(LocalCommandSessionState {
-                stdout: Vec::new(),
-                stderr: Vec::new(),
+                output_chunks: VecDeque::new(),
+                stdout_bytes: 0,
+                stderr_bytes: 0,
                 stdout_truncated_bytes: 0,
                 stderr_truncated_bytes: 0,
                 readers_remaining: 2,
@@ -501,18 +511,7 @@ where
                 break;
             }
             let mut state = session.state.lock().await;
-            match stream {
-                OutputStream::Stdout => append_tail(
-                    &mut state.stdout,
-                    &mut state.stdout_truncated_bytes,
-                    &buffer[..read],
-                ),
-                OutputStream::Stderr => append_tail(
-                    &mut state.stderr,
-                    &mut state.stderr_truncated_bytes,
-                    &buffer[..read],
-                ),
-            }
+            append_session_output(&mut state, stream, &buffer[..read]);
             drop(state);
             session.notify.notify_waiters();
         }
@@ -830,27 +829,83 @@ async fn snapshot(id: &str, session: &LocalCommandSession) -> ToolCommandSession
         .map_or(ToolCommandSessionStatus::Running, |exit_code| {
             ToolCommandSessionStatus::Exited { exit_code }
         });
+    let chunks = std::mem::take(&mut state.output_chunks);
+    state.stdout_bytes = 0;
+    state.stderr_bytes = 0;
+    let combined_capacity = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut combined_output = Vec::with_capacity(combined_capacity);
+    for chunk in chunks {
+        combined_output.extend_from_slice(&chunk.bytes);
+        match chunk.stream {
+            OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
+            OutputStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+        }
+    }
     ToolCommandSessionSnapshot {
         id: id.to_owned(),
-        stdout: std::mem::take(&mut state.stdout),
-        stderr: std::mem::take(&mut state.stderr),
+        stdout,
+        stderr,
+        combined_output: Some(combined_output),
         stdout_truncated_bytes: std::mem::take(&mut state.stdout_truncated_bytes),
         stderr_truncated_bytes: std::mem::take(&mut state.stderr_truncated_bytes),
         status,
     }
 }
 
-fn append_tail(target: &mut Vec<u8>, truncated: &mut usize, bytes: &[u8]) {
-    let overflow = target
-        .len()
+fn append_session_output(state: &mut LocalCommandSessionState, stream: OutputStream, bytes: &[u8]) {
+    let (retained_bytes, truncated_bytes) = match stream {
+        OutputStream::Stdout => (&mut state.stdout_bytes, &mut state.stdout_truncated_bytes),
+        OutputStream::Stderr => (&mut state.stderr_bytes, &mut state.stderr_truncated_bytes),
+    };
+    let skipped_input = bytes.len().saturating_sub(MAX_SESSION_OUTPUT_BYTES);
+    *truncated_bytes = truncated_bytes.saturating_add(skipped_input);
+    let bytes = &bytes[skipped_input..];
+    let overflow = retained_bytes
         .saturating_add(bytes.len())
         .saturating_sub(MAX_SESSION_OUTPUT_BYTES);
     if overflow > 0 {
-        let remove_from_target = overflow.min(target.len());
-        target.drain(..remove_from_target);
-        *truncated = truncated.saturating_add(overflow);
+        let mut remaining = overflow;
+        let mut index = 0;
+        while remaining > 0 && index < state.output_chunks.len() {
+            if !same_output_stream(state.output_chunks[index].stream, stream) {
+                index += 1;
+                continue;
+            }
+            let chunk_len = state.output_chunks[index].bytes.len();
+            let removed = remaining.min(chunk_len);
+            if removed == chunk_len {
+                state.output_chunks.remove(index);
+            } else {
+                state.output_chunks[index].bytes.drain(..removed);
+                index += 1;
+            }
+            remaining -= removed;
+        }
+        *retained_bytes = retained_bytes.saturating_sub(overflow);
+        *truncated_bytes = truncated_bytes.saturating_add(overflow);
     }
-    target.extend_from_slice(&bytes[bytes.len().saturating_sub(MAX_SESSION_OUTPUT_BYTES)..]);
+    *retained_bytes = retained_bytes.saturating_add(bytes.len());
+    if let Some(last) = state
+        .output_chunks
+        .back_mut()
+        .filter(|last| same_output_stream(last.stream, stream))
+    {
+        last.bytes.extend_from_slice(bytes);
+    } else {
+        state.output_chunks.push_back(SessionOutputChunk {
+            stream,
+            bytes: bytes.to_vec(),
+        });
+    }
+}
+
+fn same_output_stream(left: OutputStream, right: OutputStream) -> bool {
+    matches!(
+        (left, right),
+        (OutputStream::Stdout, OutputStream::Stdout) | (OutputStream::Stderr, OutputStream::Stderr)
+    )
 }
 
 fn local_path(path: &ToolPath) -> PathBuf {
