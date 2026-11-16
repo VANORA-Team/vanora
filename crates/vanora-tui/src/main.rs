@@ -35,10 +35,10 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
-    AgentEvent, AgentSession, AssistantStreamEvent, CancellationToken, GoalState, GoalStatus,
-    ImageContent, ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
-    ProviderUsage, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection, TodoState,
-    TodoStatus,
+    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
+    GoalStatus, ImageContent, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
+    ProviderRequestOptions, ProviderUsage, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    ThinkingSelection, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -47,8 +47,8 @@ use vanora_core::{
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind, InteractionRequestMessage,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
-    InteractionResponseType, PermissionDecision as RpcPermissionDecision, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
+    InteractionResponseType, PermissionDecision as RpcPermissionDecision, QueuedInputResult,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
 };
 use vanora_tui::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
@@ -321,6 +321,11 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    QueueInputFinished {
+        request: QueuedInputRequest,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -469,6 +474,36 @@ struct TuiPrompt {
     images: Vec<ImageContent>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QueueInputMode {
+    Steer,
+    FollowUp,
+}
+
+impl QueueInputMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Steer => "Steering",
+            Self::FollowUp => "Follow-up",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Steer => "/steer",
+            Self::FollowUp => "/follow-up",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QueuedInputRequest {
+    mode: QueueInputMode,
+    command: String,
+    message: String,
+    images: Vec<ImageContent>,
+}
+
 #[derive(Clone)]
 struct ModelSwitchRequest {
     command: String,
@@ -524,6 +559,7 @@ enum SessionSettingRequest {
     Thinking(ThinkingLevelRequest),
     Agent(AgentSettingRequest),
     Compact(ManualCompactionRequest),
+    QueueInput(QueuedInputRequest),
 }
 
 struct PendingRemotePrompt {
@@ -1406,6 +1442,80 @@ fn handle_tui_manual_compaction_command(
     true
 }
 
+fn parse_tui_queue_input_command(
+    prompt: &str,
+) -> Option<std::result::Result<(QueueInputMode, String), String>> {
+    let command = prompt.trim();
+    let (rest, mode) = [
+        ("/follow-up", QueueInputMode::FollowUp),
+        ("/followup", QueueInputMode::FollowUp),
+        ("/steer", QueueInputMode::Steer),
+    ]
+    .into_iter()
+    .find_map(|(prefix, mode)| {
+        let rest = command.strip_prefix(prefix)?;
+        if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        Some((rest.trim(), mode))
+    })?;
+    if rest.is_empty() {
+        return Some(Err(format!(
+            "Use {} <message> while the agent is running",
+            mode.command()
+        )));
+    }
+    Some(Ok((mode, rest.to_owned())))
+}
+
+fn handle_tui_queue_input_command(
+    app: &mut App,
+    queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
+    prompt: &str,
+) -> bool {
+    if app.state != RunState::Running {
+        return false;
+    }
+    if app.pending_queue_input.is_some() {
+        app.status = "Wait for the current queue request to be acknowledged".to_owned();
+        return true;
+    }
+    let command = prompt.trim().to_owned();
+    let (mode, message) = match parse_tui_queue_input_command(&command) {
+        Some(Ok(parsed)) => parsed,
+        Some(Err(message)) => {
+            app.status = message;
+            return true;
+        }
+        None => {
+            app.status = "While running, use /steer <message> or /follow-up <message>".to_owned();
+            return true;
+        }
+    };
+    let request = QueuedInputRequest {
+        mode,
+        command,
+        message,
+        images: app.pending_images.clone(),
+    };
+    match queue_tx.send(request.clone()) {
+        Ok(()) => {
+            app.pending_queue_input = Some(request);
+            app.add_prompt_history(&command);
+            app.prompt.clear();
+            app.cursor = 0;
+            app.pending_images.clear();
+            app.exit_prompt_history_browsing();
+            app.reset_prompt_undo_after_submit();
+            app.status = format!("Queueing {} input…", mode.label());
+        }
+        Err(_) => {
+            app.status = "Session unavailable · queued input was not sent".to_owned();
+        }
+    }
+    true
+}
+
 fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
     let path_text = unquote_image_path(argument.trim());
     if path_text.is_empty() {
@@ -1537,6 +1647,8 @@ struct App {
     agent_setting_uncertain: HashSet<AutoAgentSetting>,
     manual_compaction_pending: bool,
     manual_compaction_uncertain: bool,
+    pending_queue_input: Option<QueuedInputRequest>,
+    queue_input_uncertain: bool,
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
@@ -1591,6 +1703,7 @@ struct Tab {
     app: App,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
+    queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
     setting_tx: mpsc::UnboundedSender<SessionSettingRequest>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
@@ -1624,6 +1737,7 @@ impl Tab {
             session.auto_retry_enabled(),
         );
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
@@ -1637,6 +1751,7 @@ impl Tab {
             settings,
             interaction_client,
             prompt_rx,
+            queue_rx,
             setting_rx,
             cancel_rx,
             event_tx,
@@ -1647,6 +1762,7 @@ impl Tab {
             app,
             remote_session_id: None,
             prompt_tx,
+            queue_tx,
             setting_tx,
             remote_interaction_tx: None,
             cancel_tx,
@@ -1674,6 +1790,7 @@ impl Tab {
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
@@ -1686,6 +1803,7 @@ impl Tab {
             writer,
             reader,
             prompt_rx,
+            queue_rx,
             setting_rx,
             remote_interaction_rx,
             cancel_rx,
@@ -1697,6 +1815,7 @@ impl Tab {
             app,
             remote_session_id: Some(session_id),
             prompt_tx,
+            queue_tx,
             setting_tx,
             remote_interaction_tx: Some(remote_interaction_tx),
             cancel_tx,
@@ -1802,6 +1921,8 @@ impl App {
             agent_setting_uncertain: HashSet::new(),
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
+            pending_queue_input: None,
+            queue_input_uncertain: false,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -1910,6 +2031,9 @@ impl App {
         }
         if self.manual_compaction_uncertain {
             status.push_str(" · last manual compaction result is uncertain");
+        }
+        if self.queue_input_uncertain {
+            status.push_str(" · last queued input result is uncertain");
         }
         status
     }
@@ -2643,6 +2767,51 @@ impl App {
                     self.follow_output();
                 }
             }
+            UiEvent::QueueInputFinished {
+                request,
+                error,
+                uncertain,
+            } => {
+                self.pending_queue_input = None;
+                if uncertain {
+                    self.queue_input_uncertain = true;
+                }
+                if let Some(error) = error {
+                    let prompt_restored = self.prompt.is_empty();
+                    if prompt_restored {
+                        self.prompt = request.command.clone();
+                        self.cursor = self.prompt.graphemes(true).count();
+                        if self.pending_images.is_empty() {
+                            self.pending_images = request.images.clone();
+                        }
+                    }
+                    self.status = format!(
+                        "{}: {} · {}",
+                        if uncertain {
+                            "Queued input result is uncertain"
+                        } else {
+                            "Queue request failed"
+                        },
+                        sanitize_terminal_text(&error),
+                        if prompt_restored {
+                            "review before resending"
+                        } else {
+                            "draft kept; original command remains in prompt history"
+                        }
+                    );
+                    self.status = self.with_uncertain_session_status(self.status.clone());
+                } else {
+                    let status = match request.mode {
+                        QueueInputMode::Steer => {
+                            "Steering queued · delivered before the next model request".to_owned()
+                        }
+                        QueueInputMode::FollowUp => {
+                            "Follow-up queued · runs after current work and steering".to_owned()
+                        }
+                    };
+                    self.status = self.with_uncertain_session_status(status);
+                }
+            }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
@@ -2720,6 +2889,17 @@ impl App {
                 message,
                 previous_session_id,
             } => {
+                let pending_queue_input = self.pending_queue_input.take();
+                if let Some(request) = &pending_queue_input {
+                    self.queue_input_uncertain = true;
+                    if self.prompt.is_empty() {
+                        self.prompt = request.command.clone();
+                        self.cursor = self.prompt.graphemes(true).count();
+                        if self.pending_images.is_empty() {
+                            self.pending_images = request.images.clone();
+                        }
+                    }
+                }
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
                 self.agent_setting_pending = None;
@@ -2733,6 +2913,9 @@ impl App {
                 self.follow_output();
                 self.state = RunState::Unavailable;
                 self.status = "Session unavailable · press Esc or q to close".to_owned();
+                if pending_queue_input.is_some() {
+                    self.status.push_str(" · queued input result is uncertain");
+                }
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
             UiEvent::RemoteHistoryLoaded(history) => {
@@ -3928,9 +4111,14 @@ async fn main() -> Result<()> {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
+                            let queue_tx = tabs[active_tab].queue_tx.clone();
                             if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
+                                        .to_owned();
+                            } else if tabs[active_tab].app.pending_queue_input.is_some() {
+                                tabs[active_tab].app.status =
+                                    "Wait for the queued input to be acknowledged before submitting"
                                         .to_owned();
                             } else if handle_tui_model_command(
                                 &mut tabs[active_tab].app,
@@ -3967,6 +4155,12 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
                             } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_queue_input_command(
+                                &mut tabs[active_tab].app,
+                                &queue_tx,
+                                &prompt,
+                            ) {
                                 tabs[active_tab].app.follow_output();
                             } else {
                                 let pending_images = tabs[active_tab].app.pending_images.clone();
@@ -4181,6 +4375,8 @@ async fn main() -> Result<()> {
                     if tabs[active_tab].app.access_panel.is_none()
                         && !tabs[active_tab].app.is_view_only()
                         && (tabs[active_tab].app.state == RunState::Editing
+                            || (tabs[active_tab].app.state == RunState::Running
+                                && !tabs[active_tab].app.has_pending_session_operation())
                             || (tabs[active_tab].app.state == RunState::AwaitingInteraction
                                 && tabs[active_tab].app.current_interaction().is_some_and(
                                     |request| {
@@ -4190,7 +4386,10 @@ async fn main() -> Result<()> {
                 {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     for ch in text.chars() {
-                        if tabs[active_tab].app.state == RunState::Editing {
+                        if matches!(
+                            tabs[active_tab].app.state,
+                            RunState::Editing | RunState::Running
+                        ) {
                             if ch == '\n' || !ch.is_control() {
                                 tabs[active_tab].app.insert_char(ch);
                             }
@@ -4715,6 +4914,7 @@ async fn shutdown_tab(
     tab.cancel_tx.send_replace(CancelCommand::Shutdown);
     tab.app.abandon_interactions();
     drop(tab.prompt_tx);
+    drop(tab.queue_tx);
     drop(tab.setting_tx);
     drop(tab.cancel_tx);
     if let Some(worker) = tab.worker {
@@ -4783,6 +4983,7 @@ async fn run_remote_session_worker(
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
     mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
@@ -4805,6 +5006,7 @@ async fn run_remote_session_worker(
     let mut event_cursors = HashMap::<String, u64>::new();
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
     let mut setting_channel_open = true;
+    let mut queue_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
 
@@ -4952,6 +5154,8 @@ async fn run_remote_session_worker(
             &mut pending_settlements,
             &mut event_cursors,
             &mut pending_settings,
+            &mut queue_rx,
+            &mut queue_channel_open,
             &mut setting_channel_open,
             &prompt_id_namespace,
         )
@@ -5004,6 +5208,16 @@ async fn run_remote_session_worker(
                                 result: None,
                                 error: Some(
                                     "connection was lost while compacting; reconnect and press Ctrl+C to reconcile the session"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            }));
+                        }
+                        SessionSettingRequest::QueueInput(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::QueueInputFinished {
+                                request,
+                                error: Some(
+                                    "connection was lost while queueing; the input was not resent"
                                         .to_owned(),
                                 ),
                                 uncertain: true,
@@ -5100,6 +5314,8 @@ async fn run_remote_session_connection(
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
     event_cursors: &mut HashMap<String, u64>,
     pending_settings: &mut HashMap<String, SessionSettingRequest>,
+    queue_rx: &mut mpsc::UnboundedReceiver<QueuedInputRequest>,
+    queue_channel_open: &mut bool,
     setting_channel_open: &mut bool,
     prompt_id_namespace: &str,
 ) -> Result<()> {
@@ -5259,9 +5475,67 @@ async fn run_remote_session_connection(
                                 }))
                                 .await?;
                         }
+                        SessionSettingRequest::QueueInput(request) => {
+                            let images = request
+                                .images
+                                .iter()
+                                .map(serde_json::to_value)
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            pending_settings.insert(
+                                id.clone(),
+                                SessionSettingRequest::QueueInput(request.clone()),
+                            );
+                            let command = match request.mode {
+                                QueueInputMode::Steer => RpcCommand::Steer {
+                                    id: Some(id),
+                                    message: request.message,
+                                    images,
+                                },
+                                QueueInputMode::FollowUp => RpcCommand::FollowUp {
+                                    id: Some(id),
+                                    message: request.message,
+                                    images,
+                                },
+                            };
+                            writer
+                                .send_record(RpcInputRecord::Command(command))
+                                .await?;
+                        }
                     }
                 } else {
                     *setting_channel_open = false;
+                }
+            }
+            request = queue_rx.recv(), if *queue_channel_open && history_loaded => {
+                if let Some(request) = request {
+                    let id = format!("t{tab_id}-queue-{}", *next_command_id);
+                    *next_command_id += 1;
+                    let images = request
+                        .images
+                        .iter()
+                        .map(serde_json::to_value)
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let command = match request.mode {
+                        QueueInputMode::Steer => RpcCommand::Steer {
+                            id: Some(id.clone()),
+                            message: request.message.clone(),
+                            images,
+                        },
+                        QueueInputMode::FollowUp => RpcCommand::FollowUp {
+                            id: Some(id.clone()),
+                            message: request.message.clone(),
+                            images,
+                        },
+                    };
+                    pending_settings.insert(
+                        id,
+                        SessionSettingRequest::QueueInput(request),
+                    );
+                    writer
+                        .send_record(RpcInputRecord::Command(command))
+                        .await?;
+                } else {
+                    *queue_channel_open = false;
                 }
             }
             response = interaction_rx.recv(), if *interactions_open => {
@@ -5680,6 +5954,58 @@ async fn run_remote_session_connection(
                                 &mut latest_stats_id,
                             )
                             .await?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if matches!(response.command.as_str(), "steer" | "follow_up") =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::QueueInput(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let expected_command = match request.mode {
+                                QueueInputMode::Steer => "steer",
+                                QueueInputMode::FollowUp => "follow_up",
+                            };
+                            let (error, uncertain) = if response.command != expected_command {
+                                (
+                                    Some(format!(
+                                        "server replied to {expected_command} with {}",
+                                        response.command
+                                    )),
+                                    true,
+                                )
+                            } else if !response.success {
+                                (
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote queue request error".to_owned()
+                                    })),
+                                    false,
+                                )
+                            } else {
+                                match response.data {
+                                    Some(data) => match serde_json::from_value::<QueuedInputResult>(data) {
+                                        Ok(_) => (None, false),
+                                        Err(error) => (
+                                            Some(format!(
+                                                "decode remote queue result: {error}"
+                                            )),
+                                            true,
+                                        ),
+                                    },
+                                    None => (
+                                        Some("server returned no queue result".to_owned()),
+                                        true,
+                                    ),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::QueueInputFinished {
+                                    request,
+                                    error,
+                                    uncertain,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -6333,17 +6659,32 @@ async fn run_session_worker(
     settings: SessionSettings,
     interaction_client: InteractionClient,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
     mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
     send_agent_state(tab_id, &session, &event_tx)?;
+    let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
+    let mut queue_channel_open = true;
     let mut setting_channel_open = true;
     loop {
         let prompt = tokio::select! {
             prompt = prompt_rx.recv() => match prompt {
                 Some(prompt) => Some(prompt),
                 None => return Ok(()),
+            },
+            request = queue_rx.recv(), if queue_channel_open => {
+                if let Some(request) = request {
+                    let queue = session.queue_handle();
+                    tracked_queue_inputs.push(request.clone());
+                    event_tx
+                        .send((tab_id, queue_local_input(&queue, request)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    queue_channel_open = false;
+                }
+                None
             },
             request = setting_rx.recv(), if setting_channel_open => {
                 if let Some(request) = request {
@@ -6445,6 +6786,13 @@ async fn run_session_worker(
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             send_agent_state(tab_id, &session, &event_tx)?;
                         }
+                        SessionSettingRequest::QueueInput(request) => {
+                            let queue = session.queue_handle();
+                            tracked_queue_inputs.push(request.clone());
+                            event_tx
+                                .send((tab_id, queue_local_input(&queue, request)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                     }
                 } else {
                     setting_channel_open = false;
@@ -6465,6 +6813,7 @@ async fn run_session_worker(
                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
         };
         let cancellation = CancellationToken::new();
+        let prompt_queue = session.queue_handle();
         let mut prompt_future = Box::pin(session.prompt_with_images_with_cancel(
             prompt.text,
             prompt.images,
@@ -6474,6 +6823,16 @@ async fn run_session_worker(
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
+                request = queue_rx.recv(), if queue_channel_open => {
+                    if let Some(request) = request {
+                        tracked_queue_inputs.push(request.clone());
+                        event_tx
+                            .send((tab_id, queue_local_input(&prompt_queue, request)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    } else {
+                        queue_channel_open = false;
+                    }
+                }
                 command = cancel_rx.changed() => {
                     let command = if command.is_ok() {
                         *cancel_rx.borrow_and_update()
@@ -6507,6 +6866,17 @@ async fn run_session_worker(
         drop(prompt_future);
         drop(sink);
 
+        if !matches!(&outcome, PromptOutcome::Finished(Err(_))) {
+            let snapshot = session.queue_handle().snapshot();
+            if let Some(remaining) = retain_queue_inputs_for_snapshot(
+                &tracked_queue_inputs,
+                &snapshot.steering,
+                &snapshot.follow_up,
+            ) {
+                tracked_queue_inputs = remaining;
+            }
+        }
+
         match outcome {
             PromptOutcome::Finished(Ok(())) => {
                 event_tx
@@ -6523,6 +6893,12 @@ async fn run_session_worker(
             PromptOutcome::Finished(Err(error)) => {
                 let message = format!("{error:#}");
                 let previous_session_id = session.session_id().map(|id| id.to_string());
+                let queue_snapshot = session.queue_handle().snapshot();
+                let queued_to_preserve = retain_queue_inputs_for_snapshot(
+                    &tracked_queue_inputs,
+                    &queue_snapshot.steering,
+                    &queue_snapshot.follow_up,
+                );
                 let id = reset_session(
                     tab_id,
                     &mut session,
@@ -6530,6 +6906,31 @@ async fn run_session_worker(
                     &interaction_client,
                     &event_tx,
                 )?;
+                let mut uncertain_queue_inputs = Vec::new();
+                let mut preserved_queue_inputs = Vec::new();
+                if let Some(queued_to_preserve) = queued_to_preserve {
+                    let queue = session.queue_handle();
+                    for request in &queued_to_preserve {
+                        match request.mode {
+                            QueueInputMode::Steer => {
+                                queue.steer_with_images(
+                                    request.message.clone(),
+                                    request.images.clone(),
+                                );
+                            }
+                            QueueInputMode::FollowUp => {
+                                queue.follow_up_with_images(
+                                    request.message.clone(),
+                                    request.images.clone(),
+                                );
+                            }
+                        }
+                    }
+                    tracked_queue_inputs = queued_to_preserve.clone();
+                    preserved_queue_inputs = queued_to_preserve;
+                } else {
+                    uncertain_queue_inputs = tracked_queue_inputs.drain(..).collect();
+                }
                 event_tx
                     .send((
                         tab_id,
@@ -6540,6 +6941,33 @@ async fn run_session_worker(
                         },
                     ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                for request in preserved_queue_inputs {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::QueueInputFinished {
+                                request,
+                                error: None,
+                                uncertain: false,
+                            },
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                for request in uncertain_queue_inputs {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::QueueInputFinished {
+                                request,
+                                error: Some(
+                                    "the failed turn's remaining queue could not be reconciled"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            },
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
             }
             PromptOutcome::Interrupted => {
                 event_tx
@@ -6549,6 +6977,60 @@ async fn run_session_worker(
         }
         send_agent_state(tab_id, &session, &event_tx)?;
     }
+}
+
+fn queue_local_input(queue: &AgentQueueHandle, request: QueuedInputRequest) -> UiEvent {
+    match request.mode {
+        QueueInputMode::Steer => {
+            queue.steer_with_images(request.message.clone(), request.images.clone());
+        }
+        QueueInputMode::FollowUp => {
+            queue.follow_up_with_images(request.message.clone(), request.images.clone());
+        }
+    }
+    UiEvent::QueueInputFinished {
+        request,
+        error: None,
+        uncertain: false,
+    }
+}
+
+fn retain_queue_inputs_for_snapshot(
+    tracked: &[QueuedInputRequest],
+    steering: &[String],
+    follow_up: &[String],
+) -> Option<Vec<QueuedInputRequest>> {
+    fn retain_mode(
+        tracked: &[QueuedInputRequest],
+        mode: QueueInputMode,
+        pending: &[String],
+    ) -> Option<Vec<QueuedInputRequest>> {
+        let inputs = tracked
+            .iter()
+            .filter(|request| request.mode == mode)
+            .collect::<Vec<_>>();
+        if pending.len() > inputs.len() {
+            return None;
+        }
+        let suffix = &inputs[inputs.len().saturating_sub(pending.len())..];
+        if suffix
+            .iter()
+            .zip(pending)
+            .any(|(request, message)| request.message.as_str() != message.as_str())
+        {
+            return None;
+        }
+        Some(
+            suffix
+                .into_iter()
+                .map(|request| (**request).clone())
+                .collect(),
+        )
+    }
+
+    let mut retained = retain_mode(tracked, QueueInputMode::Steer, steering)?;
+    retained.extend(retain_mode(tracked, QueueInputMode::FollowUp, follow_up)?);
+    Some(retained)
 }
 
 fn send_agent_state(
@@ -6797,15 +7279,32 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         };
     }
 
+    if app.state == RunState::Running && app.has_pending_session_operation() {
+        return match key.code {
+            KeyCode::Esc => Action::Cancel,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        };
+    }
+
     match app.state {
-        RunState::Editing => match key.code {
+        RunState::Editing | RunState::Running => match key.code {
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 app.insert_char('\n');
                 Action::None
             }
             KeyCode::Enter => {
                 let prompt = app.prompt.trim().to_owned();
-                if prompt.is_empty() && app.pending_images.is_empty() {
+                if app.state == RunState::Running {
+                    Action::Submit(prompt)
+                } else if prompt.is_empty() && app.pending_images.is_empty() {
                     app.status = "Enter a prompt before sending".to_owned();
                     Action::None
                 } else {
@@ -6917,19 +7416,8 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 }
                 Action::None
             }
+            KeyCode::Esc if app.state == RunState::Running => Action::Cancel,
             KeyCode::Esc => Action::Quit,
-            KeyCode::PageUp => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                Action::None
-            }
-            KeyCode::PageDown => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                Action::None
-            }
-            _ => Action::None,
-        },
-        RunState::Running => match key.code {
-            KeyCode::Esc => Action::Cancel,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
@@ -7359,8 +7847,10 @@ fn draw(
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
-    let editing_prompt =
-        app.state == RunState::Editing && app.access_panel.is_none() && !app.is_view_only();
+    let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
+        && app.access_panel.is_none()
+        && !app.is_view_only()
+        && !app.has_pending_session_operation();
     let input_label_width = display_width("> ");
     let input_width = safe_width.saturating_sub(input_label_width).max(1);
     let prompt_layout =
@@ -7562,8 +8052,12 @@ fn draw(
         .collect::<Vec<_>>();
     let editor_hint = if app.tool_detail_focus.is_some() {
         " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
+    } else if app.manual_compaction_pending {
+        " · Esc interrupt compaction"
     } else if app.state == RunState::Editing {
         " · ↑/↓ move/history · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter/Ctrl+J newline"
+    } else if app.state == RunState::Running {
+        " · while running: /steer or /follow-up · Esc interrupt"
     } else {
         ""
     };
