@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     io::{self, IsTerminal, Write},
+    ops::Deref,
     path::PathBuf,
     time::Duration,
 };
@@ -21,7 +22,7 @@ use crossterm::{
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -286,7 +287,7 @@ enum UiEvent {
         previous_session_id: Option<String>,
     },
     RemoteInteractionResolved(u64),
-    RemoteHistoryLoaded(String),
+    RemoteHistoryLoaded(Transcript),
     RemoteHistoryFailed(String),
     RemotePassEnded,
     RemoteObservedSettlement {
@@ -306,7 +307,7 @@ enum UiEvent {
     RemoteEventsResyncing {
         active_prompt: bool,
     },
-    RemoteHistoryReloaded(String),
+    RemoteHistoryReloaded(Transcript),
     RemoteAuthorizationFailed(String),
 }
 
@@ -410,6 +411,213 @@ struct StreamingToolCall {
     arguments: String,
 }
 
+struct ToolCallDetails {
+    name: String,
+    input: Value,
+    output: Option<String>,
+    is_error: bool,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct Transcript {
+    text: String,
+    tool_details: BTreeMap<u64, ToolCallDetails>,
+    call_detail_ids: HashMap<String, u64>,
+    next_detail_id: u64,
+}
+
+const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
+const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
+
+impl Transcript {
+    fn push_str(&mut self, value: &str) {
+        let escaped = value.replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:");
+        self.text.push_str(&escaped);
+    }
+
+    fn push(&mut self, value: char) {
+        self.text.push(value);
+    }
+
+    fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
+        let detail_id = self
+            .call_detail_ids
+            .get(&call_id)
+            .copied()
+            .unwrap_or_else(|| {
+                self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
+                let detail_id = self.next_detail_id;
+                self.tool_details.insert(
+                    detail_id,
+                    ToolCallDetails {
+                        name: name.clone(),
+                        input: input.clone(),
+                        output: None,
+                        is_error: false,
+                        duration_ms: None,
+                    },
+                );
+                if !call_id.is_empty() {
+                    self.call_detail_ids.insert(call_id.clone(), detail_id);
+                }
+                self.text.push('\n');
+                self.text.push_str(&tool_detail_marker(detail_id));
+                self.text.push('\n');
+                detail_id
+            });
+
+        if let Some(detail) = self.tool_details.get_mut(&detail_id) {
+            detail.name = name;
+            detail.input = input;
+        }
+    }
+
+    fn record_tool_end(
+        &mut self,
+        call_id: &str,
+        output: String,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    ) -> bool {
+        let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
+            return false;
+        };
+        let Some(detail) = self.tool_details.get_mut(&detail_id) else {
+            return false;
+        };
+        detail.output = Some(output);
+        detail.is_error = is_error;
+        detail.duration_ms = duration_ms;
+        true
+    }
+
+    fn render(&self, show_details: bool) -> String {
+        let mut rendered = String::with_capacity(self.text.len());
+        let mut rest = self.text.as_str();
+        while let Some(marker_start) = rest.find(TOOL_DETAIL_MARKER_PREFIX) {
+            rendered.push_str(&rest[..marker_start]);
+            let marker_body = &rest[marker_start + TOOL_DETAIL_MARKER_PREFIX.len()..];
+            let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                rendered.push_str(&rest[marker_start..]);
+                return rendered;
+            };
+            let marker_id = &marker_body[..marker_end];
+            if let Ok(detail_id) = marker_id.parse::<u64>() {
+                if let Some(detail) = self.tool_details.get(&detail_id) {
+                    rendered.push_str(&render_tool_call_details(detail, show_details));
+                } else {
+                    rendered.push_str("[tool details unavailable]");
+                }
+            } else {
+                rendered.push_str("[invalid tool details marker]");
+            }
+            rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+        }
+        rendered.push_str(rest);
+        rendered
+    }
+
+    fn merge_history_after_header(&mut self, history: Transcript) {
+        let insert_at = self
+            .text
+            .find("\n\n")
+            .map(|index| index + 2)
+            .unwrap_or(self.text.len());
+        let mut history_text = history.text;
+        let mut detail_ids = HashMap::new();
+        for (old_id, detail) in history.tool_details {
+            self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
+            let new_id = self.next_detail_id;
+            history_text =
+                history_text.replace(&tool_detail_marker(old_id), &tool_detail_marker(new_id));
+            detail_ids.insert(old_id, new_id);
+            self.tool_details.insert(new_id, detail);
+        }
+        for (call_id, old_id) in history.call_detail_ids {
+            if let Some(new_id) = detail_ids.get(&old_id) {
+                self.call_detail_ids.insert(call_id, *new_id);
+            }
+        }
+        self.text.insert_str(insert_at, &history_text);
+    }
+
+    fn replace_history(&mut self, header: String, mut history: Transcript) {
+        history.text.insert_str(0, &header);
+        *self = history;
+    }
+}
+
+impl Deref for Transcript {
+    type Target = String;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
+fn tool_detail_marker(detail_id: u64) -> String {
+    format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool) -> String {
+    let status = match (&detail.output, detail.is_error) {
+        (None, _) => "running",
+        (Some(_), true) => "failed",
+        (Some(_), false) => "completed",
+    };
+    let duration = detail
+        .duration_ms
+        .map(|duration| format!(" · {duration} ms"))
+        .unwrap_or_default();
+    if !show_details {
+        let output_preview = detail.output.as_deref().unwrap_or_default();
+        let preview_lines = output_preview.lines().take(3).collect::<Vec<_>>();
+        let remaining_lines = output_preview
+            .lines()
+            .count()
+            .saturating_sub(preview_lines.len());
+        let mut collapsed = format!(
+            "[tool call] {} · {status}{duration} · Show details (Ctrl+T)",
+            sanitize_single_line(&detail.name)
+        );
+        if !preview_lines.is_empty() {
+            collapsed.push('\n');
+            collapsed.push_str(
+                &preview_lines
+                    .iter()
+                    .map(|line| sanitize_terminal_text(line))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            if remaining_lines > 0 {
+                collapsed.push_str(&format!("\n+{remaining_lines} more lines"));
+            }
+        }
+        return collapsed;
+    }
+
+    let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
+    let mut expanded = format!(
+        "[tool call] {} · {status}{duration} · Hide details (Ctrl+T)\nInput:\n{}\n",
+        sanitize_single_line(&detail.name),
+        sanitize_terminal_text(&input)
+    );
+    if let Some(output) = detail.output.as_deref() {
+        let label = if detail.is_error {
+            "tool error"
+        } else {
+            "tool result"
+        };
+        expanded.push_str(&format!(
+            "[{label}: {}{duration}]\n{}\n",
+            sanitize_single_line(&detail.name),
+            sanitize_terminal_text(output)
+        ));
+    }
+    expanded
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -423,7 +631,7 @@ struct App {
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
-    transcript: String,
+    transcript: Transcript,
     status: String,
     last_response_usage: Option<String>,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
@@ -431,6 +639,7 @@ struct App {
     goal_state: GoalState,
     todo_state: TodoState,
     show_progress_details: bool,
+    show_tool_details: bool,
     scroll_from_bottom: usize,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<String>,
@@ -570,9 +779,10 @@ impl App {
         session_id: Option<String>,
     ) -> Self {
         let prompt = normalize_prompt_newlines(prompt);
-        let transcript = session_id.as_deref().map_or_else(String::new, |id| {
-            format!("[session id: {}]\n\n", sanitize_terminal_text(id))
-        });
+        let mut transcript = Transcript::default();
+        if let Some(id) = session_id.as_deref() {
+            transcript.push_str(&format!("[session id: {}]\n\n", sanitize_terminal_text(id)));
+        }
         Self {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
@@ -587,15 +797,14 @@ impl App {
             prompt_history_draft: None,
             prompt,
             transcript,
-            status:
-                "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close"
-                    .to_owned(),
+            status: "Enter to send · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             streaming_tool_calls: BTreeMap::new(),
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
             show_progress_details: false,
+            show_tool_details: false,
             scroll_from_bottom: 0,
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
@@ -724,12 +933,7 @@ impl App {
             } => {
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
-                let input = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
-                self.transcript.push_str(&format!(
-                    "\n[tool call] {} {}\n",
-                    sanitize_terminal_text(&name),
-                    sanitize_terminal_text(&input)
-                ));
+                self.transcript.record_tool_start(id, name.clone(), input);
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
                 self.follow_output();
             }
@@ -743,19 +947,24 @@ impl App {
             } => {
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
-                let label = if is_error {
-                    "tool error"
-                } else {
-                    "tool result"
-                };
-                let duration = duration_ms
-                    .map(|duration| format!(" · {duration} ms"))
-                    .unwrap_or_default();
-                self.transcript.push_str(&format!(
-                    "[{label}: {}{duration}]\n{}\n",
-                    sanitize_terminal_text(&name),
-                    sanitize_terminal_text(&content)
-                ));
+                if !self
+                    .transcript
+                    .record_tool_end(&id, content.clone(), is_error, duration_ms)
+                {
+                    let label = if is_error {
+                        "tool error"
+                    } else {
+                        "tool result"
+                    };
+                    let duration = duration_ms
+                        .map(|duration| format!(" · {duration} ms"))
+                        .unwrap_or_default();
+                    self.transcript.push_str(&format!(
+                        "\n[{label}: {}{duration}]\n{}\n",
+                        sanitize_terminal_text(&name),
+                        sanitize_terminal_text(&content)
+                    ));
+                }
                 self.status = if is_error {
                     format!("Tool failed: {}", sanitize_terminal_text(&name))
                 } else {
@@ -964,16 +1173,11 @@ impl App {
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
             UiEvent::RemoteHistoryLoaded(history) => {
-                let insert_at = self
-                    .transcript
-                    .find("\n\n")
-                    .map(|index| index + 2)
-                    .unwrap_or(self.transcript.len());
-                self.transcript.insert_str(insert_at, &history);
+                self.transcript.merge_history_after_header(history);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -983,19 +1187,18 @@ impl App {
                     .find("\n\n")
                     .map(|index| self.transcript[..index + 2].to_owned())
                     .unwrap_or_default();
-                let mut refreshed = format!("{session_header}{history}");
+                self.transcript.replace_history(session_header, history);
                 if let Some(prompt) = self.pending_remote_prompt.as_deref() {
                     let prompt_line = format!("> {}\n\n", sanitize_terminal_text(prompt));
-                    if !history.contains(&prompt_line) {
+                    if !self.transcript.contains(&prompt_line) {
                         if self.remote_turn_uncertain {
-                            refreshed.push_str(
+                            self.transcript.push_str(
                                 "[prompt delivery was uncertain; it was not found in persisted history]\n",
                             );
                         }
-                        refreshed.push_str(&prompt_line);
+                        self.transcript.push_str(&prompt_line);
                     }
                 }
-                self.transcript = refreshed;
                 if matches!(
                     self.state,
                     RunState::Running
@@ -1720,7 +1923,10 @@ async fn main() -> Result<()> {
     let _terminal = TerminalSession::enter()?;
     let mut tabs = vec![initial_tab];
     if let Some(transcript) = resumed_transcript {
-        tabs[0].app.transcript.insert_str(0, &transcript);
+        tabs[0]
+            .app
+            .transcript
+            .merge_history_after_header(transcript);
     }
     tabs[0].app.set_prompt(prompt);
     let mut active_tab = 0usize;
@@ -1895,6 +2101,16 @@ async fn main() -> Result<()> {
                                 } else {
                                     "Goal/TODO details hidden · Ctrl+O to show".to_owned()
                                 };
+                        }
+                        Action::ToggleToolDetails => {
+                            tabs[active_tab].app.show_tool_details =
+                                !tabs[active_tab].app.show_tool_details;
+                            tabs[active_tab].app.status = if tabs[active_tab].app.show_tool_details
+                            {
+                                "Tool details shown · Ctrl+T to hide".to_owned()
+                            } else {
+                                "Tool details hidden · Ctrl+T to show".to_owned()
+                            };
                         }
                         Action::ToggleAccess => match &mode {
                             SessionMode::Remote { client, access } => {
@@ -2272,9 +2488,9 @@ fn compose_tab_window(labels: &[String], first: usize, last: usize) -> String {
 fn transcript_from_session(
     store: &vanora_core::SessionStore,
     id: vanora_core::SessionId,
-) -> Result<String> {
+) -> Result<Transcript> {
     let snapshot = store.load(id)?;
-    let mut transcript = String::new();
+    let mut transcript = Transcript::default();
     let mut tool_names = std::collections::HashMap::new();
     for entry in snapshot.active_branch()? {
         if entry.kind != "message" {
@@ -2328,15 +2544,8 @@ fn transcript_from_session(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("tool");
                         tool_names.insert(id.to_owned(), name.to_owned());
-                        let input = call
-                            .get("input")
-                            .and_then(|input| serde_json::to_string(input).ok())
-                            .unwrap_or_else(|| "{}".to_owned());
-                        transcript.push_str(&format!(
-                            "[tool call] {} {}\n",
-                            sanitize_terminal_text(name),
-                            sanitize_terminal_text(&input)
-                        ));
+                        let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
+                        transcript.record_tool_start(id.to_owned(), name.to_owned(), input);
                     }
                 }
                 if payload
@@ -2365,15 +2574,22 @@ fn transcript_from_session(
                     .get("content")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if is_error {
+                let duration_ms = payload
+                    .get("duration_ms")
+                    .or_else(|| {
+                        payload
+                            .get("replay")
+                            .and_then(|replay| replay.get("duration_ms"))
+                    })
+                    .and_then(serde_json::Value::as_u64);
+                if !transcript.record_tool_end(id, content.to_owned(), is_error, duration_ms) {
+                    let label = if is_error {
+                        "tool error"
+                    } else {
+                        "tool result"
+                    };
                     transcript.push_str(&format!(
-                        "[tool error: {}] {}\n",
-                        sanitize_terminal_text(name),
-                        sanitize_terminal_text(content)
-                    ));
-                } else {
-                    transcript.push_str(&format!(
-                        "[tool result: {}] {}\n",
+                        "[{label}: {}] {}\n",
                         sanitize_terminal_text(name),
                         sanitize_terminal_text(content)
                     ));
@@ -3144,8 +3360,8 @@ async fn run_remote_session_connection(
     }
 }
 
-fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> String {
-    let mut transcript = String::new();
+fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript {
+    let mut transcript = Transcript::default();
     let mut tool_names = std::collections::HashMap::new();
     for message in messages {
         let Some(kind) = message.get("type").and_then(serde_json::Value::as_str) else {
@@ -3196,15 +3412,8 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> String {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("tool");
                         tool_names.insert(id.to_owned(), name.to_owned());
-                        let input = call
-                            .get("input")
-                            .and_then(|input| serde_json::to_string(input).ok())
-                            .unwrap_or_else(|| "{}".to_owned());
-                        transcript.push_str(&format!(
-                            "[tool call] {} {}\n",
-                            sanitize_terminal_text(name),
-                            sanitize_terminal_text(&input)
-                        ));
+                        let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
+                        transcript.record_tool_start(id.to_owned(), name.to_owned(), input);
                     }
                 }
                 if payload
@@ -3233,15 +3442,22 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> String {
                     .get("content")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if is_error {
+                let duration_ms = payload
+                    .get("duration_ms")
+                    .or_else(|| {
+                        payload
+                            .get("replay")
+                            .and_then(|replay| replay.get("duration_ms"))
+                    })
+                    .and_then(serde_json::Value::as_u64);
+                if !transcript.record_tool_end(id, content.to_owned(), is_error, duration_ms) {
+                    let label = if is_error {
+                        "tool error"
+                    } else {
+                        "tool result"
+                    };
                     transcript.push_str(&format!(
-                        "[tool error: {}] {}\n",
-                        sanitize_terminal_text(name),
-                        sanitize_terminal_text(content)
-                    ));
-                } else {
-                    transcript.push_str(&format!(
-                        "[tool result: {}] {}\n",
+                        "[{label}: {}] {}\n",
                         sanitize_terminal_text(name),
                         sanitize_terminal_text(content)
                     ));
@@ -3822,6 +4038,7 @@ enum Action {
     NextTab,
     PreviousTab,
     ToggleProgressDetails,
+    ToggleToolDetails,
     ToggleAccess,
     Access(AccessAction),
     Quit,
@@ -3847,6 +4064,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Char('n') => return Action::NewTab,
             KeyCode::Char('w') => return Action::CloseTab,
             KeyCode::Char('o') => return Action::ToggleProgressDetails,
+            KeyCode::Char('t') => return Action::ToggleToolDetails,
             _ => {}
         }
     }
@@ -4559,15 +4777,22 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         .access_panel
         .as_ref()
         .map(render_access_panel)
-        .unwrap_or_else(|| app.transcript.clone());
+        .unwrap_or_else(|| app.transcript.render(app.show_tool_details));
     if app.access_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
-            let arguments = streaming_arguments_preview(&call.arguments);
-            display_text.push_str(&format!(
-                "\n[preparing tool] {} {}\n",
-                sanitize_terminal_text(&call.name),
-                sanitize_terminal_text(&arguments)
-            ));
+            if app.show_tool_details {
+                let arguments = streaming_arguments_preview(&call.arguments);
+                display_text.push_str(&format!(
+                    "\n[preparing tool] {} · Hide details (Ctrl+T)\n{}\n",
+                    sanitize_terminal_text(&call.name),
+                    sanitize_terminal_text(&arguments)
+                ));
+            } else {
+                display_text.push_str(&format!(
+                    "\n[preparing tool] {} · Show details (Ctrl+T)\n",
+                    sanitize_terminal_text(&call.name)
+                ));
+            }
         }
     }
     if app.access_panel.is_none()
