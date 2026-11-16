@@ -3,7 +3,6 @@
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::Value;
-use std::time::Duration;
 
 use super::RefreshedToken;
 
@@ -11,13 +10,12 @@ const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3600.0;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
-    let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .context("create HTTP client for Pi xAI token refresh")?;
+    // Pi's refresh callback passes through the caller's abort signal and does
+    // not impose its own request timeout. Keep the timeout policy at the
+    // credential resolver boundary rather than adding a second xAI timeout.
+    let client = Client::new();
     let response = client
         .post(TOKEN_URL)
         .header(reqwest::header::ACCEPT, "application/json")
