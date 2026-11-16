@@ -26,14 +26,18 @@ use tokio::sync::Mutex;
 
 use crate::{
     GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
-    model::{Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiToolCall, ToolCall, ToolSpec,
+        normalize_tool_call_arguments,
+    },
     model_catalog::{ModelRecord, find_model},
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, check_google_response,
-    check_google_stream_error, google_params_to_rest_body, google_tool_schema, response_metadata,
-    send_google_request, supports_google_strict_tool_sampling,
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, append_google_text_content,
+    check_google_response, check_google_stream_error, google_params_to_rest_body,
+    google_tool_schema, response_metadata, send_google_request,
+    supports_google_strict_tool_sampling,
 };
 use super::request::apply_on_payload_hook;
 
@@ -292,10 +296,12 @@ impl GoogleVertexProvider {
 
         let mut text = String::new();
         let mut calls = Vec::new();
+        let mut content = Vec::new();
         let mut seen_ids = HashMap::<String, ()>::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
+        let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
         while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
@@ -317,6 +323,13 @@ impl GoogleVertexProvider {
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
+            if response_model.is_none() {
+                response_model = payload
+                    .get("modelVersion")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned);
+            }
 
             let Some(candidate) = payload
                 .get("candidates")
@@ -332,17 +345,22 @@ impl GoogleVertexProvider {
                 .and_then(Value::as_array)
             {
                 for part in parts {
-                    // The core completion record currently has no reasoning
-                    // block or thought-signature field to preserve. Pi still
-                    // processes functionCall independently when a part is
-                    // marked as thought, so only skip its text payload here.
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                    if !is_thought {
-                        if let Some(fragment) = part.get("text").and_then(Value::as_str) {
-                            if !fragment.is_empty() {
-                                text.push_str(fragment);
-                                on_text(fragment)?;
-                            }
+                    let thought_signature = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|signature| !signature.is_empty())
+                        .map(str::to_owned);
+                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                        append_google_text_content(
+                            &mut content,
+                            is_thought,
+                            fragment,
+                            thought_signature.clone(),
+                        );
+                        if !is_thought && !fragment.is_empty() {
+                            text.push_str(fragment);
+                            on_text(fragment)?;
                         }
                     }
 
@@ -368,6 +386,15 @@ impl GoogleVertexProvider {
                             .cloned()
                             .unwrap_or_else(|| json!({}));
                         let (input, arguments_error) = normalize_tool_call_arguments(value);
+                        let arguments = input.as_object().cloned().unwrap_or_default();
+                        content.push(PiAssistantContent::ToolCall(PiToolCall {
+                            id: id.clone(),
+                            name: name.to_owned(),
+                            arguments,
+                            thought_signature,
+                            namespace: None,
+                            arguments_error: arguments_error.clone(),
+                        }));
                         calls.push(ToolCall {
                             id,
                             name: name.to_owned(),
@@ -402,13 +429,13 @@ impl GoogleVertexProvider {
         let reason = finish_reason
             .as_deref()
             .context("Google Vertex AI stream ended without a finish reason")?;
-        let stop_reason = match reason {
-            "STOP" if calls.is_empty() => "stop",
-            "STOP" => "toolUse",
+        let (stop_reason, error_message) = match reason {
+            "STOP" if calls.is_empty() => ("stop", None),
+            "STOP" => ("toolUse", None),
             // Pi maps both a per-request token limit and Gemini's continuation
             // marker to a completed turn at the length boundary. It does not
             // transparently resume the stream after CONTINUATION.
-            "MAX_TOKENS" | "CONTINUATION" => "length",
+            "MAX_TOKENS" | "CONTINUATION" => ("length", None),
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"
@@ -424,7 +451,7 @@ impl GoogleVertexProvider {
             | "MALFORMED_FUNCTION_CALL"
             | "UNEXPECTED_TOOL_CALL"
             | "TOO_MANY_TOOL_CALLS"
-            | "NO_IMAGE" => bail!("Provider stopped with: {reason}"),
+            | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
             other => bail!("Unhandled stop reason: {other}"),
         };
 
@@ -435,6 +462,12 @@ impl GoogleVertexProvider {
             cost_multiplier: None,
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
+            content,
+            response_model,
+            raw_stop_reason: Some(reason.to_owned()),
+            error_message,
+            // Google reports candidate finishReason, not an explicit endTurn flag.
+            end_turn: None,
             ..Completion::default()
         })
     }

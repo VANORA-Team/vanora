@@ -21,7 +21,10 @@ use crate::{
     ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, normalize_tool_call_arguments,
+    },
     model_catalog::find_model,
 };
 
@@ -162,10 +165,12 @@ impl GoogleGenAiProvider {
 
         let mut text = String::new();
         let mut calls = Vec::new();
+        let mut content = Vec::new();
         let mut seen_ids = HashMap::<String, ()>::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = None;
         let mut response_id = None;
+        let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
         while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
@@ -187,6 +192,13 @@ impl GoogleGenAiProvider {
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
+            if response_model.is_none() {
+                response_model = payload
+                    .get("modelVersion")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned);
+            }
 
             let Some(candidate) = payload
                 .get("candidates")
@@ -203,12 +215,19 @@ impl GoogleGenAiProvider {
             {
                 for part in parts {
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                    // The core Completion type has no reasoning block or thought-signature
-                    // slot, so thought text is omitted; functionCall is still handled below
-                    // because a thought signature may accompany a tool call part.
-                    if !is_thought && let Some(fragment) = part.get("text").and_then(Value::as_str)
-                    {
-                        if !fragment.is_empty() {
+                    let thought_signature = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|signature| !signature.is_empty())
+                        .map(str::to_owned);
+                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                        append_google_text_content(
+                            &mut content,
+                            is_thought,
+                            fragment,
+                            thought_signature.clone(),
+                        );
+                        if !is_thought && !fragment.is_empty() {
                             text.push_str(fragment);
                             on_text(fragment)?;
                         }
@@ -236,6 +255,15 @@ impl GoogleGenAiProvider {
                             .cloned()
                             .unwrap_or_else(|| json!({}));
                         let (input, arguments_error) = normalize_tool_call_arguments(value);
+                        let arguments = input.as_object().cloned().unwrap_or_default();
+                        content.push(PiAssistantContent::ToolCall(PiToolCall {
+                            id: id.clone(),
+                            name: name.to_owned(),
+                            arguments,
+                            thought_signature,
+                            namespace: None,
+                            arguments_error: arguments_error.clone(),
+                        }));
                         calls.push(ToolCall {
                             id,
                             name: name.to_owned(),
@@ -271,14 +299,11 @@ impl GoogleGenAiProvider {
         let reason = finish_reason
             .as_deref()
             .context("Google Generative AI stream ended without a finish reason")?;
-        let stop_reason = match reason {
-            "STOP" => "stop",
+        let (stop_reason, error_message) = match reason {
+            "STOP" => ("stop", None),
             // Pi disables SDK-side continuation. A continuation finish is
             // therefore surfaced as a normal token-limit stop.
-            "MAX_TOKENS" | "CONTINUATION" => "length",
-            // These are the error-producing FinishReason values in Pi's
-            // google-shared adapter. Completion has no error-message field, so
-            // preserve the provider's reason in the returned error.
+            "MAX_TOKENS" | "CONTINUATION" => ("length", None),
             "BLOCKLIST"
             | "PROHIBITED_CONTENT"
             | "SPII"
@@ -294,7 +319,7 @@ impl GoogleGenAiProvider {
             | "MALFORMED_FUNCTION_CALL"
             | "UNEXPECTED_TOOL_CALL"
             | "TOO_MANY_TOOL_CALLS"
-            | "NO_IMAGE" => bail!("Provider stopped with: {reason}"),
+            | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
             other => bail!("Unhandled stop reason: {other}"),
         };
         let stop_reason = if stop_reason == "stop" && !calls.is_empty() {
@@ -310,8 +335,45 @@ impl GoogleGenAiProvider {
             cost_multiplier: None,
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
+            content,
+            response_model,
+            raw_stop_reason: Some(reason.to_owned()),
+            error_message,
+            // Google reports candidate finishReason, not an explicit endTurn flag.
+            end_turn: None,
             ..Completion::default()
         })
+    }
+}
+
+pub(super) fn append_google_text_content(
+    content: &mut Vec<PiAssistantContent>,
+    is_thought: bool,
+    fragment: &str,
+    thought_signature: Option<String>,
+) {
+    match (content.last_mut(), is_thought) {
+        (Some(PiAssistantContent::Thinking(block)), true) => {
+            block.thinking.push_str(fragment);
+            if thought_signature.is_some() {
+                block.thinking_signature = thought_signature;
+            }
+        }
+        (Some(PiAssistantContent::Text(block)), false) => {
+            block.text.push_str(fragment);
+            if thought_signature.is_some() {
+                block.text_signature = thought_signature;
+            }
+        }
+        (_, true) => content.push(PiAssistantContent::Thinking(PiThinkingContent {
+            thinking: fragment.to_owned(),
+            thinking_signature: thought_signature,
+            redacted: None,
+        })),
+        (_, false) => content.push(PiAssistantContent::Text(PiTextContent {
+            text: fragment.to_owned(),
+            text_signature: thought_signature,
+        })),
     }
 }
 
