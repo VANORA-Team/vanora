@@ -221,7 +221,7 @@ fn anthropic_beta_features(headers: &HeaderMap) -> Result<Vec<String>> {
     let mut features = Vec::<String>::new();
     for feature in value
         .split(',')
-        .map(str::trim)
+        .map(anthropic_js_trim)
         .filter(|feature| !feature.is_empty())
     {
         if !features.iter().any(|existing| existing.as_str() == feature) {
@@ -329,7 +329,7 @@ fn anthropic_js_truthy(value: &Value) -> bool {
 
 fn anthropic_reply_message(completion: &Completion, is_oauth_token: bool) -> Option<Value> {
     let mut content = Vec::new();
-    if !completion.text.trim().is_empty() {
+    if !anthropic_js_trim(&completion.text).is_empty() {
         content.push(json!({"type":"text", "text":completion.text}));
     }
     for call in &completion.tool_calls {
@@ -1262,7 +1262,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                     &mut last_wire_message_is_tool_result,
                 );
                 last_wire_message_is_tool_result = false;
-                if !content.trim().is_empty() {
+                if !anthropic_js_trim(content).is_empty() {
                     result.push(json!({"role": "user", "content": content}));
                 }
                 index += 1;
@@ -1276,7 +1276,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                 );
                 last_wire_message_is_tool_result = false;
                 let mut content = Vec::new();
-                if !text.trim().is_empty() {
+                if !anthropic_js_trim(text).is_empty() {
                     content.push(json!({"type": "text", "text": text}));
                 }
                 if content.is_empty() && !images.is_empty() {
@@ -1316,7 +1316,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                     continue;
                 }
                 let mut content = Vec::new();
-                if !text.trim().is_empty() {
+                if !anthropic_js_trim(text).is_empty() {
                     content.push(json!({"type": "text", "text": text}));
                 }
                 for call in tool_calls {
@@ -1906,7 +1906,7 @@ fn append_anthropic_beta(headers: &mut HeaderMap, feature: &str) -> Result<()> {
                 .map(|value| {
                     value
                         .split(',')
-                        .map(str::trim)
+                        .map(anthropic_js_trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
@@ -1923,7 +1923,9 @@ fn append_anthropic_beta(headers: &mut HeaderMap, feature: &str) -> Result<()> {
 fn has_auth_header(headers: Option<&crate::ProviderHeaders>) -> bool {
     headers.is_some_and(|headers| {
         headers.iter().any(|(name, value)| {
-            value.as_ref().is_some_and(|value| !value.trim().is_empty())
+            value
+                .as_ref()
+                .is_some_and(|value| !anthropic_js_trim(value).is_empty())
                 && ["authorization", "x-api-key", "cf-aig-authorization"]
                     .iter()
                     .any(|expected| name.eq_ignore_ascii_case(expected))
@@ -2165,7 +2167,7 @@ fn parse_anthropic_float_prefix(value: &str) -> Option<f64> {
     numeric.parse().ok()
 }
 
-/// Match JavaScript trimming for the whitespace accepted by provider retry headers.
+/// Match ECMAScript's whitespace set used by `String.trim()` and `Number.parseFloat()`.
 fn is_ecmascript_whitespace(character: char) -> bool {
     matches!(
         character,
@@ -2188,6 +2190,10 @@ fn is_ecmascript_whitespace(character: char) -> bool {
     )
 }
 
+fn anthropic_js_trim(value: &str) -> &str {
+    value.trim_matches(is_ecmascript_whitespace)
+}
+
 fn anthropic_backoff_delay(retry_index: u32) -> Duration {
     let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
     let clock_nanos = SystemTime::now()
@@ -2201,7 +2207,7 @@ fn anthropic_backoff_delay(retry_index: u32) -> Duration {
 fn parse_anthropic_retry_date_ms(value: &str) -> Option<f64> {
     // Pi delegates this to Date.parse, which also accepts the obsolete RFC 850
     // and ANSI C asctime forms in addition to IMF-fixdate.
-    let value = value.trim_matches(is_ecmascript_whitespace);
+    let value = anthropic_js_trim(value);
     let (day, month, time, year) = if let Some((_, fields)) = value.split_once(", ") {
         let fields = fields.split_ascii_whitespace().collect::<Vec<_>>();
         if fields.first().is_some_and(|date| date.contains('-')) {
