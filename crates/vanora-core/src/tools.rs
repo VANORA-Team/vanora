@@ -21,6 +21,7 @@ use crate::{
     AgentScope, CancellationToken, ConstrainedSampling, GoalState, InteractionClient,
     InteractionKind, InteractionResponse, PermissionDecision, PermissionMode, StrictSampling,
     SubagentConfig, TodoState,
+    mcp::McpClientManager,
     model::{ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
@@ -67,42 +68,42 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     });
     vec![
         ToolSpec {
-            name: "read",
-            description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.",
+            name: "read".to_owned(),
+            description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
         },
         ToolSpec {
-            name: "grep",
-            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Long lines are shortened.",
+            name: "grep".to_owned(),
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Long lines are shortened.".to_owned(),
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "find",
-            description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.",
+            name: "find".to_owned(),
+            description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "ls",
-            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB.",
+            name: "ls".to_owned(),
+            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "bash",
-            description: "Run a shell command with the working directory as its current directory.",
+            name: "bash".to_owned(),
+            description: "Run a shell command with the working directory as its current directory.".to_owned(),
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
         },
         ToolSpec {
-            name: "process",
-            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.",
+            name: "process".to_owned(),
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -124,30 +125,30 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "edit",
-            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.",
+            name: "edit".to_owned(),
+            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}},"oldText":{"type":"string"},"newText":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"],"oneOf":[{"required":["edits"],"not":{"anyOf":[{"required":["oldText"]},{"required":["newText"]},{"required":["old_text"]},{"required":["new_text"]}]}},{"required":["oldText","newText"],"not":{"required":["edits"]}},{"required":["old_text","new_text"],"not":{"required":["edits"]}}],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
         },
         ToolSpec {
-            name: "write",
-            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories.",
+            name: "write".to_owned(),
+            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
         },
         ToolSpec {
-            name: "ask",
-            description: "Ask the user a question and wait for their answer. Optionally provide choices.",
+            name: "ask".to_owned(),
+            description: "Ask the user a question and wait for their answer. Optionally provide choices.".to_owned(),
             input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "goal",
-            description: "Manage the persistent outcome contract for this session. Set an objective with success criteria, verification surface, and constraints; update progress; inspect it; or complete it with concrete evidence. Pause, resume, or clear only when the user explicitly requests that lifecycle change.",
+            name: "goal".to_owned(),
+            description: "Manage the persistent outcome contract for this session. Set an objective with success criteria, verification surface, and constraints; update progress; inspect it; or complete it with concrete evidence. Pause, resume, or clear only when the user explicitly requests that lifecycle change.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -176,8 +177,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "todo",
-            description: "Manage the session's persistent TODO checklist. Add items with a title and optional details, list all items, update an item's title/details/status, remove an item, or clear the list. Status values are pending, in_progress, completed, and blocked. Keep this checklist for actionable steps; use goal for the overall objective.",
+            name: "todo".to_owned(),
+            description: "Manage the session's persistent TODO checklist. Add items with a title and optional details, list all items, update an item's title/details/status, remove an item, or clear the list. Status values are pending, in_progress, completed, and blocked. Keep this checklist for actionable steps; use goal for the overall objective.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -200,8 +201,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "subagent",
-            description: "List configured subagents, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. A new session cannot start while tasks are running; cancel them and wait for a terminal status first. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.",
+            name: "subagent".to_owned(),
+            description: "List configured subagents, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. A new session cannot start while tasks are running; cancel them and wait for a terminal status first. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -231,8 +232,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
         },
         ToolSpec {
-            name: "codemode",
-            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, and report with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.",
+            name: "codemode".to_owned(),
+            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, and report with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.".to_owned(),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
         },
@@ -249,14 +250,14 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         if name == "subagent" {
             bail!("child agents cannot invoke the subagent tool recursively");
         }
-        if !definitions.iter().any(|tool| tool.name == name) {
+        if !definitions.iter().any(|tool| tool.name == name.as_str()) {
             bail!("subagent definition names an unsupported tool {name:?}");
         }
     }
 
     Ok(definitions
         .into_iter()
-        .filter(|tool| allowed_tools.contains(tool.name))
+        .filter(|tool| allowed_tools.contains(&tool.name))
         .collect())
 }
 
@@ -268,6 +269,7 @@ pub(crate) async fn execute(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
     goal: &mut GoalState,
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
@@ -317,6 +319,7 @@ pub(crate) async fn execute(
                 permission_mode,
                 interaction,
                 session_allowed_tools,
+                mcp,
                 goal,
                 todos,
                 persist_goal,
@@ -351,6 +354,11 @@ pub(crate) async fn execute(
                 },
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
+        }
+        name if name.starts_with("mcp__") => {
+            let mut result = mcp.call_tool(name, &call.input).await;
+            result.content = limit_output(result.content);
+            return result;
         }
         name => Err(anyhow::anyhow!("unknown tool: {name}")),
     };
@@ -417,6 +425,11 @@ async fn authorize(
 }
 
 fn is_side_effecting(call: &ToolCall) -> bool {
+    if call.name.starts_with("mcp__") {
+        // MCP annotations are not yet mapped into Vanora's policy model, so
+        // every external server call fails closed through the permission gate.
+        return true;
+    }
     match call.name.as_str() {
         "bash" | "edit" | "write" | "spawn_subagent" => true,
         // Treat only output inspection as read-only. Fail closed for missing
@@ -964,6 +977,7 @@ async fn run_one_subagent(
     let mut child_goal = GoalState::default();
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
+    let mut child_mcp = McpClientManager::empty(child_root.clone());
     let mut no_persist_message = |_message: &crate::model::Message| Ok(());
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
     let mut no_persist_todos = |_todos: &TodoState| Ok(());
@@ -978,6 +992,7 @@ async fn run_one_subagent(
         permission_mode,
         interaction,
         &mut session_allowed_tools,
+        &mut child_mcp,
         &mut child_goal,
         &mut child_todos,
         config,

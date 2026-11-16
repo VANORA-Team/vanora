@@ -1384,8 +1384,8 @@ fn build_tool_config(
         };
         has_preferred_strict_tools |= strict && is_preferred;
         let mut specification_builder = ToolSpecification::builder()
-            .name(tool.name)
-            .description(tool.description)
+            .name(tool.name.clone())
+            .description(tool.description.clone())
             .input_schema(ToolInputSchema::Json(value_to_document(schema)));
         if strict {
             specification_builder = specification_builder.strict(true);

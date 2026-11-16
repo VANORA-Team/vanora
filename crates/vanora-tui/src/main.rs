@@ -187,6 +187,7 @@ struct SessionSettings {
     agent_project_dir: PathBuf,
     store: vanora_core::SessionStore,
     permission_mode: PermissionModeArg,
+    mcp: vanora_core::McpConfig,
 }
 
 impl SessionSettings {
@@ -204,6 +205,7 @@ impl SessionSettings {
             agent_project_dir: self.agent_project_dir.clone(),
             request_options: self.request_options.clone(),
             permission_mode: self.permission_mode.into(),
+            mcp: self.mcp.clone(),
         }
     }
 
@@ -1384,6 +1386,7 @@ async fn main() -> Result<()> {
             agent_project_dir: project_agent_dir,
             store: store.clone(),
             permission_mode: args.permission_mode,
+            mcp: vanora_core::McpConfig::load_default()?,
         };
         let display_api = args
             .api

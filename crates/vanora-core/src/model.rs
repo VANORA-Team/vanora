@@ -1052,8 +1052,8 @@ fn repair_json_strings(raw: &str) -> String {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub input_schema: Value,
     pub constrained_sampling: Option<crate::ConstrainedSampling>,
 }

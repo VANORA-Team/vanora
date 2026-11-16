@@ -15,7 +15,7 @@ use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
     InteractionClient, PermissionMode, ProviderRequestOptions, SubagentConfig, TodoState,
-    ToolCommandExecutor, ToolWorkspace,
+    ToolCommandExecutor, ToolWorkspace, mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
         PiToolResultMessage, ToolCall, UserInput,
@@ -36,6 +36,7 @@ pub(crate) async fn run_prompt<F>(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -64,6 +65,7 @@ where
         permission_mode,
         interaction,
         session_allowed_tools,
+        mcp,
         goal,
         todos,
         subagent_config,
@@ -93,6 +95,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -122,6 +125,7 @@ where
         permission_mode,
         interaction,
         session_allowed_tools,
+        mcp,
         goal,
         todos,
         subagent_config,
@@ -152,6 +156,7 @@ async fn run_prompt_inner<F>(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -172,7 +177,8 @@ async fn run_prompt_inner<F>(
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
-    let tool_specs = tools::definitions_for(allowed_tools)?;
+    let mut tool_specs = tools::definitions_for(allowed_tools)?;
+    tool_specs.extend(mcp.definitions().iter().cloned());
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -485,6 +491,7 @@ where
                     permission_mode,
                     interaction,
                     session_allowed_tools,
+                    mcp,
                     goal,
                     todos,
                     persist_goal,

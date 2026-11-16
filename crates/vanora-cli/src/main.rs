@@ -518,6 +518,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,
         permission_mode: args.permission_mode,
+        mcp: vanora_core::McpConfig::load_default()?,
     })
 }
 

@@ -619,7 +619,7 @@ impl AnthropicProvider {
             preferred_fallback_schemas.push(can_fallback.then(|| {
                 (
                     if is_oauth_token {
-                        claude_code_tool_name(tool.name)
+                        claude_code_tool_name(&tool.name)
                     } else {
                         tool.name.to_owned()
                     },
@@ -627,7 +627,7 @@ impl AnthropicProvider {
                 )
             }));
             let name = if is_oauth_token {
-                claude_code_tool_name(tool.name)
+                claude_code_tool_name(&tool.name)
             } else {
                 tool.name.to_owned()
             };

@@ -11,6 +11,7 @@ mod codemode;
 pub mod goal;
 pub mod images;
 pub mod interaction;
+mod mcp;
 mod model;
 pub mod model_catalog;
 mod model_config;
@@ -51,6 +52,7 @@ pub use interaction::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse, PermissionDecision,
 };
+pub use mcp::{McpConfig, McpServerConfig};
 pub use model::ImageContent;
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
@@ -650,6 +652,8 @@ pub struct RunConfig {
     pub request_options: ProviderRequestOptions,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
+    /// User-configured MCP stdio servers connected for this session.
+    pub mcp: McpConfig,
 }
 
 /// Provider and discovery settings inherited by native child agents.
@@ -811,6 +815,7 @@ pub struct AgentSession {
     background_subagents: BackgroundSubagentManager,
     request_options: ProviderRequestOptions,
     queue: AgentQueueHandle,
+    mcp: mcp::McpClientManager,
 }
 
 struct Persistence {
@@ -1052,6 +1057,7 @@ impl AgentSession {
         let command_executor = Arc::new(LocalToolCommandExecutor::default());
         let subagent_config = SubagentConfig::from_run_config(&config);
         let provider = subagent_config.provider_client(None)?;
+        let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
         Ok(Self {
             provider,
             tool_dir,
@@ -1069,6 +1075,7 @@ impl AgentSession {
             background_subagents: BackgroundSubagentManager::new(),
             request_options: config.request_options,
             queue: AgentQueueHandle::new(),
+            mcp,
         })
     }
 
@@ -1390,11 +1397,13 @@ impl AgentSession {
                 todos,
                 codemode_store,
                 session_allowed_tools,
+                mcp,
                 subagent_config,
                 background_subagents,
                 request_options,
                 ..
             } = self;
+            mcp.connect().await?;
             let persistence = persistence.as_ref();
             let mut persist = |message: &model::Message| -> Result<()> {
                 if let Some(persistence) = persistence {
@@ -1448,6 +1457,7 @@ impl AgentSession {
                     *permission_mode,
                     interaction.as_ref(),
                     session_allowed_tools,
+                    mcp,
                     goal,
                     todos,
                     subagent_config,

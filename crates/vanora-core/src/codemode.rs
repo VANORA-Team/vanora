@@ -25,6 +25,7 @@ use tokio::{
 use crate::{
     CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig, TodoState,
     ToolCommandExecutor, ToolWorkspace,
+    mcp::McpClientManager,
     model::ToolCall,
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolResult},
@@ -139,6 +140,7 @@ pub(crate) async fn execute(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
     goal: &mut GoalState,
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
@@ -164,10 +166,11 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("codemode source error: {error:#}")),
     };
 
-    let definitions = match tools::definitions_for(allowed_tools) {
+    let mut definitions = match tools::definitions_for(allowed_tools) {
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
+    definitions.extend(mcp.definitions().iter().cloned());
     let manifest = definitions
         .into_iter()
         // Avoid recursive runtimes. Goal and TODO state is persisted by the
@@ -175,9 +178,9 @@ pub(crate) async fn execute(
         // nested call made by this script.
         .filter(|tool| tool.name != "codemode")
         .map(|tool| ToolManifestEntry {
-            name: tool.name,
-            js_name: to_js_identifier(tool.name),
-            description: tool.description,
+            name: tool.name.clone(),
+            js_name: to_js_identifier(&tool.name),
+            description: tool.description.clone(),
         })
         .collect::<Vec<_>>();
     let available = manifest
@@ -284,6 +287,7 @@ pub(crate) async fn execute(
                         permission_mode,
                         interaction,
                         session_allowed_tools,
+                        mcp,
                         goal,
                         todos,
                         persist_goal,

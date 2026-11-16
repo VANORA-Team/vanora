@@ -483,7 +483,7 @@ impl OpenAiCompletionsProvider {
         let tool_definitions = tools
             .iter()
             .map(|tool| {
-                if let Some(grammar) = grammar_tools.get(tool.name) {
+                if let Some(grammar) = grammar_tools.get(&tool.name) {
                     return Ok(json!({
                         "type": "custom",
                         "custom": {
