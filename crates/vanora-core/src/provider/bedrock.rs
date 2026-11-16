@@ -483,8 +483,8 @@ async fn build_client(
     // AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY still take precedence. Preserve
     // the distinction instead of treating every profile source as explicit.
     let configured_profile = selected_profile.clone().or_else(|| read_env("AWS_PROFILE"));
-    let (endpoint, region) =
-        resolve_endpoint_and_region(provider, configured_profile.is_some(), options);
+    let has_ambient_profile = env::var("AWS_PROFILE").is_ok_and(|profile| !profile.is_empty());
+    let (endpoint, region) = resolve_endpoint_and_region(provider, has_ambient_profile, options);
 
     let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
     if let Some(profile) = configured_profile.as_deref() {
@@ -561,17 +561,17 @@ async fn build_client(
 
 fn resolve_endpoint_and_region(
     provider: &BedrockProvider,
-    has_profile: bool,
+    has_ambient_profile: bool,
     options: &ProviderRequestOptions,
 ) -> (Option<String>, Option<String>) {
     let model_region = region_from_model_arn(&provider.model);
-    let configured_region = model_region
-        .or_else(|| nonempty(options.region.as_deref()))
+    let configured_region = nonempty(options.region.as_deref())
         .or_else(|| explicit_provider_env_value(options, "AWS_REGION"))
         .or_else(|| explicit_provider_env_value(options, "AWS_DEFAULT_REGION"))
         .or_else(|| nonempty(provider.region.as_deref()))
         .or_else(|| read_env("AWS_REGION"))
         .or_else(|| read_env("AWS_DEFAULT_REGION"));
+    let region = model_region.or_else(|| configured_region.clone());
     let endpoint_region = provider
         .endpoint
         .as_deref()
@@ -581,8 +581,8 @@ fn resolve_endpoint_and_region(
         Some(endpoint) if endpoint_region.is_none() => {
             // A custom/VPC endpoint should remain pinned even when a region or
             // profile is selected for signing and credential resolution.
-            let region = configured_region.or_else(|| {
-                if has_profile {
+            let region = region.or_else(|| {
+                if has_ambient_profile {
                     None
                 } else {
                     Some("us-east-1".to_owned())
@@ -590,13 +590,13 @@ fn resolve_endpoint_and_region(
             });
             (Some(endpoint.to_owned()), region)
         }
-        Some(endpoint) if configured_region.is_none() && !has_profile => {
-            (Some(endpoint.to_owned()), endpoint_region)
+        Some(endpoint) if configured_region.is_none() && !has_ambient_profile => {
+            (Some(endpoint.to_owned()), region.or(endpoint_region))
         }
-        Some(_) => (None, configured_region),
+        Some(_) => (None, region),
         None => {
-            let region = configured_region.or_else(|| {
-                if has_profile {
+            let region = region.or_else(|| {
+                if has_ambient_profile {
                     None
                 } else {
                     Some("us-east-1".to_owned())
@@ -666,9 +666,9 @@ fn bedrock_messages(
                 index += 1;
             }
             Message::UserWithImages { text, images } => {
-                let text_block_count = if text.trim().is_empty() { 0 } else { 1 };
+                let text_block_count = if is_ecmascript_blank(text) { 0 } else { 1 };
                 let mut content = Vec::with_capacity(images.len() + text_block_count);
-                if !text.trim().is_empty() {
+                if !is_ecmascript_blank(text) {
                     content.push(ContentBlock::Text(text.clone()));
                 }
                 if supports_images {
@@ -713,7 +713,7 @@ fn bedrock_messages(
                 text, tool_calls, ..
             } => {
                 let mut content = Vec::new();
-                if !text.trim().is_empty() {
+                if !is_ecmascript_blank(text) {
                     content.push(ContentBlock::Text(text.clone()));
                 }
                 for call in tool_calls {
@@ -1728,11 +1728,10 @@ fn model_match_candidates(values: &[&str]) -> Vec<String> {
 }
 
 fn is_anthropic_claude_model(model_id: &str, model: Option<&ModelRecord>) -> bool {
-    model_matches(
-        model_id,
-        model.map_or("", |record| record.name.as_str()),
-        "claude",
-    )
+    let model_id = model_id.to_ascii_lowercase();
+    model_id.contains("anthropic.claude")
+        || model_id.contains("anthropic/claude")
+        || model.is_some_and(|record| record.name.to_ascii_lowercase().contains("claude"))
 }
 
 fn supports_adaptive_thinking(model_id: &str, model_name: &str) -> bool {
@@ -1850,11 +1849,15 @@ fn value_to_document(value: Value) -> Document {
 }
 
 fn required_text(content: &str) -> String {
-    if content.trim().is_empty() {
+    if is_ecmascript_blank(content) {
         EMPTY_TEXT_PLACEHOLDER.to_owned()
     } else {
         content.to_owned()
     }
+}
+
+fn is_ecmascript_blank(text: &str) -> bool {
+    text.chars().all(is_ecmascript_whitespace)
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
