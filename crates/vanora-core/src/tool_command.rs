@@ -5,10 +5,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    process::Stdio,
+    process::{Output, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,13 +18,14 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
     sync::{Mutex, Notify, mpsc},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 use crate::tool_fs::ToolPath;
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 32;
+const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
 
 /// Boxed future used to keep ToolCommandExecutor object-safe.
 pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -128,7 +129,7 @@ pub trait ToolCommandExecutor: Send + Sync {
 /// sessions.
 #[derive(Default)]
 pub struct LocalToolCommandExecutor {
-    sessions: Mutex<HashMap<String, Arc<LocalCommandSession>>>,
+    sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     next_session_id: AtomicU64,
 }
 
@@ -141,16 +142,21 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             let mut command = shell_command(&request.command);
             command
                 .current_dir(local_path(&request.working_directory))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            let output = timeout(request.timeout, command.output())
+            let mut child = command.spawn().context("start shell command")?;
+            let mut termination_guard = ChildTerminationGuard::new(child.id());
+            let output = timeout(request.timeout, collect_child_output(&mut child))
                 .await
                 .with_context(|| {
                     format!(
                         "shell command exceeded the {} second timeout",
                         request.timeout.as_secs()
                     )
-                })?
-                .context("start shell command")?;
+                })??;
+            termination_guard.disarm();
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
                 stderr: output.stderr,
@@ -164,55 +170,65 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
-            let mut sessions = self.sessions.lock().await;
-            sessions.retain(|_, session| match session.state.try_lock() {
-                Ok(state) => {
-                    state.exit_code.is_none()
-                        || state.has_buffered_output()
-                        || state.readers_remaining > 0
+            let (id, session, stdout, stderr, child, terminate_rx) = {
+                let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                sessions.retain(|_, session| match session.state.try_lock() {
+                    Ok(state) => {
+                        state.exit_code.is_none()
+                            || state.has_buffered_output()
+                            || state.readers_remaining > 0
+                    }
+                    Err(_) => true,
+                });
+                if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                    bail!("at most {MAX_ACTIVE_SESSIONS} command sessions can be retained at once");
                 }
-                Err(_) => true,
-            });
-            if sessions.len() >= MAX_ACTIVE_SESSIONS {
-                bail!("at most {MAX_ACTIVE_SESSIONS} command sessions can be retained at once");
-            }
 
-            let id = format!(
-                "cmd-{}-{}",
-                std::process::id(),
-                self.next_session_id.fetch_add(1, Ordering::Relaxed)
-            );
-            let mut command = shell_command(&request.command);
-            command
-                .current_dir(local_path(&request.working_directory))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = command.spawn().context("start persistent command")?;
-            let stdin = child
-                .stdin
-                .take()
-                .context("capture persistent command standard input")?;
-            let stdout = child
-                .stdout
-                .take()
-                .context("capture persistent command standard output")?;
-            let stderr = child
-                .stderr
-                .take()
-                .context("capture persistent command standard error")?;
-            let (terminate, terminate_rx) = mpsc::unbounded_channel();
-            let session = Arc::new(LocalCommandSession::new(stdin, terminate));
-            sessions.insert(id.clone(), Arc::clone(&session));
-            drop(sessions);
+                let id = format!(
+                    "cmd-{}-{}",
+                    std::process::id(),
+                    self.next_session_id.fetch_add(1, Ordering::Relaxed)
+                );
+                let mut command = shell_command(&request.command);
+                command
+                    .current_dir(local_path(&request.working_directory))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let mut child = command.spawn().context("start persistent command")?;
+                let process_id = child.id();
+                let stdin = child
+                    .stdin
+                    .take()
+                    .context("capture persistent command standard input")?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .context("capture persistent command standard output")?;
+                let stderr = child
+                    .stderr
+                    .take()
+                    .context("capture persistent command standard error")?;
+                let (terminate, terminate_rx) = mpsc::unbounded_channel();
+                let session = Arc::new(LocalCommandSession::new(stdin, terminate, process_id));
+                sessions.insert(id.clone(), Arc::clone(&session));
+                (id, session, stdout, stderr, child, terminate_rx)
+            };
 
             spawn_reader(stdout, Arc::clone(&session), OutputStream::Stdout);
             spawn_reader(stderr, Arc::clone(&session), OutputStream::Stderr);
             spawn_child_waiter(child, Arc::clone(&session), terminate_rx);
+            let mut start_guard = StartedSessionGuard::new(
+                id.clone(),
+                Arc::clone(&session),
+                Arc::clone(&self.sessions),
+            );
 
             wait_for_session_output(&session, request.initial_wait).await;
-            Ok(snapshot(&id, &session).await)
+            let snapshot = snapshot(&id, &session).await;
+            start_guard.disarm();
+            Ok(snapshot)
         })
     }
 
@@ -270,7 +286,7 @@ impl LocalToolCommandExecutor {
     async fn get_session(&self, id: &str) -> Result<Arc<LocalCommandSession>> {
         self.sessions
             .lock()
-            .await
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .cloned()
             .with_context(|| format!("unknown or expired command session {id:?}"))
@@ -279,9 +295,65 @@ impl LocalToolCommandExecutor {
 
 impl Drop for LocalToolCommandExecutor {
     fn drop(&mut self) {
-        for session in self.sessions.get_mut().values() {
-            let _ = session.terminate.send(());
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        for session in sessions.values() {
+            session.terminate_process_tree();
         }
+    }
+}
+
+/// A process started for a tool call must not outlive the call if cancellation
+/// drops `start_session` before it can return the session ID to the model.
+struct StartedSessionGuard {
+    id: String,
+    session: Arc<LocalCommandSession>,
+    sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
+    armed: bool,
+}
+
+impl StartedSessionGuard {
+    fn new(
+        id: String,
+        session: Arc<LocalCommandSession>,
+        sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
+    ) -> Self {
+        Self {
+            id,
+            session,
+            sessions,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartedSessionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+
+        self.session.terminate_abandoned_process_tree();
+        let id = self.id.clone();
+        let session = Arc::clone(&self.session);
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        remove_started_session(&mut sessions, &id, &session);
+    }
+}
+
+fn remove_started_session(
+    sessions: &mut HashMap<String, Arc<LocalCommandSession>>,
+    id: &str,
+    session: &Arc<LocalCommandSession>,
+) {
+    if sessions
+        .get(id)
+        .is_some_and(|registered| Arc::ptr_eq(registered, session))
+    {
+        sessions.remove(id);
     }
 }
 
@@ -290,6 +362,8 @@ struct LocalCommandSession {
     state: Mutex<LocalCommandSessionState>,
     notify: Notify,
     terminate: mpsc::UnboundedSender<()>,
+    process_id: Option<u32>,
+    child_running: AtomicBool,
 }
 
 struct LocalCommandSessionState {
@@ -308,7 +382,11 @@ impl LocalCommandSessionState {
 }
 
 impl LocalCommandSession {
-    fn new(stdin: ChildStdin, terminate: mpsc::UnboundedSender<()>) -> Self {
+    fn new(
+        stdin: ChildStdin,
+        terminate: mpsc::UnboundedSender<()>,
+        process_id: Option<u32>,
+    ) -> Self {
         Self {
             stdin: Mutex::new(Some(stdin)),
             state: Mutex::new(LocalCommandSessionState {
@@ -321,7 +399,25 @@ impl LocalCommandSession {
             }),
             notify: Notify::new(),
             terminate,
+            process_id,
+            child_running: AtomicBool::new(true),
         }
+    }
+
+    fn terminate_process_tree(&self) {
+        if !self.child_running.load(Ordering::Acquire) {
+            return;
+        }
+        self.terminate_abandoned_process_tree();
+    }
+
+    fn terminate_abandoned_process_tree(&self) {
+        if let Some(process_id) = self.process_id
+            && terminate_process_tree(process_id)
+        {
+            return;
+        }
+        let _ = self.terminate.send(());
     }
 }
 
@@ -379,16 +475,168 @@ fn spawn_child_waiter(
                 status = child.wait() => break status,
                 signal = terminate_rx.recv() => {
                     if signal.is_some() {
-                        let _ = child.start_kill();
+                        terminate_child_tree(&mut child);
                     }
                 }
             }
         };
+        session.child_running.store(false, Ordering::Release);
         let mut state = session.state.lock().await;
         state.exit_code = Some(status.ok().and_then(|status| status.code()));
         drop(state);
         session.notify.notify_waiters();
     });
+}
+
+async fn collect_child_output(child: &mut Child) -> Result<Output> {
+    let mut stdout_reader = child
+        .stdout
+        .take()
+        .context("capture shell command standard output")?;
+    let mut stderr_reader = child
+        .stderr
+        .take()
+        .context("capture shell command standard error")?;
+    let wait = child.wait();
+    tokio::pin!(wait);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_buffer = [0_u8; 8192];
+    let mut stderr_buffer = [0_u8; 8192];
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut status = None;
+    let mut output_idle_deadline = None;
+
+    loop {
+        if status.is_some() && !stdout_open && !stderr_open {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            result = &mut wait, if status.is_none() => {
+                status = Some(result.context("wait for shell command")?);
+                output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
+            }
+            read = stdout_reader.read(&mut stdout_buffer), if stdout_open => {
+                match read {
+                    Ok(0) => stdout_open = false,
+                    Ok(read) => {
+                        stdout.extend_from_slice(&stdout_buffer[..read]);
+                        if status.is_some() {
+                            output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
+                        }
+                    }
+                    Err(error) => return Err(error).context("read shell command standard output"),
+                }
+            }
+            read = stderr_reader.read(&mut stderr_buffer), if stderr_open => {
+                match read {
+                    Ok(0) => stderr_open = false,
+                    Ok(read) => {
+                        stderr.extend_from_slice(&stderr_buffer[..read]);
+                        if status.is_some() {
+                            output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
+                        }
+                    }
+                    Err(error) => return Err(error).context("read shell command standard error"),
+                }
+            }
+            _ = wait_for_output_idle(output_idle_deadline), if status.is_some() => break,
+        }
+    }
+
+    Ok(Output {
+        stdout,
+        stderr,
+        status: status.context("shell command exited without a status")?,
+    })
+}
+
+async fn wait_for_output_idle(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+struct ChildTerminationGuard {
+    process_id: Option<u32>,
+    armed: bool,
+}
+
+impl ChildTerminationGuard {
+    fn new(process_id: Option<u32>) -> Self {
+        Self {
+            process_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildTerminationGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(process_id) = self.process_id
+        {
+            terminate_process_tree(process_id);
+        }
+    }
+}
+
+fn terminate_child_tree(child: &mut Child) {
+    if let Some(process_id) = child.id()
+        && terminate_process_tree(process_id)
+    {
+        return;
+    }
+    let _ = child.start_kill();
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(process_id: u32) -> bool {
+    let Ok(process_group_id) = i32::try_from(process_id) else {
+        return false;
+    };
+
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    // Every shell is spawned into a fresh process group, so this only reaches
+    // the command and descendants created by that shell.
+    unsafe { kill(-process_group_id, 9) == 0 }
+}
+
+#[cfg(windows)]
+fn terminate_process_tree(process_id: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let executable = PathBuf::from(system_root)
+        .join("System32")
+        .join("taskkill.exe");
+    let process_id = process_id.to_string();
+    std::process::Command::new(executable)
+        .args(["/F", "/T", "/PID", &process_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_process_tree(_process_id: u32) -> bool {
+    false
 }
 
 async fn wait_for_session_output(session: &LocalCommandSession, wait: Duration) {
@@ -462,6 +710,7 @@ fn local_path(path: &ToolPath) -> PathBuf {
 fn shell_command(command: &str) -> Command {
     let mut process = Command::new("bash");
     process.arg("-lc").arg(command);
+    configure_process_group(&mut process);
     process
 }
 
@@ -469,5 +718,15 @@ fn shell_command(command: &str) -> Command {
 fn shell_command(command: &str) -> Command {
     let mut process = Command::new("powershell");
     process.arg("-NoProfile").arg("-Command").arg(command);
+    configure_process_group(&mut process);
     process
 }
+
+#[cfg(unix)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.as_std_mut().process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_command: &mut Command) {}
