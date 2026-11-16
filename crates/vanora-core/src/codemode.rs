@@ -227,6 +227,7 @@ pub(crate) async fn execute(
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
 ) -> ToolResult {
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
@@ -384,6 +385,7 @@ pub(crate) async fn execute(
                         background_subagents,
                         cancellation,
                         allowed_tools,
+                        model_image_resize,
                         &mut nested_execution_started_at,
                     )) => result,
                 };

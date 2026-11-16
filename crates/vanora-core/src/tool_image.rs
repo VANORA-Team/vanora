@@ -14,6 +14,55 @@ const MAX_IMAGE_WIDTH: u32 = 2_000;
 const MAX_IMAGE_HEIGHT: u32 = 2_000;
 const MAX_BASE64_IMAGE_BYTES: usize = 9 * 1024 * 1024 / 2;
 const MAX_DECODED_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_JPEG_QUALITY: u8 = 80;
+
+#[derive(Clone, Copy)]
+struct ImageResizeOptions {
+    max_width: u32,
+    max_height: u32,
+    max_base64_bytes: usize,
+    jpeg_quality: u8,
+}
+
+impl ImageResizeOptions {
+    fn from_model_options(options: Option<&crate::ModelImageResizeOptions>) -> Self {
+        let Some(options) = options else {
+            return Self::default();
+        };
+        Self {
+            max_width: options
+                .max_width
+                .filter(|width| *width > 0)
+                .map(|width| u32::try_from(width).unwrap_or(u32::MAX))
+                .unwrap_or(MAX_IMAGE_WIDTH),
+            max_height: options
+                .max_height
+                .filter(|height| *height > 0)
+                .map(|height| u32::try_from(height).unwrap_or(u32::MAX))
+                .unwrap_or(MAX_IMAGE_HEIGHT),
+            max_base64_bytes: options
+                .max_bytes
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX))
+                .unwrap_or(MAX_BASE64_IMAGE_BYTES),
+            jpeg_quality: options
+                .jpeg_quality
+                .filter(|quality| (1..=100).contains(quality))
+                .unwrap_or(DEFAULT_JPEG_QUALITY),
+        }
+    }
+}
+
+impl Default for ImageResizeOptions {
+    fn default() -> Self {
+        Self {
+            max_width: MAX_IMAGE_WIDTH,
+            max_height: MAX_IMAGE_HEIGHT,
+            max_base64_bytes: MAX_BASE64_IMAGE_BYTES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+        }
+    }
+}
 
 pub(crate) struct ProcessedImage {
     pub data: String,
@@ -48,6 +97,16 @@ pub(crate) fn detect_supported_image_mime_type(bytes: &[u8]) -> Option<&'static 
 
 /// Decode, resize, and encode an image to Pi's default inline provider limits.
 pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedImage> {
+    process_image_with_options(bytes, mime_type, None)
+}
+
+/// Decode, resize, and encode an image using the current model's optional resize overrides.
+pub(crate) fn process_image_with_options(
+    bytes: &[u8],
+    mime_type: &str,
+    model_options: Option<&crate::ModelImageResizeOptions>,
+) -> Result<ProcessedImage> {
+    let resize_options = ImageResizeOptions::from_model_options(model_options);
     let format = match mime_type {
         "image/jpeg" => ImageFormat::Jpeg,
         "image/png" => ImageFormat::Png,
@@ -87,9 +146,9 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
 
     let original_base64_size = base64_len(bytes.len());
     if mime_type != "image/bmp"
-        && original_width <= MAX_IMAGE_WIDTH
-        && original_height <= MAX_IMAGE_HEIGHT
-        && original_base64_size < MAX_BASE64_IMAGE_BYTES
+        && original_width <= resize_options.max_width
+        && original_height <= resize_options.max_height
+        && original_base64_size < resize_options.max_base64_bytes
     {
         return Ok(ProcessedImage {
             data: STANDARD.encode(bytes),
@@ -103,8 +162,8 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
         hints.push("[Image converted from image/bmp to image/png.]".to_owned());
     }
 
-    let scale = (MAX_IMAGE_WIDTH as f64 / original_width as f64)
-        .min(MAX_IMAGE_HEIGHT as f64 / original_height as f64)
+    let scale = (resize_options.max_width as f64 / original_width as f64)
+        .min(resize_options.max_height as f64 / original_height as f64)
         .min(1.0);
     let mut width = ((original_width as f64 * scale).round() as u32).max(1);
     let mut height = ((original_height as f64 * scale).round() as u32).max(1);
@@ -114,7 +173,8 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
         let png = encode_png(&resized).context("encode resized image as PNG")?;
         let mut candidates = Vec::new();
         if !decoded.color().has_alpha() {
-            let jpeg = encode_jpeg(&resized, 80).context("encode resized image as JPEG")?;
+            let jpeg = encode_jpeg(&resized, resize_options.jpeg_quality)
+                .context("encode resized image as JPEG")?;
             if base64_len(jpeg.len()) < base64_len(png.len()) {
                 candidates.push(("image/jpeg", jpeg));
                 candidates.push(("image/png", png));
@@ -122,7 +182,10 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
                 candidates.push(("image/png", png));
                 candidates.push(("image/jpeg", jpeg));
             }
-            for quality in [85, 70, 55, 40] {
+            for quality in [85, 70, 55, 40]
+                .into_iter()
+                .filter(|quality| *quality != resize_options.jpeg_quality)
+            {
                 candidates.push((
                     "image/jpeg",
                     encode_jpeg(&resized, quality).context("encode resized image as JPEG")?,
@@ -134,7 +197,7 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
 
         if let Some((mime_type, encoded)) = candidates
             .into_iter()
-            .find(|(_, encoded)| base64_len(encoded.len()) < MAX_BASE64_IMAGE_BYTES)
+            .find(|(_, encoded)| base64_len(encoded.len()) < resize_options.max_base64_bytes)
         {
             if width != original_width || height != original_height {
                 hints.push(format!(

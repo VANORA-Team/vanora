@@ -184,6 +184,7 @@ pub(crate) struct ProviderClient {
     model_cost: Option<ModelCost>,
     model_reasoning: bool,
     model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
     model_sampling_params: Option<SamplingParams>,
     model_sampling_params_by_thinking_level: Option<BTreeMap<String, SamplingParams>>,
     provider_id: String,
@@ -304,6 +305,11 @@ impl ProviderClient {
         let model_thinking_level_map = model_record
             .as_ref()
             .and_then(|record| record.thinking_level_map.clone());
+        let model_image_resize = model_record
+            .as_ref()
+            .and_then(|record| record.input_limits.as_ref())
+            .and_then(|limits| limits.images.as_ref())
+            .and_then(|images| images.resize.clone());
         let model_sampling_params = model_record
             .as_ref()
             .and_then(|record| sampling_params_from_value(record.extra.get("samplingParams")));
@@ -505,6 +511,7 @@ impl ProviderClient {
             model_cost,
             model_reasoning,
             model_thinking_level_map,
+            model_image_resize,
             model_sampling_params,
             model_sampling_params_by_thinking_level,
             provider_id: kind.id().to_owned(),
@@ -570,6 +577,12 @@ impl ProviderClient {
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
         (&self.provider_id, self.api.as_str(), &self.model)
+    }
+
+    pub(crate) fn model_image_resize(
+        &self,
+    ) -> Option<&crate::model_catalog::ModelImageResizeOptions> {
+        self.model_image_resize.as_ref()
     }
 
     /// Run the provider's native server-side context compaction, if it has one.

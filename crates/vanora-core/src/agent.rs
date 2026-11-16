@@ -1140,6 +1140,7 @@ where
                     background_subagents,
                     cancellation,
                     allowed_tools,
+                    provider.model_image_resize(),
                     &mut tool_execution_started_at,
                 ) => Some(result),
             };

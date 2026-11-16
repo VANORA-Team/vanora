@@ -306,6 +306,7 @@ pub(crate) async fn execute(
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
     execution_started_at: &mut Option<Instant>,
 ) -> ToolResult {
     *execution_started_at = None;
@@ -338,7 +339,7 @@ pub(crate) async fn execute(
     *execution_started_at = Some(Instant::now());
 
     if call.name == "read" {
-        return match read_file(&call.input, workspace, cancellation).await {
+        return match read_file(&call.input, workspace, model_image_resize, cancellation).await {
             Ok(output) => ToolResult {
                 content: limit_output(output.content),
                 is_error: false,
@@ -379,6 +380,7 @@ pub(crate) async fn execute(
                 background_subagents,
                 cancellation,
                 allowed_tools,
+                model_image_resize,
             ))
             .await;
         }
@@ -1246,6 +1248,7 @@ impl ReadFileOutput {
 async fn read_file(
     input: &Value,
     workspace: &ToolWorkspace,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
     cancellation: &CancellationToken,
 ) -> Result<ReadFileOutput> {
     let path_arg = string_arg(input, "path")?;
@@ -1298,7 +1301,15 @@ async fn read_file(
     }
     let sniffed_bytes = &sniff_buffer[..sniffed_bytes];
     if let Some(mime_type) = crate::tool_image::detect_supported_image_mime_type(sniffed_bytes) {
-        return read_image_file(reader, sniffed_bytes, remaining, mime_type, cancellation).await;
+        return read_image_file(
+            reader,
+            sniffed_bytes,
+            remaining,
+            mime_type,
+            model_image_resize,
+            cancellation,
+        )
+        .await;
     }
 
     let mut buffer = vec![0; 64 * 1024];
@@ -1385,6 +1396,7 @@ async fn read_image_file(
     sniffed_bytes: &[u8],
     mut remaining: Option<u64>,
     mime_type: &str,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
     cancellation: &CancellationToken,
 ) -> Result<ReadFileOutput> {
     let mut bytes = Vec::with_capacity(sniffed_bytes.len().min(MAX_READ_IMAGE_SOURCE_BYTES));
@@ -1433,10 +1445,16 @@ async fn read_image_file(
     }
 
     let mime_type = mime_type.to_owned();
-    let processed =
-        tokio::task::spawn_blocking(move || crate::tool_image::process_image(&bytes, &mime_type))
-            .await
-            .context("image processing task failed")?;
+    let model_image_resize = model_image_resize.cloned();
+    let processed = tokio::task::spawn_blocking(move || {
+        crate::tool_image::process_image_with_options(
+            &bytes,
+            &mime_type,
+            model_image_resize.as_ref(),
+        )
+    })
+    .await
+    .context("image processing task failed")?;
     match processed {
         Ok(image) => {
             let mut text = format!("Read image file [{}]", image.mime_type);
