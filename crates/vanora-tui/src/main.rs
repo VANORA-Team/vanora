@@ -5,7 +5,7 @@
 //! conversation open until the user closes the screen.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     env,
     io::{self, IsTerminal, Write},
     path::PathBuf,
@@ -25,7 +25,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, PermissionMode,
-    ProviderApi, ProviderKind, RunConfig, TodoState, TodoStatus, all_providers,
+    ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, TodoState, TodoStatus,
+    all_providers,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -145,6 +146,7 @@ struct SessionSettings {
     api: Option<ProviderApi>,
     model: String,
     api_key: String,
+    request_options: ProviderRequestOptions,
     base_url: Option<String>,
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
@@ -168,7 +170,7 @@ impl SessionSettings {
             tool_dir: self.tool_dir.clone(),
             agent_user_dir: self.agent_user_dir.clone(),
             agent_project_dir: self.agent_project_dir.clone(),
-            request_options: vanora_core::ProviderRequestOptions::default(),
+            request_options: self.request_options.clone(),
             permission_mode: self.permission_mode.into(),
         }
     }
@@ -981,14 +983,16 @@ async fn main() -> Result<()> {
             .model
             .clone()
             .context("provide --model when running a local session")?;
+        let (api_key, request_options) =
+            provider_auth(provider, args.api_key.clone(), args.base_url.as_deref()).await?;
         let store = vanora_core::SessionStore::project(&args.tool_dir);
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
             provider,
             api: args.api,
             model: model.clone(),
-            api_key: provider_api_key(provider, args.api_key.clone(), args.base_url.as_deref())
-                .await?,
+            api_key,
+            request_options,
             base_url: args.base_url.clone(),
             google_cloud_project: args
                 .google_cloud_project
@@ -3298,32 +3302,49 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
-async fn provider_api_key(
+async fn provider_auth(
     provider: ProviderKind,
     explicit: Option<String>,
     base_url: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, ProviderRequestOptions)> {
+    let mut request_options = ProviderRequestOptions::default();
     if let Some(value) = explicit {
-        return Ok(value);
+        return Ok((value, request_options));
     }
     if let Some(value) =
         vanora_core::resolve_pi_credential_token_for_gateway(provider.id(), base_url).await?
     {
-        return Ok(value);
+        return Ok((value, request_options));
+    }
+    if provider.id() == "anthropic"
+        && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    {
+        request_options.headers = Some(BTreeMap::from([(
+            "authorization".to_owned(),
+            Some(format!("Bearer {auth_token}")),
+        )]));
+        return Ok((String::new(), request_options));
     }
     // Use the environment names already declared by the provider catalog.
     // Providers that authenticate through ambient cloud credentials may have
     // no API-key environment names, so an empty key is passed through for the
     // core adapter to validate against the selected API.
     for variable in provider.api_key_env() {
+        // This variable uses Bearer authentication and must never enter the
+        // Anthropic adapter's api_key path (which sends x-api-key).
+        if provider.id() == "anthropic" && *variable == "ANTHROPIC_AUTH_TOKEN" {
+            continue;
+        }
         if let Ok(value) = env::var(variable) {
-            return Ok(value);
+            return Ok((value, request_options));
         }
     }
     if let Ok(value) = env::var("VANORA_API_KEY") {
-        return Ok(value);
+        return Ok((value, request_options));
     }
-    Ok(String::new())
+    Ok((String::new(), request_options))
 }
 
 fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {
