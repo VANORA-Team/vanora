@@ -2020,9 +2020,10 @@ impl PartialToolCall {
             &self.arguments
         };
         let input = parse_tool_input(arguments).context("parse Bedrock tool call arguments")?;
-        if !input.is_object() {
-            bail!("Bedrock tool call arguments must be a JSON object");
-        }
+        // Pi's parseToolCallArguments keeps a non-object call with empty
+        // arguments and attaches an argumentsError. The shared Rust ToolCall
+        // has no diagnostic field, so preserve the call and its fallback value.
+        let input = if input.is_object() { input } else { json!({}) };
         Ok(ToolCall {
             id: self.id,
             name: self.name,
