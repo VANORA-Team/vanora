@@ -22,8 +22,8 @@ use crate::{
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
     model::{
-        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
-        ToolCall, ToolSpec, normalize_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessage, PiTextContent,
+        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, normalize_tool_call_arguments,
     },
     model_catalog::find_model,
 };
@@ -80,7 +80,13 @@ impl GoogleGenAiProvider {
                 .iter()
                 .any(|modality| modality == "image")
         });
-        let contents = google_contents(messages, &self.model, supports_images)?;
+        let contents = google_contents(
+            messages,
+            &self.provider,
+            "google-generative-ai",
+            &self.model,
+            supports_images,
+        )?;
         let mut config = Map::new();
         if !system.is_empty() {
             config.insert(
@@ -1617,13 +1623,16 @@ fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// Convert the simplified core transcript to Gemini Content objects.
-///
-/// Pi's TypeScript adapter also handles multimodal tool results, thought
-/// signatures, cross-model thought filtering, and model-specific tool ID
-/// replay. The Rust Message type carries user images, but tool results remain
-/// text-only, so this conversion preserves the available content.
-fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> Result<Vec<Value>> {
+/// Convert the core transcript to Gemini Content objects. Assistant replay
+/// keeps ordered rich parts and applies Pi's same-source signature rules.
+/// Tool results remain text-only in the current Rust message representation.
+fn google_contents(
+    messages: &[Message],
+    provider: &str,
+    api: &str,
+    model: &str,
+    supports_images: bool,
+) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
     let include_tool_ids = requires_tool_call_id(model);
@@ -1689,6 +1698,7 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
                 text,
                 tool_calls,
                 stop_reason,
+                replay,
                 ..
             } => {
                 append_missing_tool_results(
@@ -1707,33 +1717,18 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
                     continue;
                 }
 
-                let mut parts = Vec::new();
-                if !text.trim().is_empty() {
-                    parts.push(json!({"text": text}));
-                }
-                for call in tool_calls {
-                    let wire_id = if include_tool_ids {
-                        normalize_tool_call_id(&call.id)
-                    } else {
-                        call.id.clone()
-                    };
-                    normalized_ids.insert(call.id.clone(), wire_id.clone());
-                    tool_names.insert(call.id.clone(), call.name.clone());
-                    pending_tool_calls.push((call.id.clone(), call.name.clone()));
-                    let args = if call.input.is_null() {
-                        json!({})
-                    } else {
-                        call.input.clone()
-                    };
-                    let mut function_call = json!({
-                        "name": call.name,
-                        "args": args,
-                    });
-                    if include_tool_ids {
-                        function_call["id"] = json!(wire_id);
-                    }
-                    parts.push(json!({"functionCall": function_call}));
-                }
+                let parts = google_assistant_parts(
+                    replay.as_ref(),
+                    text,
+                    tool_calls,
+                    provider,
+                    api,
+                    model,
+                    include_tool_ids,
+                    &mut normalized_ids,
+                    &mut tool_names,
+                    &mut pending_tool_calls,
+                );
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
@@ -1779,6 +1774,167 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
         &normalized_ids,
     );
     Ok(contents)
+}
+
+/// Convert rich assistant history to Gemini parts while applying Pi's
+/// provider/API/model signature boundary and retaining legacy session support.
+pub(super) fn google_assistant_parts(
+    replay: Option<&PiAssistantMessage>,
+    text: &str,
+    tool_calls: &[ToolCall],
+    provider: &str,
+    api: &str,
+    model: &str,
+    include_tool_ids: bool,
+    normalized_ids: &mut HashMap<String, String>,
+    tool_names: &mut HashMap<String, String>,
+    pending_tool_calls: &mut Vec<(String, String)>,
+) -> Vec<Value> {
+    let content = google_replay_content(replay, text, tool_calls, provider, api, model);
+    let same_source = replay.is_some_and(|replay| {
+        replay.provider == provider && replay.api == api && replay.model == model
+    });
+    let mut parts = Vec::with_capacity(content.len());
+    for block in content {
+        match block {
+            PiAssistantContent::Text(block) => {
+                if block.text.trim().is_empty() && block.text_signature.is_none() {
+                    continue;
+                }
+                let mut part = json!({"text": block.text});
+                if let Some(signature) = block.text_signature {
+                    part["thoughtSignature"] = json!(signature);
+                }
+                parts.push(part);
+            }
+            PiAssistantContent::Thinking(block) => {
+                if block.thinking.trim().is_empty() && block.thinking_signature.is_none() {
+                    continue;
+                }
+                let mut part = json!({"thought": true, "text": block.thinking});
+                if let Some(signature) = block.thinking_signature {
+                    part["thoughtSignature"] = json!(signature);
+                }
+                parts.push(part);
+            }
+            PiAssistantContent::ToolCall(call) => {
+                let wire_id = if include_tool_ids && !same_source {
+                    normalize_tool_call_id(&call.id)
+                } else {
+                    call.id.clone()
+                };
+                normalized_ids.insert(call.id.clone(), wire_id.clone());
+                tool_names.insert(call.id.clone(), call.name.clone());
+                pending_tool_calls.push((call.id.clone(), call.name.clone()));
+
+                let mut function_call = json!({
+                    "name": call.name,
+                    "args": call.arguments,
+                });
+                if include_tool_ids {
+                    function_call["id"] = json!(wire_id);
+                }
+                let mut part = json!({"functionCall": function_call});
+                if let Some(signature) = call.thought_signature {
+                    part["thoughtSignature"] = json!(signature);
+                }
+                parts.push(part);
+            }
+        }
+    }
+    parts
+}
+
+fn google_replay_content(
+    replay: Option<&PiAssistantMessage>,
+    text: &str,
+    tool_calls: &[ToolCall],
+    provider: &str,
+    api: &str,
+    model: &str,
+) -> Vec<PiAssistantContent> {
+    let Some(replay) = replay else {
+        let mut content = Vec::with_capacity(tool_calls.len() + usize::from(!text.is_empty()));
+        if !text.is_empty() {
+            content.push(PiAssistantContent::Text(PiTextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            }));
+        }
+        content.extend(tool_calls.iter().map(|call| {
+            PiAssistantContent::ToolCall(PiToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.input.as_object().cloned().unwrap_or_default(),
+                thought_signature: None,
+                namespace: None,
+                arguments_error: call.arguments_error.clone(),
+            })
+        }));
+        return content;
+    };
+
+    let same_source = replay.provider == provider && replay.api == api && replay.model == model;
+    replay
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            PiAssistantContent::Text(block) => {
+                let signature = same_source
+                    .then(|| block.text_signature.as_deref())
+                    .flatten()
+                    .filter(|signature| valid_google_thought_signature(signature))
+                    .map(str::to_owned);
+                Some(PiAssistantContent::Text(PiTextContent {
+                    text: block.text.clone(),
+                    text_signature: signature,
+                }))
+            }
+            PiAssistantContent::Thinking(block) if same_source => {
+                let signature = block
+                    .thinking_signature
+                    .as_deref()
+                    .filter(|signature| valid_google_thought_signature(signature))
+                    .map(str::to_owned);
+                if block.thinking.trim().is_empty() && signature.is_none() {
+                    return None;
+                }
+                Some(PiAssistantContent::Thinking(PiThinkingContent {
+                    thinking: block.thinking.clone(),
+                    thinking_signature: signature,
+                    redacted: None,
+                }))
+            }
+            PiAssistantContent::Thinking(_) => None,
+            PiAssistantContent::ToolCall(call) => {
+                let mut call = call.clone();
+                if !same_source
+                    || call
+                        .thought_signature
+                        .as_deref()
+                        .is_some_and(|signature| !valid_google_thought_signature(signature))
+                {
+                    call.thought_signature = None;
+                }
+                Some(PiAssistantContent::ToolCall(call))
+            }
+        })
+        .collect()
+}
+
+fn valid_google_thought_signature(signature: &str) -> bool {
+    if signature.is_empty() || signature.len() % 4 != 0 {
+        return false;
+    }
+    let unpadded_length = signature.trim_end_matches('=').len();
+    let padding_length = signature.len() - unpadded_length;
+    padding_length <= 2
+        && signature.as_bytes()[..unpadded_length]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        && signature.as_bytes()[unpadded_length..]
+            .iter()
+            .all(|byte| *byte == b'=')
 }
 
 fn append_missing_tool_results(

@@ -35,8 +35,8 @@ use crate::{
 
 use super::google_genai::{
     GoogleRequestAuth, GoogleResponse, GoogleSseReader, append_google_text_content,
-    check_google_response, check_google_stream_error, google_params_to_rest_body,
-    google_tool_schema, response_metadata, send_google_request,
+    check_google_response, check_google_stream_error, google_assistant_parts,
+    google_params_to_rest_body, google_tool_schema, response_metadata, send_google_request,
     supports_google_strict_tool_sampling,
 };
 use super::request::apply_on_payload_hook;
@@ -143,6 +143,8 @@ impl GoogleVertexProvider {
         let model_record = find_model("google-vertex", &self.model);
         let contents = json!(google_contents(
             messages,
+            &self.provider,
+            "google-vertex",
             &self.model,
             model_record.as_ref().is_none_or(|model| {
                 model
@@ -1057,7 +1059,13 @@ fn is_api_version(segment: &str) -> bool {
 }
 
 /// Convert the core transcript into Gemini Content objects.
-fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> Result<Vec<Value>> {
+fn google_contents(
+    messages: &[Message],
+    provider: &str,
+    api: &str,
+    model: &str,
+    supports_images: bool,
+) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
     let include_tool_ids = requires_tool_call_id(model);
@@ -1118,6 +1126,7 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
                 text,
                 tool_calls,
                 stop_reason,
+                replay,
                 ..
             } => {
                 append_missing_vertex_tool_results(
@@ -1135,30 +1144,18 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
                     continue;
                 }
 
-                let mut parts = Vec::new();
-                if !text.trim().is_empty() {
-                    parts.push(json!({"text": text}));
-                }
-                for call in tool_calls {
-                    let wire_id = if include_tool_ids {
-                        normalize_tool_call_id(&call.id)
-                    } else {
-                        call.id.clone()
-                    };
-                    normalized_ids.insert(call.id.clone(), wire_id.clone());
-                    tool_names.insert(call.id.clone(), call.name.clone());
-                    pending_tool_calls.push((call.id.clone(), call.name.clone()));
-                    let args = if call.input.is_null() {
-                        json!({})
-                    } else {
-                        call.input.clone()
-                    };
-                    let mut function_call = json!({"name": call.name, "args": args});
-                    if include_tool_ids {
-                        function_call["id"] = json!(wire_id);
-                    }
-                    parts.push(json!({"functionCall": function_call}));
-                }
+                let parts = google_assistant_parts(
+                    replay.as_ref(),
+                    text,
+                    tool_calls,
+                    provider,
+                    api,
+                    model,
+                    include_tool_ids,
+                    &mut normalized_ids,
+                    &mut tool_names,
+                    &mut pending_tool_calls,
+                );
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
