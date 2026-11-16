@@ -163,6 +163,12 @@ pub(crate) fn pending_pi_assistant_event_value(
 pub(crate) const CODEX_SERVER_COMPACTION_STOP_REASON: &str =
     "vanora_codex_server_compaction_checkpoint";
 
+/// Local summary checkpoints are persisted as internal assistant envelopes,
+/// not provider responses. Keeping their reason distinct lets the transcript
+/// statistics reader include summary usage without counting checkpoint text as
+/// a model response.
+pub(crate) const COMPACTION_CHECKPOINT_STOP_REASON: &str = "vanora_compaction_checkpoint";
+
 /// Internal storage envelope for an opaque Codex replay item persisted inside
 /// the append-only transcript. This is not an assistant response and must
 /// never be projected as ordinary conversation. The provider and model identity
@@ -187,6 +193,11 @@ pub(crate) struct CodexServerCompactionCheckpoint {
     /// the opaque compacted state when projecting the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_tokens: Option<u64>,
+    /// Usage reported for the provider-side compaction call. This is separate
+    /// from the following assistant turn's usage and is counted in session
+    /// statistics when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProviderUsage>,
 }
 
 pub(crate) fn codex_server_compaction_checkpoint_message(

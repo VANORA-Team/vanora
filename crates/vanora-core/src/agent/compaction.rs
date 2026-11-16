@@ -10,8 +10,9 @@ use std::collections::HashSet;
 use crate::{
     CancellationToken, ProviderRequestOptions,
     model::{
-        CodexServerCompactionCheckpoint, Completion, Message, PiAssistantContent,
-        codex_server_compaction_checkpoint, codex_server_compaction_checkpoint_message,
+        COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Completion, Message,
+        PiAssistantContent, codex_server_compaction_checkpoint,
+        codex_server_compaction_checkpoint_message,
     },
     model_catalog,
     provider::ProviderClient,
@@ -32,7 +33,6 @@ const SUMMARY_PROMPT_SUFFIX: &str = "\n</conversation>";
 
 const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
-const CHECKPOINT_STOP_REASON: &str = "vanora_compaction_checkpoint";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +41,8 @@ struct CompactionCheckpoint {
     summary: String,
     tokens_before: u64,
     retained_messages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::ProviderUsage>,
 }
 
 /// Whether the next assistant request should continue, or stop for cancellation.
@@ -248,6 +250,7 @@ async fn compact_context(
                     .as_ref()
                     .map(|usage| usage.output_tokens)
                     .filter(|tokens| *tokens > 0),
+                usage: usage.clone(),
             };
             append_message(
                 messages,
@@ -302,7 +305,12 @@ async fn compact_context(
 
     append_message(
         messages,
-        checkpoint_message(summary.clone(), tokens_before, retained_messages)?,
+        checkpoint_message(
+            summary.clone(),
+            tokens_before,
+            retained_messages,
+            usage.clone(),
+        )?,
         persist,
     )?;
     let projected_after = project_context_excluding(messages, identity, excluded_messages);
@@ -667,6 +675,7 @@ fn checkpoint_message(
     summary: String,
     tokens_before: u64,
     retained_messages: usize,
+    usage: Option<crate::ProviderUsage>,
 ) -> Result<Message> {
     // Provider adapters match Message exhaustively, so persist the checkpoint
     // inside an existing assistant envelope and remove it during projection.
@@ -675,13 +684,14 @@ fn checkpoint_message(
         summary,
         tokens_before,
         retained_messages,
+        usage,
     })
     .context("encode context compaction checkpoint")?;
     Ok(Message::Assistant {
         text: String::new(),
         tool_calls: Vec::new(),
         usage: None,
-        stop_reason: Some(CHECKPOINT_STOP_REASON.to_owned()),
+        stop_reason: Some(COMPACTION_CHECKPOINT_STOP_REASON.to_owned()),
         response_id: Some(response_id),
         replay: None,
     })
@@ -699,7 +709,7 @@ fn checkpoint_from_message(message: &Message) -> Option<CompactionCheckpoint> {
     else {
         return None;
     };
-    if stop_reason != CHECKPOINT_STOP_REASON
+    if stop_reason != COMPACTION_CHECKPOINT_STOP_REASON
         || !text.is_empty()
         || !tool_calls.is_empty()
         || usage.is_some()

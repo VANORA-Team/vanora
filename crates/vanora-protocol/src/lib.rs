@@ -541,9 +541,10 @@ pub struct GetLastAssistantTextResult {
 }
 
 /// Aggregate counts and usage from all message entries in the session tree.
-/// Compaction-summary usage is not currently persisted by Vanora and is
-/// therefore excluded. `sessionFile` and `contextUsage` are returned as `null`
-/// because the store has no Pi-compatible file path or context estimate.
+/// Reported local-summary or Codex server-compaction usage is counted from the
+/// persisted checkpoint. `sessionFile` and `contextUsage` are returned as
+/// `null` because the store has no Pi-compatible file path or active-context
+/// estimate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSessionStatsResult {

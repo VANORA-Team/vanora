@@ -1658,10 +1658,10 @@ pub struct SessionReadSnapshot {
 }
 
 /// Statistics that can be verified from message entries across the
-/// session tree. Compaction-summary usage is not currently persisted, so it is
-/// not included. `session_file` and `context_usage` are `None`: Vanora stores
-/// sessions in its own managed store and this snapshot does not identify an
-/// active model context window.
+/// session tree. Local and Codex compaction usage is counted from persisted
+/// checkpoint records when the provider reports it. `session_file` and
+/// `context_usage` are `None`: Vanora stores sessions in its own managed store
+/// and this snapshot does not identify an active model context window.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatsSnapshot {
@@ -1741,6 +1741,8 @@ fn session_stats(
                     });
                 if let Some(usage) = usage {
                     add_session_usage(&mut stats, usage);
+                } else if let Some(usage) = compaction_checkpoint_usage(payload) {
+                    add_session_usage(&mut stats, &usage);
                 }
             }
             "tool_result" => {
@@ -1762,6 +1764,23 @@ fn session_stats(
         .saturating_add(stats.tokens.cache_read)
         .saturating_add(stats.tokens.cache_write);
     stats
+}
+
+fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
+    let payload = payload?;
+    let stop_reason = payload.get("stop_reason").and_then(Value::as_str)?;
+    if stop_reason != crate::model::COMPACTION_CHECKPOINT_STOP_REASON
+        && stop_reason != crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+    {
+        return None;
+    }
+
+    let response_id = payload.get("response_id").and_then(Value::as_str)?;
+    serde_json::from_str::<Value>(response_id)
+        .ok()?
+        .get("usage")
+        .filter(|usage| usage.is_object())
+        .cloned()
 }
 
 fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
