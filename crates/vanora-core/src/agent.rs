@@ -12,7 +12,10 @@ use anyhow::Result;
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
     ProviderRequestOptions, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
-    model::{Message, PiInputContent, PiTextContent, PiToolResultMessage, ToolCall, UserInput},
+    model::{
+        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
+        PiToolResultMessage, ToolCall, UserInput,
+    },
     provider::ProviderClient,
     tools,
 };
@@ -182,44 +185,76 @@ where
 
         sink(AgentEvent::TurnStart { turn })?;
         let mut streamed_text = String::new();
+        let mut text_sink_error = None;
         let completion = {
             let mut on_text = |text: &str| {
                 streamed_text.push_str(text);
-                sink(AgentEvent::TextDelta {
+                if let Err(error) = sink(AgentEvent::TextDelta {
                     text: text.to_owned(),
-                })
+                }) {
+                    text_sink_error = Some(format!("{error:#}"));
+                    return Err(error);
+                }
+                Ok(())
             };
             let request_started = Instant::now();
+            let completion_future = provider.complete(
+                messages.as_slice(),
+                system_prompt,
+                &tool_specs,
+                request_options,
+                &mut on_text,
+            );
+            tokio::pin!(completion_future);
             tokio::select! {
                 biased;
+                result = &mut completion_future => Some((result, request_started.elapsed())),
                 _ = cancellation.cancelled() => None,
-                result = provider.complete(
-                    messages.as_slice(),
-                    system_prompt,
-                    &tool_specs,
-                    request_options,
-                    &mut on_text,
-                ) => Some((result?, request_started.elapsed())),
             }
         };
+        if let Some(error) = text_sink_error {
+            return Err(anyhow::anyhow!("agent text event sink failed: {error}"));
+        }
         let Some((completion, duration)) = completion else {
             return finish_cancelled(messages, streamed_text, persist, sink).map(|()| true);
         };
+        let mut completion = match completion {
+            Ok(completion) => completion,
+            Err(error) => {
+                let aborted = cancellation.is_cancelled();
+                Completion {
+                    text: streamed_text.clone(),
+                    stop_reason: Some(if aborted { "aborted" } else { "error" }.to_owned()),
+                    error_message: Some(if aborted {
+                        "Request was aborted".to_owned()
+                    } else {
+                        format!("{error:#}")
+                    }),
+                    content: if streamed_text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![PiAssistantContent::Text(PiTextContent {
+                            text: streamed_text.clone(),
+                            text_signature: None,
+                        })]
+                    },
+                    ..Completion::default()
+                }
+            }
+        };
 
         // The token may be cancelled after the provider future wins the select
-        // but before the completion is added to the conversation.
+        // but before the completion is added to the conversation. Keep all
+        // accumulated provider fields and use the common stop-reason gate below.
         if cancellation.is_cancelled() {
-            let text = if completion.text.is_empty() {
-                streamed_text
-            } else {
-                completion.text
-            };
-            return finish_cancelled(messages, text, persist, sink).map(|()| true);
+            completion.stop_reason = Some("aborted".to_owned());
+            completion.error_message = Some("Request was aborted".to_owned());
         }
 
         let usage = completion.usage.clone();
         let stop_reason = completion.stop_reason.clone();
         let response_id = completion.response_id.clone();
+        let error_message = completion.error_message.clone();
         let (provider_id, api, model_id) = provider.history_identity();
         let thinking_level = request_options
             .reasoning
@@ -248,6 +283,17 @@ where
             },
             persist,
         )?;
+        if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+            sink(AgentEvent::TurnEnd {
+                turn,
+                tool_calls: 0,
+                usage,
+                stop_reason,
+                response_id,
+                error_message,
+            })?;
+            return Ok(false);
+        }
         if call_count == 0 {
             sink(AgentEvent::TurnEnd {
                 turn,
@@ -255,6 +301,7 @@ where
                 usage,
                 stop_reason,
                 response_id,
+                error_message,
             })?;
             if let Some(queue) = queue {
                 let steering = queue.take_steering();
@@ -441,6 +488,7 @@ where
             usage,
             stop_reason,
             response_id,
+            error_message,
         })?;
         turn = turn.saturating_add(1);
     }

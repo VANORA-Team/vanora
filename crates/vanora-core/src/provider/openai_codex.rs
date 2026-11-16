@@ -582,6 +582,14 @@ impl OpenAiCodexResponsesProvider {
             options.service_tier.as_deref(),
         );
         let mut saw_event = false;
+        macro_rules! finish_stream_error {
+            ($error:expr) => {{
+                let error = $error;
+                accumulator.record_error(format!("{error:#}"), codex_request_cancelled(options));
+                clear_websocket_session(&mut state);
+                return Ok(accumulator.finish());
+            }};
+        }
         loop {
             let next = match state.socket.as_mut() {
                 Some(socket) => receive_codex_websocket_message(socket, options).await,
@@ -590,6 +598,9 @@ impl OpenAiCodexResponsesProvider {
             let next = match next {
                 Ok(next) => next,
                 Err(error) => {
+                    if saw_event {
+                        finish_stream_error!(error.context("read OpenAI Codex WebSocket stream"));
+                    }
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
                         error: error.context("read OpenAI Codex WebSocket stream"),
@@ -602,11 +613,14 @@ impl OpenAiCodexResponsesProvider {
             let message = match next {
                 Some(message) => message,
                 None => {
+                    let error =
+                        anyhow::anyhow!("OpenAI Codex WebSocket closed before response.completed");
+                    if saw_event {
+                        finish_stream_error!(error);
+                    }
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
-                        error: anyhow::anyhow!(
-                            "OpenAI Codex WebSocket closed before response.completed"
-                        ),
+                        error,
                         saw_event,
                         retry_with_full_context: false,
                         remember_sse_fallback: true,
@@ -615,16 +629,23 @@ impl OpenAiCodexResponsesProvider {
             };
             let event_text = match message {
                 WebSocketMessage::Text(text) => Some(text.to_string()),
-                WebSocketMessage::Binary(bytes) => Some(
-                    String::from_utf8(bytes.to_vec())
-                        .context("decode OpenAI Codex WebSocket binary event")
-                        .map_err(|error| WebSocketFailure {
+                WebSocketMessage::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
+                    Ok(text) => Some(text),
+                    Err(error) => {
+                        let error = anyhow::Error::new(error)
+                            .context("decode OpenAI Codex WebSocket binary event");
+                        if saw_event {
+                            finish_stream_error!(error);
+                        }
+                        clear_websocket_session(&mut state);
+                        return Err(WebSocketFailure {
                             error,
                             saw_event,
                             retry_with_full_context: false,
                             remember_sse_fallback: false,
-                        })?,
-                ),
+                        });
+                    }
+                },
                 WebSocketMessage::Ping(payload) => {
                     if let Some(socket) = state.socket.as_mut() {
                         let pong = if let Some(signal) = options.signal.as_ref() {
@@ -640,6 +661,11 @@ impl OpenAiCodexResponsesProvider {
                                 .map_err(anyhow::Error::new)
                         };
                         if let Err(error) = pong {
+                            if saw_event {
+                                finish_stream_error!(
+                                    error.context("reply to OpenAI Codex WebSocket ping")
+                                );
+                            }
                             clear_websocket_session(&mut state);
                             return Err(WebSocketFailure {
                                 error: error.context("reply to OpenAI Codex WebSocket ping"),
@@ -653,18 +679,18 @@ impl OpenAiCodexResponsesProvider {
                 }
                 WebSocketMessage::Pong(_) | WebSocketMessage::Frame(_) => continue,
                 WebSocketMessage::Close(frame) => {
+                    let error = anyhow::anyhow!(
+                        "OpenAI Codex WebSocket closed{}",
+                        frame
+                            .map(|frame| format!(" ({}: {})", u16::from(frame.code), frame.reason))
+                            .unwrap_or_default()
+                    );
+                    if saw_event {
+                        finish_stream_error!(error);
+                    }
                     clear_websocket_session(&mut state);
                     return Err(WebSocketFailure {
-                        error: anyhow::anyhow!(
-                            "OpenAI Codex WebSocket closed{}",
-                            frame
-                                .map(|frame| format!(
-                                    " ({}: {})",
-                                    u16::from(frame.code),
-                                    frame.reason
-                                ))
-                                .unwrap_or_default()
-                        ),
+                        error,
                         saw_event,
                         retry_with_full_context: false,
                         remember_sse_fallback: true,
@@ -680,13 +706,7 @@ impl OpenAiCodexResponsesProvider {
                     // Pi treats malformed WebSocket JSON as a protocol error and does
                     // not try SSE, even when it was the first received frame.
                     saw_event = true;
-                    clear_websocket_session(&mut state);
-                    return Err(WebSocketFailure {
-                        error: error.context("parse OpenAI Codex WebSocket event"),
-                        saw_event,
-                        retry_with_full_context: false,
-                        remember_sse_fallback: false,
-                    });
+                    finish_stream_error!(error.context("parse OpenAI Codex WebSocket event"));
                 }
             };
             if let Some(hook) = options.on_provider_stream_event.as_ref()
@@ -698,13 +718,7 @@ impl OpenAiCodexResponsesProvider {
                 )
                 .await
             {
-                clear_websocket_session(&mut state);
-                return Err(WebSocketFailure {
-                    error: error.context("OpenAI Codex stream event hook"),
-                    saw_event: true,
-                    retry_with_full_context: false,
-                    remember_sse_fallback: false,
-                });
+                finish_stream_error!(error.context("OpenAI Codex stream event hook"));
             }
             if let Some(error) = codex_api_error(&payload) {
                 // Pi's output-start wrapper sees yielded events only. A first
@@ -717,49 +731,39 @@ impl OpenAiCodexResponsesProvider {
                     Some(CODEX_WEBSOCKET_CONNECTION_LIMIT) => !saw_event,
                     _ => false,
                 };
-                if !retry_connection_limit {
-                    // Other API errors are non-transport errors in Pi and must not
-                    // be converted to an SSE fallback, even before a yielded event.
-                    saw_event = true;
+                if retry_connection_limit || retry_with_full_context {
+                    if !retry_connection_limit {
+                        saw_event = true;
+                    }
+                    let error = anyhow::Error::new(error);
+                    clear_websocket_session(&mut state);
+                    return Err(WebSocketFailure {
+                        error,
+                        saw_event,
+                        retry_with_full_context,
+                        remember_sse_fallback: false,
+                    });
                 }
-                let error = anyhow::Error::new(error);
-                clear_websocket_session(&mut state);
-                return Err(WebSocketFailure {
-                    error,
-                    saw_event,
-                    retry_with_full_context,
-                    remember_sse_fallback: false,
-                });
             }
             // Pi skips JSON objects without a string `type` without starting the
             // output stream. Typed events, including unknown event types, do start it.
             saw_event |= payload.get("type").and_then(Value::as_str).is_some();
             if let Err(error) = accumulator.consume(payload, on_text) {
-                clear_websocket_session(&mut state);
-                return Err(WebSocketFailure {
-                    error,
-                    saw_event,
-                    retry_with_full_context: false,
-                    remember_sse_fallback: false,
-                });
+                finish_stream_error!(error);
             }
             if accumulator.saw_terminal_response {
                 break;
             }
         }
 
-        let completion = match accumulator.finish() {
-            Ok(completion) => completion,
-            Err(error) => {
-                clear_websocket_session(&mut state);
-                return Err(WebSocketFailure {
-                    error,
-                    saw_event,
-                    retry_with_full_context: false,
-                    remember_sse_fallback: false,
-                });
-            }
-        };
+        if codex_request_cancelled(options) {
+            accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
+        }
+        let completion = accumulator.finish();
+        if matches!(completion.stop_reason.as_deref(), Some("error" | "aborted")) {
+            clear_websocket_session(&mut state);
+            return Ok(completion);
+        }
         let response_items = assistant_response_items(
             &completion,
             assistant_message_index,
@@ -926,30 +930,48 @@ impl OpenAiCodexResponsesProvider {
                 &self.model,
                 options.service_tier.as_deref(),
             );
-            while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
-                if event == "[DONE]" {
-                    continue;
+            let stream_result = async {
+                while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
+                    if event == "[DONE]" {
+                        continue;
+                    }
+                    let payload: Value = serde_json::from_str(&event)
+                        .context("parse OpenAI Codex Responses stream event")?;
+                    if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                        await_codex_future(
+                            hook(&payload, call_context),
+                            None,
+                            options.signal.as_ref(),
+                            None,
+                        )
+                        .await?;
+                    }
+                    accumulator.consume(payload, on_text)?;
+                    if accumulator.saw_terminal_response {
+                        break;
+                    }
                 }
-                let payload: Value = serde_json::from_str(&event)
-                    .context("parse OpenAI Codex Responses stream event")?;
-                if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                    await_codex_future(
-                        hook(&payload, call_context),
-                        None,
-                        options.signal.as_ref(),
-                        None,
-                    )
-                    .await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            let stream_result = {
+                tokio::pin!(stream_result);
+                if let Some(signal) = options.signal.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = signal.cancelled() => Err(anyhow::anyhow!("OpenAI Codex request was aborted")),
+                        result = &mut stream_result => result,
+                    }
+                } else {
+                    stream_result.await
                 }
-                if let Some(error) = codex_api_error(&payload) {
-                    return Err(anyhow::Error::new(error));
-                }
-                accumulator.consume(payload, on_text)?;
-                if accumulator.saw_terminal_response {
-                    break;
-                }
+            };
+            if let Err(error) = stream_result {
+                accumulator.record_error(format!("{error:#}"), codex_request_cancelled(options));
             }
-            return accumulator.finish();
+            if codex_request_cancelled(options) {
+                accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
+            }
+            return Ok(accumulator.finish());
         }
 
         bail!("OpenAI Codex SSE request exhausted retries")
@@ -1883,6 +1905,7 @@ struct CodexStreamAccumulator {
     response_id: Option<String>,
     response_model: Option<String>,
     raw_stop_reason: Option<String>,
+    error_message: Option<String>,
     end_turn: Option<bool>,
 }
 
@@ -1908,6 +1931,12 @@ impl CodexStreamAccumulator {
             request_service_tier: request_service_tier.map(str::to_owned),
             ..Self::default()
         }
+    }
+
+    fn record_error(&mut self, message: String, aborted: bool) {
+        self.error_message = Some(message);
+        self.stop_reason = Some(if aborted { "aborted" } else { "error" }.to_owned());
+        self.saw_terminal_response = true;
     }
 
     fn consume<F>(&mut self, payload: Value, on_text: &mut F) -> Result<()>
@@ -2073,11 +2102,19 @@ impl CodexStreamAccumulator {
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call" | "custom_tool_call") => {
                             let partial = self.partial_calls.remove(&index);
-                            let call = response_tool_call(
+                            let call = match response_tool_call(
                                 item,
                                 partial.as_ref(),
                                 &self.grammar_tool_input_properties,
-                            )?;
+                            ) {
+                                Ok(call) => call,
+                                Err(error) => {
+                                    if let Some(partial) = partial {
+                                        self.partial_calls.insert(index, partial);
+                                    }
+                                    return Err(error);
+                                }
+                            };
                             self.content_by_index
                                 .insert(index, super::openai::response_tool_content(&call, item));
                             self.calls.insert(index, call);
@@ -2116,7 +2153,6 @@ impl CodexStreamAccumulator {
                 let response = payload
                     .get("response")
                     .context("Codex terminal event is missing its response")?;
-                validate_terminal_response(&payload, response)?;
                 self.usage = response.get("usage").and_then(codex_responses_usage);
                 let response_service_tier = response.get("service_tier").and_then(Value::as_str);
                 self.cost_multiplier = codex_service_tier_cost_multiplier(
@@ -2139,16 +2175,20 @@ impl CodexStreamAccumulator {
                     incomplete_reason,
                 );
                 self.end_turn = response.get("end_turn").and_then(Value::as_bool);
-                let mapped_reason = map_terminal_stop_reason(status, incomplete_reason)?;
-                self.stop_reason = Some(
-                    if mapped_reason == "stop"
-                        && (!self.calls.is_empty() || !self.partial_calls.is_empty())
-                    {
-                        "toolUse".to_owned()
-                    } else {
-                        mapped_reason.to_owned()
-                    },
-                );
+                match map_terminal_stop_reason(status, incomplete_reason) {
+                    Ok(mapped_reason) => {
+                        self.stop_reason = Some(
+                            if mapped_reason == "stop"
+                                && (!self.calls.is_empty() || !self.partial_calls.is_empty())
+                            {
+                                "toolUse".to_owned()
+                            } else {
+                                mapped_reason.to_owned()
+                            },
+                        );
+                    }
+                    Err(error) => self.record_error(format!("{error:#}"), false),
+                }
                 if let Some(id) = response.get("id").and_then(Value::as_str) {
                     self.response_id = Some(id.to_owned());
                 }
@@ -2158,19 +2198,49 @@ impl CodexStreamAccumulator {
                 );
                 self.saw_terminal_response = true;
             }
+            Some("response.failed") | Some("error") => {
+                if let Some(response) = payload.get("response") {
+                    if let Some(status) = response.get("status").and_then(Value::as_str) {
+                        self.raw_stop_reason = Some(status.to_owned());
+                    }
+                    if let Some(id) = response.get("id").and_then(Value::as_str) {
+                        self.response_id = Some(id.to_owned());
+                    }
+                    if let Some(model) = response.get("model").and_then(Value::as_str) {
+                        self.response_model = Some(model.to_owned());
+                    }
+                    self.usage = response.get("usage").and_then(codex_responses_usage);
+                    let response_service_tier =
+                        response.get("service_tier").and_then(Value::as_str);
+                    self.cost_multiplier = codex_service_tier_cost_multiplier(
+                        &self.model,
+                        resolve_codex_service_tier(
+                            response_service_tier,
+                            self.request_service_tier.as_deref(),
+                        ),
+                    );
+                }
+                let error = codex_api_error(&payload)
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| "An unknown error occurred".to_owned());
+                self.record_error(error, false);
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<Completion> {
+    fn finish(mut self) -> Completion {
         if !self.saw_terminal_response {
-            bail!("OpenAI Codex Responses stream ended before a terminal response event");
+            self.record_error(
+                "OpenAI Codex Responses stream ended before a terminal response event".to_owned(),
+                false,
+            );
         }
         if self.stop_reason.as_deref() == Some("toolUse")
             && let Some((index, partial)) = self.partial_calls.first_key_value()
         {
-            bail!(
+            let message = format!(
                 "OpenAI Codex Responses stream completed with an unfinished tool call: {} at output index {index}",
                 if partial.name.is_empty() {
                     "<unknown>"
@@ -2178,8 +2248,12 @@ impl CodexStreamAccumulator {
                     &partial.name
                 }
             );
+            self.record_error(message, false);
         }
-        Ok(Completion {
+        if self.error_message.is_some() {
+            self.finish_partial_tool_calls();
+        }
+        Completion {
             text: self.text_by_index.into_values().collect(),
             tool_calls: self.calls.into_values().collect(),
             usage: self.usage,
@@ -2189,9 +2263,38 @@ impl CodexStreamAccumulator {
             content: self.content_by_index.into_values().collect(),
             response_model: self.response_model,
             raw_stop_reason: self.raw_stop_reason,
+            error_message: self.error_message,
             end_turn: self.end_turn,
             ..Completion::default()
-        })
+        }
+    }
+
+    fn finish_partial_tool_calls(&mut self) {
+        for (index, partial) in std::mem::take(&mut self.partial_calls) {
+            if partial.call_id.is_empty() || partial.name.is_empty() {
+                continue;
+            }
+            let item_type = if partial.is_custom {
+                "custom_tool_call"
+            } else {
+                "function_call"
+            };
+            let item = json!({
+                "type": item_type,
+                "id": partial.item_id.as_str(),
+                "call_id": partial.call_id.as_str(),
+                "name": partial.name.as_str(),
+                "arguments": ""
+            });
+            let Ok(call) =
+                response_tool_call(&item, Some(&partial), &self.grammar_tool_input_properties)
+            else {
+                continue;
+            };
+            self.content_by_index
+                .insert(index, super::openai::response_tool_content(&call, &item));
+            self.calls.insert(index, call);
+        }
     }
 }
 
@@ -2697,23 +2800,6 @@ fn output_index(payload: &Value) -> Result<usize> {
         .and_then(Value::as_u64)
         .map(|index| index as usize)
         .context("Codex output item is missing its index")
-}
-
-fn validate_terminal_response(event: &Value, response: &Value) -> Result<()> {
-    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
-    let status = normalized_codex_status(response.get("status").and_then(Value::as_str));
-    let incomplete_reason = response
-        .get("incomplete_details")
-        .and_then(|details| details.get("reason"))
-        .and_then(Value::as_str);
-
-    match status {
-        Some("completed" | "queued" | "in_progress") | None => Ok(()),
-        Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok(()),
-        Some("incomplete") => bail!("{}", codex_incomplete_error(incomplete_reason)),
-        Some("failed" | "cancelled") => bail!("An unknown error occurred"),
-        Some(other) => bail!("unknown OpenAI Codex response status {other:?} in {event_type}"),
-    }
 }
 
 fn map_terminal_stop_reason(

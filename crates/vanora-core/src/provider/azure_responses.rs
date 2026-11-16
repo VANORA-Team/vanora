@@ -285,6 +285,7 @@ impl AzureOpenAiResponsesProvider {
         let mut response_id = None;
         let mut response_model = None;
         let mut raw_stop_reason = None;
+        let mut error_message = None;
         let stream_result = async {
             let mut event_stream = AzureResponsesSseReader::new(response);
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -455,11 +456,19 @@ impl AzureOpenAiResponsesProvider {
                             match item.get("type").and_then(Value::as_str) {
                                 Some("function_call" | "custom_tool_call") => {
                                     let partial = partial_calls.remove(&index);
-                                    let call = response_tool_call(
+                                    let call = match response_tool_call(
                                         item,
                                         partial.as_ref(),
                                         &grammar_tool_input_properties,
-                                    )?;
+                                    ) {
+                                        Ok(call) => call,
+                                        Err(error) => {
+                                            if let Some(partial) = partial {
+                                                partial_calls.insert(index, partial);
+                                            }
+                                            return Err(error);
+                                        }
+                                    };
                                     content_by_index.insert(
                                         index,
                                         super::openai::response_tool_content(&call, item),
@@ -525,18 +534,25 @@ impl AzureOpenAiResponsesProvider {
                             {
                                 "length".to_owned()
                             }
-                            Some("incomplete") => match incomplete_reason {
-                                Some(reason) => bail!("Response incomplete: {reason}"),
-                                None => bail!("Response incomplete without a provider reason"),
-                            },
-                            // Pi maps terminal failures without a response.failed event to a
-                            // generic error and does not retain provider details here.
+                            Some("incomplete") => {
+                                error_message = Some(match incomplete_reason {
+                                    Some(reason) => format!("Response incomplete: {reason}"),
+                                    None => {
+                                        "Response incomplete without a provider reason".to_owned()
+                                    }
+                                });
+                                "error".to_owned()
+                            }
+                            // The Pi wrapper turns these terminal error states into an error
+                            // assistant message while retaining content streamed before them.
                             Some("failed" | "cancelled") => {
-                                bail!("An unknown error occurred")
+                                error_message = Some("An unknown error occurred".to_owned());
+                                "error".to_owned()
                             }
                             Some("in_progress" | "queued") => "stop".to_owned(),
                             Some(other) => {
-                                bail!("unknown Azure OpenAI Responses status {other:?}")
+                                error_message = Some(format!("Unhandled stop reason: {other}"));
+                                "error".to_owned()
                             }
                         });
                         if stop_reason.as_deref() == Some("stop")
@@ -552,12 +568,19 @@ impl AzureOpenAiResponsesProvider {
                     }
                     Some("response.failed") => {
                         let response = payload.get("response").unwrap_or(&payload);
-                        bail!("{}", response_error(response));
+                        raw_stop_reason = response
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        error_message = Some(response_error(response));
+                        stop_reason = Some("error".to_owned());
+                        terminal = true;
+                        break;
                     }
                     // Pi does not treat response.cancelled as a terminal event.
                     Some("response.cancelled") => {}
                     Some("error") => {
-                        bail!(
+                        error_message = Some(format!(
                             "Error Code {}: {}",
                             payload
                                 .get("code")
@@ -567,39 +590,70 @@ impl AzureOpenAiResponsesProvider {
                                 .get("message")
                                 .and_then(Value::as_str)
                                 .unwrap_or("undefined")
-                        );
+                        ));
+                        stop_reason = Some("error".to_owned());
+                        terminal = true;
+                        break;
                     }
                     _ => {}
                 }
             }
             Ok(())
         };
-        {
+        let stream_result = {
             tokio::pin!(stream_result);
             if let Some(signal) = options.signal.as_ref() {
                 tokio::select! {
                     biased;
-                    _ = signal.cancelled() => bail!("Request aborted"),
-                    result = &mut stream_result => result?,
+                    _ = signal.cancelled() => Err(anyhow::anyhow!("Request aborted")),
+                    result = &mut stream_result => result,
                 }
             } else {
-                stream_result.await?;
+                stream_result.await
             }
+        };
+        if let Err(error) = stream_result {
+            let aborted = options
+                .signal
+                .as_ref()
+                .is_some_and(crate::CancellationToken::is_cancelled);
+            stop_reason = Some(if aborted { "aborted" } else { "error" }.to_owned());
+            error_message = Some(format!("{error:#}"));
+        }
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            stop_reason = Some("aborted".to_owned());
+            error_message.get_or_insert_with(|| "Request aborted".to_owned());
         }
 
-        if !terminal {
-            bail!("Azure OpenAI Responses stream ended before a terminal response event");
+        if !terminal && stop_reason.is_none() {
+            stop_reason = Some("error".to_owned());
+            error_message.get_or_insert_with(|| {
+                "Azure OpenAI Responses stream ended before a terminal response event".to_owned()
+            });
         }
         if stop_reason.as_deref() == Some("toolUse")
             && let Some((index, partial)) = partial_calls.first_key_value()
         {
-            bail!(
+            error_message = Some(format!(
                 "Azure OpenAI Responses stream completed with an unfinished function call: {} at output index {index}",
                 if partial.name.is_empty() {
                     "<unknown>"
                 } else {
                     &partial.name
                 }
+            ));
+            stop_reason = Some("error".to_owned());
+        }
+        if error_message.is_some() {
+            finish_partial_response_tool_calls(
+                &mut partial_calls,
+                &mut calls,
+                &mut content_by_index,
+                &grammar_tool_input_properties,
             );
         }
         Ok(Completion {
@@ -612,6 +666,7 @@ impl AzureOpenAiResponsesProvider {
             content: content_by_index.into_values().collect(),
             response_model,
             raw_stop_reason,
+            error_message,
             // The Azure Responses wrapper shares the public Responses contract;
             // Pi does not read an explicit end_turn field from this API.
             end_turn: None,
@@ -1993,6 +2048,37 @@ fn response_tool_call(
         input,
         arguments_error,
     })
+}
+
+fn finish_partial_response_tool_calls(
+    partial_calls: &mut BTreeMap<usize, PartialToolCall>,
+    calls: &mut BTreeMap<usize, ToolCall>,
+    content: &mut BTreeMap<usize, PiAssistantContent>,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) {
+    for (index, partial) in std::mem::take(partial_calls) {
+        if partial.call_id.is_empty() || partial.name.is_empty() {
+            continue;
+        }
+        let item_type = if partial.is_custom {
+            "custom_tool_call"
+        } else {
+            "function_call"
+        };
+        let item = json!({
+            "type": item_type,
+            "id": partial.item_id.as_str(),
+            "call_id": partial.call_id.as_str(),
+            "name": partial.name.as_str(),
+            "arguments": ""
+        });
+        let Ok(call) = response_tool_call(&item, Some(&partial), grammar_tool_input_properties)
+        else {
+            continue;
+        };
+        content.insert(index, super::openai::response_tool_content(&call, &item));
+        calls.insert(index, call);
+    }
 }
 
 fn response_message_text(item: &Value) -> String {

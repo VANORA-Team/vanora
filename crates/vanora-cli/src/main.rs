@@ -187,6 +187,23 @@ async fn run_agent(mut args: Args) -> Result<()> {
                 stdout.flush().context("flush assistant output")?;
                 wrote_text = true;
             }
+            AgentEvent::TurnEnd {
+                stop_reason,
+                error_message: Some(message),
+                ..
+            } => {
+                if wrote_text {
+                    stdout.write_all(b"\n").context("write output newline")?;
+                    stdout.flush().context("flush output newline")?;
+                    wrote_text = false;
+                }
+                let label = if stop_reason.as_deref() == Some("aborted") {
+                    "request aborted"
+                } else {
+                    "provider error"
+                };
+                writeln!(io::stderr(), "[{label}] {message}").context("write provider error")?;
+            }
             AgentEvent::AgentEnd | AgentEvent::AgentError { .. } if wrote_text => {
                 stdout.write_all(b"\n").context("write output newline")?;
                 stdout.flush().context("flush output newline")?;

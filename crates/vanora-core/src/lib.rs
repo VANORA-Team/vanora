@@ -666,6 +666,8 @@ pub enum AgentEvent {
         usage: Option<ProviderUsage>,
         stop_reason: Option<String>,
         response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
     },
     AgentError {
         message: String,
@@ -676,9 +678,9 @@ pub enum AgentEvent {
 
 /// A cloneable signal that asks an in-flight agent prompt to stop.
 ///
-/// Cancellation is cooperative at the agent boundary: provider requests and
-/// tools are dropped when possible, and the conversation records an aborted
-/// assistant turn before returning successfully.
+/// Cancellation is cooperative at the agent boundary. The conversation keeps
+/// streamed provider output when available and records an aborted assistant
+/// turn before returning successfully.
 #[derive(Clone, Debug)]
 pub struct CancellationToken {
     cancelled: watch::Sender<bool>,
@@ -1190,8 +1192,9 @@ impl AgentSession {
     }
 
     /// Submit one prompt that can be cancelled through a shared token.
-    /// User cancellation emits [`AgentEvent::AgentCancelled`] and returns
-    /// `Ok(())` after recording the interrupted turn.
+    /// User cancellation records the interrupted assistant turn and returns
+    /// `Ok(())`. An available partial completion emits `TurnEnd`; cancellation
+    /// before any completion emits `AgentCancelled`.
     pub async fn prompt_with_cancel<F>(
         &mut self,
         prompt: String,

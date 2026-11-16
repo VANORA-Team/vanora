@@ -553,13 +553,31 @@ impl App {
                 };
             }
             AgentEvent::TurnEnd {
-                turn, tool_calls, ..
+                turn,
+                tool_calls,
+                stop_reason,
+                error_message,
+                ..
             } => {
-                self.status = if tool_calls == 0 {
-                    format!("Turn {turn} complete")
+                if let Some(message) = error_message {
+                    let label = if stop_reason.as_deref() == Some("aborted") {
+                        "request aborted"
+                    } else {
+                        "provider error"
+                    };
+                    self.transcript.push_str(&format!(
+                        "\n[{label}] {}\n",
+                        sanitize_terminal_text(&message)
+                    ));
+                    self.status = format!("Turn {turn} failed");
+                    self.follow_output();
                 } else {
-                    format!("Turn {turn} complete · {tool_calls} tool call(s)")
-                };
+                    self.status = if tool_calls == 0 {
+                        format!("Turn {turn} complete")
+                    } else {
+                        format!("Turn {turn} complete · {tool_calls} tool call(s)")
+                    };
+                }
             }
             AgentEvent::AgentError { message } => {
                 self.transcript.push_str(&format!(
@@ -573,7 +591,9 @@ impl App {
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
-                self.status = "Agent pass ended".to_owned();
+                if !self.status.starts_with("Turn ") || !self.status.ends_with(" failed") {
+                    self.status = "Agent pass ended".to_owned();
+                }
             }
             AgentEvent::AgentCancelled => {
                 self.transcript.push_str("\n[interrupted]\n");
