@@ -47,8 +47,12 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
             }
         };
         let status = response.status();
-        // Pi's readJson() treats non-object JSON values as an unreadable body.
-        let body = response.json::<Value>().await.ok().filter(Value::is_object);
+        // Pi's readJson() accepts JSON objects and arrays, but not scalars.
+        let body = response
+            .json::<Value>()
+            .await
+            .ok()
+            .filter(|value| value.is_object() || value.is_array());
         if status.is_success() {
             return parse_token(body.as_ref());
         }
@@ -92,7 +96,7 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
 }
 
 fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
-    let payload = payload.filter(Value::is_object);
+    let payload = payload.filter(|value| value.is_object() || value.is_array());
     let access = payload
         .and_then(|payload| payload.get("access_token"))
         .and_then(Value::as_str)
