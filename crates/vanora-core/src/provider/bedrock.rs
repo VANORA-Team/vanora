@@ -208,7 +208,7 @@ impl BedrockProvider {
                     additional_model_request_fields.as_ref(),
                     request_metadata.as_ref(),
                 )?;
-                hook(&mut payload, &context).await?;
+                super::request::apply_on_payload_hook(Some(hook), &mut payload, &context).await?;
                 let payload = payload
                     .as_object()
                     .context("Bedrock on_payload hook must return an object")?;

@@ -132,9 +132,12 @@ impl PiMessagesProvider {
             api: "pi-messages".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = request_options.on_payload.as_ref() {
-            hook(&mut request_body, &call_context).await?;
-        }
+        super::request::apply_on_payload_hook(
+            request_options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
         let headers = pi_messages_headers(
             &self.provider,
             &self.base_url,

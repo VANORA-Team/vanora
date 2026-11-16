@@ -702,9 +702,12 @@ impl AnthropicProvider {
         {
             bail!("Anthropic request was aborted");
         }
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut request_body, &call_context).await?;
-        }
+        super::request::apply_on_payload_hook(
+            options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
         // Pi's Anthropic adapter always sends a streaming request, including when
         // an onPayload hook returns a replacement payload.
         request_body["stream"] = json!(true);
@@ -907,9 +910,12 @@ impl AnthropicProvider {
                 strict_fallback_used = true;
                 mark_strict_tool_limits_exceeded(options.session_id.as_deref());
                 request_body = fallback_full_body;
-                if let Some(hook) = options.on_payload.as_ref() {
-                    hook(&mut request_body, &call_context).await?;
-                }
+                super::request::apply_on_payload_hook(
+                    options.on_payload.as_ref(),
+                    &mut request_body,
+                    &call_context,
+                )
+                .await?;
                 // Pi rebuilds the downgraded request and invokes onPayload again before retrying.
                 request_body["stream"] = json!(true);
                 if let Some(prepared) = prepared_thread.as_ref() {
