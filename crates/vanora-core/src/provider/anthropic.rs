@@ -89,6 +89,7 @@ struct PreparedAnthropicThread {
     body: Value,
     /// Full payload after `on_payload`; `body` may contain only a suffix for `continue`.
     full_body: Value,
+    beta_features: Vec<String>,
 }
 
 enum AnthropicThreadFallback {
@@ -130,6 +131,7 @@ fn prepare_anthropic_thread_request(
     provider: &str,
     endpoint: &str,
     full_body: &Value,
+    beta_features: &[String],
 ) -> Result<Option<PreparedAnthropicThread>> {
     let messages = full_body
         .get("messages")
@@ -147,6 +149,7 @@ fn prepare_anthropic_thread_request(
                     provider,
                     endpoint,
                     full_body,
+                    beta_features,
                     &messages[..entry.prefix_count],
                 )? == entry.prefix_hash =>
         {
@@ -171,6 +174,7 @@ fn prepare_anthropic_thread_request(
                 session_id: session_id.to_owned(),
                 body,
                 full_body: full_body.clone(),
+                beta_features: beta_features.to_vec(),
             }))
         }
         _ => {
@@ -180,6 +184,7 @@ fn prepare_anthropic_thread_request(
                 session_id: session_id.to_owned(),
                 body,
                 full_body: full_body.clone(),
+                beta_features: beta_features.to_vec(),
             }))
         }
     }
@@ -189,6 +194,7 @@ fn hash_anthropic_thread_prefix(
     provider: &str,
     endpoint: &str,
     full_body: &Value,
+    beta_features: &[String],
     messages: &[Value],
 ) -> Result<String> {
     let field = |name| full_body.get(name).cloned().unwrap_or(Value::Null);
@@ -199,7 +205,7 @@ fn hash_anthropic_thread_prefix(
         field("thinking"),
         field("output_config"),
         field("tool_choice"),
-        field("betas"),
+        beta_features,
         field("fallbacks")
     ]);
     let payload =
@@ -207,6 +213,24 @@ fn hash_anthropic_thread_prefix(
     let encoded = serde_json::to_vec(&payload).context("encode Anthropic thread prefix")?;
     let digest = Sha256::digest(encoded);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn anthropic_beta_features(headers: &HeaderMap) -> Result<Vec<String>> {
+    let Some(value) = headers.get("anthropic-beta") else {
+        return Ok(Vec::new());
+    };
+    let value = value.to_str().context("invalid Anthropic beta header")?;
+    let mut features = Vec::<String>::new();
+    for feature in value
+        .split(',')
+        .map(str::trim)
+        .filter(|feature| !feature.is_empty())
+    {
+        if !features.iter().any(|existing| existing.as_str() == feature) {
+            features.push(feature.to_owned());
+        }
+    }
+    Ok(features)
 }
 
 fn normalize_anthropic_thread_value(value: &Value, key: Option<&str>) -> Value {
@@ -300,8 +324,13 @@ fn record_anthropic_thread_reply(
         return Ok(());
     };
     messages.push(reply_message);
-    let prefix_hash =
-        hash_anthropic_thread_prefix(provider, endpoint, &prepared.full_body, &messages)?;
+    let prefix_hash = hash_anthropic_thread_prefix(
+        provider,
+        endpoint,
+        &prepared.full_body,
+        &prepared.beta_features,
+        &messages,
+    )?;
     set_anthropic_thread_state(
         session_id,
         AnthropicThreadState::Entry(AnthropicThreadEntry {
@@ -762,6 +791,7 @@ impl AnthropicProvider {
             insert_anthropic_header(&mut request_headers, "content-type", "application/json")?;
         }
         let timeout_ms = options.timeout_ms.unwrap_or(ANTHROPIC_DEFAULT_TIMEOUT_MS);
+        let beta_features = anthropic_beta_features(&request_headers)?;
         let mut prepared_thread = if options.disable_continuation != Some(true) {
             if let Some(session_id) = thread_session_id {
                 prepare_anthropic_thread_request(
@@ -769,6 +799,7 @@ impl AnthropicProvider {
                     &self.provider,
                     &endpoint,
                     &request_body,
+                    &beta_features,
                 )?
             } else {
                 None
@@ -830,6 +861,7 @@ impl AnthropicProvider {
                         session_id: prepared.session_id.clone(),
                         body,
                         full_body: request_body.clone(),
+                        beta_features: prepared.beta_features.clone(),
                     });
                 }
                 response = send_anthropic_body(
@@ -867,6 +899,7 @@ impl AnthropicProvider {
                         session_id: prepared.session_id.clone(),
                         body,
                         full_body: request_body.clone(),
+                        beta_features: prepared.beta_features.clone(),
                     });
                     response = send_anthropic_body(
                         &self.client,
