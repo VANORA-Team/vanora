@@ -21,7 +21,7 @@ use vanora_core::model_catalog::{
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
-    ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection,
     fetch_radius_gateway_config, load_legacy_radius_gateway_config, radius_gateway_models,
     radius_models_store_entry,
 };
@@ -48,16 +48,16 @@ enum ThinkingArg {
 }
 
 impl ThinkingArg {
-    fn apply(self, options: &mut ProviderRequestOptions) {
-        options.reasoning = match self {
-            Self::Off => None,
-            Self::Minimal => Some(ThinkingLevel::Minimal),
-            Self::Low => Some(ThinkingLevel::Low),
-            Self::Medium => Some(ThinkingLevel::Medium),
-            Self::High => Some(ThinkingLevel::High),
-            Self::Xhigh => Some(ThinkingLevel::Xhigh),
-            Self::Max => Some(ThinkingLevel::Max),
-        };
+    fn selection(self) -> ThinkingSelection {
+        match self {
+            Self::Off => ThinkingSelection::Off,
+            Self::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+            Self::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+            Self::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+            Self::High => ThinkingSelection::Level(ThinkingLevel::High),
+            Self::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+            Self::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+        }
     }
 }
 
@@ -485,10 +485,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
-    let mut request_options = auth.request_options;
-    if let Some(thinking) = args.thinking {
-        thinking.apply(&mut request_options);
-    }
+    let request_options = auth.request_options;
     if provider.is_builtin() {
         refresh_runtime_model_catalog(
             provider.id(),
@@ -560,6 +557,10 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         agent_user_dir: user_agent_dir()?,
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,
+        thinking_selection: args
+            .thinking
+            .map(ThinkingArg::selection)
+            .unwrap_or(ThinkingSelection::Unspecified),
         permission_mode: args.permission_mode,
         mcp: vanora_core::McpConfig::load_default()?,
     })

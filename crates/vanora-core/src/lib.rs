@@ -650,10 +650,91 @@ pub struct RunConfig {
     pub agent_project_dir: PathBuf,
     /// Provider request options used for each headless model turn.
     pub request_options: ProviderRequestOptions,
+    /// Explicit thinking override, kept separate from provider defaults so an
+    /// explicit `off` can be persisted and restored without changing the
+    /// meaning of an unspecified selection.
+    pub thinking_selection: ThinkingSelection,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
     /// User-configured MCP stdio servers connected for this session.
     pub mcp: McpConfig,
+}
+
+/// Thinking selection carried across CLI, TUI, and persisted sessions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThinkingSelection {
+    /// Use the provider/model configuration's current default.
+    Unspecified,
+    /// Explicitly disable reasoning.
+    Off,
+    /// Use a concrete reasoning level.
+    Level(ThinkingLevel),
+}
+
+fn apply_thinking_selection(
+    options: &mut ProviderRequestOptions,
+    selection: ThinkingSelection,
+    configured_reasoning: Option<ThinkingLevel>,
+) {
+    options.reasoning = match selection {
+        ThinkingSelection::Unspecified => configured_reasoning,
+        ThinkingSelection::Off => None,
+        ThinkingSelection::Level(level) => Some(level),
+    };
+}
+
+fn thinking_selection_entry(selection: ThinkingSelection) -> Option<Value> {
+    let thinking_level = match selection {
+        ThinkingSelection::Unspecified => return None,
+        ThinkingSelection::Off => Value::String("off".to_owned()),
+        ThinkingSelection::Level(level) => Value::String(thinking_level_name(level).to_owned()),
+    };
+    Some(serde_json::json!({ "thinkingLevel": thinking_level }))
+}
+
+fn persisted_thinking_selection(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<ThinkingSelection> {
+    let Some(entry) = snapshot
+        .active_branch()?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.kind == "thinking_level_change")
+    else {
+        return Ok(ThinkingSelection::Unspecified);
+    };
+    let level = entry
+        .data
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .with_context(|| format!("thinking-level entry {} has no string level", entry.id))?;
+    if level == "off" {
+        return Ok(ThinkingSelection::Off);
+    }
+    let thinking_level = match level {
+        "minimal" => ThinkingLevel::Minimal,
+        "low" => ThinkingLevel::Low,
+        "medium" => ThinkingLevel::Medium,
+        "high" => ThinkingLevel::High,
+        "xhigh" => ThinkingLevel::Xhigh,
+        "max" => ThinkingLevel::Max,
+        _ => anyhow::bail!(
+            "thinking-level entry {} has invalid level {level:?}",
+            entry.id
+        ),
+    };
+    Ok(ThinkingSelection::Level(thinking_level))
+}
+
+fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
 }
 
 /// Provider and discovery settings inherited by native child agents.
@@ -829,6 +910,8 @@ pub struct AgentSession {
     subagent_config: SubagentConfig,
     background_subagents: BackgroundSubagentManager,
     request_options: ProviderRequestOptions,
+    configured_reasoning: Option<ThinkingLevel>,
+    thinking_selection: ThinkingSelection,
     queue: AgentQueueHandle,
     mcp: mcp::McpClientManager,
 }
@@ -871,6 +954,7 @@ fn decode_persisted_session(
                     })?;
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
+            "thinking_level_change" => {}
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
@@ -973,6 +1057,7 @@ impl SessionReadHandle {
                             format!("decode persisted CodeMode store entry {}", entry.id)
                         })?;
                 }
+                "thinking_level_change" => {}
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
@@ -1061,7 +1146,13 @@ fn build_session_tree_node(index: usize, entries: &[Value], children: &[Vec<usiz
 
 impl AgentSession {
     /// Construct a new in-memory conversation using explicit credentials and settings.
-    pub fn new(config: RunConfig) -> Result<Self> {
+    pub fn new(mut config: RunConfig) -> Result<Self> {
+        let configured_reasoning = config.request_options.reasoning;
+        apply_thinking_selection(
+            &mut config.request_options,
+            config.thinking_selection,
+            configured_reasoning,
+        );
         let tool_dir = config.tool_dir.canonicalize().with_context(|| {
             format!(
                 "tool directory does not exist: {}",
@@ -1089,9 +1180,34 @@ impl AgentSession {
             subagent_config,
             background_subagents: BackgroundSubagentManager::new(),
             request_options: config.request_options,
+            configured_reasoning,
+            thinking_selection: config.thinking_selection,
             queue: AgentQueueHandle::new(),
             mcp,
         })
+    }
+
+    fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
+        self.thinking_selection = selection;
+        apply_thinking_selection(
+            &mut self.request_options,
+            selection,
+            self.configured_reasoning,
+        );
+        self.subagent_config.request_options.reasoning = self.request_options.reasoning;
+    }
+
+    fn persist_current_thinking_selection(&self) -> Result<()> {
+        let (Some(persistence), Some(data)) = (
+            self.persistence.as_ref(),
+            thinking_selection_entry(self.thinking_selection),
+        ) else {
+            return Ok(());
+        };
+        persistence
+            .store
+            .append(persistence.id, "thinking_level_change", data)?;
+        Ok(())
     }
 
     /// Create a persistent conversation in the supplied Vanora session store.
@@ -1121,12 +1237,21 @@ impl AgentSession {
         let snapshot = store.create(metadata)?;
         let id = snapshot.id;
         session.persistence = Some(Persistence { store, id });
+        session.persist_current_thinking_selection()?;
         Ok(session)
     }
 
     /// Resume the active branch of a persistent Vanora conversation.
-    pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+    pub fn resume(mut config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
+        let persisted_selection = persisted_thinking_selection(&snapshot)?;
+        let requested_selection = config.thinking_selection;
+        config.thinking_selection = match requested_selection {
+            ThinkingSelection::Unspecified => persisted_selection,
+            explicit => explicit,
+        };
+        let selection_changed = requested_selection != ThinkingSelection::Unspecified
+            && requested_selection != persisted_selection;
         let (messages, goal, todos, codemode_store) = decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config)?;
@@ -1135,6 +1260,9 @@ impl AgentSession {
         session.todos = todos;
         session.codemode_store = codemode_store;
         session.persistence = Some(Persistence { store, id });
+        if selection_changed {
+            session.persist_current_thinking_selection()?;
+        }
         Ok(session)
     }
 
@@ -1163,6 +1291,11 @@ impl AgentSession {
                 metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
             }
             let snapshot = persistence.store.create(SessionMetadata::new(metadata))?;
+            if let Some(data) = thinking_selection_entry(self.thinking_selection) {
+                persistence
+                    .store
+                    .append(snapshot.id, "thinking_level_change", data)?;
+            }
             Some(Persistence {
                 store: persistence.store.clone(),
                 id: snapshot.id,
@@ -1247,11 +1380,13 @@ impl AgentSession {
             }
         };
         let branch = store.create_branch(source_id, fork_at)?;
+        let branch_thinking_selection = persisted_thinking_selection(&branch)?;
         let (messages, goal, todos, codemode_store) = decode_persisted_session(&branch)?;
         self.messages = messages;
         self.goal = goal;
         self.todos = todos;
         self.codemode_store = codemode_store;
+        self.apply_thinking_selection(branch_thinking_selection);
         self.session_allowed_tools.clear();
         self.persistence
             .as_mut()
