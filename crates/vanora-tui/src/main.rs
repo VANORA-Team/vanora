@@ -5835,22 +5835,410 @@ fn render_markdown_block_line(line: &str) -> String {
             3 => ("  ", "▸"),
             _ => ("    ", "·"),
         };
-        return format!("{indent}{marker} {heading}");
+        return format!("{indent}{marker} {}", render_inline_markdown(heading));
     }
 
     if let Some((indent, quote)) = markdown_quote(line) {
-        return format!("{indent}│ {quote}");
+        return format!("{indent}│ {}", render_inline_markdown(quote));
     }
 
     if let Some((indent, marker, item)) = markdown_list_item(line) {
-        return format!("{indent}{marker} {item}");
+        return format!("{indent}{marker} {}", render_inline_markdown(item));
     }
 
     if is_markdown_rule(line) {
         return "────────".to_owned();
     }
 
-    line.to_owned()
+    render_inline_markdown(line)
+}
+
+const INLINE_BOLD: u8 = 1 << 0;
+const INLINE_ITALIC: u8 = 1 << 1;
+const INLINE_STRIKETHROUGH: u8 = 1 << 2;
+const INLINE_CODE: u8 = 1 << 3;
+const INLINE_LINK: u8 = 1 << 4;
+
+fn render_inline_markdown(text: &str) -> String {
+    render_inline_markdown_with_style(text, 0)
+}
+
+fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
+    let mut rendered = String::with_capacity(text.len());
+    let mut cursor = 0;
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+
+        if rest.starts_with('\\')
+            && let Some(escaped) = rest[1..].chars().next()
+            && is_markdown_escapable(escaped)
+        {
+            let escaped_text = &rest[1..1 + escaped.len_utf8()];
+            append_inline_styled_text(&mut rendered, escaped_text, style);
+            cursor += 1 + escaped.len_utf8();
+            continue;
+        }
+
+        if rest.starts_with('`') {
+            let delimiter_len = rest.bytes().take_while(|byte| *byte == b'`').count();
+            if let Some((content_start, content_end, end)) =
+                find_codespan(text, cursor, delimiter_len)
+            {
+                let mut content = &text[content_start..content_end];
+                if content.starts_with(' ')
+                    && content.ends_with(' ')
+                    && content.chars().any(|character| character != ' ')
+                {
+                    content = &content[1..content.len() - 1];
+                }
+                append_inline_styled_text(&mut rendered, content, style | INLINE_CODE);
+                cursor = end;
+                continue;
+            }
+        }
+
+        if rest.starts_with('[')
+            && !is_markdown_image_start(text, cursor)
+            && let Some((end, label_start, label_end, href)) = parse_markdown_link(text, cursor)
+        {
+            let label = &text[label_start..label_end];
+            rendered.push_str(&render_inline_markdown_with_style(
+                label,
+                style | INLINE_LINK,
+            ));
+            let comparable_href = href.strip_prefix("mailto:").unwrap_or(&href);
+            if label != href && label != comparable_href {
+                append_inline_styled_text(&mut rendered, " (", style);
+                append_inline_styled_text(&mut rendered, &href, style);
+                append_inline_styled_text(&mut rendered, ")", style);
+            }
+            cursor = end;
+            continue;
+        }
+
+        let mut matched = None;
+        for (delimiter, added_style) in [
+            ("~~", INLINE_STRIKETHROUGH),
+            ("**", INLINE_BOLD),
+            ("__", INLINE_BOLD),
+            ("*", INLINE_ITALIC),
+            ("_", INLINE_ITALIC),
+        ] {
+            if rest.starts_with(delimiter)
+                && let Some(end) = find_markdown_closing_delimiter(text, cursor, delimiter)
+            {
+                matched = Some((delimiter, added_style, end));
+                break;
+            }
+        }
+        if let Some((delimiter, added_style, closing_start)) = matched {
+            let content_start = cursor + delimiter.len();
+            let content = &text[content_start..closing_start];
+            rendered.push_str(&render_inline_markdown_with_style(
+                content,
+                style | added_style,
+            ));
+            cursor = closing_start + delimiter.len();
+            continue;
+        }
+
+        let first_character = rest
+            .chars()
+            .next()
+            .expect("cursor points to a non-empty Markdown suffix");
+        if !matches!(first_character, '\\' | '`' | '[' | '*' | '_' | '~') {
+            let plain_len = rest
+                .char_indices()
+                .find(|(_, character)| matches!(character, '\\' | '`' | '[' | '*' | '_' | '~'))
+                .map_or(rest.len(), |(index, _)| index);
+            append_inline_styled_text(&mut rendered, &rest[..plain_len], style);
+            cursor += plain_len;
+            continue;
+        }
+
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("cursor points to a non-empty Markdown suffix");
+        append_inline_styled_text(&mut rendered, grapheme, style);
+        cursor += grapheme.len();
+    }
+
+    rendered
+}
+
+fn append_inline_styled_text(output: &mut String, text: &str, style: u8) {
+    if style == 0 {
+        output.push_str(text);
+        return;
+    }
+
+    let mut parameters = Vec::with_capacity(5);
+    if style & INLINE_CODE != 0 {
+        parameters.push("7");
+    }
+    if style & INLINE_BOLD != 0 {
+        parameters.push("1");
+    }
+    if style & INLINE_ITALIC != 0 {
+        parameters.push("3");
+    }
+    if style & INLINE_STRIKETHROUGH != 0 {
+        parameters.push("9");
+    }
+    if style & INLINE_LINK != 0 {
+        parameters.push("36");
+        parameters.push("4");
+    }
+    let start = format!("\x1b[{}m", parameters.join(";"));
+
+    for line in text.split_inclusive('\n') {
+        let (line_text, has_newline) = line
+            .strip_suffix('\n')
+            .map_or((line, false), |line_text| (line_text, true));
+        if !line_text.is_empty() {
+            output.push_str(&start);
+            output.push_str(line_text);
+            output.push_str("\x1b[0m");
+        }
+        if has_newline {
+            output.push('\n');
+        }
+    }
+}
+
+fn is_markdown_escapable(character: char) -> bool {
+    character.is_ascii_punctuation()
+}
+
+fn find_codespan(text: &str, start: usize, delimiter_len: usize) -> Option<(usize, usize, usize)> {
+    let content_start = start + delimiter_len;
+    let mut cursor = content_start;
+    while cursor < text.len() {
+        let relative = text[cursor..].find('`')?;
+        let candidate = cursor + relative;
+        let run_len = text[candidate..]
+            .bytes()
+            .take_while(|byte| *byte == b'`')
+            .count();
+        if run_len == delimiter_len {
+            return Some((content_start, candidate, candidate + delimiter_len));
+        }
+        cursor = candidate + run_len;
+    }
+    None
+}
+
+fn find_markdown_closing_delimiter(text: &str, start: usize, delimiter: &str) -> Option<usize> {
+    if is_escaped_markdown_position(text, start) {
+        return None;
+    }
+    let delimiter_char = delimiter.chars().next()?;
+    let opener_end = start + delimiter.len();
+    let opening_next = text[opener_end..].chars().next()?;
+    if opening_next.is_whitespace()
+        || (delimiter_char == '_'
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric))
+    {
+        return None;
+    }
+
+    let mut cursor = opener_end;
+    while cursor < text.len() {
+        let character = text[cursor..].chars().next()?;
+        if character == '\\' {
+            cursor += character.len_utf8();
+            if let Some(escaped) = text[cursor..].chars().next() {
+                cursor += escaped.len_utf8();
+            }
+            continue;
+        }
+
+        if character == '`' {
+            let code_delimiter_len = text[cursor..]
+                .bytes()
+                .take_while(|byte| *byte == b'`')
+                .count();
+            if let Some((_, _, end)) = find_codespan(text, cursor, code_delimiter_len) {
+                cursor = end;
+            } else {
+                cursor += code_delimiter_len;
+            }
+            continue;
+        }
+
+        if character == '['
+            && !is_markdown_image_start(text, cursor)
+            && let Some((end, _, _, _)) = parse_markdown_link(text, cursor)
+        {
+            cursor = end;
+            continue;
+        }
+
+        if character == delimiter_char {
+            let run_len = text[cursor..]
+                .chars()
+                .take_while(|character| *character == delimiter_char)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if run_len >= delimiter.len() {
+                if delimiter.len() == 1 && run_len > 1 {
+                    cursor += run_len;
+                    continue;
+                }
+                let close_start = if run_len > delimiter.len() {
+                    cursor + run_len - delimiter.len()
+                } else {
+                    cursor
+                };
+                let preceding = text[..close_start].chars().next_back();
+                let following = text[close_start + delimiter.len()..].chars().next();
+                let invalid_underscore_boundary =
+                    delimiter_char == '_' && following.is_some_and(char::is_alphanumeric);
+                if close_start > opener_end
+                    && preceding.is_some_and(|character| !character.is_whitespace())
+                    && !invalid_underscore_boundary
+                {
+                    return Some(close_start);
+                }
+                cursor += run_len;
+                continue;
+            }
+        }
+
+        cursor += character.len_utf8();
+    }
+    None
+}
+
+fn is_escaped_markdown_position(text: &str, position: usize) -> bool {
+    text[..position]
+        .chars()
+        .rev()
+        .take_while(|character| *character == '\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn is_markdown_image_start(text: &str, bracket_start: usize) -> bool {
+    bracket_start > 0
+        && text[..bracket_start].ends_with('!')
+        && !is_escaped_markdown_position(text, bracket_start - 1)
+}
+
+fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize, String)> {
+    let mut cursor = start + 1;
+    let mut bracket_depth = 1usize;
+    let mut label_end = None;
+    while cursor < text.len() {
+        let character = text[cursor..].chars().next()?;
+        if character == '\\' {
+            cursor += character.len_utf8();
+            if let Some(escaped) = text[cursor..].chars().next() {
+                cursor += escaped.len_utf8();
+            }
+            continue;
+        }
+        match character {
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    label_end = Some(cursor);
+                    break;
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
+        cursor += character.len_utf8();
+    }
+    let label_end = label_end?;
+    if text[label_end..].chars().next()? != ']' || !text[label_end + 1..].starts_with('(') {
+        return None;
+    }
+
+    let destination_start = label_end + 2;
+    cursor = destination_start;
+    let mut paren_depth = 1usize;
+    let mut destination_end = None;
+    while cursor < text.len() {
+        let character = text[cursor..].chars().next()?;
+        if character == '\\' {
+            cursor += character.len_utf8();
+            if let Some(escaped) = text[cursor..].chars().next() {
+                cursor += escaped.len_utf8();
+            }
+            continue;
+        }
+        match character {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    destination_end = Some(cursor);
+                    break;
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
+        cursor += character.len_utf8();
+    }
+    let destination_end = destination_end?;
+    let raw_destination = text[destination_start..destination_end].trim();
+    let destination = if let Some(angled) = raw_destination.strip_prefix('<') {
+        let close = angled.find('>')?;
+        &angled[..close]
+    } else {
+        let mut url_end = raw_destination.len();
+        let mut nested_parens = 0usize;
+        for (index, character) in raw_destination.char_indices() {
+            match character {
+                '(' => nested_parens += 1,
+                ')' if nested_parens > 0 => nested_parens -= 1,
+                character if character.is_whitespace() && nested_parens == 0 => {
+                    url_end = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        &raw_destination[..url_end]
+    };
+    let href = unescape_markdown(destination.trim());
+    if href.is_empty() {
+        return None;
+    }
+
+    Some((destination_end + 1, start + 1, label_end, href))
+}
+
+fn unescape_markdown(text: &str) -> String {
+    let mut unescaped = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let character = text[cursor..]
+            .chars()
+            .next()
+            .expect("cursor points to a non-empty Markdown suffix");
+        if character == '\\'
+            && let Some(escaped) = text[cursor + 1..].chars().next()
+            && is_markdown_escapable(escaped)
+        {
+            unescaped.push(escaped);
+            cursor += 1 + escaped.len_utf8();
+        } else {
+            unescaped.push(character);
+            cursor += character.len_utf8();
+        }
+    }
+    unescaped
 }
 
 fn markdown_heading(line: &str) -> Option<(usize, &str)> {
@@ -5924,13 +6312,75 @@ fn is_markdown_rule(line: &str) -> bool {
     matches!(marker, '-' | '*' | '_') && trimmed.chars().all(|character| character == marker)
 }
 
+fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&0x1b) {
+        return None;
+    }
+    match bytes.get(1).copied()? {
+        b'[' => bytes
+            .iter()
+            .enumerate()
+            .skip(2)
+            .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
+            .map(|(index, _)| index + 1),
+        b']' => {
+            let mut index = 2;
+            while index < bytes.len() {
+                if bytes[index] == 0x07 {
+                    return Some(index + 1);
+                }
+                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                    return Some(index + 2);
+                }
+                index += 1;
+            }
+            None
+        }
+        _ => Some(2),
+    }
+}
+
+fn is_terminal_style_reset(sequence: &str) -> bool {
+    let Some(parameters) = sequence
+        .strip_prefix("\x1b[")
+        .and_then(|sequence| sequence.strip_suffix('m'))
+    else {
+        return false;
+    };
+    parameters.is_empty()
+        || parameters
+            .split(';')
+            .any(|parameter| parameter.is_empty() || parameter == "0")
+}
+
+fn is_terminal_style_start(sequence: &str) -> bool {
+    sequence.starts_with("\x1b[") && sequence.ends_with('m') && !is_terminal_style_reset(sequence)
+}
+
+fn first_terminal_grapheme_width(text: &str) -> usize {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            cursor += sequence_len;
+            continue;
+        }
+        return rest
+            .graphemes(true)
+            .next()
+            .map_or(0, |grapheme| grapheme.width());
+    }
+    0
+}
+
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut wrapped = Vec::new();
     for logical_line in text.split('\n') {
         let (logical_line, continuation, first_prefix) =
             if let Some(content) = logical_line.strip_prefix("│ ") {
-                let first_width = content.graphemes(true).next().map_or(0, |g| g.width());
+                let first_width = first_terminal_grapheme_width(content);
                 if width > 2 && 2 + first_width <= width {
                     (content, "│ ", "│ ")
                 } else {
@@ -5941,9 +6391,40 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             };
         let mut line = first_prefix.to_owned();
         let mut columns = first_prefix.width();
-        for grapheme in logical_line.graphemes(true) {
+        let mut cursor = 0;
+        let mut pending_escape_sequences = String::new();
+        let mut active_style_sequence = None;
+        let mut style_applied_to_text = false;
+        while cursor < logical_line.len() {
+            let rest = &logical_line[cursor..];
+            if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+                let sequence = &rest[..sequence_len];
+                if is_terminal_style_reset(sequence) {
+                    if style_applied_to_text {
+                        line.push_str(sequence);
+                    }
+                    pending_escape_sequences.clear();
+                    active_style_sequence = None;
+                    style_applied_to_text = false;
+                } else {
+                    pending_escape_sequences.push_str(sequence);
+                    if is_terminal_style_start(sequence) {
+                        active_style_sequence = Some(sequence.to_owned());
+                    }
+                }
+                cursor += sequence_len;
+                continue;
+            }
+
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("cursor points to a non-empty transcript suffix");
             let grapheme_width = grapheme.width();
             if columns > 0 && columns + grapheme_width > width {
+                if style_applied_to_text {
+                    line.push_str("\x1b[0m");
+                }
                 wrapped.push(std::mem::take(&mut line));
                 let continuation = if continuation.width() + grapheme_width <= width {
                     continuation
@@ -5952,9 +6433,21 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 };
                 line.push_str(continuation);
                 columns = continuation.width();
+                pending_escape_sequences.clear();
+                if let Some(active_style_sequence) = &active_style_sequence {
+                    line.push_str(active_style_sequence);
+                }
+                style_applied_to_text = false;
             }
+            line.push_str(&pending_escape_sequences);
+            pending_escape_sequences.clear();
             line.push_str(grapheme);
+            style_applied_to_text |= active_style_sequence.is_some();
             columns += grapheme_width;
+            cursor += grapheme.len();
+        }
+        if style_applied_to_text {
+            line.push_str("\x1b[0m");
         }
         wrapped.push(line);
     }
@@ -6048,13 +6541,48 @@ fn display_width(text: &str) -> usize {
 fn clip_width(text: &str, width: usize) -> String {
     let mut clipped = String::new();
     let mut columns = 0usize;
-    for grapheme in text.graphemes(true) {
+    let mut cursor = 0;
+    let mut pending_escape_sequences = String::new();
+    let mut active_style_sequence = None;
+    let mut style_applied_to_text = false;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            let sequence = &rest[..sequence_len];
+            if is_terminal_style_reset(sequence) {
+                if style_applied_to_text {
+                    clipped.push_str(sequence);
+                }
+                pending_escape_sequences.clear();
+                active_style_sequence = None;
+                style_applied_to_text = false;
+            } else {
+                pending_escape_sequences.push_str(sequence);
+                if is_terminal_style_start(sequence) {
+                    active_style_sequence = Some(sequence.to_owned());
+                }
+            }
+            cursor += sequence_len;
+            continue;
+        }
+
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("cursor points to a non-empty transcript suffix");
         let grapheme_width = grapheme.width();
         if columns + grapheme_width > width {
             break;
         }
+        clipped.push_str(&pending_escape_sequences);
+        pending_escape_sequences.clear();
         clipped.push_str(grapheme);
+        style_applied_to_text |= active_style_sequence.is_some();
         columns += grapheme_width;
+        cursor += grapheme.len();
+    }
+    if style_applied_to_text {
+        clipped.push_str("\x1b[0m");
     }
     clipped
 }
