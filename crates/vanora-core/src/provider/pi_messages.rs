@@ -710,14 +710,21 @@ fn pi_context(
                     }));
                 }
                 let usage = usage.as_ref().map_or_else(empty_usage, |usage| {
-                    json!({
+                    let mut value = json!({
                         "input": usage.input_tokens,
                         "output": usage.output_tokens,
                         "cacheRead": usage.cache_read_tokens,
                         "cacheWrite": usage.cache_write_tokens,
                         "totalTokens": usage.total_tokens,
                         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
-                    })
+                    });
+                    if let Some(tokens) = usage.cache_write_1h_tokens {
+                        value["cacheWrite1h"] = json!(tokens);
+                    }
+                    if let Some(tokens) = usage.reasoning_tokens {
+                        value["reasoning"] = json!(tokens);
+                    }
+                    value
                 });
                 let mut assistant = json!({
                     "role": "assistant",
@@ -871,6 +878,8 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
             .get("cacheWrite")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+        cache_write_1h_tokens: value.get("cacheWrite1h").and_then(Value::as_u64),
+        reasoning_tokens: value.get("reasoning").and_then(Value::as_u64),
         total_tokens: value
             .get("totalTokens")
             .and_then(Value::as_u64)

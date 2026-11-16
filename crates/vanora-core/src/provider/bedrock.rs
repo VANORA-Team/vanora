@@ -414,6 +414,16 @@ impl BedrockProvider {
                         } else {
                             reported_total_tokens
                         };
+                        let cache_write_1h_tokens =
+                            raw_usage.get_cache_details().as_ref().map(|details| {
+                                details
+                                    .iter()
+                                    .filter(|detail| detail.ttl() == &CacheTtl::OneHour)
+                                    .map(|detail| {
+                                        u64::try_from(detail.input_tokens()).unwrap_or_default()
+                                    })
+                                    .sum()
+                            });
                         // Bedrock's inputTokens excludes cached tokens. Preserve it
                         // directly, as Pi does, and keep cache counts in their own
                         // shared fields.
@@ -422,6 +432,8 @@ impl BedrockProvider {
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
+                            cache_write_1h_tokens,
+                            reasoning_tokens: None,
                             total_tokens,
                         });
                     }

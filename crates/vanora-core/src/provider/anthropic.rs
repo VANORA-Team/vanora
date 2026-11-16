@@ -2346,6 +2346,9 @@ fn local_tool_name(name: &str, tools: &[ToolSpec]) -> String {
 
 fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
     let current = usage.get_or_insert_with(ProviderUsage::default);
+    if current.cache_write_1h_tokens.is_none() {
+        current.cache_write_1h_tokens = Some(0);
+    }
     if let Some(count) = raw.get("input_tokens").and_then(Value::as_u64) {
         current.input_tokens = count;
     }
@@ -2360,6 +2363,20 @@ fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
         .and_then(Value::as_u64)
     {
         current.cache_write_tokens = count;
+    }
+    if let Some(count) = raw
+        .get("cache_creation")
+        .and_then(|creation| creation.get("ephemeral_1h_input_tokens"))
+        .and_then(Value::as_u64)
+    {
+        current.cache_write_1h_tokens = Some(count);
+    }
+    if let Some(count) = raw
+        .get("output_tokens_details")
+        .and_then(|details| details.get("thinking_tokens"))
+        .and_then(Value::as_u64)
+    {
+        current.reasoning_tokens = Some(count);
     }
     update_total_tokens(current);
 }

@@ -1875,6 +1875,14 @@ fn azure_responses_usage(value: &Value) -> ProviderUsage {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(
+            value
+                .get("output_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+        ),
         total_tokens: value
             .get("total_tokens")
             .and_then(Value::as_u64)

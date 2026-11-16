@@ -2611,6 +2611,15 @@ fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(
+            value
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| value.get("reasoning_tokens").and_then(Value::as_u64))
+                .unwrap_or_default(),
+        ),
         total_tokens: input_tokens
             .saturating_add(output_tokens)
             .saturating_add(cache_read_tokens)

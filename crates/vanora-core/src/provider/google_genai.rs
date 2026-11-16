@@ -1795,10 +1795,16 @@ fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens: candidate_tokens.saturating_add(thought_tokens),
         cache_read_tokens: cached_tokens,
         cache_write_tokens: 0,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(thought_tokens),
         total_tokens: value
             .get("totalTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or_default(),
+            .unwrap_or_else(|| {
+                prompt_tokens
+                    .saturating_add(candidate_tokens)
+                    .saturating_add(thought_tokens)
+            }),
     })
 }
 

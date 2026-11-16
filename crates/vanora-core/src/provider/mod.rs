@@ -742,6 +742,14 @@ pub(crate) fn openai_responses_usage(value: &serde_json::Value) -> Option<Provid
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(
+            value
+                .get("output_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+        ),
         total_tokens,
     })
 }
@@ -776,6 +784,19 @@ pub(crate) fn openai_chat_usage(value: &serde_json::Value) -> Option<ProviderUsa
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(
+            value
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    value
+                        .get("reasoning_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .unwrap_or_default(),
+        ),
         total_tokens,
     })
 }
@@ -790,16 +811,26 @@ pub(crate) fn google_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
         .get("cachedContentTokenCount")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_default();
+    let reasoning_tokens = value
+        .get("thoughtsTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
     let input_tokens = reported_input_tokens.saturating_sub(cache_read_tokens);
     let total_tokens = value
         .get("totalTokenCount")
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(reported_input_tokens.saturating_add(output_tokens));
+        .unwrap_or_else(|| {
+            reported_input_tokens
+                .saturating_add(output_tokens)
+                .saturating_add(reasoning_tokens)
+        });
     Some(ProviderUsage {
         input_tokens,
-        output_tokens,
+        output_tokens: output_tokens.saturating_add(reasoning_tokens),
         cache_read_tokens,
         cache_write_tokens: 0,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(reasoning_tokens),
         total_tokens,
     })
 }
