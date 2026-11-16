@@ -781,7 +781,7 @@ where
                 })
             })
             .flatten();
-        let mut completion = match completion {
+        let completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
                 let aborted = cancellation.is_cancelled();
@@ -806,13 +806,9 @@ where
             }
         };
 
-        // The token may be cancelled after the provider future wins the select
-        // but before the completion is added to the conversation. Keep all
-        // accumulated provider fields and use the common stop-reason gate below.
-        if cancellation.is_cancelled() {
-            completion.stop_reason = Some("aborted".to_owned());
-            completion.error_message = Some("Request was aborted".to_owned());
-        }
+        // Preserve a successful provider response if cancellation arrives just
+        // after it won the select. The tool-batch boundary records cancellation
+        // results for any calls that were consequently skipped.
 
         let usage = completion.usage.clone();
         let stop_reason = completion.stop_reason.clone();
