@@ -27,8 +27,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, ModelConfig,
-    PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId,
-    SessionStore, ThinkingLevel, TodoState, TodoStatus,
+    PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, ProviderUsage, RunConfig,
+    SessionId, SessionStore, ThinkingLevel, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -419,6 +419,7 @@ struct App {
     prompt_history_draft: Option<(String, usize)>,
     transcript: String,
     status: String,
+    last_response_usage: Option<String>,
     state: RunState,
     goal_state: GoalState,
     todo_state: TodoState,
@@ -582,6 +583,7 @@ impl App {
             status:
                 "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close"
                     .to_owned(),
+            last_response_usage: None,
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
@@ -671,6 +673,13 @@ impl App {
         self.prompt_vertical_column = None;
     }
 
+    fn completed_status(&self) -> String {
+        match &self.last_response_usage {
+            Some(usage) => format!("Completed · {usage} · enter another prompt"),
+            None => "Completed · enter another prompt".to_owned(),
+        }
+    }
+
     #[allow(unreachable_patterns)]
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
@@ -738,10 +747,12 @@ impl App {
             AgentEvent::TurnEnd {
                 turn,
                 tool_calls,
+                usage,
                 stop_reason,
                 error_message,
                 ..
             } => {
+                self.last_response_usage = usage.as_ref().and_then(response_usage_summary);
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
                         "request aborted"
@@ -755,11 +766,16 @@ impl App {
                     self.status = format!("Turn {turn} failed");
                     self.follow_output();
                 } else {
-                    self.status = if tool_calls == 0 {
+                    let mut status = if tool_calls == 0 {
                         format!("Turn {turn} complete")
                     } else {
                         format!("Turn {turn} complete · {tool_calls} tool call(s)")
                     };
+                    if let Some(usage) = &self.last_response_usage {
+                        status.push_str(" · ");
+                        status.push_str(usage);
+                    }
+                    self.status = status;
                 }
             }
             AgentEvent::AgentError { message } => {
@@ -854,7 +870,7 @@ impl App {
                     Some(_) => {
                         "Request failed · session restarted; enter another prompt".to_owned()
                     }
-                    None => "Completed · enter another prompt".to_owned(),
+                    None => self.completed_status(),
                 };
             }
             UiEvent::Interrupted => {
@@ -977,7 +993,7 @@ impl App {
                 self.prompt.clear();
                 self.cursor = 0;
                 self.state = RunState::Editing;
-                self.status = "Completed · enter another prompt".to_owned();
+                self.status = self.completed_status();
             }
             UiEvent::RemotePromptRecovered => {
                 self.pending_remote_prompt = None;
@@ -1702,6 +1718,7 @@ async fn main() -> Result<()> {
                                     "View-only guest · prompts are disabled".to_owned();
                             } else if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
                                 tabs[active_tab].app.add_prompt_history(&prompt);
+                                tabs[active_tab].app.last_response_usage = None;
                                 if matches!(&mode, SessionMode::Remote { .. }) {
                                     tabs[active_tab].app.pending_remote_prompt =
                                         Some(prompt.clone());
@@ -4198,6 +4215,44 @@ fn render_progress_summary(app: &App) -> String {
         " {goal} · TODO {completed}/{} done · {details} ",
         app.todo_state.items().len()
     )
+}
+
+fn response_usage_summary(usage: &ProviderUsage) -> Option<String> {
+    let mut parts = Vec::new();
+    if usage.input_tokens > 0 {
+        parts.push(format!("↑{}", format_token_count(usage.input_tokens)));
+    }
+    if usage.output_tokens > 0 {
+        parts.push(format!("↓{}", format_token_count(usage.output_tokens)));
+    }
+    if usage.cache_read_tokens > 0 {
+        parts.push(format!("R{}", format_token_count(usage.cache_read_tokens)));
+    }
+    if usage.cache_write_tokens > 0 {
+        parts.push(format!("W{}", format_token_count(usage.cache_write_tokens)));
+    }
+    if let Some(cost) = usage
+        .cost
+        .as_ref()
+        .filter(|cost| cost.total.is_finite() && cost.total > 0.0)
+    {
+        parts.push(format!("${:.3}", cost.total));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn format_token_count(count: u64) -> String {
+    if count < 1_000 {
+        count.to_string()
+    } else if count < 10_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else if count < 1_000_000 {
+        format!("{}k", count.saturating_add(500) / 1_000)
+    } else if count < 10_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else {
+        format!("{}M", count.saturating_add(500_000) / 1_000_000)
+    }
 }
 
 fn render_progress_panel(app: &App) -> Vec<String> {
