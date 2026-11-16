@@ -144,9 +144,17 @@ struct ServeArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
-    /// Loopback address for the local server.
+    /// Numeric address for the server. Non-loopback addresses require --tls-cert and --tls-key.
     #[arg(long, default_value = "127.0.0.1:7717")]
     listen: SocketAddr,
+
+    /// PEM certificate chain for HTTPS. Required with --tls-key and for remote listeners.
+    #[arg(long, value_name = "PEM_FILE", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key for HTTPS. Required with --tls-cert and for remote listeners.
+    #[arg(long, value_name = "PEM_FILE", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -301,8 +309,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     if args.runtime.no_session {
         bail!("server mode requires a persistent session and cannot use --no-session");
     }
-    if !args.listen.ip().is_loopback() {
-        bail!("server mode currently only listens on loopback addresses");
+    if !args.listen.ip().is_loopback() && args.tls_cert.is_none() {
+        bail!("non-loopback server listeners require --tls-cert and --tls-key");
     }
 
     let (owner_token, generated_token) = match env::var("VANORA_SERVER_TOKEN") {
@@ -311,6 +319,12 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         Err(error) => return Err(error).context("read VANORA_SERVER_TOKEN"),
     };
     vanora_server::validate_owner_token(&owner_token)?;
+
+    let tls = match (args.tls_cert.as_ref(), args.tls_key.as_ref()) {
+        (Some(cert), Some(key)) => Some(vanora_server::TlsConfig::from_pem_files(cert, key).await?),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be provided together"),
+    };
 
     let store = SessionStore::project(&args.runtime.tool_dir);
     if let Some(id) = args.runtime.session {
@@ -333,7 +347,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
-    eprintln!("Vanora server listening at http://{address}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("Vanora server listening at {scheme}://{address}");
     eprintln!("session: {session_id}");
     if generated_token {
         eprintln!("owner bearer token (shown once): {owner_token}");
@@ -342,7 +357,22 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
 
     let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
-    vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
+    match tls {
+        Some(tls) => {
+            vanora_server::serve_tls(
+                listener,
+                sessions,
+                durable,
+                owner_token,
+                grants_database,
+                tls,
+            )
+            .await
+        }
+        None => {
+            vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
+        }
+    }
 }
 
 fn restore_session_model_selection(

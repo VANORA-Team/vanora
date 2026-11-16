@@ -1,9 +1,9 @@
 # Vanora server mode
 
 `vanora serve` runs persistent, headless `AgentSession` workers in one long-lived
-process. The CLI exposes them through local HTTP and WebSocket routes. A
-WebSocket carries `vanora-protocol` RPC records, interaction requests and
-replies, and runtime events.
+process. The CLI exposes them through HTTP (HTTPS when TLS is configured) and
+WebSocket routes. A WebSocket carries `vanora-protocol` RPC records,
+interaction requests and replies, and runtime events.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
@@ -17,10 +17,29 @@ Choose a provider and model, then run:
 VANORA_PROVIDER=anthropic vanora serve --model <model-id> --tool-dir .
 ```
 
-`--listen` defaults to `127.0.0.1:7717`. It accepts a numeric loopback socket
-address; non-loopback addresses are rejected both by the CLI and by the server
-library. The server rejects WebSocket upgrades carrying an `Origin` header and
-requires the `vanora.v3` WebSocket subprotocol. The numeric protocol version is
+`--listen` defaults to `127.0.0.1:7717` and accepts a numeric socket address.
+Loopback listeners use HTTP unless TLS is explicitly configured. A non-loopback
+listener requires both a PEM certificate chain and its matching private key;
+Vanora loads and validates them before binding the socket. For example:
+
+```sh
+VANORA_PROVIDER=anthropic \
+VANORA_SERVER_TOKEN='replace-with-at-least-32-visible-ascii-characters' \
+vanora serve --model <model-id> --tool-dir /srv/vanora \
+  --listen 0.0.0.0:7717 \
+  --tls-cert /etc/letsencrypt/live/vanora.example/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/vanora.example/privkey.pem
+```
+
+Use a certificate whose subject name matches the hostname clients use and whose
+issuer chain is trusted by those clients. For a private deployment, install the
+private CA certificate in each client trust store. Do not send owner or grant
+bearer tokens to a remote HTTP listener or disable certificate verification.
+Supplying `--tls-cert` and `--tls-key` also enables HTTPS on loopback; that
+listener then serves HTTPS only.
+
+The server rejects WebSocket upgrades carrying an `Origin` header and requires
+the `vanora.v3` WebSocket subprotocol. The numeric protocol version is
 3; older v2 clients and servers are rejected because they do not understand
 cursor-wrapped events or the reconnect-ready control record. The TUI checks the
 HTTP protocol version before each WebSocket connection, including reconnects.
@@ -268,9 +287,10 @@ transient stream and lifecycle events only while retained.
 
 ## Current boundary
 
-The implemented `serve` listener is loopback-only and exposes HTTP plus
-WebSocket. It does not expose a remote network listener, app transport, or
-relay transport. Multiple sessions can run in one server process, but they
-share the server's startup configuration and owner credential; session grants
-provide per-session `view` or `full` bearer access without creating user
-accounts.
+Remote listeners terminate TLS directly in Vanora using the configured
+certificate and key. The owner remains a bearer token, and session grants are
+also bearer tokens. Vanora does not provide user accounts, trusted-proxy
+headers, app transport, or relay transport. Multiple sessions can run in one
+server process, but they share the server's startup configuration and owner
+credential; session grants provide per-session `view` or `full` bearer access
+without creating user accounts.

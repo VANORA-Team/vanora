@@ -12,6 +12,8 @@ pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -30,6 +32,7 @@ use axum::{
     response::Response,
     routing::{delete, get, post},
 };
+use axum_server::tls_rustls::RustlsConfig;
 use futures_util::{SinkExt, StreamExt};
 use grants::{
     CreatedSessionGrant, InvalidGrantExpiry, SessionGrant, SessionGrantId, SessionGrantPermission,
@@ -676,6 +679,25 @@ struct ServerState {
     grant_revocations: broadcast::Sender<SessionGrantId>,
 }
 
+/// A validated rustls certificate and private key pair for the server.
+///
+/// Construct this before binding a non-loopback listener so malformed or
+/// mismatched PEM files cannot leave a network socket open without TLS.
+pub struct TlsConfig(RustlsConfig);
+
+impl TlsConfig {
+    /// Load and validate a PEM certificate chain and private key.
+    pub async fn from_pem_files(
+        certificate: impl AsRef<std::path::Path>,
+        private_key: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        let config = RustlsConfig::from_pem_file(certificate, private_key)
+            .await
+            .context("load and validate Vanora TLS certificate and private key")?;
+        Ok(Self(config))
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct SessionWebSocketQuery {
     #[serde(default)]
@@ -690,10 +712,9 @@ enum AuthenticatedPrincipal {
     },
 }
 
-/// Run the local HTTP/WebSocket server.
+/// Run the HTTP/WebSocket server without TLS.
 ///
-/// The listener is required to be loopback-only until a remote transport has
-/// an explicit TLS or trusted-proxy boundary and principal-based authorization.
+/// The listener must be loopback-only. Use [`serve_tls`] for a remote listener.
 /// Every session route requires the configured bearer token. Browser-origin
 /// WebSocket upgrades are rejected; native clients negotiate `vanora.v3`.
 pub async fn serve(
@@ -703,11 +724,53 @@ pub async fn serve(
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
 ) -> Result<()> {
+    serve_inner(
+        listener,
+        sessions,
+        durable,
+        owner_token,
+        grants_database,
+        None,
+    )
+    .await
+}
+
+/// Run the HTTPS/WebSocket server with a previously validated TLS key pair.
+///
+/// Use [`TlsConfig::from_pem_files`] before binding the listener. A non-loopback
+/// listener is rejected unless this TLS configuration is supplied.
+pub async fn serve_tls(
+    listener: TcpListener,
+    sessions: SessionManager,
+    durable: DurableManager,
+    owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
+    tls: TlsConfig,
+) -> Result<()> {
+    serve_inner(
+        listener,
+        sessions,
+        durable,
+        owner_token,
+        grants_database,
+        Some(tls),
+    )
+    .await
+}
+
+async fn serve_inner(
+    listener: TcpListener,
+    sessions: SessionManager,
+    durable: DurableManager,
+    owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
+    tls: Option<TlsConfig>,
+) -> Result<()> {
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
-    if !address.ip().is_loopback() {
-        bail!("Vanora server currently only accepts loopback listeners, got {address}");
+    if !address.ip().is_loopback() && tls.is_none() {
+        bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
     let grants = SessionGrantStore::open(grants_database)?;
@@ -750,13 +813,38 @@ pub async fn serve(
         .route("/v2/sessions/{session_id}/ws", get(session_websocket))
         .with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
-    let server = async {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+    let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
+        Some(tls) => {
+            let listener = listener
+                .into_std()
+                .context("convert bound Vanora listener for HTTPS")?;
+            Box::pin(async move {
+                let handle = axum_server::Handle::new();
+                let shutdown_handle = handle.clone();
+                let server = axum_server::from_tcp_rustls(listener, tls.0)
+                    .context("create Vanora HTTPS listener")?
+                    .handle(handle)
+                    .serve(app.into_make_service());
+                tokio::pin!(server);
+                tokio::select! {
+                    result = &mut server => {
+                        result.context("serve Vanora HTTPS/WebSocket API")
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        shutdown_handle.graceful_shutdown(None);
+                        server.await.context("serve Vanora HTTPS/WebSocket API")
+                    }
+                }
             })
-            .await
-            .context("serve Vanora HTTP/WebSocket API")
+        }
+        None => Box::pin(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+                .context("serve Vanora HTTP/WebSocket API")
+        }),
     };
     tokio::pin!(server);
     let scheduler = durable.run_forever(durable_shutdown_rx);
