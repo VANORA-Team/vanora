@@ -916,9 +916,36 @@ pub struct AgentSession {
     mcp: mcp::McpClientManager,
 }
 
+/// Result returned after a manual headless context compaction.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualCompactionResult {
+    /// Text summary for local compaction. Provider-native opaque checkpoints
+    /// do not expose a textual summary and return `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Estimated context size immediately before compaction.
+    pub tokens_before: u64,
+    /// Estimated projected context size after the checkpoint is stored.
+    pub estimated_tokens_after: u64,
+    /// Number of prior conversation messages retained outside the summary.
+    pub retained_messages: usize,
+    /// Usage reported by the summary or provider-native compaction call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProviderUsage>,
+}
+
 struct Persistence {
     store: SessionStore,
     id: SessionId,
+}
+
+struct QueueRunGuard(AgentQueueHandle);
+
+impl Drop for QueueRunGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 fn decode_persisted_session(
@@ -1849,6 +1876,46 @@ impl AgentSession {
                 Err(error)
             }
         }
+    }
+
+    /// Manually compact the current conversation regardless of the automatic
+    /// context threshold. The checkpoint is appended to the active session so
+    /// resume and fork replay use the same projection as automatic compaction.
+    ///
+    /// This operation requires an idle session. The queue is marked busy for
+    /// the complete provider request and checkpoint write, so concurrent RPC
+    /// callers can reject another compaction deterministically.
+    pub async fn compact(
+        &mut self,
+        custom_instructions: Option<&str>,
+    ) -> Result<ManualCompactionResult> {
+        let cancellation = CancellationToken::new();
+        self.queue.start(cancellation.clone())?;
+        let _run_guard = QueueRunGuard(self.queue.clone());
+
+        self.mcp.connect().await?;
+        let _ = self.mcp.take_diagnostics();
+        let persistence = self.persistence.as_ref();
+        let mut persist = |message: &model::Message| -> Result<()> {
+            if let Some(persistence) = persistence {
+                persistence.store.append(
+                    persistence.id,
+                    "message",
+                    serde_json::to_value(message)?,
+                )?;
+            }
+            Ok(())
+        };
+        agent::compact_manually(
+            &self.provider,
+            &mut self.messages,
+            &self.mcp,
+            &cancellation,
+            &self.request_options,
+            custom_instructions,
+            &mut persist,
+        )
+        .await
     }
 
     /// Number of normalized records retained in this in-memory conversation.

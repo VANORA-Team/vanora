@@ -45,8 +45,16 @@ struct CompactionCheckpoint {
 /// Whether the next assistant request should continue, or stop for cancellation.
 pub(super) enum CompactionOutcome {
     Unchanged,
-    Compacted,
+    Compacted(CompactionDetails),
     Cancelled,
+}
+
+pub(super) struct CompactionDetails {
+    pub summary: Option<String>,
+    pub tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub retained_messages: usize,
+    pub usage: Option<crate::ProviderUsage>,
 }
 
 /// Compact an over-budget context before the next assistant request.
@@ -64,13 +72,85 @@ pub(super) async fn compact_if_needed(
     request_options: &ProviderRequestOptions,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<CompactionOutcome> {
+    compact_context(
+        provider,
+        messages,
+        system,
+        tools,
+        cancellation,
+        request_options,
+        None,
+        false,
+        persist,
+    )
+    .await
+}
+
+/// Compact the current projection regardless of the automatic token threshold.
+pub(super) async fn compact_manually(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    system: &str,
+    tools: &[crate::model::ToolSpec],
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    custom_instructions: Option<&str>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<CompactionDetails> {
+    let identity = provider.history_identity();
+    if messages
+        .last()
+        .is_some_and(|message| is_checkpoint_for_identity(message, identity))
+    {
+        anyhow::bail!("Already compacted");
+    }
+
+    match compact_context(
+        provider,
+        messages,
+        system,
+        tools,
+        cancellation,
+        request_options,
+        custom_instructions,
+        true,
+        persist,
+    )
+    .await?
+    {
+        CompactionOutcome::Compacted(details) => Ok(details),
+        CompactionOutcome::Unchanged => anyhow::bail!("Nothing to compact"),
+        CompactionOutcome::Cancelled => anyhow::bail!("Compaction cancelled"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compact_context(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    system: &str,
+    tools: &[crate::model::ToolSpec],
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    custom_instructions: Option<&str>,
+    force: bool,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<CompactionOutcome> {
+    let custom_instructions =
+        custom_instructions.filter(|instructions| !instructions.trim().is_empty());
     let identity = provider.history_identity();
     let (provider_id, _, model_id) = identity;
     let Some(model) = model_catalog::find_model(provider_id, model_id) else {
+        if force {
+            anyhow::bail!("the selected model does not have a known context window");
+        }
         return Ok(CompactionOutcome::Unchanged);
     };
     let context_window = model.context_window;
     if context_window == 0 {
+        if force {
+            anyhow::bail!("the selected model does not have a known context window");
+        }
         return Ok(CompactionOutcome::Unchanged);
     }
 
@@ -82,7 +162,13 @@ pub(super) async fn compact_if_needed(
     let tokens_before = estimate_context_tokens(messages, &context, identity);
     let reserve_tokens = COMPACTION_RESERVE_TOKENS.min(context_window / 2);
     let threshold = context_window.saturating_sub(reserve_tokens);
-    if tokens_before <= threshold {
+    if !force && tokens_before <= threshold {
+        return Ok(CompactionOutcome::Unchanged);
+    }
+    if context.is_empty() {
+        if force {
+            anyhow::bail!("Nothing to compact");
+        }
         return Ok(CompactionOutcome::Unchanged);
     }
 
@@ -94,10 +180,17 @@ pub(super) async fn compact_if_needed(
     // server-issued replay item. Keep the same local threshold and recent-tail
     // projection used by the generic compactor; only the old-context
     // summarization strategy differs.
-    let remote_result = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Ok(CompactionOutcome::Cancelled),
-        result = provider.compact_context(&context, system, tools, request_options) => result,
+    // Pi's `customInstructions` apply to the summary generation prompt. The
+    // opaque Codex endpoint has no custom-focus field, so use the local summary
+    // path whenever the caller supplies one.
+    let remote_result = if custom_instructions.is_none() {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(CompactionOutcome::Cancelled),
+            result = provider.compact_context(&context, system, tools, request_options) => result,
+        }
+    } else {
+        Ok(None)
     };
     match remote_result {
         Ok(Some(remote)) => {
@@ -125,6 +218,7 @@ pub(super) async fn compact_if_needed(
                 retained_messages = 0;
             }
             let (provider_id, api, model_id) = identity;
+            let usage = remote.usage;
             let checkpoint = CodexServerCompactionCheckpoint {
                 version: 1,
                 provider: provider_id.to_owned(),
@@ -135,8 +229,8 @@ pub(super) async fn compact_if_needed(
                 retained_source_start,
                 tokens_before,
                 response_id: Some(remote.response_id),
-                compacted_tokens: remote
-                    .usage
+                compacted_tokens: usage
+                    .as_ref()
                     .map(|usage| usage.output_tokens)
                     .filter(|tokens| *tokens > 0),
             };
@@ -146,7 +240,16 @@ pub(super) async fn compact_if_needed(
                     .context("encode Codex server compaction checkpoint")?,
                 persist,
             )?;
-            return Ok(CompactionOutcome::Compacted);
+            let projected_after = project_context(messages, identity);
+            let estimated_tokens_after =
+                estimate_context_tokens(messages, &projected_after, identity);
+            return Ok(CompactionOutcome::Compacted(CompactionDetails {
+                summary: None,
+                tokens_before,
+                estimated_tokens_after,
+                retained_messages,
+                usage,
+            }));
         }
         Ok(None) | Err(_) => {}
     }
@@ -166,23 +269,36 @@ pub(super) async fn compact_if_needed(
         )
     };
     let prompt = format!(
-        "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}",
-        serialize_transcript(to_summarize)
+        "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}{}",
+        serialize_transcript(to_summarize),
+        custom_instructions
+            .filter(|instructions| !instructions.trim().is_empty())
+            .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
+            .unwrap_or_default(),
     );
-    let summary = match generate_summary(provider, prompt, cancellation, request_options).await? {
-        SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
-        SummaryResult::Complete(summary) => summary,
-    };
+    let (summary, usage) =
+        match generate_summary(provider, prompt, cancellation, request_options).await? {
+            SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
+            SummaryResult::Complete { summary, usage } => (summary, usage),
+        };
     if cancellation.is_cancelled() {
         return Ok(CompactionOutcome::Cancelled);
     }
 
     append_message(
         messages,
-        checkpoint_message(summary, tokens_before, retained_messages)?,
+        checkpoint_message(summary.clone(), tokens_before, retained_messages)?,
         persist,
     )?;
-    Ok(CompactionOutcome::Compacted)
+    let projected_after = project_context(messages, identity);
+    let estimated_tokens_after = estimate_context_tokens(messages, &projected_after, identity);
+    Ok(CompactionOutcome::Compacted(CompactionDetails {
+        summary: Some(summary),
+        tokens_before,
+        estimated_tokens_after,
+        retained_messages,
+        usage,
+    }))
 }
 
 /// Project the append-only transcript into the context sent to a provider.
@@ -404,6 +520,15 @@ fn is_any_checkpoint_message(message: &Message) -> bool {
         || codex_server_compaction_checkpoint(message).is_some()
 }
 
+fn is_checkpoint_for_identity(message: &Message, identity: (&str, &str, &str)) -> bool {
+    checkpoint_from_message(message).is_some()
+        || codex_server_compaction_checkpoint(message).is_some_and(|checkpoint| {
+            checkpoint.provider == identity.0
+                && checkpoint.api == identity.1
+                && checkpoint.model == identity.2
+        })
+}
+
 fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
     if messages.is_empty() {
         return 0;
@@ -561,7 +686,10 @@ fn checkpoint_from_message(message: &Message) -> Option<CompactionCheckpoint> {
 }
 
 enum SummaryResult {
-    Complete(String),
+    Complete {
+        summary: String,
+        usage: Option<crate::ProviderUsage>,
+    },
     Cancelled,
 }
 
@@ -642,5 +770,8 @@ async fn generate_summary(
     if summary.is_empty() {
         anyhow::bail!("context compaction summary failed: provider returned no text");
     }
-    Ok(SummaryResult::Complete(summary))
+    Ok(SummaryResult::Complete {
+        summary,
+        usage: completion.usage,
+    })
 }

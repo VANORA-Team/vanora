@@ -13,16 +13,17 @@ use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, ImageContent,
     InteractionIdAllocator, InteractionKind as CoreInteractionKind, InteractionReceiver,
-    InteractionRequest, InteractionResponse as CoreInteractionResponse, PromptBehavior, QueueMode,
-    SessionForkPosition, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
-    parse_image_contents,
+    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
+    PromptBehavior, QueueMode, SessionForkPosition, SessionReadHandle, SessionReadSnapshot,
+    ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
-    ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
-    GetMessagesResult, GetSessionStatsResult, GetTreeResult, InteractionKind,
-    InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
+    CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
+    GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
+    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
+    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, parse_input_record,
+    serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -262,7 +263,26 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
         match input_receiver.recv().await {
             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                if let RpcCommand::Prompt {
+                if let RpcCommand::Compact {
+                    id,
+                    custom_instructions,
+                } = command
+                {
+                    if run_compact(
+                        agent,
+                        &queue,
+                        id,
+                        custom_instructions,
+                        &output,
+                        session_reader.as_ref(),
+                        &mut input_receiver,
+                    )
+                    .await?
+                    {
+                        break;
+                    }
+                    session_reader = agent.session_read_handle();
+                } else if let RpcCommand::Prompt {
                     id,
                     message,
                     images,
@@ -344,6 +364,122 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
     queue.wait_for_idle().await;
     agent.clear_interaction_client();
     Ok(())
+}
+
+async fn run_compact(
+    agent: &mut AgentSession,
+    queue: &AgentQueueHandle,
+    id: Option<String>,
+    custom_instructions: Option<String>,
+    output: &Output,
+    session_reader: Option<&SessionReadHandle>,
+    input: &mut mpsc::UnboundedReceiver<InputRecord>,
+) -> Result<bool> {
+    let compact_future = agent.compact(custom_instructions.as_deref());
+    tokio::pin!(compact_future);
+    let mut abort_ids = Vec::new();
+    let mut eof = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut compact_future => break result,
+            input_record = input.recv(), if !eof => {
+                match input_record {
+                    Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Compact { id, .. }))) => {
+                        write_failure(
+                            output,
+                            id,
+                            "compact",
+                            "cannot compact while the session is running; retry after it settles",
+                        )?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Abort { id }))) => {
+                        queue.abort();
+                        abort_ids.push(id);
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(command @ (
+                        RpcCommand::GetState { .. }
+                        | RpcCommand::GetMessages { .. }
+                        | RpcCommand::GetForkMessages { .. }
+                        | RpcCommand::GetEntries { .. }
+                        | RpcCommand::GetTree { .. }
+                        | RpcCommand::GetLastAssistantText { .. }
+                        | RpcCommand::GetSessionStats { .. }
+                    )))) => {
+                        let response = session_read_response(
+                            &command,
+                            session_reader,
+                            Some(&queue.snapshot()),
+                        ).expect("matched session read command");
+                        write_response(output, response)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                        write_failure(
+                            output,
+                            command.id().map(str::to_owned),
+                            command.command_name(),
+                            "cannot modify the session while compaction is running; retry after it settles",
+                        )?;
+                    }
+                    Some(InputRecord::ParseError(error)) => write_failure(
+                        output,
+                        None,
+                        "parse",
+                        format!("failed to parse command: {error}"),
+                    )?,
+                    Some(InputRecord::ReadError(error)) => {
+                        write_failure(
+                            output,
+                            None,
+                            "input",
+                            format!("could not read stdin: {error}"),
+                        )?;
+                        queue.abort();
+                        eof = true;
+                    }
+                    Some(InputRecord::Eof) | None => {
+                        queue.abort();
+                        eof = true;
+                    }
+                }
+            }
+        }
+    };
+
+    match result {
+        Ok(result) => write_response(
+            output,
+            RpcResponse::success(id, "compact", Some(compact_result_value(result)?)),
+        )?,
+        Err(error) => write_failure(output, id, "compact", format!("{error:#}"))?,
+    }
+    for id in abort_ids {
+        write_response(output, RpcResponse::success(id, "abort", None))?;
+    }
+    Ok(eof)
+}
+
+fn compact_result_value(result: ManualCompactionResult) -> Result<serde_json::Value> {
+    let usage = result.usage.map(|usage| {
+        json!({
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "cacheReadTokens": usage.cache_read_tokens,
+            "cacheWriteTokens": usage.cache_write_tokens,
+            "totalTokens": usage.total_tokens,
+            "cost": usage.cost,
+            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
+            "reasoningTokens": usage.reasoning_tokens,
+        })
+    });
+    Ok(serde_json::to_value(CompactResult {
+        summary: result.summary,
+        tokens_before: result.tokens_before,
+        estimated_tokens_after: result.estimated_tokens_after,
+        retained_messages: result.retained_messages,
+        usage,
+    })?)
 }
 
 fn handle_idle_command(
@@ -698,6 +834,12 @@ fn handle_running_command(
             id,
             "set_thinking_level",
             "cannot set thinking level while the session is running; retry after it settles",
+        ),
+        RpcCommand::Compact { id, .. } => write_failure(
+            output,
+            id,
+            "compact",
+            "cannot compact while the session is running; retry after it settles",
         ),
         RpcCommand::NewSession { id, parent_session } => {
             *pending_new_session = Some(PendingNewSession { id, parent_session });

@@ -29,6 +29,37 @@ use crate::{
 
 pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as its current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work: define how success will be checked, record progress, and only complete it with concrete evidence. Pause, resume, or clear a goal only when the user explicitly asks. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
+pub(super) async fn compact_manually(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    custom_instructions: Option<&str>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<crate::ManualCompactionResult> {
+    let mut tool_specs = tools::definitions_for(None)?;
+    tool_specs.extend(mcp.definitions().iter().cloned());
+    let details = compaction::compact_manually(
+        provider,
+        messages,
+        SYSTEM_PROMPT,
+        &tool_specs,
+        cancellation,
+        request_options,
+        custom_instructions,
+        persist,
+    )
+    .await?;
+    Ok(crate::ManualCompactionResult {
+        summary: details.summary,
+        tokens_before: details.tokens_before,
+        estimated_tokens_after: details.estimated_tokens_after,
+        retained_messages: details.retained_messages,
+        usage: details.usage,
+    })
+}
+
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,

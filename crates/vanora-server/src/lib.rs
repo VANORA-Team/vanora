@@ -48,14 +48,15 @@ use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, EntryId, ImageContent,
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
-    InteractionRequest, InteractionResponse as CoreInteractionResponse, PromptBehavior, QueueMode,
-    RunConfig, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
-    SessionReadSnapshot, SessionStore, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
+    PromptBehavior, QueueMode, RunConfig, SessionError, SessionForkPosition, SessionId,
+    SessionReadHandle, SessionReadSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
-    ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
-    GetMessagesResult, GetSessionStatsResult, GetTreeResult,
+    CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
+    GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
@@ -1464,6 +1465,7 @@ fn authorize_rpc_input(
             | RpcCommand::SetSteeringMode { .. }
             | RpcCommand::SetFollowUpMode { .. }
             | RpcCommand::SetThinkingLevel { .. }
+            | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. } => RpcAccess::Forbidden,
@@ -2303,9 +2305,26 @@ async fn run_worker(
                 .await;
             }
             RpcInputRecord::Command(command) => {
-                let response =
-                    handle_idle_command(command, &mut agent, &queue, session_reader.as_ref());
-                let _ = request.response.send(response);
+                if let RpcCommand::Compact {
+                    id,
+                    custom_instructions,
+                } = command
+                {
+                    run_compact(
+                        &mut agent,
+                        &queue,
+                        id,
+                        custom_instructions,
+                        request.response,
+                        &mut commands,
+                        session_reader.as_ref(),
+                    )
+                    .await;
+                } else {
+                    let response =
+                        handle_idle_command(command, &mut agent, &queue, session_reader.as_ref());
+                    let _ = request.response.send(response);
+                }
             }
         }
     }
@@ -2320,6 +2339,104 @@ fn send_response(
     value: RpcResponse,
 ) {
     let _ = response.send(Ok(Some(RpcOutputRecord::Response(value))));
+}
+
+async fn run_compact(
+    agent: &mut AgentSession,
+    queue: &AgentQueueHandle,
+    id: Option<String>,
+    custom_instructions: Option<String>,
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    commands: &mut mpsc::Receiver<WorkerRequest>,
+    session_reader: Option<&SessionReadHandle>,
+) {
+    let compact_future = agent.compact(custom_instructions.as_deref());
+    tokio::pin!(compact_future);
+    let mut abort_responses = Vec::new();
+    let mut commands_open = true;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut compact_future => break result,
+            request = commands.recv(), if commands_open => {
+                let Some(request) = request else {
+                    commands_open = false;
+                    queue.abort();
+                    continue;
+                };
+                match request.record {
+                    RpcInputRecord::InteractionResponse(_) => {
+                        let _ = request.response.send(Ok(None));
+                    }
+                    RpcInputRecord::Command(RpcCommand::Compact { id, .. }) => send_failure(
+                        request.response,
+                        id,
+                        "compact",
+                        "cannot compact while the session is running; retry after it settles",
+                    ),
+                    RpcInputRecord::Command(RpcCommand::Abort { id }) => {
+                        queue.abort();
+                        abort_responses.push((id, request.response));
+                    }
+                    RpcInputRecord::Command(command @ (
+                        RpcCommand::GetState { .. }
+                        | RpcCommand::GetMessages { .. }
+                        | RpcCommand::GetForkMessages { .. }
+                        | RpcCommand::GetEntries { .. }
+                        | RpcCommand::GetTree { .. }
+                        | RpcCommand::GetLastAssistantText { .. }
+                        | RpcCommand::GetSessionStats { .. }
+                    )) => send_response(
+                        request.response,
+                        session_read_response(&command, session_reader, Some(&queue.snapshot()))
+                            .expect("matched session read command"),
+                    ),
+                    RpcInputRecord::Command(command) => send_failure(
+                        request.response,
+                        command.id().map(str::to_owned),
+                        command.command_name(),
+                        "cannot modify the session while compaction is running; retry after it settles",
+                    ),
+                }
+            }
+        }
+    };
+
+    match result {
+        Ok(result) => match compact_result_value(result) {
+            Ok(data) => send_response(response, RpcResponse::success(id, "compact", Some(data))),
+            Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
+        },
+        Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
+    }
+    for (id, response) in abort_responses {
+        send_response(response, RpcResponse::success(id, "abort", None));
+    }
+}
+
+fn compact_result_value(
+    result: ManualCompactionResult,
+) -> std::result::Result<serde_json::Value, String> {
+    let usage = result.usage.map(|usage| {
+        json!({
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "cacheReadTokens": usage.cache_read_tokens,
+            "cacheWriteTokens": usage.cache_write_tokens,
+            "totalTokens": usage.total_tokens,
+            "cost": usage.cost,
+            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
+            "reasoningTokens": usage.reasoning_tokens,
+        })
+    });
+    serde_json::to_value(CompactResult {
+        summary: result.summary,
+        tokens_before: result.tokens_before,
+        estimated_tokens_after: result.estimated_tokens_after,
+        retained_messages: result.retained_messages,
+        usage,
+    })
+    .map_err(|error| format!("serialize compact result: {error}"))
 }
 
 fn send_failure(
@@ -2747,6 +2864,12 @@ fn handle_running_command(
             id,
             "set_thinking_level",
             "cannot set thinking level while the session is running; retry after it settles",
+        ),
+        RpcCommand::Compact { id, .. } => send_failure(
+            response,
+            id,
+            "compact",
+            "cannot compact while the session is running; retry after it settles",
         ),
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }

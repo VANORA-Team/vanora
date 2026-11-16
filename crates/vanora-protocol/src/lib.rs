@@ -51,6 +51,8 @@ pub const COMMAND_SET_STEERING_MODE: &str = "set_steering_mode";
 pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
 /// Set the reasoning effort for subsequent model requests.
 pub const COMMAND_SET_THINKING_LEVEL: &str = "set_thinking_level";
+/// Manually compact the current session context.
+pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
 /// connected and are rebound to the new session when the command succeeds.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
@@ -131,6 +133,16 @@ pub enum RpcCommand {
         id: Option<String>,
         level: RpcThinkingLevel,
     },
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(
+            default,
+            rename = "customInstructions",
+            skip_serializing_if = "Option::is_none"
+        )]
+        custom_instructions: Option<String>,
+    },
     NewSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -203,6 +215,7 @@ impl RpcCommand {
             | Self::SetSteeringMode { id, .. }
             | Self::SetFollowUpMode { id, .. }
             | Self::SetThinkingLevel { id, .. }
+            | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
             | Self::Clone { id }
@@ -227,6 +240,7 @@ impl RpcCommand {
             Self::SetSteeringMode { .. } => COMMAND_SET_STEERING_MODE,
             Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
             Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
+            Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
             Self::Clone { .. } => COMMAND_CLONE,
@@ -311,6 +325,21 @@ pub struct ClearQueueResult {
     pub steering: Vec<String>,
     #[serde(default, rename = "followUp")]
     pub follow_up: Vec<String>,
+}
+
+/// Result data returned by a successful manual `compact` command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResult {
+    /// Local summaries are returned verbatim; opaque provider checkpoints do
+    /// not have a textual summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub retained_messages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
 }
 
 /// Result data returned by `new_session`; a lifecycle hook may veto the switch.
