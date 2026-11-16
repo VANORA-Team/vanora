@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::{CancellationToken, classifier::ClassifierClientIdentity};
+use crate::{CancellationToken, ProviderEnv, classifier::ClassifierClientIdentity};
 
 const OPENROUTER_IMAGES_API: &str = "openrouter-images";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -111,6 +111,9 @@ pub struct ImagesContext {
 #[derive(Clone)]
 pub struct ImagesOptions {
     pub api_key: Option<String>,
+    /// Provider-scoped environment overrides used while resolving credentials.
+    /// Non-empty values take precedence over ambient process variables.
+    pub env: Option<ProviderEnv>,
     /// User-Agent and provider attribution headers for this request.
     pub identity: Option<ImagesClientIdentity>,
     /// Optional HTTP client used as the transport for this request.
@@ -164,6 +167,10 @@ impl std::fmt::Debug for ImagesOptions {
         formatter
             .debug_struct("ImagesOptions")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "env",
+                &self.env.as_ref().map(|env| env.keys().collect::<Vec<_>>()),
+            )
             .field("identity", &self.identity)
             .field(
                 "http_client",
@@ -184,6 +191,7 @@ impl Default for ImagesOptions {
     fn default() -> Self {
         Self {
             api_key: None,
+            env: None,
             identity: None,
             http_client: None,
             headers: BTreeMap::new(),
@@ -529,12 +537,22 @@ pub async fn generate_images_with_pi_credentials(
         return result;
     };
 
-    let api_key = match crate::resolve_pi_credential_token(&model.provider).await {
+    let api_key = match crate::provider::resolve_pi_credential_token_with_env(
+        &model.provider,
+        options.env.as_ref(),
+    )
+    .await
+    {
         Ok(Some(api_key)) if !api_key.is_empty() => Some(api_key),
-        Ok(_) => provider
-            .api_key_env
-            .iter()
-            .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty())),
+        Ok(_) => provider.api_key_env.iter().find_map(|name| {
+            options
+                .env
+                .as_ref()
+                .and_then(|env| env.get(*name))
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| env::var(name).ok().filter(|value| !value.is_empty()))
+        }),
         Err(error) => {
             let mut result = AssistantImages::new(model);
             if options

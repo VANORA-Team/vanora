@@ -17,6 +17,8 @@ use reqwest::Client;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
+use super::ProviderEnv;
+
 mod anthropic;
 mod github_copilot;
 mod kimi_coding;
@@ -52,6 +54,23 @@ pub async fn resolve_pi_credential_token_for_gateway(
     provider_id: &str,
     gateway: Option<&str>,
 ) -> Result<Option<String>> {
+    resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None).await
+}
+
+/// Resolve a Pi credential while applying per-request provider environment
+/// overrides to auth-file templates and ambient API-key resolution.
+pub(crate) async fn resolve_pi_credential_token_with_env(
+    provider_id: &str,
+    env_override: Option<&ProviderEnv>,
+) -> Result<Option<String>> {
+    resolve_pi_credential_token_for_gateway_with_env(provider_id, None, env_override).await
+}
+
+async fn resolve_pi_credential_token_for_gateway_with_env(
+    provider_id: &str,
+    gateway: Option<&str>,
+    env_override: Option<&ProviderEnv>,
+) -> Result<Option<String>> {
     let path = pi_auth_path()?;
     let Some(data) = read_auth_data(&path)? else {
         return Ok(None);
@@ -78,7 +97,7 @@ pub async fn resolve_pi_credential_token_for_gateway(
             let key = key.as_str().with_context(|| {
                 format!("Pi API-key credential for provider {provider_id:?} has a non-string key")
             })?;
-            resolve_config_value(key, credential.get("env"))
+            resolve_config_value(key, credential.get("env"), env_override)
                 .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
         }
         "oauth" => {
@@ -562,7 +581,11 @@ fn home_directory() -> Option<String> {
         .or_else(|| env::var("USERPROFILE").ok())
 }
 
-fn resolve_config_value(key: &str, scoped_env: Option<&Value>) -> Result<Option<String>> {
+fn resolve_config_value(
+    key: &str,
+    scoped_env: Option<&Value>,
+    env_override: Option<&ProviderEnv>,
+) -> Result<Option<String>> {
     if key.starts_with('!') {
         bail!("command-backed Pi API keys are not evaluated by Vanora")
     }
@@ -619,10 +642,15 @@ fn resolve_config_value(key: &str, scoped_env: Option<&Value>) -> Result<Option<
             index = end_index;
             continue;
         }
-        let value = scoped_env
+        let value = env_override
             .and_then(|values| values.get(name))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .cloned()
+            .or_else(|| {
+                scoped_env
+                    .and_then(|values| values.get(name))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .or_else(|| env::var(name).ok());
         let Some(value) = value else {
             return Ok(None);
