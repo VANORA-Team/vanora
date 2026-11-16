@@ -680,6 +680,10 @@ pub enum AgentEvent {
     },
     AgentCancelled,
     AgentEnd,
+    /// This prompt invocation has no further automatic continuation.
+    AgentSettled {
+        aborted: bool,
+    },
 }
 
 /// A cloneable signal that asks an in-flight agent prompt to stop.
@@ -1430,11 +1434,16 @@ impl AgentSession {
         // always release waiters observing this run's idle state.
         queue.finish();
         match result {
-            Ok(true) => Ok(()),
-            Ok(false) => Ok(()),
+            Ok(aborted) => {
+                sink(AgentEvent::AgentSettled { aborted })?;
+                Ok(())
+            }
             Err(error) => {
                 let _ = sink(AgentEvent::AgentError {
                     message: format!("{error:#}"),
+                });
+                let _ = sink(AgentEvent::AgentSettled {
+                    aborted: cancellation.is_cancelled(),
                 });
                 Err(error)
             }

@@ -192,8 +192,11 @@ available to the owner connection, not session grants.
 
 Alongside command responses, clients may receive runtime lifecycle/output
 events (`agent_start`, `turn_start`, `text_delta`, `tool_call_start`,
-`tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, and `agent_end`)
-and a `session_settled` event after the prompt and accepted queued work finish.
+`tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, `agent_end`, and
+`agent_settled`) and a `session_settled` event after the prompt and accepted
+queued work finish. `agent_settled` closes one `AgentSession` prompt
+invocation; `session_settled` also waits for the server worker's accepted
+steering and follow-up queue to become idle.
 Each runtime event carries the `promptId` of the top-level prompt RPC whose
 agent run emitted it and a server-generated `runId` for that execution. The
 worker serializes top-level runs; `steer`, `follow_up`, and prompt commands

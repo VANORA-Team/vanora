@@ -26,6 +26,13 @@ completion. The stream therefore follows Vanora's event field names and schema;
 it does not claim wire compatibility with Pi's JSON event mode. Read stdout
 continuously and split records on LF.
 
+`agent_end` marks one core agent pass. `agent_settled` follows when this prompt
+invocation has no further automatic continuation; its `aborted` field
+distinguishes cancellation from normal settlement. Cancellation may leave
+queued input for a later prompt. This lifecycle boundary follows Pi's JSON/RPC
+event contract, while message snapshots and provider-level streaming events
+still use Vanora's event model.
+
 With no positional prompt, Vanora reads the prompt from stdin before starting
 the session. JSON mode does not accept RPC commands on stdin; use `--mode rpc`
 for prompt, steering, follow-up, abort, session, and history commands.
