@@ -39,8 +39,8 @@ use crate::{
     ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage, StrictSampling,
     ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
-        ToolCall, ToolSpec, parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
+        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, parse_tool_call_arguments,
     },
     model_catalog::{ModelRecord, find_model},
 };
@@ -155,15 +155,14 @@ impl BedrockProvider {
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
         let request_metadata = bedrock_request_metadata(options);
-        let supports_thinking_signature =
-            is_anthropic_claude_model(&self.model, model_record.as_ref());
+        let is_claude_model = is_anthropic_claude_model(&self.model, model_record.as_ref());
         let request_messages = bedrock_messages(
             messages,
             cache_prompt,
             long_cache_ttl,
             supports_images,
             &self.model,
-            supports_thinking_signature,
+            is_claude_model,
         )?;
         let mut request_system = Vec::new();
         if !system.is_empty() {
@@ -804,7 +803,7 @@ fn bedrock_messages(
     long_cache_ttl: bool,
     supports_images: bool,
     model: &str,
-    supports_thinking_signature: bool,
+    is_claude_model: bool,
 ) -> Result<Vec<BedrockMessage>> {
     let replay_messages = transform_bedrock_transcript(messages);
     let messages = replay_messages.as_slice();
@@ -904,7 +903,7 @@ fn bedrock_messages(
                                     .thinking_signature
                                     .as_deref()
                                     .filter(|signature| !is_ecmascript_blank(signature));
-                                if supports_thinking_signature && signature.is_some() {
+                                if is_claude_model && signature.is_some() {
                                     let reasoning = ReasoningTextBlock::builder()
                                         .text(block.thinking.clone())
                                         .set_signature(signature.map(str::to_owned))
@@ -913,7 +912,7 @@ fn bedrock_messages(
                                     content.push(ContentBlock::ReasoningContent(
                                         ReasoningContentBlock::ReasoningText(reasoning),
                                     ));
-                                } else if supports_thinking_signature {
+                                } else if is_claude_model {
                                     // Pi falls back to plain text when Claude reasoning lacks
                                     // the signature required to replay it.
                                     content.push(ContentBlock::Text(block.thinking.clone()));
@@ -981,17 +980,66 @@ fn bedrock_messages(
             }
             Message::ToolResult { .. } => {
                 let mut content = Vec::new();
+                let mut error_images = Vec::new();
                 while let Some(Message::ToolResult {
                     id,
                     content: output,
                     is_error,
+                    replay,
                     ..
                 }) = messages.get(index)
                 {
                     let tool_call_id = tool_call_ids.get(id).cloned().unwrap_or_else(|| id.clone());
+                    let replay_content = replay
+                        .as_ref()
+                        .map(|message| message.content.as_slice())
+                        .unwrap_or(&[]);
+                    let fallback_content;
+                    let source_content = if replay.is_some() {
+                        replay_content
+                    } else {
+                        fallback_content = vec![PiInputContent::Text(PiTextContent {
+                            text: output.clone(),
+                            text_signature: None,
+                        })];
+                        fallback_content.as_slice()
+                    };
+                    let adapted_content = if supports_images {
+                        source_content.to_vec()
+                    } else {
+                        replace_tool_result_images(
+                            source_content,
+                            "(tool image omitted: model does not support images)",
+                        )
+                    };
+                    let has_error_images = is_claude_model
+                        && *is_error
+                        && adapted_content
+                            .iter()
+                            .any(|block| matches!(block, PiInputContent::Image(_)));
+                    let result_content = if has_error_images {
+                        let text_content = replace_tool_result_images(
+                            &adapted_content,
+                            "(image attached after the tool results)",
+                        );
+                        if let Some(replay) = replay.as_ref() {
+                            error_images.push(ContentBlock::Text(format!(
+                                "Images from the error result of tool call {} ({}):",
+                                tool_call_id, replay.tool_name
+                            )));
+                        }
+                        for block in &adapted_content {
+                            if let PiInputContent::Image(image) = block {
+                                error_images.push(ContentBlock::Image(bedrock_image_block(image)?));
+                            }
+                        }
+                        text_content
+                    } else {
+                        adapted_content
+                    };
                     let block = ToolResultBlock::builder()
                         .tool_use_id(tool_call_id)
-                        .content(ToolResultContentBlock::Text(required_text(output)))
+                        .set_content(Some(bedrock_tool_result_content(&result_content)?))
                         .status(if *is_error {
                             ToolResultStatus::Error
                         } else {
@@ -1002,6 +1050,7 @@ fn bedrock_messages(
                     content.push(ContentBlock::ToolResult(block));
                     index += 1;
                 }
+                content.extend(error_images);
                 result.push(
                     BedrockMessage::builder()
                         .role(ConversationRole::User)
@@ -1021,6 +1070,71 @@ fn bedrock_messages(
             .push(ContentBlock::CachePoint(cache_point(long_cache_ttl)?));
     }
     Ok(result)
+}
+
+fn replace_tool_result_images(
+    content: &[PiInputContent],
+    placeholder: &str,
+) -> Vec<PiInputContent> {
+    let mut result = Vec::new();
+    let mut previous_was_placeholder = false;
+    for block in content {
+        match block {
+            PiInputContent::Image(_) => {
+                if !previous_was_placeholder {
+                    result.push(PiInputContent::Text(PiTextContent {
+                        text: placeholder.to_owned(),
+                        text_signature: None,
+                    }));
+                }
+                previous_was_placeholder = true;
+            }
+            PiInputContent::Text(text) => {
+                previous_was_placeholder = text.text == placeholder;
+                result.push(block.clone());
+            }
+        }
+    }
+    result
+}
+
+fn bedrock_tool_result_content(content: &[PiInputContent]) -> Result<Vec<ToolResultContentBlock>> {
+    let mut result = Vec::new();
+    for block in content {
+        match block {
+            PiInputContent::Text(text) if !is_ecmascript_blank(&text.text) => {
+                result.push(ToolResultContentBlock::Text(text.text.clone()));
+            }
+            PiInputContent::Text(_) => {}
+            PiInputContent::Image(image) => {
+                result.push(ToolResultContentBlock::Image(bedrock_image_block(image)?));
+            }
+        }
+    }
+    if result.is_empty() {
+        result.push(ToolResultContentBlock::Text(
+            EMPTY_TEXT_PLACEHOLDER.to_owned(),
+        ));
+    }
+    Ok(result)
+}
+
+fn bedrock_image_block(image: &PiImageContent) -> Result<ImageBlock> {
+    let bytes = STANDARD
+        .decode(&image.data)
+        .context("decode base64 image for Bedrock")?;
+    let format = match image.mime_type.as_str() {
+        "image/gif" => ImageFormat::Gif,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/png" => ImageFormat::Png,
+        "image/webp" => ImageFormat::Webp,
+        mime_type => bail!("Unknown image type: {mime_type}"),
+    };
+    ImageBlock::builder()
+        .format(format)
+        .source(ImageSource::Bytes(Blob::new(bytes)))
+        .build()
+        .context("build Bedrock tool result image block")
 }
 
 /// Match Pi's transcript replay rules before lowering the conversation to Bedrock's
@@ -1423,6 +1537,9 @@ fn bedrock_content_block_value(block: &ContentBlock) -> Result<Value> {
                     ToolResultContentBlock::Text(text) => Ok(json!({"text": text})),
                     ToolResultContentBlock::Json(value) => {
                         Ok(json!({"json": document_to_value(value)}))
+                    }
+                    ToolResultContentBlock::Image(image) => {
+                        Ok(json!({"image": bedrock_image_block_value(image)?}))
                     }
                     _ => bail!("Bedrock on_payload cannot serialize this tool-result block"),
                 })

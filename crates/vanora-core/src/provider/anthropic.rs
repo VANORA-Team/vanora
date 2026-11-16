@@ -23,8 +23,8 @@ use crate::{
     ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets, ThinkingLevel, ToolChoice,
     UserAgentMode, make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
-        ToolCall, ToolSpec, parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
+        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, parse_tool_call_arguments,
     },
 };
 
@@ -554,12 +554,22 @@ impl AnthropicProvider {
             .and_then(|compat| compat.get("allowEmptySignature"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let supports_images = crate::model_catalog::find_model(&self.provider, &self.model)
+            .as_ref()
+            .is_none_or(|model| {
+                model
+                    .capabilities
+                    .input_modalities
+                    .iter()
+                    .any(|modality| modality == "image")
+            });
         let mut request_messages = anthropic_messages(
             messages,
             is_oauth_token,
             &self.provider,
             &self.model,
             allow_empty_signature,
+            supports_images,
         );
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -1339,6 +1349,7 @@ fn anthropic_messages(
     provider: &str,
     model: &str,
     allow_empty_signature: bool,
+    supports_images: bool,
 ) -> Vec<Value> {
     let mut result = Vec::new();
     let mut pending_tool_calls = Vec::<String>::new();
@@ -1550,24 +1561,77 @@ fn anthropic_messages(
             }
             Message::ToolResult { .. } => {
                 let mut content = Vec::new();
+                let mut error_images = Vec::new();
                 while let Some(Message::ToolResult {
                     id,
                     content: output,
                     is_error,
+                    replay,
                     ..
                 }) = messages.get(index)
                 {
                     let normalized_id =
                         tool_call_ids.get(id).cloned().unwrap_or_else(|| id.clone());
+                    let replay_content = replay
+                        .as_ref()
+                        .map(|message| message.content.as_slice())
+                        .unwrap_or(&[]);
+                    let fallback_content;
+                    let source_content = if replay.is_some() {
+                        replay_content
+                    } else {
+                        fallback_content = vec![PiInputContent::Text(PiTextContent {
+                            text: output.clone(),
+                            text_signature: None,
+                        })];
+                        fallback_content.as_slice()
+                    };
+                    let adapted_content = if supports_images {
+                        source_content.to_vec()
+                    } else {
+                        replace_tool_result_images(
+                            source_content,
+                            "(tool image omitted: model does not support images)",
+                        )
+                    };
+                    let has_error_images = *is_error
+                        && supports_images
+                        && adapted_content
+                            .iter()
+                            .any(|block| matches!(block, PiInputContent::Image(_)));
+                    let result_content = if has_error_images {
+                        let text_content = replace_tool_result_images(
+                            &adapted_content,
+                            "(image attached after the tool results)",
+                        );
+                        if let Some(replay) = replay.as_ref() {
+                            error_images.push(json!({
+                                "type": "text",
+                                "text": format!(
+                                    "Images from the error result of tool call {} ({}):",
+                                    normalized_id, replay.tool_name
+                                )
+                            }));
+                        }
+                        for image in &adapted_content {
+                            if let PiInputContent::Image(image) = image {
+                                error_images.push(anthropic_image_block(image));
+                            }
+                        }
+                        anthropic_tool_result_content(&text_content)
+                    } else {
+                        anthropic_tool_result_content(&adapted_content)
+                    };
                     content.push(json!({
                         "type": "tool_result",
                         "tool_use_id": normalized_id,
-                        "content": output,
+                        "content": result_content,
                         "is_error": is_error
                     }));
                     existing_tool_result_ids.insert(normalized_id);
                     index += 1;
                 }
+                content.extend(error_images);
                 append_tool_results(&mut result, content, &mut last_wire_message_is_tool_result);
             }
         }
@@ -1579,6 +1643,76 @@ fn anthropic_messages(
         &mut last_wire_message_is_tool_result,
     );
     result
+}
+
+fn replace_tool_result_images(
+    content: &[PiInputContent],
+    placeholder: &str,
+) -> Vec<PiInputContent> {
+    let mut result = Vec::new();
+    let mut previous_was_placeholder = false;
+    for block in content {
+        match block {
+            PiInputContent::Image(_) => {
+                if !previous_was_placeholder {
+                    result.push(PiInputContent::Text(PiTextContent {
+                        text: placeholder.to_owned(),
+                        text_signature: None,
+                    }));
+                }
+                previous_was_placeholder = true;
+            }
+            PiInputContent::Text(text) => {
+                previous_was_placeholder = text.text == placeholder;
+                result.push(block.clone());
+            }
+        }
+    }
+    result
+}
+
+fn anthropic_tool_result_content(content: &[PiInputContent]) -> Value {
+    if !content
+        .iter()
+        .any(|block| matches!(block, PiInputContent::Image(_)))
+    {
+        return json!(
+            content
+                .iter()
+                .filter_map(|block| match block {
+                    PiInputContent::Text(text) => Some(text.text.as_str()),
+                    PiInputContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    let mut blocks = content
+        .iter()
+        .map(|block| match block {
+            PiInputContent::Text(text) => json!({"type": "text", "text": text.text}),
+            PiInputContent::Image(image) => anthropic_image_block(image),
+        })
+        .collect::<Vec<_>>();
+    if !content
+        .iter()
+        .any(|block| matches!(block, PiInputContent::Text(_)))
+    {
+        blocks.insert(0, json!({"type": "text", "text": "(see attached image)"}));
+    }
+    Value::Array(blocks)
+}
+
+fn anthropic_image_block(image: &PiImageContent) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.mime_type,
+            "data": image.data
+        }
+    })
 }
 
 /// Pi narrows tool schemas to the subset accepted by Anthropic's legacy input_schema format.
