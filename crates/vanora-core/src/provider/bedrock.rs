@@ -483,7 +483,7 @@ async fn build_client(
     // AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY still take precedence. Preserve
     // the distinction instead of treating every profile source as explicit.
     let configured_profile = selected_profile.clone().or_else(|| read_env("AWS_PROFILE"));
-    let has_ambient_profile = env::var("AWS_PROFILE").is_ok_and(|profile| !profile.is_empty());
+    let has_ambient_profile = provider_env_value(options, "AWS_PROFILE").is_some();
     let (endpoint, region) = resolve_endpoint_and_region(provider, has_ambient_profile, options);
 
     let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
@@ -621,11 +621,30 @@ fn region_from_model_arn(model: &str) -> Option<String> {
     if fields.next()? != "arn" {
         return None;
     }
-    fields.next()?; // partition
+    let partition = fields.next()?;
+    if partition != "aws"
+        && !partition.strip_prefix("aws-").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    {
+        return None;
+    }
     if fields.next()? != "bedrock" {
         return None;
     }
-    nonempty(fields.next())
+    let region = fields.next()?;
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || fields.next().is_none()
+    {
+        return None;
+    }
+    Some(region.to_owned())
 }
 
 fn standard_endpoint_region(endpoint: &str) -> Option<String> {
@@ -676,14 +695,12 @@ fn bedrock_messages(
                         let bytes = STANDARD
                             .decode(&image.data)
                             .context("decode base64 image for Bedrock")?;
-                        let format = match image.mime_type.to_ascii_lowercase().as_str() {
+                        let format = match image.mime_type.as_str() {
                             "image/gif" => ImageFormat::Gif,
                             "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
                             "image/png" => ImageFormat::Png,
                             "image/webp" => ImageFormat::Webp,
-                            mime_type => {
-                                bail!("Bedrock does not support image MIME type {mime_type:?}")
-                            }
+                            mime_type => bail!("Unknown image type: {mime_type}"),
                         };
                         let block = ImageBlock::builder()
                             .format(format)
@@ -717,7 +734,7 @@ fn bedrock_messages(
                     content.push(ContentBlock::Text(text.clone()));
                 }
                 for call in tool_calls {
-                    let input = value_to_document(call.input.clone());
+                    let input = value_to_document(sanitize_bedrock_tool_input(call.input.clone()));
                     let tool_use = ToolUseBlock::builder()
                         .tool_use_id(normalize_tool_call_id(&call.id))
                         .name(&call.name)
@@ -912,7 +929,7 @@ fn build_tool_config(
                 if !supports_strict_mode {
                     if matches!(strict, StrictSampling::Require) {
                         bail!(
-                            "Tool {:?} requires JSON-schema constrained sampling, but strict tools are unsupported",
+                            "Tool \"{}\" requires JSON-schema constrained sampling, but strict tools are unsupported.",
                             tool.name
                         );
                     }
@@ -924,7 +941,7 @@ fn build_tool_config(
                         Ok(schema) => (schema, true, is_preferred),
                         Err(_) if is_preferred => (tool.input_schema.clone(), false, false),
                         Err(error) => bail!(
-                            "Tool {:?} requires JSON-schema constrained sampling, but {}.",
+                            "Tool \"{}\" requires JSON-schema constrained sampling, but {}.",
                             tool.name,
                             error
                         ),
@@ -1712,7 +1729,7 @@ fn model_match_candidates(values: &[&str]) -> Vec<String> {
             let mut normalized = String::with_capacity(lower.len());
             let mut previous_was_separator = false;
             for character in lower.chars() {
-                if character.is_whitespace() || matches!(character, '_' | '.' | ':') {
+                if is_ecmascript_whitespace(character) || matches!(character, '_' | '.' | ':') {
                     if !previous_was_separator {
                         normalized.push('-');
                     }
@@ -1841,10 +1858,30 @@ fn value_to_document(value: Value) -> Document {
         Value::Object(values) => Document::Object(
             values
                 .into_iter()
-                .filter(|(key, _)| !key.is_empty())
                 .map(|(key, value)| (key, value_to_document(value)))
                 .collect(),
         ),
+    }
+}
+
+/// Pi removes empty keys only from replayed tool-call input, not from schemas
+/// or provider request fields that use the same Bedrock Document conversion.
+fn sanitize_bedrock_tool_input(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(sanitize_bedrock_tool_input)
+                .collect(),
+        ),
+        Value::Object(values) => Value::Object(
+            values
+                .into_iter()
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| (key, sanitize_bedrock_tool_input(value)))
+                .collect(),
+        ),
+        value => value,
     }
 }
 
@@ -1922,7 +1959,7 @@ fn format_bedrock_error(error: &(dyn std::error::Error + 'static)) -> anyhow::Er
                 message
                     .trim_start_matches(code)
                     .trim_start_matches(':')
-                    .trim()
+                    .trim_matches(is_ecmascript_whitespace)
             )
         }
         prefix => anyhow!("{prefix}: {message}"),
@@ -2043,10 +2080,7 @@ fn truncate_bedrock_error_body(body: &str) -> String {
 }
 
 fn nonempty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    value.filter(|value| !value.is_empty()).map(str::to_owned)
 }
 
 fn read_env(name: &str) -> Option<String> {
