@@ -673,7 +673,17 @@ impl ProviderClient {
             }
         }?;
         if let (Some(cost), Some(usage)) = (&self.model_cost, completion.usage.as_mut()) {
-            usage.cost = Some(calculate_usage_cost(cost, usage));
+            let reported_total = usage
+                .cost
+                .as_ref()
+                .filter(|cost| cost.total_from_provider == Some(true))
+                .map(|cost| cost.total);
+            let mut calculated = calculate_usage_cost(cost, usage);
+            if let Some(total) = reported_total {
+                calculated.total = total;
+                calculated.total_from_provider = Some(true);
+            }
+            usage.cost = Some(calculated);
         }
         Ok(completion)
     }
@@ -727,6 +737,68 @@ fn calculate_usage_cost(model: &ModelCost, usage: &ProviderUsage) -> ProviderUsa
         total: input + output + cache_read + cache_write,
         total_from_provider: Some(false),
     }
+}
+
+pub(crate) fn apply_openrouter_reported_cost(usage: &mut ProviderUsage, raw: &serde_json::Value) {
+    let is_valid_cost = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .is_some_and(|cost| cost.is_finite() && cost >= 0.0)
+    };
+    let Some(cost) = raw.get("cost").filter(|cost| is_valid_cost(cost)) else {
+        return;
+    };
+    let Some(cost) = cost.as_f64() else {
+        return;
+    };
+    let Some(is_byok) = raw.get("is_byok").and_then(serde_json::Value::as_bool) else {
+        return;
+    };
+
+    let total = if !is_byok {
+        cost
+    } else {
+        let Some(details) = raw.get("cost_details") else {
+            return;
+        };
+        let upstream = match details.get("upstream_inference_cost") {
+            Some(value) if !value.is_null() => {
+                if !is_valid_cost(value) {
+                    return;
+                }
+                value.as_f64().unwrap_or_default()
+            }
+            Some(_) => {
+                let Some(prompt) = details.get("upstream_inference_prompt_cost") else {
+                    return;
+                };
+                let Some(completion) = details.get("upstream_inference_completions_cost") else {
+                    return;
+                };
+                if !is_valid_cost(prompt) || !is_valid_cost(completion) {
+                    return;
+                }
+                let upstream =
+                    prompt.as_f64().unwrap_or_default() + completion.as_f64().unwrap_or_default();
+                if !upstream.is_finite() {
+                    return;
+                }
+                upstream
+            }
+            None => return,
+        };
+        let total = cost + upstream;
+        if !total.is_finite() {
+            return;
+        }
+        total
+    };
+
+    usage.cost = Some(ProviderUsageCost {
+        total,
+        total_from_provider: Some(true),
+        ..ProviderUsageCost::default()
+    });
 }
 
 fn default_base_url(api: ChatApi) -> Option<&'static str> {

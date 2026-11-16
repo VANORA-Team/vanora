@@ -1006,6 +1006,8 @@ impl AnthropicProvider {
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
+        let is_openrouter = self.provider == "openrouter"
+            || self.base_url.to_ascii_lowercase().contains("openrouter.ai");
         stream_anthropic_sse(
             response,
             options.signal.as_ref(),
@@ -1034,13 +1036,13 @@ impl AnthropicProvider {
                             response_model_matches = response_model == self.model.as_str();
                         }
                         if let Some(raw_usage) = message.get("usage") {
-                            update_usage(&mut usage, raw_usage);
+                            update_usage(&mut usage, raw_usage, is_openrouter);
                         }
                     }
                 }
                 "message_delta" => {
                     if let Some(raw_usage) = payload.get("usage") {
-                        update_usage(&mut usage, raw_usage);
+                        update_usage(&mut usage, raw_usage, is_openrouter);
                     }
                     if let Some(raw_reason) = payload
                         .get("delta")
@@ -2350,7 +2352,7 @@ fn local_tool_name(name: &str, tools: &[ToolSpec]) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
+fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value, is_openrouter: bool) {
     let current = usage.get_or_insert_with(ProviderUsage::default);
     if current.cache_write_1h_tokens.is_none() {
         current.cache_write_1h_tokens = Some(0);
@@ -2383,6 +2385,9 @@ fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value) {
         .and_then(Value::as_u64)
     {
         current.reasoning_tokens = Some(count);
+    }
+    if is_openrouter {
+        super::apply_openrouter_reported_cost(current, raw);
     }
     update_total_tokens(current);
 }

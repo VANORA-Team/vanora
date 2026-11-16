@@ -47,6 +47,10 @@ impl OpenAiCompletionsProvider {
     {
         let request_base_url =
             resolve_completions_base_url(&self.provider, &self.base_url, options)?;
+        let is_openrouter = self.provider == "openrouter"
+            || request_base_url
+                .to_ascii_lowercase()
+                .contains("openrouter.ai");
         let request_model = if self.provider == "azure" {
             resolve_azure_completions_deployment(&self.model, options)
         } else {
@@ -541,7 +545,10 @@ impl OpenAiCompletionsProvider {
                 bail!("{}", provider_error_message(error));
             }
             let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
-            if let Some(reported_usage) = payload.get("usage").and_then(parse_chat_usage) {
+            if let Some(reported_usage) = payload
+                .get("usage")
+                .and_then(|usage| parse_chat_usage(usage, is_openrouter))
+            {
                 usage = Some(reported_usage);
             }
             if response_id.is_none() {
@@ -568,7 +575,9 @@ impl OpenAiCompletionsProvider {
                 finish_reason = Some(reason.to_owned());
             }
             if !has_top_level_usage
-                && let Some(reported_usage) = choice.get("usage").and_then(parse_chat_usage)
+                && let Some(reported_usage) = choice
+                    .get("usage")
+                    .and_then(|usage| parse_chat_usage(usage, is_openrouter))
             {
                 // Some OpenAI-compatible providers put usage on each choice
                 // instead of the final top-level chunk.
@@ -2660,7 +2669,8 @@ fn truncate_completions_error_body(body: &str) -> String {
     }
 }
 
-fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
+fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage> {
+    let raw_value = value;
     // Pi keeps a usage record whenever a provider sends a usage object, even
     // when an OpenAI-compatible endpoint omits individual token fields.
     let value = value.as_object()?;
@@ -2685,7 +2695,7 @@ fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
     let input_tokens = prompt_tokens
         .saturating_sub(cache_read_tokens)
         .saturating_sub(cache_write_tokens);
-    Some(ProviderUsage {
+    let mut usage = ProviderUsage {
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -2704,5 +2714,9 @@ fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
             .saturating_add(output_tokens)
             .saturating_add(cache_read_tokens)
             .saturating_add(cache_write_tokens),
-    })
+    };
+    if is_openrouter {
+        super::apply_openrouter_reported_cost(&mut usage, raw_value);
+    }
+    Some(usage)
 }
