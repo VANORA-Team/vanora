@@ -115,6 +115,25 @@ impl GoogleVertexProvider {
         {
             bail!("Google Vertex request was aborted");
         }
+        let api_key = options.api_key.as_ref().map_or_else(
+            || valid_api_key(&self.api_key),
+            |key| valid_api_key(key.expose_secret()),
+        );
+        let project = request_option_value(options.project.as_deref())
+            .or_else(|| self.project.clone())
+            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_PROJECT"))
+            .or_else(|| request_env_value(options, "GCLOUD_PROJECT"));
+        let location = request_option_value(options.location.as_deref())
+            .or_else(|| self.location.clone())
+            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_LOCATION"));
+        if api_key.is_none() {
+            project.as_deref().context(
+                "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options.",
+            )?;
+            location.as_deref().context(
+                "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options.",
+            )?;
+        }
         validate_vertex_options(options, tools)?;
         let model_record = find_model("google-vertex", &self.model);
         let contents = json!(google_contents(
@@ -197,25 +216,6 @@ impl GoogleVertexProvider {
         }
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Vertex AI")?;
 
-        let api_key = options.api_key.as_ref().map_or_else(
-            || valid_api_key(&self.api_key),
-            |key| valid_api_key(key.expose_secret()),
-        );
-        let project = request_option_value(options.project.as_deref())
-            .or_else(|| self.project.clone())
-            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_PROJECT"))
-            .or_else(|| request_env_value(options, "GCLOUD_PROJECT"));
-        let location = request_option_value(options.location.as_deref())
-            .or_else(|| self.location.clone())
-            .or_else(|| request_env_value(options, "GOOGLE_CLOUD_LOCATION"));
-        if api_key.is_none() {
-            project
-                .as_deref()
-                .context("Vertex AI requires a project ID")?;
-            location
-                .as_deref()
-                .context("Vertex AI requires a location")?;
-        }
         let endpoint = self.stream_endpoint(
             api_key.is_some(),
             project.as_deref(),
