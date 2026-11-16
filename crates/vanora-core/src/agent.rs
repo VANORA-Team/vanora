@@ -1,5 +1,7 @@
 //! Headless agent loop shared by every frontend.
 
+mod compaction;
+
 use std::path::Path;
 use std::{
     collections::HashSet,
@@ -155,9 +157,10 @@ where
     let tool_specs = tools::definitions_for(allowed_tools)?;
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
-        && messages
-            .last()
-            .is_some_and(|message| matches!(message, Message::Assistant { .. }));
+        && messages.last().is_some_and(|message| {
+            matches!(message, Message::Assistant { .. })
+                && !compaction::is_checkpoint_message(message)
+        });
     if let Some(prompt) = prompt {
         append_message(messages, prompt.into_message(), persist)?;
     }
@@ -183,6 +186,19 @@ where
             }
         }
 
+        let compaction = compaction::compact_if_needed(
+            provider,
+            messages,
+            cancellation,
+            request_options,
+            persist,
+        )
+        .await?;
+        if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
+            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+        }
+        let context_messages = compaction::project_context(messages);
+
         sink(AgentEvent::TurnStart { turn })?;
         let mut streamed_text = String::new();
         let mut text_sink_error = None;
@@ -199,7 +215,7 @@ where
             };
             let request_started = Instant::now();
             let completion_future = provider.complete(
-                messages.as_slice(),
+                context_messages.as_slice(),
                 system_prompt,
                 &tool_specs,
                 request_options,
