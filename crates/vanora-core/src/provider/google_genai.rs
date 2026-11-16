@@ -21,7 +21,7 @@ use crate::{
     ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments},
     model_catalog::find_model,
 };
 
@@ -233,15 +233,17 @@ impl GoogleGenAiProvider {
                             _ => fresh_tool_call_id(name),
                         };
                         seen_ids.insert(id.clone(), ());
-                        let input = function_call
+                        let value = function_call
                             .get("args")
                             .filter(|args| !args.is_null())
                             .cloned()
                             .unwrap_or_else(|| json!({}));
+                        let (input, arguments_error) = normalize_tool_call_arguments(value);
                         calls.push(ToolCall {
                             id,
                             name: name.to_owned(),
                             input,
+                            arguments_error,
                         });
                     }
                 }

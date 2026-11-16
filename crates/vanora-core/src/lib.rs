@@ -615,6 +615,8 @@ pub enum AgentEvent {
         id: String,
         name: String,
         input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments_error: Option<String>,
     },
     ToolCallEnd {
         id: String,

@@ -229,6 +229,10 @@ pub(crate) async fn execute(
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
 ) -> ToolResult {
+    if let Some(message) = call.arguments_error_message() {
+        return error_result(message);
+    }
+
     if let Some(allowed_tools) = allowed_tools
         && !allowed_tools.contains(&call.name)
     {

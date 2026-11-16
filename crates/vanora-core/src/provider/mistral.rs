@@ -18,7 +18,7 @@ use crate::{
     ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
     ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderUsage,
     StandardUserAgent, ThinkingLevel, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
     model_catalog::{ModelRecord, find_model},
 };
 
@@ -1135,110 +1135,14 @@ struct StreamedToolCall {
 
 impl StreamedToolCall {
     fn finish(self) -> Result<ToolCall> {
-        let input = if self.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            parse_tool_input(&self.arguments).context("parse Mistral tool call arguments")?
-        };
-        // Pi's parseToolCallArguments keeps the tool call and falls back to an
-        // empty object for valid JSON values that aren't objects, while attaching
-        // an argumentsError to the call. The current Rust ToolCall has no place
-        // for that diagnostic, so preserve the call and match its argument value.
-        let input = if input.is_object() { input } else { json!({}) };
+        let (input, arguments_error) = parse_tool_call_arguments(&self.arguments);
         Ok(ToolCall {
             id: self.id,
             name: self.name,
             input,
+            arguments_error,
         })
     }
-}
-
-/// Parse streamed arguments with Pi's malformed-string repair.
-fn parse_tool_input(raw: &str) -> Result<Value> {
-    match serde_json::from_str(raw) {
-        Ok(value) => Ok(value),
-        Err(_) => {
-            let repaired = repair_json_strings(raw);
-            if repaired != raw
-                && let Ok(value) = serde_json::from_str(&repaired)
-            {
-                return Ok(value);
-            }
-            // Pi first salvages partial JSON, then falls back to an empty
-            // object. This adapter follows that safe fallback when repair
-            // cannot produce valid JSON; the agent discards calls from
-            // length-truncated responses.
-            Ok(json!({}))
-        }
-    }
-}
-
-fn repair_json_strings(raw: &str) -> String {
-    const VALID_ESCAPES: &str = "\"\\/bfnrt";
-
-    fn is_hex(value: char) -> bool {
-        value.is_ascii_hexdigit()
-    }
-
-    let chars = raw.chars().collect::<Vec<_>>();
-    let mut repaired = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let character = chars[index];
-        if !in_string {
-            repaired.push(character);
-            if character == '"' {
-                in_string = true;
-            }
-            index += 1;
-            continue;
-        }
-        match character {
-            '"' => {
-                repaired.push(character);
-                in_string = false;
-            }
-            '\\' => {
-                let Some(next) = chars.get(index + 1).copied() else {
-                    repaired.push_str("\\\\");
-                    index += 1;
-                    continue;
-                };
-                if next == 'u'
-                    && chars.get(index + 2..index + 6).is_some_and(|digits| {
-                        digits.len() == 4 && digits.iter().all(|digit| is_hex(*digit))
-                    })
-                {
-                    repaired.push('\\');
-                    repaired.push('u');
-                    for digit in &chars[index + 2..index + 6] {
-                        repaired.push(*digit);
-                    }
-                    index += 5;
-                    continue;
-                }
-                if VALID_ESCAPES.contains(next) {
-                    repaired.push('\\');
-                    repaired.push(next);
-                    index += 1;
-                } else {
-                    repaired.push_str("\\\\");
-                }
-            }
-            control if (control as u32) <= 0x1f => match control {
-                '\u{8}' => repaired.push_str("\\b"),
-                '\u{c}' => repaired.push_str("\\f"),
-                '\n' => repaired.push_str("\\n"),
-                '\r' => repaired.push_str("\\r"),
-                '\t' => repaired.push_str("\\t"),
-                other => repaired.push_str(&format!("\\u{:04x}", other as u32)),
-            },
-            other => repaired.push(other),
-        }
-        index += 1;
-    }
-    repaired
 }
 
 fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<()> {

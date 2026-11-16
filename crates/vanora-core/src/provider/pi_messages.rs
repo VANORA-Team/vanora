@@ -13,7 +13,10 @@ use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{
+        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        parse_tool_call_arguments,
+    },
     provider::SecretString,
 };
 
@@ -359,20 +362,19 @@ impl PiMessagesProvider {
                         .map(str::to_owned);
                     usage = event.get("usage").and_then(pi_usage);
                     // Pi's stream converter keeps an open tool-call block when the
-                    // backend terminates before toolcall_end. Completion cannot
-                    // represent streaming parser state, so retain valid partial
-                    // JSON objects and leave malformed/incomplete arguments empty.
+                    // backend terminates before toolcall_end. Parse its final raw
+                    // argument text as a complete value; malformed or incomplete
+                    // JSON is retained as an arguments error with an empty object.
                     for (index, partial) in std::mem::take(&mut partial_tools) {
-                        let input = serde_json::from_str::<Value>(&partial.arguments)
-                            .ok()
-                            .filter(Value::is_object)
-                            .unwrap_or_else(|| json!({}));
+                        let (input, arguments_error) =
+                            parse_tool_call_arguments(&partial.arguments);
                         tool_calls.insert(
                             index,
                             ToolCall {
                                 id: partial.id,
                                 name: partial.name,
                                 input,
+                                arguments_error,
                             },
                         );
                     }
@@ -915,27 +917,22 @@ fn parse_tool_call(value: &Value, partial: Option<&PartialToolCall>) -> Result<T
                 .filter(|name| !name.is_empty())
         })
         .context("Pi Messages tool call is missing name")?;
-    let input = match value
+    let (input, arguments_error) = match value
         .get("arguments")
         .filter(|arguments| !arguments.is_null())
     {
-        Some(Value::Object(_)) => value["arguments"].clone(),
+        Some(arguments) => normalize_tool_call_arguments(arguments.clone()),
         None => partial
             .map(|call| call.arguments.as_str())
-            .filter(|arguments| !arguments.is_empty())
-            .map(serde_json::from_str)
-            .transpose()
-            .context("parse streamed Pi Messages tool arguments")?
-            .unwrap_or_else(|| json!({})),
-        Some(other) => bail!("Pi Messages tool-call arguments must be an object: {other}"),
+            .filter(|arguments| !arguments.trim().is_empty())
+            .map(parse_tool_call_arguments)
+            .unwrap_or_else(|| (json!({}), None)),
     };
-    if !input.is_object() {
-        bail!("streamed Pi Messages tool-call arguments must be an object");
-    }
     Ok(ToolCall {
         id: id.to_owned(),
         name: name.to_owned(),
         input,
+        arguments_error,
     })
 }
 

@@ -378,6 +378,134 @@ pub(crate) struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
+    /// Provider-supplied argument text could not be parsed as a JSON object.
+    /// This is runtime-only metadata and must not change the persisted schema.
+    #[serde(default, skip_serializing)]
+    pub arguments_error: Option<String>,
+}
+
+impl ToolCall {
+    pub(crate) fn arguments_error_message(&self) -> Option<String> {
+        self.arguments_error
+            .as_ref()
+            .map(|error| format!("Invalid arguments for tool \"{}\": {error}", self.name))
+    }
+}
+
+/// Parse a finished provider tool-call argument string using Pi's complete
+/// argument semantics: repair malformed JSON string escapes, require an object,
+/// and retain diagnostics instead of discarding the call.
+pub(crate) fn parse_tool_call_arguments(raw: &str) -> (Value, Option<String>) {
+    if raw.trim().is_empty() {
+        return (Value::Object(Map::new()), None);
+    }
+
+    let parsed = match serde_json::from_str::<Value>(raw) {
+        Ok(value) => Ok(value),
+        Err(original_error) => {
+            let repaired = repair_json_strings(raw);
+            if repaired == raw {
+                Err(original_error)
+            } else {
+                serde_json::from_str::<Value>(&repaired)
+            }
+        }
+    };
+
+    match parsed {
+        Ok(Value::Object(object)) => (Value::Object(object), None),
+        Ok(_) => invalid_tool_call_arguments("Tool arguments must be a JSON object", raw),
+        Err(error) => invalid_tool_call_arguments(&error.to_string(), raw),
+    }
+}
+
+/// Validate already-decoded provider arguments against Pi's object-only tool
+/// argument contract.
+pub(crate) fn normalize_tool_call_arguments(value: Value) -> (Value, Option<String>) {
+    match value {
+        Value::Object(object) => (Value::Object(object), None),
+        value => {
+            let raw = value.to_string();
+            invalid_tool_call_arguments("Tool arguments must be a JSON object", &raw)
+        }
+    }
+}
+
+fn invalid_tool_call_arguments(message: &str, raw: &str) -> (Value, Option<String>) {
+    (
+        Value::Object(Map::new()),
+        Some(format!("{message}\n\nReceived arguments:\n{raw}")),
+    )
+}
+
+/// Match Pi's repair of malformed string literals: escape raw control
+/// characters and preserve invalid backslashes as literal text.
+fn repair_json_strings(raw: &str) -> String {
+    const VALID_ESCAPES: &str = "\"\\/bfnrt";
+
+    fn is_hex(value: char) -> bool {
+        value.is_ascii_hexdigit()
+    }
+
+    let chars = raw.chars().collect::<Vec<_>>();
+    let mut repaired = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if !in_string {
+            repaired.push(character);
+            if character == '"' {
+                in_string = true;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' => {
+                repaired.push(character);
+                in_string = false;
+            }
+            '\\' => {
+                let Some(next) = chars.get(index + 1).copied() else {
+                    repaired.push_str("\\\\");
+                    index += 1;
+                    continue;
+                };
+                if next == 'u'
+                    && chars.get(index + 2..index + 6).is_some_and(|digits| {
+                        digits.len() == 4 && digits.iter().all(|digit| is_hex(*digit))
+                    })
+                {
+                    repaired.push('\\');
+                    repaired.push('u');
+                    for digit in &chars[index + 2..index + 6] {
+                        repaired.push(*digit);
+                    }
+                    index += 5;
+                    continue;
+                }
+                if VALID_ESCAPES.contains(next) {
+                    repaired.push('\\');
+                    repaired.push(next);
+                    index += 1;
+                } else {
+                    repaired.push_str("\\\\");
+                }
+            }
+            control if (control as u32) <= 0x1f => match control {
+                '\u{8}' => repaired.push_str("\\b"),
+                '\u{c}' => repaired.push_str("\\f"),
+                '\n' => repaired.push_str("\\n"),
+                '\r' => repaired.push_str("\\r"),
+                '\t' => repaired.push_str("\\t"),
+                other => repaired.push_str(&format!("\\u{:04x}", other as u32)),
+            },
+            other => repaired.push(other),
+        }
+        index += 1;
+    }
+    repaired
 }
 
 #[derive(Clone, Debug)]

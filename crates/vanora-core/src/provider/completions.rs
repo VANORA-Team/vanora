@@ -16,7 +16,7 @@ use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
 };
 
 /// Native adapter for providers that implement OpenAI Chat Completions.
@@ -2506,19 +2506,9 @@ fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
     } else {
         &call.arguments
     };
-    let input = serde_json::from_str::<Value>(arguments).with_context(|| {
-        format!(
-            "parse OpenAI Chat Completions tool call {} arguments",
-            call.order
-        )
-    })?;
-    if !input.is_object() {
-        bail!(
-            "OpenAI Chat Completions tool call {} arguments must be a JSON object",
-            call.order
-        );
-    }
+    let (input, arguments_error) = parse_tool_call_arguments(arguments);
     if let StreamedToolInput::Custom { property, buffer } = &call.input
+        && arguments_error.is_none()
         && input.get(property).and_then(Value::as_str) != Some(buffer.input.as_str())
     {
         bail!(
@@ -2530,6 +2520,7 @@ fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
         id: call.id,
         name: call.name,
         input,
+        arguments_error,
     })
 }
 

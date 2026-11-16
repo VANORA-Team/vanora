@@ -47,7 +47,10 @@ use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, StandardUserAgent,
     ThinkingLevel, ToolChoice, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{
+        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        parse_tool_call_arguments,
+    },
 };
 
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -2756,11 +2759,10 @@ fn response_tool_call(
         {
             serialized_arguments.push_str(&json_delta);
         }
-        let input = if serialized_arguments.is_empty() {
-            json!({(input_property): buffer.input()})
+        let (input, arguments_error) = if serialized_arguments.is_empty() {
+            (json!({(input_property): buffer.input()}), None)
         } else {
-            serde_json::from_str(&serialized_arguments)
-                .context("parse streamed Codex Responses custom tool input")?
+            parse_tool_call_arguments(&serialized_arguments)
         };
         let item_id = item
             .get("id")
@@ -2779,27 +2781,30 @@ fn response_tool_call(
             id,
             name: name.to_owned(),
             input,
+            arguments_error,
         });
     }
     let arguments = item
         .get("arguments")
         .filter(|arguments| !arguments.is_null());
-    let input = match arguments {
+    let (input, arguments_error) = match arguments {
         Some(Value::String(arguments)) if !arguments.trim().is_empty() => {
-            serde_json::from_str(arguments).context("parse Codex Responses tool arguments")?
+            parse_tool_call_arguments(arguments)
         }
-        Some(Value::Object(_) | Value::Array(_)) => arguments.expect("matched Some").clone(),
+        Some(Value::Object(_) | Value::Array(_))
+        | Some(Value::Bool(_))
+        | Some(Value::Number(_)) => {
+            normalize_tool_call_arguments(arguments.expect("matched Some").clone())
+        }
         Some(Value::String(_)) | Some(Value::Null) | None => {
             if let Some(arguments) = partial.map(|partial| partial.arguments.as_str())
-                && !arguments.is_empty()
+                && !arguments.trim().is_empty()
             {
-                serde_json::from_str(arguments)
-                    .context("parse streamed Codex Responses tool arguments")?
+                parse_tool_call_arguments(arguments)
             } else {
-                json!({})
+                (json!({}), None)
             }
         }
-        Some(other) => bail!("unsupported Codex Responses tool arguments: {other}"),
     };
     let id = match item.get("id").and_then(Value::as_str) {
         Some(item_id) if !item_id.is_empty() => {
@@ -2811,6 +2816,7 @@ fn response_tool_call(
         id,
         name: name.to_owned(),
         input,
+        arguments_error,
     })
 }
 

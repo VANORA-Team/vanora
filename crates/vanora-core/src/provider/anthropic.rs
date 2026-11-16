@@ -22,7 +22,7 @@ use crate::{
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets, ThinkingLevel, ToolChoice,
     UserAgentMode, make_strict_json_schema,
-    model::{Completion, Message, ToolCall, ToolSpec},
+    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
 };
 
 use super::strict_tool_limits::{
@@ -2522,30 +2522,18 @@ impl PartialToolCall {
         if self.id.is_empty() || self.name.is_empty() {
             bail!("Anthropic returned a tool use without an ID or name");
         }
-        let input = if self.arguments.is_empty() {
-            json!({})
-        } else {
-            parse_tool_input(&self.arguments).context("parse Anthropic tool input")?
-        };
-        if !input.is_object() {
-            bail!("Anthropic tool input must be a JSON object");
-        }
+        let (input, arguments_error) = parse_tool_call_arguments(&self.arguments);
         Ok(ToolCall {
             id: self.id,
             name: self.name,
             input,
+            arguments_error,
         })
     }
 }
 
-/// Match Pi's JSON repair for malformed string literals in streamed tool arguments:
-/// escape raw control characters and preserve invalid backslashes as literal text.
-fn parse_tool_input(raw: &str) -> Result<Value> {
-    parse_anthropic_json_with_repair(raw)
-}
-
 /// Pi uses the same malformed-string repair for complete SSE event payloads
-/// and finished tool arguments before parsing JSON.
+/// before parsing JSON.
 fn parse_anthropic_json_with_repair(raw: &str) -> Result<Value> {
     match serde_json::from_str(raw) {
         Ok(value) => Ok(value),

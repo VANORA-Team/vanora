@@ -274,12 +274,30 @@ where
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
+                arguments_error: call.arguments_error.clone(),
             })?;
 
-            // Pi deliberately rejects every tool call in a length-truncated
-            // assistant response. Stream parsers may salvage syntactically
-            // valid JSON from an incomplete argument payload, but that does
-            // not make the arguments safe to execute.
+            if let Some(content) = call.arguments_error_message() {
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: content.clone(),
+                    is_error: true,
+                })?;
+                append_message(
+                    messages,
+                    Message::ToolResult {
+                        id: call.id.clone(),
+                        content,
+                        is_error: true,
+                    },
+                    persist,
+                )?;
+                continue;
+            }
+
+            // Pi rejects every tool call in a length-truncated assistant
+            // response, even when the final argument text parses as an object.
             if stop_reason.as_deref() == Some("length") {
                 let content = format!(
                     "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
@@ -420,24 +438,28 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     for (index, call) in calls.iter().enumerate().skip(first_unfinished) {
-        let content = if index == first_unfinished && first_was_started {
-            "tool execution interrupted by cancellation; side effects may have completed"
-        } else {
-            "tool was not executed because the agent was cancelled"
-        };
+        let content = call.arguments_error_message().unwrap_or_else(|| {
+            if index == first_unfinished && first_was_started {
+                "tool execution interrupted by cancellation; side effects may have completed"
+            } else {
+                "tool was not executed because the agent was cancelled"
+            }
+            .to_owned()
+        });
 
         if index != first_unfinished || !first_was_started {
             sink(AgentEvent::ToolCallStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
+                arguments_error: call.arguments_error.clone(),
             })?;
         }
         append_message(
             messages,
             Message::ToolResult {
                 id: call.id.clone(),
-                content: content.to_owned(),
+                content: content.clone(),
                 is_error: true,
             },
             persist,
@@ -445,7 +467,7 @@ where
         sink(AgentEvent::ToolCallEnd {
             id: call.id.clone(),
             name: call.name.clone(),
-            content: content.to_owned(),
+            content,
             is_error: true,
         })?;
     }
