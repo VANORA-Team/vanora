@@ -57,7 +57,7 @@ pub use interaction::{
     InteractionRequest, InteractionResponse, PermissionDecision,
 };
 pub use mcp::{McpConfig, McpServerConfig, McpToolExposure};
-pub use model::ImageContent;
+pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_classifier_model, find_image_model,
@@ -104,8 +104,9 @@ pub use tool_fs::{
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
 
-/// Parse and normalize bounded Pi-style RPC image content before adding it to a session.
-pub fn parse_image_contents(values: &[Value]) -> Result<Vec<ImageContent>> {
+/// Parse bounded Pi-style RPC image content while retaining the original
+/// source bytes until the active model's image limits are available.
+pub fn parse_image_contents(values: &[Value]) -> Result<Vec<RawImageContent>> {
     const MAX_IMAGES: usize = 16;
     const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
     const MAX_NORMALIZED_BASE64_BYTES: usize = 16 * 1024 * 1024;
@@ -150,7 +151,6 @@ pub fn parse_image_contents(values: &[Value]) -> Result<Vec<ImageContent>> {
     }
 
     let mut total_source_bytes = 0usize;
-    let mut total_normalized_base64_bytes = 0usize;
     let mut images = Vec::with_capacity(encoded_images.len());
     for (index, (mime_type, encoded)) in encoded_images.into_iter().enumerate() {
         let decoded = STANDARD
@@ -164,25 +164,29 @@ pub fn parse_image_contents(values: &[Value]) -> Result<Vec<ImageContent>> {
             anyhow::bail!("image inputs exceed the 16 MiB combined decoded source limit");
         }
 
-        let sniffed_mime_type =
-            tool_image::detect_supported_image_mime_type(&decoded).ok_or_else(|| {
-                anyhow::anyhow!("image input {index} is not a supported raster image")
-            })?;
-        if mime_type != sniffed_mime_type {
+        let image = RawImageContent::from_image_bytes(&decoded)
+            .with_context(|| format!("validate image input {index}"))?;
+        if mime_type != image.mime_type() {
             anyhow::bail!(
-                "image input {index} declares MIME type {mime_type:?}, but its bytes are {sniffed_mime_type:?}"
+                "image input {index} declares MIME type {mime_type:?}, but its bytes are {:?}",
+                image.mime_type()
             );
-        }
-        let image = ImageContent::from_image_bytes(&decoded)
-            .with_context(|| format!("normalize image input {index}"))?;
-        total_normalized_base64_bytes =
-            total_normalized_base64_bytes.saturating_add(image.data.len());
-        if total_normalized_base64_bytes > MAX_NORMALIZED_BASE64_BYTES {
-            anyhow::bail!("normalized image inputs exceed the 16 MiB base64 limit");
         }
         images.push(image);
     }
+    for image in &mut images {
+        image.limit_normalized_base64_group(MAX_NORMALIZED_BASE64_BYTES);
+    }
     Ok(images)
+}
+
+async fn normalize_raw_images_for_model(
+    images: Vec<RawImageContent>,
+    image_resize: Option<ModelImageResizeOptions>,
+) -> Result<Vec<ImageContent>> {
+    tokio::task::spawn_blocking(move || model::normalize_raw_images(&images, image_resize.as_ref()))
+        .await
+        .context("image normalization task failed")?
 }
 
 /// Where a new session branch should end relative to a selected entry.
@@ -261,6 +265,8 @@ struct PendingQueue {
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
+    image_resize: Option<ModelImageResizeOptions>,
+    image_resize_revision: u64,
 }
 
 struct QueueController {
@@ -272,6 +278,13 @@ struct QueueController {
 /// prompt. The conversation itself remains owned by `AgentSession`.
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>);
+
+#[derive(Clone, Copy)]
+enum RawQueueTarget {
+    Prompt(PromptBehavior),
+    Steering,
+    FollowUp,
+}
 
 fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
     mutex
@@ -298,8 +311,11 @@ fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
 }
 
 impl AgentQueueHandle {
-    fn new() -> Self {
-        let state = PendingQueue::default();
+    fn new(image_resize: Option<ModelImageResizeOptions>) -> Self {
+        let state = PendingQueue {
+            image_resize,
+            ..PendingQueue::default()
+        };
         let (updates, _) = watch::channel(queue_snapshot(&state));
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
@@ -309,6 +325,65 @@ impl AgentQueueHandle {
 
     fn publish(&self, state: &PendingQueue) {
         self.0.updates.send_replace(queue_snapshot(state));
+    }
+
+    async fn enqueue_raw_images(
+        &self,
+        text: String,
+        raw_images: Vec<RawImageContent>,
+        target: RawQueueTarget,
+    ) -> Result<()> {
+        if let RawQueueTarget::Prompt(_) = target {
+            let state = queue_lock(&self.0.state);
+            if !state.running {
+                anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
+            }
+        }
+
+        loop {
+            let (image_resize, revision) = {
+                let state = queue_lock(&self.0.state);
+                (state.image_resize.clone(), state.image_resize_revision)
+            };
+            let images_to_process = raw_images.clone();
+            let prepared_images = tokio::task::spawn_blocking(move || {
+                model::normalize_raw_images(&images_to_process, image_resize.as_ref())
+            })
+            .await;
+
+            let mut state = queue_lock(&self.0.state);
+            if revision != state.image_resize_revision {
+                continue;
+            }
+            let prepared_images = prepared_images.context("image normalization task failed")??;
+            let input = model::UserInput {
+                text: text.clone(),
+                images: prepared_images,
+            };
+            match target {
+                RawQueueTarget::Prompt(behavior) => {
+                    if !state.running {
+                        anyhow::bail!(
+                            "agent is not running; start an idle prompt through AgentSession"
+                        );
+                    }
+                    match behavior {
+                        PromptBehavior::Steer => state.steering.push_back(input),
+                        PromptBehavior::FollowUp => state.follow_up.push_back(input),
+                    }
+                }
+                RawQueueTarget::Steering => state.steering.push_back(input),
+                RawQueueTarget::FollowUp => state.follow_up.push_back(input),
+            }
+            self.publish(&state);
+            return Ok(());
+        }
+    }
+
+    fn set_image_resize(&self, image_resize: Option<ModelImageResizeOptions>) {
+        let mut state = queue_lock(&self.0.state);
+        state.image_resize = image_resize;
+        state.image_resize_revision = state.image_resize_revision.wrapping_add(1);
     }
 
     /// Submit a prompt while a run is active. Pi-style prompt submission needs
@@ -348,6 +423,25 @@ impl AgentQueueHandle {
         Ok(PromptDisposition::Queued)
     }
 
+    /// Submit a raw text-and-image prompt while a run is active. Images are
+    /// normalized asynchronously using the model selected by the session.
+    pub async fn prompt_with_raw_images(
+        &self,
+        prompt: impl Into<String>,
+        images: Vec<RawImageContent>,
+        streaming_behavior: Option<PromptBehavior>,
+    ) -> Result<PromptDisposition> {
+        if !queue_lock(&self.0.state).running {
+            anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
+        }
+        let behavior = streaming_behavior.ok_or_else(|| {
+            anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
+        })?;
+        self.enqueue_raw_images(prompt.into(), images, RawQueueTarget::Prompt(behavior))
+            .await?;
+        Ok(PromptDisposition::Queued)
+    }
+
     /// Queue steering input, delivered after the current assistant/tool turn
     /// and before the next model request.
     pub fn steer(&self, message: impl Into<String>) -> QueuedInputDisposition {
@@ -369,6 +463,17 @@ impl AgentQueueHandle {
         QueuedInputDisposition::Queued
     }
 
+    /// Queue steering input with raw images, normalized for the active model.
+    pub async fn steer_with_raw_images(
+        &self,
+        message: impl Into<String>,
+        images: Vec<RawImageContent>,
+    ) -> Result<QueuedInputDisposition> {
+        self.enqueue_raw_images(message.into(), images, RawQueueTarget::Steering)
+            .await?;
+        Ok(QueuedInputDisposition::Queued)
+    }
+
     /// Queue input to run after the current work and any steering messages.
     pub fn follow_up(&self, message: impl Into<String>) -> QueuedInputDisposition {
         self.follow_up_with_images(message, Vec::new())
@@ -387,6 +492,17 @@ impl AgentQueueHandle {
         });
         self.publish(&state);
         QueuedInputDisposition::Queued
+    }
+
+    /// Queue follow-up input with raw images, normalized for the active model.
+    pub async fn follow_up_with_raw_images(
+        &self,
+        message: impl Into<String>,
+        images: Vec<RawImageContent>,
+    ) -> Result<QueuedInputDisposition> {
+        self.enqueue_raw_images(message.into(), images, RawQueueTarget::FollowUp)
+            .await?;
+        Ok(QueuedInputDisposition::Queued)
     }
 
     /// Request cancellation of the active provider/tool operation.
@@ -2155,6 +2271,7 @@ impl AgentSession {
         let command_executor = Arc::new(LocalToolCommandExecutor::default());
         let subagent_config = SubagentConfig::from_run_config(&config);
         let provider = subagent_config.provider_client(None)?;
+        let image_resize = provider.model_image_resize().cloned();
         let (provider_id, api, model_id) = provider.history_identity();
         let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(serde_json::json!({
             "provider": provider_id,
@@ -2187,7 +2304,7 @@ impl AgentSession {
             auto_retry_enabled: true,
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
-            queue: AgentQueueHandle::new(),
+            queue: AgentQueueHandle::new(image_resize),
             mcp,
         };
         session.persist_current_thinking_selection()?;
@@ -2415,7 +2532,9 @@ impl AgentSession {
         subagent_config.google_cloud_location = google_cloud_location;
         subagent_config.request_options = request_options.clone();
 
+        let image_resize = provider_client.model_image_resize().cloned();
         self.provider = provider_client;
+        self.queue.set_image_resize(image_resize);
         self.subagent_config = subagent_config;
         self.configured_reasoning = configured_reasoning;
         self.request_options = request_options;
@@ -2869,6 +2988,22 @@ impl AgentSession {
             .await
     }
 
+    /// Submit a text-and-raw-image prompt. Attachments are resized for the
+    /// currently selected model before they are persisted in the transcript.
+    pub async fn prompt_with_raw_images<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<RawImageContent>,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        let cancellation = CancellationToken::new();
+        self.prompt_with_raw_images_with_cancel(prompt, images, &cancellation, sink)
+            .await
+    }
+
     /// Submit one prompt and report that it started immediately. Concurrent
     /// submissions should use the session's [`AgentQueueHandle`] and specify a
     /// steering or follow-up behavior.
@@ -3119,6 +3254,7 @@ impl AgentSession {
                 settled?;
                 Ok(())
             }
+
             Err(error) => {
                 let message = format!("{error:#}");
                 let partial_text = if assistant_message_open.get() {
@@ -3187,6 +3323,25 @@ impl AgentSession {
                 Err(error)
             }
         }
+    }
+
+    /// Submit raw image attachments with cancellation support. Image
+    /// normalization runs off the async executor and completes before the
+    /// session starts persisting the prompt.
+    pub async fn prompt_with_raw_images_with_cancel<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<RawImageContent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        let image_resize = self.provider.model_image_resize().cloned();
+        let images = normalize_raw_images_for_model(images, image_resize).await?;
+        self.prompt_with_images_with_cancel(prompt, images, cancellation, sink)
+            .await
     }
 
     /// Manually compact the current conversation regardless of the automatic

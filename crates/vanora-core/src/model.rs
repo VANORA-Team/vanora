@@ -3,6 +3,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 use crate::ProviderUsage;
 
@@ -43,6 +44,91 @@ impl ImageContent {
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime_type, self.data)
     }
+}
+
+/// An image attachment before it has been resized for a particular model.
+///
+/// `ImageContent` is the provider-ready representation persisted in the
+/// conversation. Keeping this raw form until the active model is known lets
+/// each new attachment use that model's configured image limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawImageContent {
+    bytes: Arc<[u8]>,
+    mime_type: String,
+    normalized_base64_group_limit: Option<usize>,
+}
+
+impl RawImageContent {
+    /// Validate the source size and identify a supported raster image format.
+    /// Full decoding and normalization happen when the active model is known.
+    pub fn from_image_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+        if bytes.len() > MAX_SOURCE_BYTES {
+            anyhow::bail!("image source exceeds the 32 MiB limit");
+        }
+        let mime_type = crate::tool_image::detect_supported_image_mime_type(bytes)
+            .ok_or_else(|| anyhow::anyhow!("image is not a supported raster format"))?;
+        Ok(Self {
+            bytes: Arc::from(bytes),
+            mime_type: mime_type.to_owned(),
+            normalized_base64_group_limit: None,
+        })
+    }
+
+    /// Sniffed MIME type associated with the original source bytes.
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    pub(crate) fn limit_normalized_base64_group(&mut self, limit: usize) {
+        self.normalized_base64_group_limit = Some(limit);
+    }
+
+    /// Return the Pi-shaped image block used by RPC clients.
+    pub fn to_rpc_value(&self) -> Value {
+        use base64::Engine as _;
+
+        serde_json::json!({
+            "type": "image",
+            "mimeType": self.mime_type,
+            "data": base64::engine::general_purpose::STANDARD.encode(&self.bytes),
+        })
+    }
+}
+
+pub(crate) fn normalize_raw_images(
+    images: &[RawImageContent],
+    model_options: Option<&crate::ModelImageResizeOptions>,
+) -> anyhow::Result<Vec<ImageContent>> {
+    let normalized = images
+        .iter()
+        .map(|image| {
+            let processed = crate::tool_image::process_image_with_options(
+                &image.bytes,
+                &image.mime_type,
+                model_options,
+            )?;
+            Ok(ImageContent {
+                kind: "image".to_owned(),
+                data: processed.data,
+                mime_type: processed.mime_type,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let Some(limit) = images
+        .iter()
+        .filter_map(|image| image.normalized_base64_group_limit)
+        .min()
+    {
+        let total_base64_bytes = normalized
+            .iter()
+            .map(|image| image.data.len())
+            .fold(0usize, usize::saturating_add);
+        if total_base64_bytes > limit {
+            anyhow::bail!("normalized image inputs exceed the 16 MiB base64 limit");
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Clone, Debug)]
