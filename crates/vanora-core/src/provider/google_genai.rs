@@ -721,36 +721,53 @@ fn parse_float_prefix(value: &str) -> Option<f64> {
 }
 
 fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
-    let (_, date) = value.trim().split_once(", ")?;
-    let mut fields = date.split_whitespace();
-    let day = fields.next()?.parse::<u32>().ok()?;
-    let month = match fields.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year = fields.next()?.parse::<i64>().ok()?;
-    let (hour, minute, second) = {
-        let mut time = fields.next()?.split(':');
+    // Match the three HTTP-date forms accepted by Pi's Date.parse fallback:
+    // IMF-fixdate, obsolete RFC 850, and ANSI C asctime.
+    let value = value.trim();
+    let (day, month, time, year) = if let Some((_, fields)) = value.split_once(", ") {
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|date| date.contains('-')) {
+            if fields.len() != 3 || !fields[2].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            let mut date = fields[0].split('-');
+            let day = date.next()?.parse::<u32>().ok()?;
+            let month = parse_english_month(date.next()?)?;
+            let short_year = date.next()?.parse::<i64>().ok()?;
+            if date.next().is_some() || !(0..=99).contains(&short_year) {
+                return None;
+            }
+            let year = if short_year < 50 {
+                2_000 + short_year
+            } else {
+                1_900 + short_year
+            };
+            (day, month, fields[1], year)
+        } else {
+            if fields.len() != 5 || !fields[4].eq_ignore_ascii_case("GMT") {
+                return None;
+            }
+            (
+                fields[0].parse::<u32>().ok()?,
+                parse_english_month(fields[1])?,
+                fields[3],
+                fields[2].parse::<i64>().ok()?,
+            )
+        }
+    } else {
+        let fields = value.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
         (
-            time.next()?.parse::<u32>().ok()?,
-            time.next()?.parse::<u32>().ok()?,
-            time.next()?.parse::<u32>().ok()?,
+            fields[2].parse::<u32>().ok()?,
+            parse_english_month(fields[1])?,
+            fields[3],
+            fields[4].parse::<i64>().ok()?,
         )
     };
-    if !fields.next()?.eq_ignore_ascii_case("GMT")
-        || fields.next().is_some()
-        || year < 1601
+    let (hour, minute, second) = parse_http_time(time)?;
+    if year < 1
         || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
@@ -760,7 +777,6 @@ fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
     {
         return None;
     }
-
     let target_seconds = (days_from_civil(year, month, day) as f64 * 86_400.0)
         + f64::from(hour * 3_600 + minute * 60 + second);
     let now_seconds = SystemTime::now()
@@ -768,6 +784,34 @@ fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
         .ok()?
         .as_secs_f64();
     Some(((target_seconds - now_seconds) * 1_000.0).max(0.0))
+}
+
+fn parse_english_month(month: &str) -> Option<u32> {
+    match month {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_http_time(time: &str) -> Option<(u32, u32, u32)> {
+    let mut fields = time.split(':');
+    let result = (
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+        fields.next()?.parse::<u32>().ok()?,
+    );
+    fields.next().is_none().then_some(result)
 }
 
 fn days_in_month(year: i64, month: u32) -> u32 {
