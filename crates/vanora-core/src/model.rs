@@ -1,9 +1,8 @@
 //! Provider-independent conversation records exchanged by the agent loop.
 
-use std::collections::BTreeMap;
-
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::ProviderUsage;
 
@@ -104,7 +103,7 @@ pub(crate) enum PiMessage {
 pub(crate) struct PiSystemMessage {
     pub content: PiSystemContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sections: Option<BTreeMap<String, Option<String>>>,
+    pub sections: Option<IndexMap<String, Option<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_added: Option<Vec<PiToolDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,11 +155,15 @@ pub(crate) struct PiAssistantMessage {
     pub provider_thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<PiUsage>,
+    #[serde(default)]
+    pub usage: PiUsage,
     pub stop_reason: PiStopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<PiAssistantMessageDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<PiDeferredHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,10 +171,6 @@ pub(crate) struct PiAssistantMessage {
     pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Opaque fields retained for provider-specific replay data not yet modeled
-    /// by a dedicated field. Keys are provider identifiers.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub provider_metadata: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -180,9 +179,45 @@ pub(crate) enum PiAssistantContent {
     Text(PiTextContent),
     Thinking(PiThinkingContent),
     ToolCall(PiToolCall),
-    /// Some providers expose refusals as a distinct structured event instead
-    /// of ordinary assistant text. This extension preserves that distinction.
-    Refusal(PiRefusalContent),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PiAssistantMessageDiagnostic {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PiDiagnosticErrorInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PiDiagnosticErrorInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PiDeferredHandle {
+    pub provider: String,
+    pub model_id: String,
+    pub api: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -211,10 +246,6 @@ pub(crate) struct PiImageContent {
     /// Base64 encoded data, matching pi-ai's inline image representation.
     pub data: String,
     pub mime_type: String,
-    /// Optional origin retained by Vanora when an image was loaded from a URL.
-    /// Provider adapters should send the decoded `data` and `mime_type`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -222,23 +253,15 @@ pub(crate) struct PiImageContent {
 pub(crate) struct PiToolCall {
     pub id: String,
     pub name: String,
-    /// A JSON object in pi-ai. Kept as `Value` here so malformed/non-object
-    /// provider payloads can be retained alongside `arguments_error`.
-    pub arguments: Value,
+    /// Invalid provider text belongs in `arguments_error`; Pi stores a valid
+    /// tool-call argument object here.
+    pub arguments: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PiRefusalContent {
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -253,7 +276,7 @@ pub(crate) enum PiStopReason {
     Deferred,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsage {
     pub input: u64,
@@ -268,7 +291,7 @@ pub(crate) struct PiUsage {
     pub cost: PiUsageCost,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsageCost {
     pub input: f64,
@@ -313,7 +336,7 @@ pub(crate) struct PiNestedToolCallRecord {
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<Value>,
+    pub arguments: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_bytes: Option<u64>,
     pub status: PiNestedToolCallStatus,
