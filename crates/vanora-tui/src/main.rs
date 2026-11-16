@@ -256,6 +256,7 @@ enum UiEvent {
     RemoteHistoryFailed(String),
     RemotePassEnded,
     RemotePromptSucceeded,
+    RemotePromptRecovered,
     RemoteTurnInterrupted,
     RemotePromptFailed(String),
     RemoteProtocolError(String),
@@ -749,6 +750,11 @@ impl App {
                 if let Some(prompt) = self.pending_remote_prompt.as_deref() {
                     let prompt_line = format!("> {}\n\n", sanitize_terminal_text(prompt));
                     if !history.contains(&prompt_line) {
+                        if self.remote_turn_uncertain {
+                            refreshed.push_str(
+                                "[prompt delivery was uncertain; it was not found in persisted history]\n",
+                            );
+                        }
                         refreshed.push_str(&prompt_line);
                     }
                 }
@@ -806,6 +812,17 @@ impl App {
                 self.cursor = 0;
                 self.state = RunState::Editing;
                 self.status = "Completed · enter another prompt".to_owned();
+            }
+            UiEvent::RemotePromptRecovered => {
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
+                if self.pending_interactions.is_empty() {
+                    self.state = RunState::Editing;
+                    self.status =
+                        "Connection restored · session is idle; review the last prompt".to_owned();
+                } else {
+                    self.update_interaction_status();
+                }
             }
             UiEvent::RemoteTurnInterrupted => {
                 self.abandon_interactions();
@@ -2279,7 +2296,13 @@ async fn run_remote_session_connection(
     cancel_event_reported: &mut bool,
     ignored_prompt_settlements: &mut HashSet<String>,
 ) -> Result<()> {
+    let reconciling_after_reconnect = *history_loaded_once;
+    let reconnect_prompt_id = reconciling_after_reconnect
+        .then(|| active_prompt.id.clone())
+        .flatten();
     let history_id = format!("t{tab_id}-history");
+    let mut recovery_history_id: Option<String> = None;
+    let mut recovery_prompt_id: Option<String> = None;
     if *abort_pending {
         if pending_abort_id.is_none() {
             *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
@@ -2378,8 +2401,17 @@ async fn run_remote_session_connection(
                 match record {
                     RpcOutputRecord::Response(response)
                         if response.command == "get_messages"
-                            && response.id.as_deref() == Some(history_id.as_str()) =>
+                            && (response.id.as_deref() == Some(history_id.as_str())
+                                || recovery_history_id.as_deref().is_some_and(|id| {
+                                    response.id.as_deref() == Some(id)
+                                })) =>
                     {
+                        let is_recovery_history = recovery_history_id
+                            .as_deref()
+                            .is_some_and(|id| response.id.as_deref() == Some(id));
+                        if is_recovery_history {
+                            recovery_history_id = None;
+                        }
                         let history = if response.success {
                             response
                                 .data
@@ -2398,6 +2430,7 @@ async fn run_remote_session_connection(
                                 response.error.unwrap_or_else(|| "unknown error".into())
                             ))
                         };
+                        let recovery_history_succeeded = history.is_ok();
                         let history_event = match history {
                             Ok(history) if *history_loaded_once => {
                                 UiEvent::RemoteHistoryReloaded(history)
@@ -2410,6 +2443,20 @@ async fn run_remote_session_connection(
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         history_loaded = true;
                         *history_loaded_once = true;
+                        if is_recovery_history
+                            && recovery_history_succeeded
+                            && recovery_prompt_id
+                                .as_deref()
+                                .is_some_and(|id| active_prompt.id.as_deref() == Some(id))
+                            && pending_abort_id.is_none()
+                            && !*abort_pending
+                        {
+                            active_prompt.clear();
+                            recovery_prompt_id = None;
+                            event_tx
+                                .send((tab_id, UiEvent::RemotePromptRecovered))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
                         if response.success {
@@ -2431,6 +2478,26 @@ async fn run_remote_session_connection(
                             event_tx
                                 .send((tab_id, UiEvent::AgentState { goal, todos }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if reconciling_after_reconnect
+                                && reconnect_prompt_id
+                                    .as_deref()
+                                    .is_some_and(|id| active_prompt.id.as_deref() == Some(id))
+                                && recovery_history_id.is_none()
+                                && pending_abort_id.is_none()
+                                && !*abort_pending
+                                && data.get("isBusy").and_then(serde_json::Value::as_bool)
+                                    == Some(false)
+                            {
+                                let id = format!("t{tab_id}-recovery-history-{}", *next_command_id);
+                                *next_command_id += 1;
+                                recovery_history_id = Some(id.clone());
+                                recovery_prompt_id = reconnect_prompt_id.clone();
+                                writer
+                                    .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+                                        id: Some(id),
+                                    }))
+                                    .await?;
+                            }
                         } else {
                             event_tx
                                 .send((

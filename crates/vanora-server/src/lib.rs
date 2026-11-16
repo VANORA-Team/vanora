@@ -1717,6 +1717,10 @@ fn handle_idle_command(
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 message_count: agent.message_count(),
+                is_busy: {
+                    let queue = queue.snapshot();
+                    Some(queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty())
+                },
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
                 todos: serde_json::to_value(agent.todo_state())
@@ -1731,7 +1735,8 @@ fn handle_idle_command(
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => Ok(Some(RpcOutputRecord::Response(
-            session_read_response(&command, session_reader).expect("matched session read command"),
+            session_read_response(&command, session_reader, None)
+                .expect("matched session read command"),
         ))),
         RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
         unsupported => Ok(Some(failure(
@@ -1967,7 +1972,15 @@ fn handle_running_command(
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => send_response(
             response,
-            session_read_response(&command, session_reader).expect("matched session read command"),
+            session_read_response(
+                &command,
+                session_reader,
+                Some({
+                    let queue = queue.snapshot();
+                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
+                }),
+            )
+            .expect("matched session read command"),
         ),
         RpcCommand::NewSession { id, .. } => send_failure(
             response,
@@ -1987,6 +2000,7 @@ fn handle_running_command(
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
+    is_busy: Option<bool>,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetState { id } => (
@@ -1996,6 +2010,7 @@ fn session_read_response(
                 Ok(serde_json::to_value(RpcSessionState {
                     session_id: Some(snapshot.session_id.to_string()),
                     message_count: snapshot.message_count,
+                    is_busy,
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)

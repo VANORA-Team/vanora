@@ -274,6 +274,10 @@ pub struct RpcSessionState {
     pub session_id: Option<String>,
     #[serde(default)]
     pub message_count: usize,
+    /// Whether this live session has an active run or queued work. Snapshot-only
+    /// readers may omit the field when the runtime is not attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_busy: Option<bool>,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]

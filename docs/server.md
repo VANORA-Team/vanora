@@ -95,6 +95,11 @@ Both grant types may use these commands. `full` also allows the normal session
 control commands and interaction replies, but it does not allow a grant holder
 to create grants or change which session the connection is attached to.
 
+`get_state` includes `sessionId`, `messageCount`, `goal`, `todos`, and
+`isBusy`. For a live session worker, `isBusy` is true while a run or queued
+steering/follow-up work remains, and false when the worker is idle. A
+snapshot-only reader may omit `isBusy`.
+
 ## Forking sessions
 
 The owner HTTP fork endpoint accepts an optional `entryId` and `position`:
@@ -177,7 +182,10 @@ returns non-empty user entries with entry IDs, `get_entries` returns entries
 in append order, and `get_tree` returns the parent-linked entry tree and active
 leaf.
 These queries expose persisted state; transient events that were not stored in
-the session history cannot be recovered after a disconnect or resync.
+the session history cannot be replayed after a disconnect or resync. The TUI
+uses `isBusy` after reconnect to recover from a missed `session_settled` event;
+it does not resend the uncertain prompt, and asks the user to review the
+refreshed history before continuing.
 
 ## Current boundary
 
