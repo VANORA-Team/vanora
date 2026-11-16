@@ -21,7 +21,8 @@ use vanora_core::model_catalog::{
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
-    SessionId, SessionStore,
+    SessionId, SessionStore, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
+    radius_gateway_models, radius_models_store_entry,
 };
 
 mod rpc;
@@ -326,6 +327,11 @@ async fn refresh_runtime_model_catalog(
     credential: Option<&str>,
     base_url: Option<&str>,
 ) {
+    if provider_id == "radius" {
+        refresh_runtime_radius_model_catalog(credential, base_url).await;
+        return;
+    }
+
     let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
         eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
         replace_dynamic_provider_models(provider_id, Vec::new());
@@ -448,6 +454,123 @@ async fn refresh_runtime_model_catalog(
     replace_dynamic_provider_models(provider_id, models);
     replace_dynamic_provider_image_models(provider_id, image_models);
     replace_dynamic_provider_classifier_models(provider_id, classifier_models);
+}
+
+async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway: Option<&str>) {
+    let mut store = BTreeMap::new();
+    let mut can_persist = false;
+    let store_paths = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(|home| {
+            let data_dir = PathBuf::from(home).join(".vanora");
+            let store_path = data_dir.join("models-store.json");
+            (data_dir, store_path)
+        });
+
+    if let Some((_, store_path)) = &store_paths {
+        match std::fs::read(store_path) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+                    Ok(stored) => {
+                        store = stored;
+                        can_persist = true;
+                    }
+                    Err(error) => eprintln!(
+                        "vanora: cannot parse model catalog cache {}: {error}",
+                        store_path.display()
+                    ),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => can_persist = true,
+            Err(error) => eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            ),
+        }
+    } else {
+        eprintln!("vanora: cannot locate the home directory; Radius models will not be persisted");
+    }
+
+    let stored = store.get("radius").cloned().and_then(|value| {
+        match parse_remote_model_catalog_cache("radius", value) {
+            // Vanora previously used the generic pi.dev cache for Radius.
+            // That feed is not account-specific and cannot stand in for the
+            // gateway's authoritative `/v1/config` model list.
+            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("vanora: ignoring invalid Radius model catalog cache: {error}");
+                None
+            }
+        }
+    });
+
+    // A stored entry, including an empty one, is authoritative. Only import
+    // gatewayConfig from auth.json when no ModelsStore entry exists.
+    let mut models = if let Some(stored) = &stored {
+        stored.models.clone()
+    } else {
+        match load_legacy_radius_gateway_config() {
+            Ok(Some(config)) => radius_gateway_models("radius", &config),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
+                Vec::new()
+            }
+        }
+    };
+    replace_dynamic_provider_models("radius", models.clone());
+
+    let imported_legacy = stored.is_none() && !models.is_empty();
+    if imported_legacy {
+        let checked_at = radius_catalog_checked_at();
+        store.insert(
+            "radius".to_owned(),
+            radius_models_store_entry(&models, checked_at),
+        );
+        persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
+    }
+
+    if credential.is_none_or(str::is_empty) {
+        return;
+    }
+
+    match fetch_radius_gateway_config(gateway, credential).await {
+        Ok(config) => {
+            models = radius_gateway_models("radius", &config);
+            replace_dynamic_provider_models("radius", models.clone());
+            store.insert(
+                "radius".to_owned(),
+                radius_models_store_entry(&models, radius_catalog_checked_at()),
+            );
+            persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
+        }
+        Err(error) => {
+            eprintln!("vanora: Radius model catalog refresh failed: {error:#}");
+        }
+    }
+}
+
+fn radius_catalog_checked_at() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn persist_radius_model_catalog_store(
+    paths: Option<&(PathBuf, PathBuf)>,
+    can_persist: bool,
+    store: &BTreeMap<String, serde_json::Value>,
+) {
+    let Some((data_dir, store_path)) = paths else {
+        return;
+    };
+    if can_persist {
+        if let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
+            eprintln!("vanora: cannot save Radius model catalog cache: {error}");
+        }
+    }
 }
 
 fn persist_model_catalog_store(

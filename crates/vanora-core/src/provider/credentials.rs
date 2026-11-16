@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
 use super::ProviderEnv;
+use super::radius_config::RadiusGatewayConfig;
 
 mod anthropic;
 mod github_copilot;
@@ -55,6 +56,29 @@ pub async fn resolve_pi_credential_token_for_gateway(
     gateway: Option<&str>,
 ) -> Result<Option<String>> {
     resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None).await
+}
+
+/// Read the legacy Radius model catalog embedded in Pi's OAuth credential.
+///
+/// Pi's current ModelsStore keeps this catalog separately. This accessor lets
+/// Vanora migrate credentials written by the earlier Radius implementation.
+pub fn load_legacy_radius_gateway_config() -> Result<Option<RadiusGatewayConfig>> {
+    let path = pi_auth_path()?;
+    let Some(data) = read_auth_data(&path)? else {
+        return Ok(None);
+    };
+    let Some(credential) = data.get("radius").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if credential.get("type").and_then(Value::as_str) != Some("oauth") {
+        return Ok(None);
+    }
+    let Some(config) = credential.get("gatewayConfig").cloned() else {
+        return Ok(None);
+    };
+    // Pi treats an invalid legacy gatewayConfig as absent and continues with
+    // its shipped model list, so ignore malformed cached data here as well.
+    Ok(super::radius_config::parse_radius_gateway_config(config).ok())
 }
 
 /// Resolve a Pi credential while applying per-request provider environment

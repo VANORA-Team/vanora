@@ -12,6 +12,7 @@ mod mistral;
 mod openai;
 mod openai_codex;
 mod pi_messages;
+mod radius_config;
 pub mod request;
 mod strict_tool_limits;
 
@@ -44,7 +45,14 @@ use crate::{
 
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub(crate) use credentials::resolve_pi_credential_token_with_env;
-pub use credentials::{resolve_pi_credential_token, resolve_pi_credential_token_for_gateway};
+pub use credentials::{
+    load_legacy_radius_gateway_config, resolve_pi_credential_token,
+    resolve_pi_credential_token_for_gateway,
+};
+pub use radius_config::{
+    RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config, radius_gateway_models,
+    radius_models_store_entry,
+};
 pub use request::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
