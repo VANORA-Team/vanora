@@ -647,6 +647,7 @@ impl OpenAiCompletionsProvider {
             text,
             tool_calls,
             usage,
+            cost_multiplier: None,
             stop_reason: Some(reason.to_owned()),
             response_id,
         })

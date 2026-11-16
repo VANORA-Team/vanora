@@ -559,7 +559,11 @@ impl OpenAiCodexResponsesProvider {
             });
         }
 
-        let mut accumulator = CodexStreamAccumulator::new(grammar_tool_input_properties.clone());
+        let mut accumulator = CodexStreamAccumulator::new(
+            grammar_tool_input_properties.clone(),
+            &self.model,
+            options.service_tier.as_deref(),
+        );
         let mut saw_event = false;
         loop {
             let next = match state.socket.as_mut() {
@@ -899,8 +903,11 @@ impl OpenAiCodexResponsesProvider {
             }
 
             let mut reader = CodexSseReader::new(response);
-            let mut accumulator =
-                CodexStreamAccumulator::new(grammar_tool_input_properties.clone());
+            let mut accumulator = CodexStreamAccumulator::new(
+                grammar_tool_input_properties.clone(),
+                &self.model,
+                options.service_tier.as_deref(),
+            );
             while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
                     continue;
@@ -1849,6 +1856,9 @@ struct CodexStreamAccumulator {
     grammar_tool_input_properties: BTreeMap<String, String>,
     saw_terminal_response: bool,
     usage: Option<crate::ProviderUsage>,
+    model: String,
+    request_service_tier: Option<String>,
+    cost_multiplier: Option<f64>,
     stop_reason: Option<String>,
     response_id: Option<String>,
 }
@@ -1864,9 +1874,15 @@ struct CodexPartialToolCall {
 }
 
 impl CodexStreamAccumulator {
-    fn new(grammar_tool_input_properties: BTreeMap<String, String>) -> Self {
+    fn new(
+        grammar_tool_input_properties: BTreeMap<String, String>,
+        model: &str,
+        request_service_tier: Option<&str>,
+    ) -> Self {
         Self {
             grammar_tool_input_properties,
+            model: model.to_owned(),
+            request_service_tier: request_service_tier.map(str::to_owned),
             ..Self::default()
         }
     }
@@ -2018,6 +2034,14 @@ impl CodexStreamAccumulator {
                     .context("Codex terminal event is missing its response")?;
                 validate_terminal_response(&payload, response)?;
                 self.usage = response.get("usage").and_then(codex_responses_usage);
+                let response_service_tier = response.get("service_tier").and_then(Value::as_str);
+                self.cost_multiplier = codex_service_tier_cost_multiplier(
+                    &self.model,
+                    resolve_codex_service_tier(
+                        response_service_tier,
+                        self.request_service_tier.as_deref(),
+                    ),
+                );
                 let status = response.get("status").and_then(Value::as_str);
                 let incomplete_reason = response
                     .get("incomplete_details")
@@ -2063,9 +2087,29 @@ impl CodexStreamAccumulator {
             text: self.text_by_index.into_values().collect(),
             tool_calls: self.calls.into_values().collect(),
             usage: self.usage,
+            cost_multiplier: self.cost_multiplier,
             stop_reason: self.stop_reason,
             response_id: self.response_id,
         })
+    }
+}
+
+fn resolve_codex_service_tier<'a>(
+    response_tier: Option<&'a str>,
+    request_tier: Option<&'a str>,
+) -> Option<&'a str> {
+    if response_tier == Some("default") && matches!(request_tier, Some("flex" | "priority")) {
+        return request_tier;
+    }
+    response_tier.or(request_tier)
+}
+
+fn codex_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
+    match service_tier {
+        Some("flex") => Some(0.5),
+        Some("priority") if model == "gpt-5.5" => Some(2.5),
+        Some("priority") => Some(2.0),
+        _ => None,
     }
 }
 

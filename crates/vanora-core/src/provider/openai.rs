@@ -349,6 +349,7 @@ impl OpenAiProvider {
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut cost_multiplier = None;
 
         let mut event_stream = OpenAiResponsesSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -495,6 +496,13 @@ impl OpenAiProvider {
                     if let Some(id) = response.get("id").and_then(Value::as_str) {
                         response_id = Some(id.to_owned());
                     }
+                    cost_multiplier = openai_service_tier_cost_multiplier(
+                        &self.model,
+                        response
+                            .get("service_tier")
+                            .and_then(Value::as_str)
+                            .or(options.service_tier.as_deref()),
+                    );
                     if let Some(raw_usage) = response.get("usage") {
                         usage = openai_responses_usage(raw_usage);
                     }
@@ -586,10 +594,21 @@ impl OpenAiProvider {
             text: text_by_index.into_values().collect(),
             tool_calls: calls.into_values().collect(),
             usage,
+            cost_multiplier,
             stop_reason,
             response_id,
         })
     }
+}
+
+fn openai_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
+    let multiplier = match service_tier {
+        Some("flex") => 0.5,
+        Some("priority" | "fast") if model == "gpt-5.5" => 2.5,
+        Some("priority" | "fast") => 2.0,
+        _ => 1.0,
+    };
+    (multiplier != 1.0).then_some(multiplier)
 }
 
 const OPENAI_SDK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);

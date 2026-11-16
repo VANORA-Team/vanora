@@ -678,7 +678,8 @@ impl ProviderClient {
                 .as_ref()
                 .filter(|cost| cost.total_from_provider == Some(true))
                 .map(|cost| cost.total);
-            let mut calculated = calculate_usage_cost(cost, usage);
+            let mut calculated =
+                calculate_usage_cost(cost, usage, completion.cost_multiplier.unwrap_or(1.0));
             if let Some(total) = reported_total {
                 calculated.total = total;
                 calculated.total_from_provider = Some(true);
@@ -704,7 +705,11 @@ impl ProviderClient {
     }
 }
 
-fn calculate_usage_cost(model: &ModelCost, usage: &ProviderUsage) -> ProviderUsageCost {
+fn calculate_usage_cost(
+    model: &ModelCost,
+    usage: &ProviderUsage,
+    multiplier: f64,
+) -> ProviderUsageCost {
     let input_tokens = usage
         .input_tokens
         .saturating_add(usage.cache_read_tokens)
@@ -723,12 +728,13 @@ fn calculate_usage_cost(model: &ModelCost, usage: &ProviderUsage) -> ProviderUsa
     let short_cache_write_tokens = usage
         .cache_write_tokens
         .saturating_sub(cache_write_1h_tokens);
-    let input = input_rate * usage.input_tokens as f64 / 1_000_000.0;
-    let output = output_rate * usage.output_tokens as f64 / 1_000_000.0;
-    let cache_read = cache_read_rate * usage.cache_read_tokens as f64 / 1_000_000.0;
+    let input = input_rate * usage.input_tokens as f64 / 1_000_000.0 * multiplier;
+    let output = output_rate * usage.output_tokens as f64 / 1_000_000.0 * multiplier;
+    let cache_read = cache_read_rate * usage.cache_read_tokens as f64 / 1_000_000.0 * multiplier;
     let cache_write = (cache_write_rate * short_cache_write_tokens as f64
         + input_rate * 2.0 * cache_write_1h_tokens as f64)
-        / 1_000_000.0;
+        / 1_000_000.0
+        * multiplier;
     ProviderUsageCost {
         input,
         output,

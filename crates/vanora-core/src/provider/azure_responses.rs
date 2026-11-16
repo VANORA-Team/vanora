@@ -550,6 +550,7 @@ impl AzureOpenAiResponsesProvider {
             text: text_by_index.into_values().collect(),
             tool_calls: calls.into_values().collect(),
             usage,
+            cost_multiplier: None,
             stop_reason,
             response_id,
         })

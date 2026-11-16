@@ -409,6 +409,7 @@ impl PiMessagesProvider {
             text,
             tool_calls: tool_calls.into_values().collect(),
             usage,
+            cost_multiplier: None,
             stop_reason,
             response_id,
         })

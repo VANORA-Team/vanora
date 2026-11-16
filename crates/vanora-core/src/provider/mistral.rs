@@ -383,6 +383,7 @@ impl MistralProvider {
             text,
             tool_calls,
             usage,
+            cost_multiplier: None,
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
         })

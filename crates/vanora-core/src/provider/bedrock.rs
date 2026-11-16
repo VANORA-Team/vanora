@@ -455,6 +455,7 @@ impl BedrockProvider {
             text,
             tool_calls,
             usage,
+            cost_multiplier: None,
             stop_reason: Some(normalized_stop_reason.to_owned()),
             // Pi uses Bedrock's request ID only in failure diagnostics; the
             // ConverseStream response does not expose a model response ID.

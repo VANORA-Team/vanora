@@ -521,6 +521,8 @@ pub(crate) struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<ProviderUsage>,
+    /// Provider-specific multiplier applied to catalog usage pricing.
+    pub cost_multiplier: Option<f64>,
     pub stop_reason: Option<String>,
     pub response_id: Option<String>,
 }

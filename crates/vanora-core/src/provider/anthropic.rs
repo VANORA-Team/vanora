@@ -1182,6 +1182,7 @@ impl AnthropicProvider {
             text,
             tool_calls,
             usage,
+            cost_multiplier: None,
             stop_reason: Some(stop_reason),
             response_id,
         };
