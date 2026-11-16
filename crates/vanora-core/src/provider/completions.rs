@@ -70,10 +70,7 @@ impl OpenAiCompletionsProvider {
 
         let request_base_url =
             resolve_completions_base_url(&self.provider, &self.base_url, options)?;
-        let is_openrouter = self.provider == "openrouter"
-            || request_base_url
-                .to_ascii_lowercase()
-                .contains("openrouter.ai");
+        let is_openrouter_model = is_openrouter(&self.provider, &request_base_url);
         let request_model = if self.provider == "azure" {
             resolve_azure_completions_deployment(&self.model, options)
         } else {
@@ -754,7 +751,7 @@ impl OpenAiCompletionsProvider {
                 let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
                 if let Some(reported_usage) = payload
                     .get("usage")
-                    .and_then(|usage| parse_chat_usage(usage, is_openrouter))
+                    .and_then(|usage| parse_chat_usage(usage, is_openrouter_model))
                 {
                     usage = Some(reported_usage);
                 }
@@ -793,7 +790,7 @@ impl OpenAiCompletionsProvider {
                 if !has_top_level_usage
                     && let Some(reported_usage) = choice
                         .get("usage")
-                        .and_then(|usage| parse_chat_usage(usage, is_openrouter))
+                        .and_then(|usage| parse_chat_usage(usage, is_openrouter_model))
                 {
                     // Some OpenAI-compatible providers put usage on each choice
                     // instead of the final top-level chunk.
@@ -1897,6 +1894,8 @@ fn resolve_chat_template_effort<'a>(
 }
 
 fn detected_thinking_format(provider: &str, base_url: &str) -> &'static str {
+    let original_provider = provider;
+    let original_base_url = base_url;
     let provider = provider.to_ascii_lowercase();
     let base_url = base_url.to_ascii_lowercase();
     let is_zai = provider == "zai"
@@ -1914,7 +1913,7 @@ fn detected_thinking_format(provider: &str, base_url: &str) -> &'static str {
         "together"
     } else if provider == "ant-ling" || base_url.contains("api.ant-ling.com") {
         "ant-ling"
-    } else if provider == "openrouter" || base_url.contains("openrouter.ai") {
+    } else if original_provider == "openrouter" || original_base_url.contains("openrouter.ai") {
         "openrouter"
     } else {
         "openai"
@@ -2125,7 +2124,7 @@ fn completions_headers(
     }
 
     if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
-        if provider == "openrouter" || host.ends_with("openrouter.ai") {
+        if is_openrouter(provider, base_url) {
             insert_completions_header(&mut headers, "HTTP-Referer", &attribution.url)?;
             insert_completions_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
             if let Some(categories) = attribution
@@ -2310,7 +2309,7 @@ fn session_affinity_format(provider: &str, base_url: &str, compat: Option<&Value
 }
 
 fn is_openrouter(provider: &str, base_url: &str) -> bool {
-    provider == "openrouter" || base_url.to_ascii_lowercase().contains("openrouter.ai")
+    provider == "openrouter" || base_url.contains("openrouter.ai")
 }
 
 fn has_tool_history(messages: &[Message]) -> bool {
