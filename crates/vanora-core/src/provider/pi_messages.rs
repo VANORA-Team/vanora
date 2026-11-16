@@ -595,6 +595,10 @@ fn pi_messages_http_error(
     };
 
     Completion {
+        usage: Some(ProviderUsage {
+            cost: Some(ProviderUsageCost::default()),
+            ..ProviderUsage::default()
+        }),
         stop_reason: Some("error".to_owned()),
         error_message: Some(error_message),
         diagnostics: vec![diagnostic],
