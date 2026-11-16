@@ -27,11 +27,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use serde_json::{Value, json};
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-    time,
-};
+use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
@@ -2295,29 +2291,32 @@ impl TerminationSignal {
         }
     }
 
-    async fn wait(mut self) -> Result<()> {
+    async fn wait(mut self) -> Result<i32> {
         #[cfg(unix)]
         {
             tokio::select! {
-                _ = self.interrupt.recv() => Ok(()),
-                _ = self.terminate.recv() => Ok(()),
-                _ = self.hangup.recv() => Ok(()),
-                _ = self.quit.recv() => Ok(()),
+                _ = self.interrupt.recv() => Ok(130),
+                _ = self.terminate.recv() => Ok(143),
+                _ = self.hangup.recv() => Ok(129),
+                _ = self.quit.recv() => Ok(131),
             }
         }
         #[cfg(windows)]
         {
             tokio::select! {
-                _ = self.ctrl_c.recv() => Ok(()),
-                _ = self.ctrl_break.recv() => Ok(()),
-                _ = self.ctrl_close.recv() => Ok(()),
-                _ = self.ctrl_logoff.recv() => Ok(()),
-                _ = self.ctrl_shutdown.recv() => Ok(()),
+                _ = self.ctrl_c.recv() => Ok(130),
+                _ = self.ctrl_break.recv() => Ok(131),
+                _ = self.ctrl_close.recv() => Ok(1),
+                _ = self.ctrl_logoff.recv() => Ok(1),
+                _ = self.ctrl_shutdown.recv() => Ok(1),
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            tokio::signal::ctrl_c().await.context("listen for Ctrl+C")
+            tokio::signal::ctrl_c()
+                .await
+                .context("listen for Ctrl+C")
+                .map(|()| 130)
         }
     }
 }
@@ -2550,12 +2549,13 @@ async fn main() -> Result<()> {
     };
     let termination_signal = TerminationSignal::new()?;
     let terminal = TerminalSession::enter()?;
-    let (termination_tx, mut termination_rx) = oneshot::channel();
     let terminal_io = terminal.terminal_io();
     let termination_listener = tokio::spawn(async move {
-        let result = termination_signal.wait().await;
+        let exit_code = termination_signal.wait().await.unwrap_or(1);
         terminal_io.restore();
-        let _ = termination_tx.send(result);
+        // The main loop may be awaiting a non-cancellable async action. Exit
+        // here so a consumed OS signal cannot leave the restored TUI running.
+        std::process::exit(exit_code);
     });
     let mut tabs = vec![initial_tab];
     if let Some(transcript) = resumed_transcript {
@@ -2825,10 +2825,6 @@ async fn main() -> Result<()> {
         }
 
         tokio::select! {
-            signal = &mut termination_rx => {
-                signal.context("termination signal listener stopped")??;
-                break;
-            }
             _ = ticker.tick() => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
