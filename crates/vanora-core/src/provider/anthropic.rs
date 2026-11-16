@@ -330,29 +330,51 @@ fn anthropic_js_truthy(value: &Value) -> bool {
     }
 }
 
-fn anthropic_reply_message(completion: &Completion, is_oauth_token: bool) -> Option<Value> {
-    let mut content = Vec::new();
-    if !anthropic_js_trim(&completion.text).is_empty() {
-        content.push(json!({"type":"text", "text":completion.text}));
-    }
-    for call in &completion.tool_calls {
-        content.push(json!({
-            "type":"tool_use",
-            "id":normalize_tool_call_id(&call.id),
-            "name": if is_oauth_token { claude_code_tool_name(&call.name) } else { call.name.clone() },
-            "input":&call.input
-        }));
-    }
-    (!content.is_empty()).then(|| json!({"role":"assistant", "content":content}))
+fn anthropic_reply_message(
+    completion: &Completion,
+    provider: &str,
+    model: &str,
+    is_oauth_token: bool,
+    allow_empty_signature: bool,
+) -> Option<Value> {
+    let replay = completion.to_pi_assistant_message(
+        provider,
+        "anthropic-messages",
+        model,
+        None,
+        "",
+        0,
+        None,
+    );
+    let reply = Message::Assistant {
+        text: completion.text.clone(),
+        tool_calls: completion.tool_calls.clone(),
+        usage: completion.usage.clone(),
+        stop_reason: completion.stop_reason.clone(),
+        response_id: completion.response_id.clone(),
+        replay: Some(replay),
+    };
+    anthropic_messages(
+        &[reply],
+        is_oauth_token,
+        provider,
+        model,
+        allow_empty_signature,
+        true,
+    )
+    .into_iter()
+    .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
 }
 
 fn record_anthropic_thread_reply(
     session_id: &str,
     provider: &str,
+    model: &str,
     endpoint: &str,
     prepared: &PreparedAnthropicThread,
     completion: &Completion,
     is_oauth_token: bool,
+    allow_empty_signature: bool,
 ) -> Result<()> {
     let Some(reply_id) = completion.response_id.as_deref() else {
         return Ok(());
@@ -363,7 +385,13 @@ fn record_anthropic_thread_reply(
         .and_then(Value::as_array)
         .context("Anthropic request messages must be an array")?
         .clone();
-    let Some(reply_message) = anthropic_reply_message(completion, is_oauth_token) else {
+    let Some(reply_message) = anthropic_reply_message(
+        completion,
+        provider,
+        model,
+        is_oauth_token,
+        allow_empty_signature,
+    ) else {
         return Ok(());
     };
     messages.push(reply_message);
@@ -1358,10 +1386,12 @@ impl AnthropicProvider {
             record_anthropic_thread_reply(
                 &prepared.session_id,
                 &self.provider,
+                &self.model,
                 &endpoint,
                 prepared,
                 &completion,
                 is_oauth_token,
+                allow_empty_signature,
             )?;
         }
         Ok(completion)
