@@ -157,7 +157,9 @@ impl GoogleGenAiProvider {
             let metadata = response_metadata(&response);
             hook(&metadata, &call_context).await?;
         }
-        let response = check_google_response(response, options.signal.as_ref()).await?;
+        let response =
+            check_google_response(response, options.signal.as_ref(), "Google Generative AI")
+                .await?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -342,22 +344,33 @@ pub(super) fn check_google_stream_error(payload: &Value) -> Result<()> {
     if let Some(error) = payload.get("error").filter(|error| error.is_object()) {
         let code = error.get("code").and_then(Value::as_f64);
         if code.is_some_and(|code| (400.0..600.0).contains(&code)) {
-            let status = error.get("status").map_or_else(
-                || "undefined".to_owned(),
-                |status| match status {
-                    Value::String(status) => status.clone(),
-                    Value::Null => "null".to_owned(),
-                    Value::Bool(value) => value.to_string(),
-                    Value::Number(value) => value.to_string(),
-                    Value::Array(_) | Value::Object(_) => "[object Object]".to_owned(),
-                },
-            );
+            let status = error
+                .get("status")
+                .map_or_else(|| "undefined".to_owned(), google_js_string);
             // @google/genai 2.32.0 throws this before yielding a stream chunk,
             // so Pi's onProviderStreamEvent does not observe API errors.
             bail!("got status: {status}. {payload}");
         }
     }
     Ok(())
+}
+
+fn google_js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.clone(),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| match value {
+                Value::Null => String::new(),
+                value => google_js_string(value),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_owned(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -999,20 +1012,19 @@ pub(super) fn response_metadata(response: &GoogleResponse) -> ProviderResponse {
 pub(super) async fn check_google_response(
     mut response: GoogleResponse,
     signal: Option<&crate::CancellationToken>,
+    provider_label: &str,
 ) -> Result<GoogleResponse> {
     if (200..300).contains(&response.status()) {
         return Ok(response);
     }
     let status = response.status();
-    let body = response
-        .read_all_body(signal, "Google Generative AI")
-        .await?;
+    let body = response.read_all_body(signal, provider_label).await?;
     let message = if response
         .header("content-type")
         .is_some_and(|content_type| content_type.contains("application/json"))
     {
         serde_json::from_str::<Value>(&body)
-            .context("parse Google Generative AI error response")?
+            .context(format!("parse {provider_label} error response"))?
             .to_string()
     } else {
         // @google/genai wraps text errors in the same JSON shape before
@@ -1028,12 +1040,6 @@ pub(super) async fn check_google_response(
         )
     };
     bail!("{message}")
-}
-
-pub(super) fn google_status_label(status: u16) -> String {
-    reqwest::StatusCode::from_u16(status)
-        .map(|status| status.to_string())
-        .unwrap_or_else(|_| status.to_string())
 }
 
 pub(super) struct GoogleSseReader {

@@ -31,8 +31,8 @@ use crate::{
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, check_google_stream_error,
-    google_params_to_rest_body, google_status_label, google_tool_schema, response_metadata,
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, check_google_response,
+    check_google_stream_error, google_params_to_rest_body, google_tool_schema, response_metadata,
     send_google_request, supports_google_strict_tool_sampling,
 };
 
@@ -288,7 +288,8 @@ impl GoogleVertexProvider {
             let metadata = response_metadata(&response);
             hook(&metadata, &call_context).await?;
         }
-        let response = check_vertex_response(response, options.signal.as_ref()).await?;
+        let response =
+            check_google_response(response, options.signal.as_ref(), "Google Vertex AI").await?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -865,24 +866,6 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
         || id.contains("gemma-4")
 }
 
-async fn check_vertex_response(
-    mut response: GoogleResponse,
-    signal: Option<&crate::CancellationToken>,
-) -> Result<GoogleResponse> {
-    if (200..300).contains(&response.status()) {
-        return Ok(response);
-    }
-    let status = google_status_label(response.status());
-    let body = response.read_all_body(signal, "Google Vertex AI").await?;
-    match serde_json::from_str::<Value>(&body) {
-        Ok(error) => bail!(
-            "Google Vertex AI returned HTTP {status}: {}",
-            google_vertex_error_message(&error)
-        ),
-        Err(_) => bail!("Google Vertex AI returned HTTP {status}: {body}"),
-    }
-}
-
 async fn send_vertex_request(
     client: &Client,
     endpoint: Url,
@@ -953,34 +936,6 @@ async fn sleep_vertex_retry(
     } else {
         tokio::time::sleep(delay).await;
         Ok(())
-    }
-}
-
-fn google_vertex_error_message(error: &Value) -> String {
-    let error = error.get("error").unwrap_or(error);
-    if let Some(message) = error.as_str() {
-        return message.to_owned();
-    }
-    let Some(object) = error.as_object() else {
-        return error.to_string();
-    };
-    let label = object
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            object.get("code").and_then(|code| match code {
-                Value::String(value) => Some(value.clone()),
-                Value::Number(_) => Some(code.to_string()),
-                _ => None,
-            })
-        });
-    let message = object.get("message").and_then(Value::as_str);
-    match (label.as_deref(), message) {
-        (Some(label), Some(message)) => format!("{label}: {message}"),
-        (Some(label), None) => label.to_owned(),
-        (None, Some(message)) => message.to_owned(),
-        (None, None) => error.to_string(),
     }
 }
 
