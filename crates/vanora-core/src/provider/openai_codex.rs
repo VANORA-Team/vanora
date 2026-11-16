@@ -264,7 +264,6 @@ impl OpenAiCodexResponsesProvider {
         }
         apply_codex_generation_options(
             &mut request_body,
-            !tool_definitions.is_empty(),
             self.supports_reasoning,
             self.thinking_level_map.as_ref(),
             options,
@@ -1713,7 +1712,6 @@ fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
 
 fn apply_codex_generation_options(
     request_body: &mut Value,
-    has_tools: bool,
     supports_reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
@@ -1734,9 +1732,6 @@ fn apply_codex_generation_options(
                 bail!("OpenAI Codex does not support named function tool choice ({name})")
             }
         };
-    }
-    if matches!(&options.tool_choice, Some(ToolChoice::Required)) && !has_tools {
-        bail!("OpenAI Codex cannot require a tool when no tools are available");
     }
 
     if let Some(requested) = options.reasoning {
