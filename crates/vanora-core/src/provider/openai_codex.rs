@@ -43,9 +43,9 @@ use crate::tool_sampling::{
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, StandardUserAgent,
-    ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
         ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
@@ -170,6 +170,23 @@ impl OpenAiCodexResponsesProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         if options
             .signal
@@ -299,6 +316,7 @@ impl OpenAiCodexResponsesProvider {
             options,
             &call_context,
             on_text,
+            on_stream_event,
         )
         .await
     }
@@ -479,6 +497,7 @@ impl OpenAiCodexResponsesProvider {
         options: &ProviderRequestOptions,
         call_context: &ProviderCallContext,
         on_text: &mut F,
+        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
@@ -496,6 +515,7 @@ impl OpenAiCodexResponsesProvider {
                     options,
                     call_context,
                     on_text,
+                    on_stream_event,
                 )
                 .await;
         }
@@ -512,6 +532,7 @@ impl OpenAiCodexResponsesProvider {
                     options,
                     call_context,
                     on_text,
+                    on_stream_event,
                 )
                 .await;
         }
@@ -530,6 +551,7 @@ impl OpenAiCodexResponsesProvider {
                     options,
                     call_context,
                     on_text,
+                    on_stream_event,
                 )
                 .await
             {
@@ -556,6 +578,7 @@ impl OpenAiCodexResponsesProvider {
                             options,
                             call_context,
                             on_text,
+                            on_stream_event,
                         )
                         .await;
                 }
@@ -578,6 +601,7 @@ impl OpenAiCodexResponsesProvider {
             options,
             call_context,
             on_text,
+            on_stream_event,
         )
         .await
     }
@@ -596,6 +620,7 @@ impl OpenAiCodexResponsesProvider {
         options: &ProviderRequestOptions,
         call_context: &ProviderCallContext,
         on_text: &mut F,
+        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> std::result::Result<Completion, WebSocketFailure>
     where
         F: FnMut(&str) -> Result<()>,
@@ -858,7 +883,13 @@ impl OpenAiCodexResponsesProvider {
                 )
                 .await
             {
-                finish_stream_error!(error.context("OpenAI Codex stream event hook"));
+                clear_websocket_session(&mut state);
+                return Err(WebSocketFailure {
+                    error: error.context("OpenAI Codex stream event hook"),
+                    saw_event: true,
+                    retry_with_full_context: false,
+                    remember_sse_fallback: false,
+                });
             }
             if let Some(error) = codex_api_error(&payload) {
                 // Pi's output-start wrapper sees yielded events only. A first
@@ -888,7 +919,7 @@ impl OpenAiCodexResponsesProvider {
             // Pi skips JSON objects without a string `type` without starting the
             // output stream. Typed events, including unknown event types, do start it.
             saw_event |= payload.get("type").and_then(Value::as_str).is_some();
-            if let Err(error) = accumulator.consume(payload, on_text) {
+            if let Err(error) = accumulator.consume(payload, on_text, on_stream_event) {
                 finish_stream_error!(error);
             }
             if accumulator.saw_terminal_response {
@@ -944,6 +975,7 @@ impl OpenAiCodexResponsesProvider {
         options: &ProviderRequestOptions,
         call_context: &ProviderCallContext,
         on_text: &mut F,
+        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
@@ -959,6 +991,7 @@ impl OpenAiCodexResponsesProvider {
             options,
             call_context,
             on_text,
+            on_stream_event,
         )
         .await
         .map(|stream| stream.completion)
@@ -976,6 +1009,7 @@ impl OpenAiCodexResponsesProvider {
         options: &ProviderRequestOptions,
         call_context: &ProviderCallContext,
         on_text: &mut F,
+        on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<CodexSseResult>
     where
         F: FnMut(&str) -> Result<()>,
@@ -1102,6 +1136,7 @@ impl OpenAiCodexResponsesProvider {
                 &self.model,
                 options.service_tier.as_deref(),
             );
+            let mut raw_hook_error = None;
             let stream_result = async {
                 while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
                     if event == "[DONE]" {
@@ -1110,15 +1145,19 @@ impl OpenAiCodexResponsesProvider {
                     let payload: Value = serde_json::from_str(&event)
                         .context("parse OpenAI Codex Responses stream event")?;
                     if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                        await_codex_future(
+                        if let Err(error) = await_codex_future(
                             hook(&payload, call_context),
                             None,
                             options.signal.as_ref(),
                             None,
                         )
-                        .await?;
+                        .await
+                        {
+                            raw_hook_error = Some(error.context("OpenAI Codex stream event hook"));
+                            return Err(anyhow::anyhow!("OpenAI Codex stream event hook failed"));
+                        }
                     }
-                    accumulator.consume(payload, on_text)?;
+                    accumulator.consume(payload, on_text, on_stream_event)?;
                     if accumulator.saw_terminal_response {
                         break;
                     }
@@ -1137,6 +1176,9 @@ impl OpenAiCodexResponsesProvider {
                     stream_result.await
                 }
             };
+            if let Some(error) = raw_hook_error {
+                return Err(error);
+            }
             if let Err(error) = stream_result {
                 accumulator.record_error(format!("{error:#}"), codex_request_cancelled(options));
             }
@@ -2065,6 +2107,7 @@ struct CodexStreamAccumulator {
     message_output_indexes: BTreeSet<usize>,
     text_delta_indexes: BTreeSet<usize>,
     text_callback_indexes: BTreeSet<usize>,
+    started_tool_indexes: BTreeSet<usize>,
     calls: BTreeMap<usize, ToolCall>,
     partial_calls: BTreeMap<usize, CodexPartialToolCall>,
     compaction_items: Vec<Value>,
@@ -2081,6 +2124,7 @@ struct CodexStreamAccumulator {
     raw_stop_reason: Option<String>,
     error_message: Option<String>,
     end_turn: Option<bool>,
+    stream_started: bool,
 }
 
 #[derive(Default)]
@@ -2091,6 +2135,34 @@ struct CodexPartialToolCall {
     arguments: String,
     is_custom: bool,
     grammar_input: Option<GrammarToolInputBuffer>,
+}
+
+fn emit_codex_tool_call_start<E>(
+    content_index: usize,
+    partial: &CodexPartialToolCall,
+    started_indexes: &mut BTreeSet<usize>,
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    if partial.call_id.is_empty()
+        || partial.name.is_empty()
+        || !started_indexes.insert(content_index)
+    {
+        return Ok(());
+    }
+    let id = if partial.item_id.is_empty() {
+        partial.call_id.clone()
+    } else {
+        format!("{}|{}", partial.call_id, partial.item_id)
+    };
+    on_stream_event(AssistantStreamEvent::ToolCallStart {
+        content_index,
+        id,
+        name: partial.name.clone(),
+        arguments: partial.arguments.clone(),
+    })
 }
 
 impl CodexStreamAccumulator {
@@ -2113,10 +2185,20 @@ impl CodexStreamAccumulator {
         self.saw_terminal_response = true;
     }
 
-    fn consume<F>(&mut self, payload: Value, on_text: &mut F) -> Result<()>
+    fn consume<F, E>(
+        &mut self,
+        payload: Value,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<()>
     where
         F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
+        if payload.get("type").and_then(Value::as_str).is_some() && !self.stream_started {
+            on_stream_event(AssistantStreamEvent::Start)?;
+            self.stream_started = true;
+        }
         match payload.get("type").and_then(Value::as_str) {
             Some("response.created") => {
                 if let Some(response) = payload.get("response") {
@@ -2135,15 +2217,25 @@ impl CodexStreamAccumulator {
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call" | "custom_tool_call") => {
                             let index = output_index(&payload)?;
+                            let partial = self.partial_calls.entry(index).or_default();
                             codex_merge_partial_tool_call(
-                                self.partial_calls.entry(index).or_default(),
+                                partial,
                                 item,
                                 &self.grammar_tool_input_properties,
+                            )?;
+                            emit_codex_tool_call_start(
+                                index,
+                                partial,
+                                &mut self.started_tool_indexes,
+                                on_stream_event,
                             )?;
                         }
                         Some("message") => {
                             let index = output_index(&payload)?;
                             self.message_output_indexes.insert(index);
+                            on_stream_event(AssistantStreamEvent::TextStart {
+                                content_index: index,
+                            })?;
                             self.content_by_index.entry(index).or_insert_with(|| {
                                 PiAssistantContent::Text(PiTextContent {
                                     text: String::new(),
@@ -2153,6 +2245,9 @@ impl CodexStreamAccumulator {
                         }
                         Some("reasoning") => {
                             let index = output_index(&payload)?;
+                            on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                content_index: index,
+                            })?;
                             self.content_by_index.entry(index).or_insert_with(|| {
                                 PiAssistantContent::Thinking(PiThinkingContent {
                                     thinking: String::new(),
@@ -2173,6 +2268,14 @@ impl CodexStreamAccumulator {
                     self.content_by_index.get_mut(&index),
                 ) {
                     block.thinking.push_str(delta);
+                    if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                            content_index: index,
+                            delta: delta.to_owned(),
+                        })?;
+                    }
                 }
             }
             Some("response.reasoning_summary_part.done") => {
@@ -2181,6 +2284,10 @@ impl CodexStreamAccumulator {
                     self.content_by_index.get_mut(&index)
                 {
                     block.thinking.push_str("\n\n");
+                    on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                        content_index: index,
+                        delta: "\n\n".to_owned(),
+                    })?;
                 }
             }
             Some("response.function_call_arguments.delta") => {
@@ -2192,7 +2299,17 @@ impl CodexStreamAccumulator {
                 if let Some(partial) = self.partial_calls.get_mut(&index)
                     && !partial.is_custom
                 {
+                    emit_codex_tool_call_start(
+                        index,
+                        partial,
+                        &mut self.started_tool_indexes,
+                        on_stream_event,
+                    )?;
                     partial.arguments.push_str(delta);
+                    on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                        content_index: index,
+                        delta: delta.to_owned(),
+                    })?;
                 }
             }
             Some("response.function_call_arguments.done") => {
@@ -2227,7 +2344,17 @@ impl CodexStreamAccumulator {
                     if let Some(json_delta) =
                         append_grammar_tool_input_json_delta(buffer, input_property, delta)?
                     {
+                        emit_codex_tool_call_start(
+                            index,
+                            partial,
+                            &mut self.started_tool_indexes,
+                            on_stream_event,
+                        )?;
                         partial.arguments.push_str(&json_delta);
+                        on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                            content_index: index,
+                            delta: json_delta,
+                        })?;
                     }
                 }
             }
@@ -2248,7 +2375,17 @@ impl CodexStreamAccumulator {
                     if let Some(json_delta) =
                         close_grammar_tool_input_json(buffer, input_property, final_input)?
                     {
+                        emit_codex_tool_call_start(
+                            index,
+                            partial,
+                            &mut self.started_tool_indexes,
+                            on_stream_event,
+                        )?;
                         partial.arguments.push_str(&json_delta);
+                        on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                            content_index: index,
+                            delta: json_delta,
+                        })?;
                     }
                 }
             }
@@ -2267,6 +2404,10 @@ impl CodexStreamAccumulator {
                             block.text.push_str(delta);
                         }
                         on_text(delta)?;
+                        on_stream_event(AssistantStreamEvent::TextDelta {
+                            content_index: index,
+                            delta: delta.to_owned(),
+                        })?;
                     }
                 }
             }
@@ -2293,6 +2434,24 @@ impl CodexStreamAccumulator {
                                     return Err(error);
                                 }
                             };
+                            emit_codex_tool_call_start(
+                                index,
+                                &CodexPartialToolCall {
+                                    call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: String::new(),
+                                    ..CodexPartialToolCall::default()
+                                },
+                                &mut self.started_tool_indexes,
+                                on_stream_event,
+                            )?;
+                            on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                content_index: index,
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.input.clone(),
+                                arguments_error: call.arguments_error.clone(),
+                            })?;
                             self.content_by_index
                                 .insert(index, super::openai::response_tool_content(&call, item));
                             self.calls.insert(index, call);
@@ -2305,6 +2464,10 @@ impl CodexStreamAccumulator {
                             {
                                 on_text(&final_text)?;
                             }
+                            on_stream_event(AssistantStreamEvent::TextEnd {
+                                content_index: index,
+                                content: final_text.clone(),
+                            })?;
                             self.text_by_index.insert(index, final_text.clone());
                             self.content_by_index.insert(
                                 index,
@@ -2322,6 +2485,14 @@ impl CodexStreamAccumulator {
                                 index,
                                 super::openai::response_thinking_content(item, fallback)?,
                             );
+                            if let Some(PiAssistantContent::Thinking(block)) =
+                                self.content_by_index.get(&index)
+                            {
+                                on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                                    content_index: index,
+                                    content: block.thinking.clone(),
+                                })?;
+                            }
                         }
                         _ => {}
                     }

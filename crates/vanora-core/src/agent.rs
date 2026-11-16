@@ -2,7 +2,7 @@
 
 mod compaction;
 
-use std::path::Path;
+use std::{cell::Cell, cell::RefCell, path::Path};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -13,8 +13,9 @@ use anyhow::Result;
 
 use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
-    AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
-    ProviderRequestOptions, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
+    InteractionClient, PermissionMode, ProviderRequestOptions, SubagentConfig, TodoState,
+    ToolCommandExecutor, ToolWorkspace,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
         PiToolResultMessage, ToolCall, UserInput,
@@ -220,25 +221,50 @@ where
 
         sink(AgentEvent::TurnStart { turn })?;
         let mut streamed_text = String::new();
-        let mut text_sink_error = None;
+        let sink_ref = RefCell::new(&mut *sink);
+        let sink_error = RefCell::new(None::<String>);
+        let stream_started = Cell::new(false);
+        let stream_terminal = Cell::new(false);
         let completion = {
             let mut on_text = |text: &str| {
                 streamed_text.push_str(text);
-                if let Err(error) = sink(AgentEvent::TextDelta {
+                if sink_error.borrow().is_some() {
+                    return Err(anyhow::anyhow!("agent event sink already failed"));
+                }
+                if let Err(error) = (*sink_ref.borrow_mut())(AgentEvent::TextDelta {
                     text: text.to_owned(),
                 }) {
-                    text_sink_error = Some(format!("{error:#}"));
+                    sink_error.replace(Some(format!("{error:#}")));
+                    return Err(error);
+                }
+                Ok(())
+            };
+            let mut on_stream_event = |event| {
+                match &event {
+                    AssistantStreamEvent::Start => stream_started.set(true),
+                    AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
+                        stream_terminal.set(true)
+                    }
+                    _ => {}
+                }
+                if sink_error.borrow().is_some() {
+                    return Err(anyhow::anyhow!("agent event sink already failed"));
+                }
+                if let Err(error) = (*sink_ref.borrow_mut())(AgentEvent::AssistantStream { event })
+                {
+                    sink_error.replace(Some(format!("{error:#}")));
                     return Err(error);
                 }
                 Ok(())
             };
             let request_started = Instant::now();
-            let completion_future = provider.complete(
+            let completion_future = provider.complete_with_stream_events(
                 context_messages.as_slice(),
                 system_prompt,
                 &tool_specs,
                 request_options,
                 &mut on_text,
+                &mut on_stream_event,
             );
             tokio::pin!(completion_future);
             tokio::select! {
@@ -247,10 +273,19 @@ where
                 _ = cancellation.cancelled() => None,
             }
         };
-        if let Some(error) = text_sink_error {
-            return Err(anyhow::anyhow!("agent text event sink failed: {error}"));
+        drop(sink_ref);
+        if let Some(error) = sink_error.into_inner() {
+            return Err(anyhow::anyhow!("agent event sink failed: {error}"));
         }
         let Some((completion, duration)) = completion else {
+            if stream_started.get() && !stream_terminal.get() {
+                sink(AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::Error {
+                        reason: "aborted".to_owned(),
+                        message: "Request was aborted".to_owned(),
+                    },
+                })?;
+            }
             return finish_cancelled(messages, streamed_text, persist, sink).map(|()| true);
         };
         let mut completion = match completion {

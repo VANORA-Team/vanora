@@ -18,9 +18,9 @@ use crate::tool_sampling::{
     resolve_grammar_tool_input_properties,
 };
 use crate::{
-    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
     make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
@@ -73,21 +73,40 @@ impl OpenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        self.complete_request(messages, system, tools, options, on_text)
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
             .await
-            .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
     }
 
-    async fn complete_request<F>(
+    pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
         on_text: &mut F,
+        on_stream_event: &mut E,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
+    {
+        self.complete_request(messages, system, tools, options, on_text, on_stream_event)
+            .await
+            .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
+    }
+
+    async fn complete_request<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let api_key = options
             .api_key
@@ -373,6 +392,7 @@ impl OpenAiProvider {
         let mut text_delta_indexes = BTreeSet::<usize>::new();
         let mut active_text_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
+        let mut started_tool_indexes = BTreeSet::<usize>::new();
         let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
@@ -384,6 +404,8 @@ impl OpenAiProvider {
         let mut raw_stop_reason = None;
         let mut cost_multiplier = None;
         let mut error_message = None;
+        let mut stream_started = false;
+        let mut provider_hook_error = None;
 
         let mut event_stream = OpenAiResponsesSseReader::new(response);
         let stream_result = async {
@@ -394,7 +416,16 @@ impl OpenAiProvider {
                 let payload: Value =
                     serde_json::from_str(&event).context("parse OpenAI Responses stream event")?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                    hook(&payload, &call_context).await?;
+                    if let Err(error) = hook(&payload, &call_context).await {
+                        provider_hook_error = Some(error);
+                        return Err(anyhow::anyhow!(
+                            "OpenAI Responses provider stream hook failed"
+                        ));
+                    }
+                }
+                if payload.get("type").and_then(Value::as_str).is_some() && !stream_started {
+                    on_stream_event(AssistantStreamEvent::Start)?;
+                    stream_started = true;
                 }
                 match payload.get("type").and_then(Value::as_str) {
                     Some("response.created") => {
@@ -420,9 +451,22 @@ impl OpenAiProvider {
                             let index = event_index(&payload)?;
                             let partial = partial_calls.entry(index).or_default();
                             merge_partial_tool_call(partial, item, &grammar_tool_input_properties)?;
+                            if let Some((id, name)) = partial_tool_identity(partial)
+                                && started_tool_indexes.insert(index)
+                            {
+                                on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                    content_index: index,
+                                    id,
+                                    name,
+                                    arguments: partial.arguments.clone(),
+                                })?;
+                            }
                         } else if item.get("type").and_then(Value::as_str) == Some("message") {
                             let index = event_index(&payload)?;
                             active_text_indexes.insert(index);
+                            on_stream_event(AssistantStreamEvent::TextStart {
+                                content_index: index,
+                            })?;
                             content_by_index.entry(index).or_insert_with(|| {
                                 PiAssistantContent::Text(PiTextContent {
                                     text: String::new(),
@@ -431,6 +475,9 @@ impl OpenAiProvider {
                             });
                         } else if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                             let index = event_index(&payload)?;
+                            on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                content_index: index,
+                            })?;
                             content_by_index.entry(index).or_insert_with(|| {
                                 PiAssistantContent::Thinking(PiThinkingContent {
                                     thinking: String::new(),
@@ -448,6 +495,14 @@ impl OpenAiProvider {
                             content_by_index.get_mut(&index),
                         ) {
                             block.thinking.push_str(delta);
+                            if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                                && !delta.is_empty()
+                            {
+                                on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                    content_index: index,
+                                    delta: delta.to_owned(),
+                                })?;
+                            }
                         }
                     }
                     Some("response.reasoning_summary_part.done") => {
@@ -456,6 +511,10 @@ impl OpenAiProvider {
                             content_by_index.get_mut(&index)
                         {
                             block.thinking.push_str("\n\n");
+                            on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                content_index: index,
+                                delta: "\n\n".to_owned(),
+                            })?;
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
@@ -472,6 +531,10 @@ impl OpenAiProvider {
                                 block.text.push_str(delta);
                             }
                             on_text(delta)?;
+                            on_stream_event(AssistantStreamEvent::TextDelta {
+                                content_index: index,
+                                delta: delta.to_owned(),
+                            })?;
                         }
                     }
                     Some("response.function_call_arguments.delta") => {
@@ -483,7 +546,17 @@ impl OpenAiProvider {
                         if let Some(partial) = partial_calls.get_mut(&index)
                             && !partial.is_custom
                         {
+                            emit_tool_call_start(
+                                index,
+                                partial,
+                                &mut started_tool_indexes,
+                                on_stream_event,
+                            )?;
                             partial.arguments.push_str(delta);
+                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                content_index: index,
+                                delta: delta.to_owned(),
+                            })?;
                         }
                     }
                     Some("response.function_call_arguments.done") => {
@@ -515,7 +588,17 @@ impl OpenAiProvider {
                             if let Some(json_delta) =
                                 append_grammar_tool_input_json_delta(buffer, input_property, delta)?
                             {
+                                emit_tool_call_start(
+                                    index,
+                                    partial,
+                                    &mut started_tool_indexes,
+                                    on_stream_event,
+                                )?;
                                 partial.arguments.push_str(&json_delta);
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: index,
+                                    delta: json_delta,
+                                })?;
                             }
                         }
                     }
@@ -534,7 +617,17 @@ impl OpenAiProvider {
                             if let Some(json_delta) =
                                 close_grammar_tool_input_json(buffer, input_property, final_input)?
                             {
+                                emit_tool_call_start(
+                                    index,
+                                    partial,
+                                    &mut started_tool_indexes,
+                                    on_stream_event,
+                                )?;
                                 partial.arguments.push_str(&json_delta);
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: index,
+                                    delta: json_delta,
+                                })?;
                             }
                         }
                     }
@@ -557,6 +650,24 @@ impl OpenAiProvider {
                                             return Err(error);
                                         }
                                     };
+                                    emit_tool_call_start(
+                                        index,
+                                        &PartialToolCall {
+                                            call_id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            arguments: String::new(),
+                                            ..PartialToolCall::default()
+                                        },
+                                        &mut started_tool_indexes,
+                                        on_stream_event,
+                                    )?;
+                                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                        content_index: index,
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        arguments: call.input.clone(),
+                                        arguments_error: call.arguments_error.clone(),
+                                    })?;
                                     content_by_index
                                         .insert(index, response_tool_content(&call, item));
                                     calls.insert(index, call);
@@ -572,6 +683,10 @@ impl OpenAiProvider {
                                         &mut finalized_text_indexes,
                                         on_text,
                                     )?;
+                                    on_stream_event(AssistantStreamEvent::TextEnd {
+                                        content_index: index,
+                                        content: final_text.clone(),
+                                    })?;
                                     content_by_index
                                         .insert(index, response_text_content(item, final_text));
                                 }
@@ -584,6 +699,14 @@ impl OpenAiProvider {
                                     };
                                     content_by_index
                                         .insert(index, response_thinking_content(item, fallback)?);
+                                    if let Some(PiAssistantContent::Thinking(block)) =
+                                        content_by_index.get(&index)
+                                    {
+                                        on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                                            content_index: index,
+                                            content: block.thinking.clone(),
+                                        })?;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -707,6 +830,9 @@ impl OpenAiProvider {
                 stream_result.await
             }
         };
+        if let Some(error) = provider_hook_error {
+            return Err(error.context("OpenAI Responses provider stream hook"));
+        }
         if let Err(error) = stream_result {
             let aborted = options
                 .signal
@@ -1396,6 +1522,40 @@ struct PartialToolCall {
     arguments: String,
     is_custom: bool,
     grammar_input: Option<GrammarToolInputBuffer>,
+}
+
+fn partial_tool_identity(partial: &PartialToolCall) -> Option<(String, String)> {
+    if partial.call_id.is_empty() || partial.name.is_empty() {
+        return None;
+    }
+    let id = if partial.item_id.is_empty() {
+        partial.call_id.clone()
+    } else {
+        format!("{}|{}", partial.call_id, partial.item_id)
+    };
+    Some((id, partial.name.clone()))
+}
+
+fn emit_tool_call_start<E>(
+    content_index: usize,
+    partial: &PartialToolCall,
+    started_indexes: &mut BTreeSet<usize>,
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    if let Some((id, name)) = partial_tool_identity(partial)
+        && started_indexes.insert(content_index)
+    {
+        on_stream_event(AssistantStreamEvent::ToolCallStart {
+            content_index,
+            id,
+            name,
+            arguments: partial.arguments.clone(),
+        })?;
+    }
+    Ok(())
 }
 
 fn event_index(payload: &Value) -> Result<usize> {

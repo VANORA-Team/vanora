@@ -17,14 +17,18 @@ mod radius_config;
 pub mod request;
 mod strict_tool_limits;
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
-    ProviderUsage, ProviderUsageCost,
+    AssistantStreamEvent, ProviderUsage, ProviderUsageCost,
     model::{Completion, Message, ToolSpec},
     model_catalog::{ModelCost, find_model},
     provider::{
@@ -599,6 +603,45 @@ impl ProviderClient {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        self.complete_with_stream_events(model, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
+    {
+        let stream_started = Cell::new(false);
+        let stream_terminal = Cell::new(false);
+        let stream_callback_error = RefCell::new(None::<anyhow::Error>);
+        let mut emit_stream_event = |event| {
+            if stream_callback_error.borrow().is_some() {
+                return Err(anyhow::anyhow!(
+                    "assistant stream event callback already failed"
+                ));
+            }
+            match &event {
+                AssistantStreamEvent::Start => stream_started.set(true),
+                AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
+                    stream_terminal.set(true)
+                }
+                _ => {}
+            }
+            if let Err(error) = on_stream_event(event) {
+                stream_callback_error.replace(Some(error));
+                return Err(anyhow::anyhow!("assistant stream event callback failed"));
+            }
+            Ok(())
+        };
         let mut effective_options = options.clone();
         if matches!(
             self.api,
@@ -858,7 +901,14 @@ impl ProviderClient {
         let mut completion = match &self.adapter {
             ProviderAdapter::OpenAiResponses(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::OpenAiCompletions(provider) => {
@@ -868,7 +918,14 @@ impl ProviderClient {
             }
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::AzureResponses(provider) => {
@@ -906,7 +963,23 @@ impl ProviderClient {
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-        }?;
+        };
+        drop(emit_stream_event);
+        if let Some(error) = stream_callback_error.into_inner() {
+            return Err(error.context("assistant stream event callback"));
+        }
+        let mut completion = match completion {
+            Ok(completion) => completion,
+            Err(error) => {
+                if stream_started.get() && !stream_terminal.get() {
+                    on_stream_event(AssistantStreamEvent::Error {
+                        reason: "error".to_owned(),
+                        message: format!("{error:#}"),
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         if let (Some(cost), Some(usage)) = (&self.model_cost, completion.usage.as_mut()) {
             let reported_total = usage
                 .cost
@@ -920,6 +993,27 @@ impl ProviderClient {
                 calculated.total_from_provider = Some(true);
             }
             usage.cost = Some(calculated);
+        }
+        if stream_started.get() && !stream_terminal.get() {
+            if completion.error_message.is_some()
+                || matches!(completion.stop_reason.as_deref(), Some("error" | "aborted"))
+            {
+                on_stream_event(AssistantStreamEvent::Error {
+                    reason: completion
+                        .stop_reason
+                        .clone()
+                        .unwrap_or_else(|| "error".to_owned()),
+                    message: completion
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "Provider response failed".to_owned()),
+                })?;
+            } else {
+                on_stream_event(AssistantStreamEvent::Done {
+                    stop_reason: completion.stop_reason.clone(),
+                    usage: completion.usage.clone(),
+                })?;
+            }
         }
         Ok(completion)
     }

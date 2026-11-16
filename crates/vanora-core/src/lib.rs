@@ -558,6 +558,63 @@ pub struct ProviderUsage {
     pub total_tokens: u64,
 }
 
+/// Provider-neutral incremental events for one assistant response stream.
+/// These delimit a provider response, not an agent turn; `AgentEvent::TurnEnd`
+/// remains the lifecycle event after any tool execution and follow-up calls.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantStreamEvent {
+    Start,
+    TextStart {
+        content_index: usize,
+    },
+    TextDelta {
+        content_index: usize,
+        delta: String,
+    },
+    TextEnd {
+        content_index: usize,
+        content: String,
+    },
+    ThinkingStart {
+        content_index: usize,
+    },
+    ThinkingDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ThinkingEnd {
+        content_index: usize,
+        content: String,
+    },
+    ToolCallStart {
+        content_index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolCallDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ToolCallEnd {
+        content_index: usize,
+        id: String,
+        name: String,
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments_error: Option<String>,
+    },
+    Done {
+        stop_reason: Option<String>,
+        usage: Option<ProviderUsage>,
+    },
+    Error {
+        reason: String,
+        message: String,
+    },
+}
+
 /// Per-response cost in USD, with the same buckets used by Pi's usage model.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -652,6 +709,9 @@ pub enum AgentEvent {
     },
     TextDelta {
         text: String,
+    },
+    AssistantStream {
+        event: AssistantStreamEvent,
     },
     ToolCallStart {
         id: String,
