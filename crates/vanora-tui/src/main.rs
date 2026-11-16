@@ -1056,6 +1056,7 @@ async fn main() -> Result<()> {
             )
         };
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
+        let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
         let request_options = auth.request_options;
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
@@ -1065,7 +1066,7 @@ async fn main() -> Result<()> {
             model: model.clone(),
             api_key,
             request_options: request_options.clone(),
-            base_url: args.base_url.clone(),
+            base_url,
             google_cloud_project: args
                 .google_cloud_project
                 .clone()

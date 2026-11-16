@@ -12,6 +12,21 @@ const COPILOT_API_VERSION: &str = "2026-06-01";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) fn resolve_auth_base_url(
+    access_token: &str,
+    credential: &serde_json::Map<String, Value>,
+) -> String {
+    get_base_url_from_token(access_token)
+        .or_else(|| {
+            credential
+                .get("enterpriseUrl")
+                .and_then(Value::as_str)
+                .and_then(normalize_domain)
+                .map(|domain| format!("https://copilot-api.{domain}"))
+        })
+        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".to_owned())
+}
+
 pub(super) async fn request_refresh(
     refresh_token: &str,
     credential: &serde_json::Map<String, Value>,

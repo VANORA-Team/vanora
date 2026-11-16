@@ -49,6 +49,9 @@ static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Default)]
 pub struct PiCredentialAuth {
     pub api_key: Option<String>,
+    /// Provider-specific endpoint derived from the credential, such as the
+    /// GitHub Copilot proxy endpoint encoded in its OAuth access token.
+    pub base_url: Option<String>,
     pub env: ProviderEnv,
     pub headers: ProviderHeaders,
 }
@@ -57,6 +60,8 @@ pub struct PiCredentialAuth {
 #[derive(Clone, Default)]
 pub struct ResolvedProviderAuth {
     pub api_key: String,
+    /// Auth-derived endpoint. Explicit caller configuration takes precedence.
+    pub base_url: Option<String>,
     pub request_options: ProviderRequestOptions,
     /// Whether Pi credentials, provider env, an explicit key, or supported
     /// ambient credentials make this provider available for model selection.
@@ -80,10 +85,26 @@ pub async fn resolve_provider_auth(
     gateway: Option<&str>,
     allow_generic_api_key: bool,
 ) -> Result<ResolvedProviderAuth> {
-    if let Some(api_key) = explicit_api_key {
+    if let Some(api_key) = explicit_api_key
+        && provider_supports_credential_type(provider.id(), "api_key")?
+    {
+        if matches!(
+            provider.id(),
+            "cloudflare-workers-ai" | "cloudflare-ai-gateway"
+        ) {
+            let credential = Map::from_iter([
+                ("type".to_owned(), Value::String("api_key".to_owned())),
+                ("key".to_owned(), Value::String(api_key)),
+            ]);
+            let Some(auth) = resolve_cloudflare_auth(provider.id(), &credential)? else {
+                return Ok(ResolvedProviderAuth::default());
+            };
+            return Ok(resolved_auth_from_pi_credential(auth));
+        }
         let configured = !api_key.is_empty();
         return Ok(ResolvedProviderAuth {
             api_key,
+            base_url: None,
             request_options: ProviderRequestOptions::default(),
             configured,
         });
@@ -100,6 +121,7 @@ pub async fn resolve_provider_auth(
             }
             return Ok(ResolvedProviderAuth {
                 api_key: auth.api_key.unwrap_or_default(),
+                base_url: auth.base_url,
                 request_options,
                 configured: true,
             });
@@ -107,6 +129,7 @@ pub async fn resolve_provider_auth(
         PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
             return Ok(ResolvedProviderAuth {
                 api_key: String::new(),
+                base_url: None,
                 request_options,
                 configured: false,
             });
@@ -125,12 +148,21 @@ pub async fn resolve_provider_auth(
         )]));
         return Ok(ResolvedProviderAuth {
             api_key: String::new(),
+            base_url: None,
             request_options,
             configured: true,
         });
     }
 
     for name in provider.api_key_env() {
+        // Cloudflare's auth resolver requires account and gateway metadata as
+        // well as a key. The key alone is not a complete credential.
+        if matches!(
+            provider.id(),
+            "cloudflare-workers-ai" | "cloudflare-ai-gateway"
+        ) {
+            continue;
+        }
         // These Anthropic values use Bearer auth and must not be sent through
         // the provider's x-api-key path.
         if provider.id() == "anthropic" && *name == "ANTHROPIC_AUTH_TOKEN" {
@@ -139,6 +171,7 @@ pub async fn resolve_provider_auth(
         if let Some(api_key) = env::var(name).ok().filter(|value| !value.is_empty()) {
             return Ok(ResolvedProviderAuth {
                 api_key,
+                base_url: None,
                 request_options,
                 configured: true,
             });
@@ -154,6 +187,7 @@ pub async fn resolve_provider_auth(
         request_options.env = Some(federation_env);
         return Ok(ResolvedProviderAuth {
             api_key: String::new(),
+            base_url: None,
             request_options,
             configured: true,
         });
@@ -166,6 +200,7 @@ pub async fn resolve_provider_auth(
     {
         return Ok(ResolvedProviderAuth {
             api_key,
+            base_url: None,
             request_options,
             configured: true,
         });
@@ -173,9 +208,26 @@ pub async fn resolve_provider_auth(
 
     Ok(ResolvedProviderAuth {
         configured: provider.id() == "amazon-bedrock" && bedrock_ambient_credentials_configured(),
+        base_url: None,
         api_key: String::new(),
         request_options,
     })
+}
+
+fn resolved_auth_from_pi_credential(auth: PiCredentialAuth) -> ResolvedProviderAuth {
+    let mut request_options = ProviderRequestOptions::default();
+    if !auth.env.is_empty() {
+        request_options.env = Some(auth.env);
+    }
+    if !auth.headers.is_empty() {
+        request_options.headers = Some(auth.headers);
+    }
+    ResolvedProviderAuth {
+        api_key: auth.api_key.unwrap_or_default(),
+        base_url: auth.base_url,
+        request_options,
+        configured: true,
+    }
 }
 
 fn anthropic_federation_env() -> Option<ProviderEnv> {
@@ -286,6 +338,7 @@ async fn resolve_pi_credential_auth_resolution(
             if let Some(api_key) = key {
                 return Ok(PiCredentialAuthResolution::Resolved(PiCredentialAuth {
                     api_key: Some(api_key),
+                    base_url: None,
                     env: provider_env_from_credential(credential.get("env")),
                     headers: ProviderHeaders::new(),
                 }));
@@ -299,10 +352,15 @@ async fn resolve_pi_credential_auth_resolution(
                 resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None)
                     .await?;
             Ok(match token {
-                Some(api_key) => PiCredentialAuthResolution::Resolved(PiCredentialAuth {
-                    api_key: Some(api_key),
-                    ..PiCredentialAuth::default()
-                }),
+                Some(api_key) => {
+                    let base_url = (provider_id == "github-copilot")
+                        .then(|| github_copilot::resolve_auth_base_url(&api_key, credential));
+                    PiCredentialAuthResolution::Resolved(PiCredentialAuth {
+                        api_key: Some(api_key),
+                        base_url,
+                        ..PiCredentialAuth::default()
+                    })
+                }
                 None => PiCredentialAuthResolution::StoredCredentialBlocksAmbient,
             })
         }
@@ -389,6 +447,7 @@ fn resolve_cloudflare_auth(
         // Keep the key available to legacy/token-only callers. Header
         // overrides select the correct Cloudflare AI Gateway auth on requests.
         api_key: Some(api_key),
+        base_url: None,
         env,
         headers,
     }))
@@ -423,8 +482,7 @@ fn resolve_bedrock_scoped_auth(
     let profile = env
         .get("AWS_PROFILE")
         .cloned()
-        .or_else(|| env::var("AWS_PROFILE").ok())
-        .or_else(|| env::var("AWS_DEFAULT_PROFILE").ok());
+        .or_else(|| env::var("AWS_PROFILE").ok());
     if profile
         .as_deref()
         .is_some_and(|profile| !profile.is_empty())
@@ -439,6 +497,15 @@ fn resolve_bedrock_scoped_auth(
 }
 
 fn bedrock_ambient_credentials_configured() -> bool {
+    if env::var("AWS_BEARER_TOKEN_BEDROCK")
+        .ok()
+        .is_some_and(|value| !value.is_empty())
+        || env::var("AWS_PROFILE")
+            .ok()
+            .is_some_and(|value| !value.is_empty())
+    {
+        return true;
+    }
     let access_key = env::var("AWS_ACCESS_KEY_ID")
         .ok()
         .is_some_and(|value| !value.is_empty());
@@ -448,8 +515,7 @@ fn bedrock_ambient_credentials_configured() -> bool {
     if (access_key && secret_key)
         || env::var("AWS_WEB_IDENTITY_TOKEN_FILE")
             .ok()
-            .zip(env::var("AWS_ROLE_ARN").ok())
-            .is_some_and(|(path, role)| !role.is_empty() && Path::new(&path).is_file())
+            .is_some_and(|value| !value.is_empty())
         || env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
             .ok()
             .is_some_and(|value| !value.is_empty())
@@ -460,62 +526,7 @@ fn bedrock_ambient_credentials_configured() -> bool {
         return true;
     }
 
-    let profile = env::var("AWS_PROFILE")
-        .ok()
-        .or_else(|| env::var("AWS_DEFAULT_PROFILE").ok())
-        .filter(|profile| !profile.is_empty())
-        .unwrap_or_else(|| "default".to_owned());
-    let Some(home) = home_directory() else {
-        return false;
-    };
-    let home = PathBuf::from(home);
-    let credentials_path = env::var_os("AWS_SHARED_CREDENTIALS_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".aws/credentials"));
-    let config_path = env::var_os("AWS_CONFIG_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".aws/config"));
-
-    aws_profile_has_credentials(&credentials_path, &profile, false)
-        || aws_profile_has_credentials(&config_path, &profile, true)
-}
-
-fn aws_profile_has_credentials(path: &Path, profile: &str, config_file: bool) -> bool {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return false;
-    };
-    let section = if config_file && profile != "default" {
-        format!("profile {profile}")
-    } else {
-        profile.to_owned()
-    };
-    let mut in_profile = false;
-    let mut has_auth_config = false;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_profile = line[1..line.len() - 1].trim() == section;
-            continue;
-        }
-        if !in_profile {
-            continue;
-        }
-        let key = line
-            .split_once('=')
-            .map(|(key, _)| key.trim())
-            .unwrap_or_default();
-        has_auth_config |= matches!(
-            key,
-            "aws_access_key_id"
-                | "aws_secret_access_key"
-                | "credential_process"
-                | "sso_start_url"
-                | "sso_session"
-                | "role_arn"
-                | "web_identity_token_file"
-        );
-    }
-    has_auth_config
+    false
 }
 
 fn resolve_vertex_scoped_auth(
@@ -810,6 +821,9 @@ async fn request_provider_refresh(
             let refreshed = openai_chatgpt::request_refresh(refresh_token, client_id).await?;
             let mut token =
                 RefreshedToken::new(refreshed.access, refreshed.refresh, refreshed.expires);
+            token
+                .fields
+                .insert("clientId".to_owned(), Value::String(client_id.to_owned()));
             token.fields.insert(
                 "scopes".to_owned(),
                 Value::Array(refreshed.scopes.into_iter().map(Value::String).collect()),
@@ -867,15 +881,23 @@ pub(super) async fn invalidate_anthropic_federation_token(key: &str) {
 }
 
 fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: RefreshedToken) {
+    let refresh = refreshed.refresh.or_else(|| {
+        credential
+            .get("refresh")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    credential.clear();
+    credential.insert("type".to_owned(), Value::String("oauth".to_owned()));
     credential.insert("access".to_owned(), Value::String(refreshed.access));
-    if let Some(refresh) = refreshed.refresh {
+    if let Some(refresh) = refresh {
         credential.insert("refresh".to_owned(), Value::String(refresh));
     }
     credential.insert("expires".to_owned(), Value::from(refreshed.expires));
+    credential.extend(refreshed.fields);
     for field in refreshed.remove_fields {
         credential.remove(&field);
     }
-    credential.extend(refreshed.fields);
 }
 
 fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
@@ -1202,13 +1224,15 @@ fn resolve_config_value(
         let value = env_override
             .and_then(|values| values.get(name))
             .cloned()
+            .filter(|value| !value.is_empty())
             .or_else(|| {
                 scoped_env
                     .and_then(|values| values.get(name))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
+                    .filter(|value| !value.is_empty())
             })
-            .or_else(|| env::var(name).ok());
+            .or_else(|| env::var(name).ok().filter(|value| !value.is_empty()));
         let Some(value) = value else {
             return Ok(None);
         };

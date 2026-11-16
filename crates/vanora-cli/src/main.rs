@@ -368,12 +368,13 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             selected_provider.auth.clone(),
         )
     };
+    let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
     let request_options = auth.request_options;
     refresh_runtime_model_catalog(
         provider.id(),
         (!api_key.is_empty()).then_some(api_key.as_str()),
-        args.base_url.as_deref(),
+        base_url.as_deref(),
     )
     .await;
     let google_cloud_project = args
@@ -432,7 +433,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         api: args.api,
         model,
         api_key,
-        base_url: args.base_url.clone(),
+        base_url,
         google_cloud_project,
         google_cloud_location,
         tool_dir: args.tool_dir.clone(),
