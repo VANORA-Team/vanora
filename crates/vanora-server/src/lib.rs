@@ -592,10 +592,12 @@ pub struct SessionHandle {
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
+/// After a resync control, the current interaction set precedes live delivery.
 pub struct SessionSubscription {
     pending: VecDeque<PublishedSessionEvent>,
     receiver: broadcast::Receiver<PublishedSessionEvent>,
     base_cursor: u64,
+    pending_router: PendingInteractionRouter,
 }
 
 impl SessionSubscription {
@@ -609,19 +611,53 @@ impl SessionSubscription {
     async fn recv_published(
         &mut self,
     ) -> std::result::Result<PublishedSessionEvent, broadcast::error::RecvError> {
-        if let Some(record) = self.pending.pop_front() {
-            return Ok(record);
-        }
-        self.receiver.recv().await
+        let event = if let Some(event) = self.pending.pop_front() {
+            event
+        } else {
+            self.receiver.recv().await?
+        };
+        self.queue_resync_interactions(&event);
+        Ok(event)
     }
 
     fn try_recv_published(
         &mut self,
     ) -> std::result::Result<PublishedSessionEvent, broadcast::error::TryRecvError> {
-        if let Some(record) = self.pending.pop_front() {
-            return Ok(record);
+        let event = if let Some(event) = self.pending.pop_front() {
+            event
+        } else {
+            self.receiver.try_recv()?
+        };
+        self.queue_resync_interactions(&event);
+        Ok(event)
+    }
+
+    fn queue_resync_interactions(&mut self, event: &PublishedSessionEvent) {
+        let RpcOutputRecord::Event(value) = &event.record else {
+            return;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("server_resync_required") {
+            return;
         }
-        self.receiver.try_recv()
+
+        // Subscription-local records drain before the live receiver. This
+        // makes the set below a replacement snapshot between the resync
+        // control and later interaction changes, including oversized-event
+        // controls that are not created by cursor replay.
+        let router = read_lock(&self.pending_router);
+        let pending = mutex_lock(&router);
+        let mut requests = pending
+            .requests
+            .values()
+            .map(|pending| pending.record.clone())
+            .collect::<Vec<_>>();
+        requests.sort_by_key(|request| request.id);
+        self.pending
+            .extend(requests.into_iter().map(|record| PublishedSessionEvent {
+                cursor: None,
+                replayed: false,
+                record: RpcOutputRecord::InteractionRequest(record),
+            }));
     }
 }
 
@@ -633,19 +669,24 @@ impl SessionHandle {
 
     /// Subscribe to live agent and interaction events for this session.
     pub fn subscribe(&self) -> SessionSubscription {
-        self.subscribe_with_cursor(None, false)
+        self.subscribe_with_cursor(None, false, false)
     }
 
     /// Subscribe at a session-local cursor, replaying retained events before
     /// live delivery and emitting a resync control when the cursor has a gap.
     fn subscribe_from(&self, after: Option<u64>) -> SessionSubscription {
-        self.subscribe_with_cursor(after, true)
+        self.subscribe_with_cursor(after, true, false)
+    }
+
+    fn subscribe_after_lag(&self, after: Option<u64>) -> SessionSubscription {
+        self.subscribe_with_cursor(after, true, true)
     }
 
     fn subscribe_with_cursor(
         &self,
         after: Option<u64>,
         include_cursor_controls: bool,
+        force_resync: bool,
     ) -> SessionSubscription {
         // Interaction creation sends its event while holding this same lock.
         // Taking the receiver before releasing it makes replay and live delivery
@@ -654,22 +695,37 @@ impl SessionHandle {
         let pending_state = Arc::clone(&_router_guard);
         let pending = mutex_lock(&pending_state);
         let mut replay = self.events.snapshot(after);
-        let pending_records = pending
-            .requests
-            .values()
-            .map(|pending| PublishedSessionEvent {
-                cursor: None,
-                replayed: false,
-                record: RpcOutputRecord::InteractionRequest(pending.record.clone()),
-            })
-            .collect();
-        let mut records: VecDeque<_> = pending_records;
+        if force_resync {
+            // Broadcast lag can drop cursorless interaction resolution records
+            // even when the cursor journal itself can replay every event.
+            replay.gap = true;
+            replay.events.clear();
+        }
+        let pending_records = if include_cursor_controls && replay.gap {
+            Vec::new()
+        } else {
+            pending
+                .requests
+                .values()
+                .map(|pending| PublishedSessionEvent {
+                    cursor: None,
+                    replayed: false,
+                    record: RpcOutputRecord::InteractionRequest(pending.record.clone()),
+                })
+                .collect()
+        };
+        let mut records = VecDeque::new();
         if include_cursor_controls && replay.gap {
+            // The resync control must precede the authoritative interaction
+            // snapshot so clients clear stale requests before rebuilding it.
             records.push_back(cursor_control_event(
                 replay.cursor,
                 "server_resync_required",
             ));
-        } else if include_cursor_controls {
+        } else {
+            records.extend(pending_records);
+        }
+        if include_cursor_controls && !replay.gap {
             records.append(&mut replay.events);
             records.push_back(cursor_control_event(
                 replay.cursor,
@@ -680,6 +736,7 @@ impl SessionHandle {
             pending: records,
             receiver: replay.receiver,
             base_cursor: replay.cursor,
+            pending_router: Arc::clone(&self.pending),
         }
     }
 
@@ -1684,7 +1741,7 @@ async fn recover_event_subscription(
     last_cursor: &mut Option<u64>,
 ) -> bool {
     loop {
-        *subscription = session.subscribe_from(*last_cursor);
+        *subscription = session.subscribe_after_lag(*last_cursor);
         match drain_subscription_pending(sender, session.session_id(), subscription, last_cursor)
             .await
         {

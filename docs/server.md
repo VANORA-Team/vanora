@@ -309,12 +309,20 @@ The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,
 an event was too large to retain, the server restarted, or an open subscriber
 fell behind, it sends a `server_resync_required` envelope at the current
-cursor. The TUI then reloads transcript and run state with `get_messages` and
+cursor. A broadcast lag triggers this resync even when cursor-journal records
+remain replayable, because cursorless interaction resolutions may have been
+dropped. The TUI then reloads transcript and run state with `get_messages` and
 `get_state`. It never resends a prompt. This event journal is memory-only;
 after a server restart clients resynchronize from persisted session state.
 
-Pending `ask` and permission requests are replayed from their active pending
-set before replay/live events. They are not part of the event cursor journal.
+Pending `ask` and permission requests are not part of the event cursor journal.
+On an ordinary attach, the server replays them before cursor-journal events. If
+the server sends `server_resync_required`, that control record comes first,
+followed immediately by one `interaction_request` record for each currently
+pending item. This is an authoritative replacement snapshot; zero snapshot
+records means no requests are pending at that point. Later live interaction
+changes follow the snapshot. Clients should clear their old pending set on the
+control record, then process the following interaction records normally.
 WebSocket grants are still checked at connection time and every inbound RPC;
 revocation closes the connection.
 
