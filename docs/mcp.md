@@ -44,8 +44,11 @@ does not support project MCP files, Streamable HTTP, OAuth, resource APIs,
 server status or reconnect commands, or MCP access from subagents. A remote
 TUI does not read its local MCP config; the Vanora server reads the config for
 sessions it hosts. A server with invalid fields, or one that fails to start,
-initialize, or list valid tools, is skipped and reported to Vanora's stderr;
-other configured servers continue. A session does not retry that server after
+initialize, or list valid tools, is skipped and reported as a structured
+warning event; other configured servers continue. The TUI sanitizes warning
+text before adding it to the transcript, non-JSON CLI mode writes sanitized
+warnings to stderr, and JSON/RPC clients receive the serialized event. MCP
+subprocess stderr is discarded. A session does not retry a server after
 startup. Child processes are killed when their session is dropped;
 process-group cleanup for shell wrappers and graceful shutdown are not
 implemented yet.

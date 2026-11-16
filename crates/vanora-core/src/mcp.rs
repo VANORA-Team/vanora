@@ -113,6 +113,7 @@ pub(crate) struct McpClientManager {
     clients: Vec<McpClient>,
     definitions: Vec<ToolSpec>,
     routes: HashMap<String, (usize, String)>,
+    diagnostics: Vec<String>,
     connected: bool,
 }
 
@@ -124,6 +125,7 @@ impl McpClientManager {
             clients: Vec::new(),
             definitions: Vec::new(),
             routes: HashMap::new(),
+            diagnostics: Vec::new(),
             connected: false,
         }
     }
@@ -142,7 +144,9 @@ impl McpClientManager {
         let mut used_names = HashSet::new();
 
         for (server_name, error) in &self.config.invalid_servers {
-            eprintln!("vanora: skip MCP server {server_name:?}: invalid configuration: {error}");
+            self.diagnostics.push(format!(
+                "MCP server {server_name:?} skipped: invalid configuration: {error}"
+            ));
         }
 
         for (server_name, config) in &self.config.servers {
@@ -150,7 +154,8 @@ impl McpClientManager {
                 continue;
             }
             if let Err(error) = validate_server(server_name, config) {
-                eprintln!("vanora: skip MCP server {server_name:?}: {error:#}");
+                self.diagnostics
+                    .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                 continue;
             }
             let command = config.command.as_deref().unwrap_or_default();
@@ -161,7 +166,8 @@ impl McpClientManager {
                 {
                     Ok(client) => client,
                     Err(error) => {
-                        eprintln!("vanora: {error:#}");
+                        self.diagnostics
+                            .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                         continue;
                     }
                 };
@@ -172,7 +178,8 @@ impl McpClientManager {
             {
                 Ok(tools) => tools,
                 Err(error) => {
-                    eprintln!("vanora: {error:#}");
+                    self.diagnostics
+                        .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                     continue;
                 }
             };
@@ -195,7 +202,9 @@ impl McpClientManager {
                 None
             });
             if let Some(reason) = malformed_tool {
-                eprintln!("vanora: skip MCP server {server_name:?}: tools/list {reason}");
+                self.diagnostics.push(format!(
+                    "MCP server {server_name:?} skipped: tools/list {reason}"
+                ));
                 continue;
             }
 
@@ -224,6 +233,10 @@ impl McpClientManager {
         self.routes = routes;
         self.connected = true;
         Ok(())
+    }
+
+    pub(crate) fn take_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.diagnostics)
     }
 
     pub(crate) fn definitions(&self) -> &[ToolSpec] {

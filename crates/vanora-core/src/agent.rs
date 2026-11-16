@@ -15,7 +15,8 @@ use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
     InteractionClient, PermissionMode, ProviderRequestOptions, SubagentConfig, TodoState,
-    ToolCommandExecutor, ToolWorkspace, mcp::McpClientManager,
+    ToolCommandExecutor, ToolWorkspace,
+    mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
         PiToolResultMessage, ToolCall, UserInput,

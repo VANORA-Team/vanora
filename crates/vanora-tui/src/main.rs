@@ -596,6 +596,13 @@ impl App {
                     "Starting agent…".to_owned()
                 };
             }
+            AgentEvent::Warning { message } => {
+                self.transcript.push_str(&format!(
+                    "\n[warning] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                self.follow_output();
+            }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
                 self.transcript.push_str(&sanitize_terminal_text(&text));

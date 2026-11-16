@@ -708,6 +708,9 @@ impl SubagentConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     AgentStart,
+    Warning {
+        message: String,
+    },
     TurnStart {
         turn: usize,
     },
@@ -1404,6 +1407,9 @@ impl AgentSession {
                 ..
             } = self;
             mcp.connect().await?;
+            for message in mcp.take_diagnostics() {
+                sink(AgentEvent::Warning { message })?;
+            }
             let persistence = persistence.as_ref();
             let mut persist = |message: &model::Message| -> Result<()> {
                 if let Some(persistence) = persistence {

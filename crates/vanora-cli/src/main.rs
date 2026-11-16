@@ -232,6 +232,14 @@ async fn run_agent(mut args: Args) -> Result<()> {
             return write_json_line(&mut stdout, &event);
         }
         match event {
+            AgentEvent::Warning { message } => {
+                writeln!(
+                    io::stderr(),
+                    "[warning] {}",
+                    sanitize_terminal_text(&message)
+                )
+                .context("write agent warning")?;
+            }
             AgentEvent::TextDelta { text } => {
                 stdout
                     .write_all(text.as_bytes())
