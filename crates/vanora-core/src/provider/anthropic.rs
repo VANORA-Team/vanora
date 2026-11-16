@@ -2238,15 +2238,18 @@ async fn sleep_anthropic_retry(
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
-                character
+    id.encode_utf16()
+        .take(64)
+        .map(|unit| {
+            let Ok(byte) = u8::try_from(unit) else {
+                return '_';
+            };
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                char::from(byte)
             } else {
                 '_'
             }
         })
-        .take(64)
         .collect()
 }
 
