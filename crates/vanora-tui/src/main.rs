@@ -304,6 +304,17 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    AgentSettingsInfo {
+        auto_compaction_enabled: bool,
+        auto_retry_enabled: bool,
+    },
+    AgentSettingFinished {
+        command: String,
+        setting: AutoAgentSetting,
+        enabled: Option<bool>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -465,10 +476,41 @@ struct ThinkingLevelRequest {
     selection: ThinkingSelection,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum AutoAgentSetting {
+    Compaction,
+    Retry,
+}
+
+impl AutoAgentSetting {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compaction => "automatic compaction",
+            Self::Retry => "automatic retry",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AgentSettingsUpdate {
+    Setting {
+        setting: AutoAgentSetting,
+        enabled: bool,
+    },
+}
+
+#[derive(Clone)]
+struct AgentSettingRequest {
+    command: String,
+    setting: AutoAgentSetting,
+    enabled: bool,
+}
+
 #[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
     Thinking(ThinkingLevelRequest),
+    Agent(AgentSettingRequest),
 }
 
 struct PendingRemotePrompt {
@@ -1029,13 +1071,9 @@ fn handle_tui_model_command(
         app.status = "View-only guest · model changes are disabled".to_owned();
         return true;
     }
-    if app.model_switch_pending {
-        app.status = "A model switch is already in progress for this tab".to_owned();
-        return true;
-    }
-    if app.thinking_switch_pending {
+    if app.has_pending_session_setting() {
         app.status =
-            "Wait for the thinking level change to finish before switching models".to_owned();
+            "Wait for the current session setting to finish before switching models".to_owned();
         return true;
     }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
@@ -1167,7 +1205,7 @@ fn handle_tui_thinking_command(
         app.status = "View-only guest · thinking level changes are disabled".to_owned();
         return true;
     }
-    if app.model_switch_pending || app.thinking_switch_pending {
+    if app.has_pending_session_setting() {
         app.status = "Wait for the current session setting to finish before changing it".to_owned();
         return true;
     }
@@ -1190,6 +1228,118 @@ fn handle_tui_thinking_command(
         }
         Err(_) => {
             app.status = "Session unavailable · thinking level change was not sent".to_owned();
+        }
+    }
+    true
+}
+
+enum AgentSettingCommand {
+    Show(AutoAgentSetting),
+    Set(AutoAgentSetting, bool),
+}
+
+fn parse_tui_agent_setting_command(
+    prompt: &str,
+) -> Option<std::result::Result<AgentSettingCommand, String>> {
+    let trimmed = prompt.trim();
+    let (argument, setting) = [
+        ("/auto-compact", AutoAgentSetting::Compaction),
+        ("/auto-retry", AutoAgentSetting::Retry),
+    ]
+    .into_iter()
+    .find_map(|(prefix, setting)| {
+        let argument = trimmed.strip_prefix(prefix)?;
+        if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        Some((argument.trim(), setting))
+    })?;
+    if argument.is_empty() {
+        return Some(Ok(AgentSettingCommand::Show(setting)));
+    }
+    if argument.chars().any(char::is_whitespace) {
+        return Some(Err(format!(
+            "Use /auto-compact [on|off] or /auto-retry [on|off]"
+        )));
+    }
+    let enabled = match argument.to_ascii_lowercase().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return Some(Err(format!(
+                "Use /auto-compact [on|off] or /auto-retry [on|off]"
+            )));
+        }
+    };
+    Some(Ok(AgentSettingCommand::Set(setting, enabled)))
+}
+
+fn handle_tui_agent_setting_command(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_agent_setting_command(prompt) else {
+        return false;
+    };
+    let raw_command = prompt.trim().to_owned();
+    let (setting, enabled) = match parsed {
+        Ok(AgentSettingCommand::Show(setting)) => {
+            let enabled = match setting {
+                AutoAgentSetting::Compaction => app.auto_compaction_enabled,
+                AutoAgentSetting::Retry => app.auto_retry_enabled,
+            };
+            app.status = format!(
+                "{}: {} · use /{} on|off to change",
+                setting.label(),
+                if enabled { "on" } else { "off" },
+                match setting {
+                    AutoAgentSetting::Compaction => "auto-compact",
+                    AutoAgentSetting::Retry => "auto-retry",
+                }
+            );
+            if app.prompt.trim() == raw_command {
+                app.prompt.clear();
+                app.cursor = 0;
+                app.exit_prompt_history_browsing();
+                app.reset_prompt_undo_after_submit();
+            }
+            return true;
+        }
+        Ok(AgentSettingCommand::Set(setting, enabled)) => (setting, enabled),
+        Err(message) => {
+            app.status = message;
+            return true;
+        }
+    };
+    if app.is_view_only() {
+        app.status = format!("View-only guest · {} changes are disabled", setting.label());
+        return true;
+    }
+    if app.has_pending_session_setting() {
+        app.status = "Wait for the current session setting to finish before changing it".to_owned();
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status = "Session settings are available after the current turn and interaction settle"
+            .to_owned();
+        return true;
+    }
+    match setting_tx.send(SessionSettingRequest::Agent(AgentSettingRequest {
+        command: raw_command,
+        setting,
+        enabled,
+    })) {
+        Ok(()) => {
+            app.agent_setting_pending = Some(setting);
+            app.status = format!(
+                "Setting {} to {}…",
+                setting.label(),
+                if enabled { "on" } else { "off" }
+            );
+        }
+        Err(_) => {
+            app.status = "Session unavailable · setting change was not sent".to_owned();
         }
     }
     true
@@ -1320,6 +1470,10 @@ struct App {
     thinking_selection: ThinkingSelection,
     thinking_switch_pending: bool,
     thinking_switch_uncertain: bool,
+    auto_compaction_enabled: bool,
+    auto_retry_enabled: bool,
+    agent_setting_pending: Option<AutoAgentSetting>,
+    agent_setting_uncertain: HashSet<AutoAgentSetting>,
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
@@ -1402,6 +1556,10 @@ impl Tab {
             session_id,
         );
         app.update_thinking_selection(session.thinking_selection());
+        app.update_agent_settings(
+            session.auto_compaction_enabled(),
+            session.auto_retry_enabled(),
+        );
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
@@ -1506,6 +1664,17 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         } => Some(*selection),
         _ => None,
     };
+    let agent_settings = match &event {
+        UiEvent::AgentSettingFinished {
+            setting,
+            enabled: Some(enabled),
+            ..
+        } => Some(AgentSettingsUpdate::Setting {
+            setting: *setting,
+            enabled: *enabled,
+        }),
+        _ => None,
+    };
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.app.handle_worker_event(event);
@@ -1526,6 +1695,18 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
             .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
         {
             tab.app.update_thinking_selection(selection);
+        }
+    }
+    if let (Some(session_id), Some(update)) = (remote_session_id.as_deref(), agent_settings) {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            match update {
+                AgentSettingsUpdate::Setting { setting, enabled } => {
+                    tab.app.update_agent_setting(setting, enabled)
+                }
+            }
         }
     }
 }
@@ -1552,6 +1733,10 @@ impl App {
             thinking_selection: ThinkingSelection::Unspecified,
             thinking_switch_pending: false,
             thinking_switch_uncertain: false,
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+            agent_setting_pending: None,
+            agent_setting_uncertain: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -1563,7 +1748,7 @@ impl App {
             pending_images: Vec::new(),
             prompt,
             transcript,
-            status: "Enter to send · /model <provider>/<id> switch · /think <level> reasoning · /image <path> attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /model switch · /think reasoning · /auto-compact · /auto-retry · /image attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -1627,12 +1812,35 @@ impl App {
         self.thinking_switch_uncertain = false;
     }
 
+    fn update_agent_settings(&mut self, auto_compaction_enabled: bool, auto_retry_enabled: bool) {
+        self.auto_compaction_enabled = auto_compaction_enabled;
+        self.auto_retry_enabled = auto_retry_enabled;
+        self.agent_setting_uncertain.clear();
+    }
+
+    fn update_agent_setting(&mut self, setting: AutoAgentSetting, enabled: bool) {
+        match setting {
+            AutoAgentSetting::Compaction => self.auto_compaction_enabled = enabled,
+            AutoAgentSetting::Retry => self.auto_retry_enabled = enabled,
+        }
+        self.agent_setting_uncertain.remove(&setting);
+    }
+
+    fn has_pending_session_setting(&self) -> bool {
+        self.model_switch_pending
+            || self.thinking_switch_pending
+            || self.agent_setting_pending.is_some()
+    }
+
     fn with_uncertain_session_setting_status(&self, mut status: String) -> String {
         if self.model_switch_uncertain {
             status.push_str(" · last model switch result is uncertain");
         }
         if self.thinking_switch_uncertain {
             status.push_str(" · last thinking level change is uncertain");
+        }
+        for setting in &self.agent_setting_uncertain {
+            status.push_str(&format!(" · last {} change is uncertain", setting.label()));
         }
         status
     }
@@ -2249,6 +2457,66 @@ impl App {
                     );
                 }
             }
+            UiEvent::AgentSettingsInfo {
+                auto_compaction_enabled,
+                auto_retry_enabled,
+            } => {
+                let was_uncertain = !self.agent_setting_uncertain.is_empty();
+                self.update_agent_settings(auto_compaction_enabled, auto_retry_enabled);
+                if was_uncertain {
+                    self.status = format!(
+                        "Connection restored · automatic compaction {} · automatic retry {}",
+                        if auto_compaction_enabled { "on" } else { "off" },
+                        if auto_retry_enabled { "on" } else { "off" }
+                    );
+                }
+            }
+            UiEvent::AgentSettingFinished {
+                command,
+                setting,
+                enabled,
+                error,
+                uncertain,
+            } => {
+                if self.agent_setting_pending == Some(setting) {
+                    self.agent_setting_pending = None;
+                }
+                if let Some(enabled) = enabled {
+                    self.update_agent_setting(setting, enabled);
+                    self.status = format!(
+                        "{} set to {}",
+                        setting.label(),
+                        if enabled { "on" } else { "off" }
+                    );
+                    if self.remote_access.is_some() {
+                        self.status
+                            .push_str(" · shared with other tabs on this remote session");
+                    }
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    if uncertain {
+                        self.agent_setting_uncertain.insert(setting);
+                    } else {
+                        self.agent_setting_uncertain.remove(&setting);
+                    }
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Setting result is uncertain"
+                        } else {
+                            "Setting failed"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown session setting error")
+                        )
+                    );
+                }
+            }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
@@ -2328,6 +2596,7 @@ impl App {
             } => {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
+                self.agent_setting_pending = None;
                 self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
@@ -2344,7 +2613,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model <provider>/<id> switch · /think <level> reasoning · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /model switch · /think reasoning · /auto-compact · /auto-retry · /image attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -2545,6 +2814,7 @@ impl App {
             UiEvent::RemoteAuthorizationFailed(message) => {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
+                self.agent_setting_pending = None;
                 self.state = RunState::Unavailable;
                 self.status = self.with_uncertain_session_setting_status(format!(
                     "Remote access rejected · refresh the grant/token, then close this tab · {}",
@@ -2554,6 +2824,7 @@ impl App {
             UiEvent::RemoteProtocolMismatch(message) => {
                 self.model_switch_pending = false;
                 self.thinking_switch_pending = false;
+                self.agent_setting_pending = None;
                 self.state = RunState::Unavailable;
                 self.status = self.with_uncertain_session_setting_status(format!(
                     "Incompatible server protocol · update the Vanora client or server · {}",
@@ -3465,12 +3736,14 @@ async fn main() -> Result<()> {
                     Ok(Ok(())) => {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
+                        tab.app.agent_setting_pending = None;
                         tab.app.state = RunState::Unavailable;
                         tab.app.status = "Session ended · close this tab to continue".to_owned();
                     }
                     Ok(Err(error)) => {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
+                        tab.app.agent_setting_pending = None;
                         tab.app.transcript.push_str(&format!(
                             "\n[session error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3482,6 +3755,7 @@ async fn main() -> Result<()> {
                     Err(error) => {
                         tab.app.model_switch_pending = false;
                         tab.app.thinking_switch_pending = false;
+                        tab.app.agent_setting_pending = None;
                         tab.app.transcript.push_str(&format!(
                             "\n[session task error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3516,13 +3790,17 @@ async fn main() -> Result<()> {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            if tabs[active_tab].app.model_switch_pending
-                                || tabs[active_tab].app.thinking_switch_pending
-                            {
+                            if tabs[active_tab].app.has_pending_session_setting() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session setting to finish before submitting"
                                         .to_owned();
                             } else if handle_tui_model_command(
+                                &mut tabs[active_tab].app,
+                                &setting_tx,
+                                &prompt,
+                            ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_agent_setting_command(
                                 &mut tabs[active_tab].app,
                                 &setting_tx,
                                 &prompt,
@@ -4557,6 +4835,18 @@ async fn run_remote_session_worker(
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::Agent(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::AgentSettingFinished {
+                                command: request.command,
+                                setting: request.setting,
+                                enabled: None,
+                                error: Some(format!(
+                                    "connection was lost while changing {}; the session state will be refreshed after reconnect",
+                                    request.setting.label()
+                                )),
+                                uncertain: true,
+                            }));
+                        }
                     }
                 }
                 let status = remote_reconnect_status(
@@ -4765,6 +5055,23 @@ async fn run_remote_session_connection(
                                     provider: request.provider,
                                     model_id: request.model_id,
                                 }))
+                                .await?;
+                        }
+                        SessionSettingRequest::Agent(request) => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::Agent(request.clone()));
+                            let command = match request.setting {
+                                AutoAgentSetting::Compaction => RpcCommand::SetAutoCompaction {
+                                    id: Some(id),
+                                    enabled: request.enabled,
+                                },
+                                AutoAgentSetting::Retry => RpcCommand::SetAutoRetry {
+                                    id: Some(id),
+                                    enabled: request.enabled,
+                                },
+                            };
+                            writer
+                                .send_record(RpcInputRecord::Command(command))
                                 .await?;
                         }
                         SessionSettingRequest::Thinking(request) => {
@@ -5005,6 +5312,23 @@ async fn run_remote_session_connection(
                                     UiEvent::ThinkingInfo(rpc_thinking_selection(thinking_level)),
                                 ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            let auto_compaction_enabled = data
+                                .get("autoCompactionEnabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            let auto_retry_enabled = data
+                                .get("autoRetryEnabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::AgentSettingsInfo {
+                                        auto_compaction_enabled,
+                                        auto_retry_enabled,
+                                    },
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             let goal = serde_json::from_value(
                                 data.get("goal")
                                     .cloned()
@@ -5106,6 +5430,34 @@ async fn run_remote_session_connection(
                                 .send((tab_id, UiEvent::ThinkingLevelFinished {
                                     command: request.command,
                                     selection,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if matches!(response.command.as_str(), "set_auto_compaction" | "set_auto_retry") =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Agent(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let (enabled, error) = if response.success {
+                                (Some(request.enabled), None)
+                            } else {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote session setting error".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::AgentSettingFinished {
+                                    command: request.command,
+                                    setting: request.setting,
+                                    enabled,
                                     error,
                                     uncertain: false,
                                 }))
@@ -5789,6 +6141,29 @@ async fn run_session_worker(
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::Agent(request) => {
+                            let result = match request.setting {
+                                AutoAgentSetting::Compaction => {
+                                    session.set_auto_compaction_enabled(request.enabled)
+                                }
+                                AutoAgentSetting::Retry => {
+                                    session.set_auto_retry_enabled(request.enabled)
+                                }
+                            };
+                            let (enabled, error) = match result {
+                                Ok(()) => (Some(request.enabled), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::AgentSettingFinished {
+                                    command: request.command,
+                                    setting: request.setting,
+                                    enabled,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                     }
                 } else {
                     setting_channel_open = false;
@@ -6118,6 +6493,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 let prompt = app.prompt.trim().to_owned();
                 if parse_tui_model_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
+                    || parse_tui_agent_setting_command(&prompt).is_some()
                 {
                     Action::Submit(prompt)
                 } else {
