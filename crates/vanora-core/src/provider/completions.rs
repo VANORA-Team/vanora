@@ -45,6 +45,13 @@ impl OpenAiCompletionsProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let request_base_url =
+            resolve_completions_base_url(&self.provider, &self.base_url, options)?;
+        let request_model = if self.provider == "azure" {
+            resolve_azure_completions_deployment(&self.model, options)
+        } else {
+            self.model.clone()
+        };
         let transcript_messages = transform_transcript(messages, &self.provider);
         let supports_grammar_tools = self
             .compat
@@ -76,7 +83,7 @@ impl OpenAiCompletionsProvider {
             && supports_developer_role(
                 &self.provider,
                 &self.model,
-                &self.base_url,
+                &request_base_url,
                 self.compat.as_ref(),
             ) {
             "developer"
@@ -298,19 +305,19 @@ impl OpenAiCompletionsProvider {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let mut request_body = json!({
-            "model": self.model,
+            "model": request_model,
             "messages": transcript,
             "stream": true
         });
         if supports_usage_in_streaming {
             request_body["stream_options"] = json!({"include_usage": true});
         }
-        if supports_store(&self.provider, &self.base_url, self.compat.as_ref()) {
+        if supports_store(&self.provider, &request_base_url, self.compat.as_ref()) {
             request_body["store"] = json!(false);
         }
         let cache_retention = resolve_cache_retention(options);
         let supports_long_cache_retention =
-            supports_long_cache_retention(&self.provider, &self.base_url, self.compat.as_ref());
+            supports_long_cache_retention(&self.provider, &request_base_url, self.compat.as_ref());
         let prompt_cache_key_mode = self
             .compat
             .as_ref()
@@ -320,7 +327,7 @@ impl OpenAiCompletionsProvider {
             Some("enabled") => true,
             Some("disabled") => false,
             Some("auto") | None => {
-                self.base_url.contains("api.openai.com")
+                request_base_url.contains("api.openai.com")
                     || (cache_retention == CacheRetention::Long && supports_long_cache_retention)
             }
             Some(_) => false,
@@ -362,7 +369,7 @@ impl OpenAiCompletionsProvider {
             completions_uses_anthropic_cache_control(
                 &self.provider,
                 &self.model,
-                &self.base_url,
+                &request_base_url,
                 self.compat.as_ref(),
             ),
         );
@@ -378,7 +385,7 @@ impl OpenAiCompletionsProvider {
             // from the provider and base URL when the override is absent.
             let field = if uses_legacy_max_tokens_field(
                 &self.provider,
-                &self.base_url,
+                &request_base_url,
                 self.compat.as_ref(),
             ) {
                 "max_tokens"
@@ -408,7 +415,7 @@ impl OpenAiCompletionsProvider {
         apply_completions_reasoning_options(
             &mut request_body,
             &self.provider,
-            &self.base_url,
+            &request_base_url,
             self.compat.as_ref(),
             supports_reasoning,
             thinking_level_map,
@@ -485,7 +492,7 @@ impl OpenAiCompletionsProvider {
         };
         let headers = completions_headers(
             &self.provider,
-            &self.base_url,
+            &request_base_url,
             &self.model_headers,
             options.identity.as_ref(),
             options,
@@ -498,7 +505,7 @@ impl OpenAiCompletionsProvider {
             serde_json::to_vec(&request_body).context("encode OpenAI Chat Completions request")?;
         let response = send_completions_request(
             &self.client,
-            &format!("{}/chat/completions", self.base_url),
+            &format!("{request_base_url}/chat/completions"),
             &headers,
             &body,
             options,
@@ -1569,6 +1576,110 @@ fn uses_legacy_max_tokens_field(provider: &str, base_url: &str, compat: Option<&
         .any(|host| base_url.contains(host))
 }
 
+fn resolve_completions_base_url(
+    provider: &str,
+    base_url: &str,
+    options: &ProviderRequestOptions,
+) -> Result<String> {
+    match provider {
+        "azure" => resolve_azure_completions_base_url(base_url, options),
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            // Pi's cloudflareStreams wrapper substitutes only resolved provider
+            // env values and leaves unresolved placeholders intact.
+            let mut resolved = base_url.to_owned();
+            if let Some(env) = options.env.as_ref() {
+                for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+                    if let Some(value) = env.get(name) {
+                        resolved = resolved.replace(&format!("{{{name}}}"), value);
+                    }
+                }
+            }
+            Ok(resolved)
+        }
+        _ => Ok(base_url.to_owned()),
+    }
+}
+
+fn resolve_azure_completions_base_url(
+    model_base_url: &str,
+    options: &ProviderRequestOptions,
+) -> Result<String> {
+    let configured_base_url = completions_provider_env_value(options, "AZURE_OPENAI_BASE_URL");
+    let resource_base_url = completions_provider_env_value(options, "AZURE_OPENAI_RESOURCE_NAME")
+        .map(|resource| format!("https://{resource}.openai.azure.com/openai/v1"));
+    // Provider construction assigns the ordinary OpenAI default endpoint when
+    // Azure has no catalog endpoint. Pi instead leaves model.baseUrl undefined
+    // and errors until the request supplies an Azure endpoint.
+    let model_base_url =
+        (!is_openai_default_base_url(model_base_url)).then(|| model_base_url.to_owned());
+    let base_url = configured_base_url
+        .or(resource_base_url)
+        .or(model_base_url)
+        .context("Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or provide a model base URL.")?;
+    normalize_azure_completions_base_url(&base_url)
+}
+
+fn completions_provider_env_value(options: &ProviderRequestOptions, name: &str) -> Option<String> {
+    options
+        .env
+        .as_ref()
+        .and_then(|env| env.get(name))
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
+fn is_openai_default_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str() == Some("api.openai.com") && url.path().trim_end_matches('/') == "/v1"
+    })
+}
+
+fn normalize_azure_completions_base_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("Invalid Azure OpenAI base URL: {base_url}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        bail!("Azure OpenAI base URL must use http or https");
+    }
+
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path().trim_end_matches('/');
+    let is_azure_host = host.ends_with(".openai.azure.com")
+        || host.ends_with(".cognitiveservices.azure.com")
+        || host.ends_with(".ai.azure.com");
+    if is_azure_host
+        && (path.is_empty() || path == "/" || path == "/openai" || path == "/openai/v1/responses")
+    {
+        url.set_path("/openai/v1");
+        url.set_query(None);
+    }
+    Ok(url.to_string().trim_end_matches('/').to_owned())
+}
+
+fn resolve_azure_completions_deployment(model: &str, options: &ProviderRequestOptions) -> String {
+    let Some(deployment_map) =
+        completions_provider_env_value(options, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP")
+    else {
+        return model.to_owned();
+    };
+    let mut deployment = None;
+    for entry in deployment_map.split(',') {
+        let Some((model_id, deployment_name)) = entry.trim().split_once('=') else {
+            continue;
+        };
+        if model_id.trim() == model && !deployment_name.trim().is_empty() {
+            // Pi applies the map in order, so a later duplicate wins.
+            deployment = Some(deployment_name.trim().to_owned());
+        }
+    }
+    deployment.unwrap_or_else(|| model.to_owned())
+}
+
 fn completions_headers(
     provider: &str,
     base_url: &str,
@@ -1585,9 +1696,7 @@ fn completions_headers(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let is_opencode = matches!(provider, "opencode" | "opencode-go")
-        || host == "opencode.ai"
-        || host.ends_with(".opencode.ai");
+    let is_opencode = matches!(provider, "opencode" | "opencode-go") || host == "opencode.ai";
     insert_completions_header(
         &mut headers,
         USER_AGENT.as_str(),
