@@ -809,7 +809,26 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
 }
 
 fn is_js_trim_character(character: char) -> bool {
-    character.is_whitespace() || character == '\u{feff}'
+    // Rust's `char::is_whitespace` includes U+0085, which JavaScript's `String.trim` excludes.
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
