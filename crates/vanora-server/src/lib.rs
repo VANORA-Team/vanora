@@ -11,7 +11,7 @@ mod grants;
 pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     str::FromStr,
@@ -598,6 +598,7 @@ pub struct SessionSubscription {
     receiver: broadcast::Receiver<PublishedSessionEvent>,
     base_cursor: u64,
     pending_router: PendingInteractionRouter,
+    pending_interaction_snapshot_ids: HashSet<u64>,
 }
 
 impl SessionSubscription {
@@ -611,47 +612,74 @@ impl SessionSubscription {
     async fn recv_published(
         &mut self,
     ) -> std::result::Result<PublishedSessionEvent, broadcast::error::RecvError> {
-        let event = if let Some(event) = self.pending.pop_front() {
-            event
-        } else {
-            self.receiver.recv().await?
-        };
-        self.queue_resync_interactions(&event);
-        Ok(event)
+        loop {
+            let (event, from_receiver) = if let Some(event) = self.pending.pop_front() {
+                (event, false)
+            } else {
+                (self.receiver.recv().await?, true)
+            };
+            if let Some(event) = self.process_received_event(event, from_receiver) {
+                return Ok(event);
+            }
+        }
     }
 
     fn try_recv_published(
         &mut self,
     ) -> std::result::Result<PublishedSessionEvent, broadcast::error::TryRecvError> {
-        let event = if let Some(event) = self.pending.pop_front() {
-            event
-        } else {
-            self.receiver.try_recv()?
-        };
-        self.queue_resync_interactions(&event);
-        Ok(event)
+        loop {
+            let (event, from_receiver) = if let Some(event) = self.pending.pop_front() {
+                (event, false)
+            } else {
+                (self.receiver.try_recv()?, true)
+            };
+            if let Some(event) = self.process_received_event(event, from_receiver) {
+                return Ok(event);
+            }
+        }
     }
 
-    fn queue_resync_interactions(&mut self, event: &PublishedSessionEvent) {
-        let RpcOutputRecord::Event(value) = &event.record else {
-            return;
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some("server_resync_required") {
-            return;
+    fn process_received_event(
+        &mut self,
+        event: PublishedSessionEvent,
+        from_receiver: bool,
+    ) -> Option<PublishedSessionEvent> {
+        match &event.record {
+            RpcOutputRecord::Event(value)
+                if value.get("type").and_then(serde_json::Value::as_str)
+                    == Some("server_resync_required") =>
+            {
+                self.queue_resync_interactions();
+            }
+            RpcOutputRecord::InteractionRequest(request)
+                if from_receiver && self.pending_interaction_snapshot_ids.contains(&request.id) =>
+            {
+                return None;
+            }
+            RpcOutputRecord::InteractionResolved(resolved) => {
+                self.pending_interaction_snapshot_ids.remove(&resolved.id);
+            }
+            _ => {}
         }
+        Some(event)
+    }
 
+    fn queue_resync_interactions(&mut self) {
         // Subscription-local records drain before the live receiver. This
         // makes the set below a replacement snapshot between the resync
         // control and later interaction changes, including oversized-event
         // controls that are not created by cursor replay.
-        let router = read_lock(&self.pending_router);
-        let pending = mutex_lock(&router);
-        let mut requests = pending
-            .requests
-            .values()
-            .map(|pending| pending.record.clone())
-            .collect::<Vec<_>>();
+        let mut requests = {
+            let router = read_lock(&self.pending_router);
+            let pending = mutex_lock(&router);
+            pending
+                .requests
+                .values()
+                .map(|pending| pending.record.clone())
+                .collect::<Vec<_>>()
+        };
         requests.sort_by_key(|request| request.id);
+        self.pending_interaction_snapshot_ids = requests.iter().map(|request| request.id).collect();
         self.pending
             .extend(requests.into_iter().map(|record| PublishedSessionEvent {
                 cursor: None,
@@ -737,6 +765,7 @@ impl SessionHandle {
             receiver: replay.receiver,
             base_cursor: replay.cursor,
             pending_router: Arc::clone(&self.pending),
+            pending_interaction_snapshot_ids: HashSet::new(),
         }
     }
 

@@ -321,10 +321,13 @@ the server sends `server_resync_required`, that control record comes first,
 followed immediately by one `interaction_request` record for each currently
 pending item. This is an authoritative replacement snapshot; zero snapshot
 records means no requests are pending at that point. Later live interaction
-changes follow the snapshot. Clients should clear their old pending set on the
-control record, then process the following interaction records normally.
-WebSocket grants are still checked at connection time and every inbound RPC;
-revocation closes the connection.
+changes follow the snapshot. The server tracks the snapshot's request IDs and
+suppresses a matching live `interaction_request` that raced with snapshot
+creation; `interaction_resolved` removes that ID, and the next resync replaces
+the tracked set. New request IDs continue through normally. Clients should
+clear their old pending set on the control record, then process the following
+interaction records normally. WebSocket grants are still checked at connection
+time and every inbound RPC; revocation closes the connection.
 
 Clients can rebuild persisted state with `get_tree`, or fetch persisted
 entries after a known entry ID with `get_entries` (`since` is exclusive).
