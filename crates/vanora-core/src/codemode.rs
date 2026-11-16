@@ -100,6 +100,8 @@ pub(crate) async fn execute(
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
     todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
     subagent_config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
@@ -125,9 +127,10 @@ pub(crate) async fn execute(
     };
     let manifest = definitions
         .into_iter()
-        // Avoid recursive runtimes and state writes the outer agent loop must
-        // persist separately after a direct goal/todo tool call.
-        .filter(|tool| !matches!(tool.name, "codemode" | "goal" | "todo"))
+        // Avoid recursive runtimes. Goal and TODO state is persisted by the
+        // outer agent loop after any tool call that changes it, including a
+        // nested call made by this script.
+        .filter(|tool| tool.name != "codemode")
         .map(|tool| ToolManifestEntry {
             name: tool.name,
             js_name: to_js_identifier(tool.name),
@@ -213,6 +216,8 @@ pub(crate) async fn execute(
                     input: nested.input,
                     arguments_error: None,
                 };
+                let previous_goal = goal.clone();
+                let previous_todos = todos.clone();
                 let result = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -233,12 +238,36 @@ pub(crate) async fn execute(
                         session_allowed_tools,
                         goal,
                         todos,
+                        persist_goal,
+                        persist_todos,
                         subagent_config,
                         background_subagents,
                         cancellation,
                         allowed_tools,
                     )) => result,
                 };
+                let mut result = result;
+                let mut persistence_errors = Vec::new();
+                if *goal != previous_goal
+                    && let Err(error) = persist_goal(goal)
+                {
+                    *goal = previous_goal;
+                    persistence_errors.push(format!("could not persist goal state: {error:#}"));
+                }
+                if *todos != previous_todos
+                    && let Err(error) = persist_todos(todos)
+                {
+                    *todos = previous_todos;
+                    persistence_errors.push(format!("could not persist TODO state: {error:#}"));
+                }
+                if !persistence_errors.is_empty() {
+                    result.content = format!(
+                        "tool error after nested {:?} call: {}",
+                        nested_call.name,
+                        persistence_errors.join("; ")
+                    );
+                    result.is_error = true;
+                }
                 let reply = if result.is_error {
                     BridgeReply {
                         ok: false,

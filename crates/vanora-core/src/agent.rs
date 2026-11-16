@@ -441,6 +441,8 @@ where
                     session_allowed_tools,
                     goal,
                     todos,
+                    persist_goal,
+                    persist_todos,
                     subagent_config,
                     background_subagents,
                     cancellation,

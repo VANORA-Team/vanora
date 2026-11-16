@@ -51,6 +51,8 @@ This is the first executable vertical slice, not a full port of Pi's CodeMode
 package or extension UI. It supports JavaScript, nested built-in tools,
 `ALL_TOOLS`, text/console output, return values, `exit()`, timeout, and resource
 limits. It does not yet implement persistent `store()`/`load()`, image output,
-discovery/model globals, TypeScript declarations, extension hooks, or nested
-goal/TODO updates. Goal and TODO tools are omitted from scripts because their
-state persistence is currently owned by the agent loop for direct calls.
+discovery/model globals, TypeScript declarations, or extension hooks. Scripts
+can call `goal` and `todo`; state changes are persisted by the outer agent loop
+before each nested result is returned to the script, using the same session
+entries as direct calls. This also preserves completed state changes if the
+script later fails or is cancelled.
