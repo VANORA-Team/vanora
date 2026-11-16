@@ -537,31 +537,11 @@ fn parse_finite_float_prefix(value: &str) -> Option<f64> {
         .filter(|number| number.is_finite())
 }
 
-/// Parse the IMF-fixdate form used by HTTP Retry-After headers without a date dependency.
+/// Parse the HTTP-date forms accepted by Pi's `Date.parse` retry handling without a date
+/// dependency. In addition to IMF-fixdate, JavaScript accepts the obsolete RFC 850 and asctime
+/// forms.
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
+    let (day, month, year, time) = parse_http_date_parts(value)?;
     let mut clock = time.split(':');
     let hour = clock.next()?.parse::<i64>().ok()?;
     let minute = clock.next()?.parse::<i64>().ok()?;
@@ -578,6 +558,71 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(
         epoch_seconds.saturating_sub(now).max(0) as u64,
     ))
+}
+
+fn parse_http_date_parts(value: &str) -> Option<(i64, i64, i64, &str)> {
+    if let Some((_, date_time)) = value.split_once(", ") {
+        let mut fields = date_time.split_ascii_whitespace();
+        let date = fields.next()?;
+        if let Some((day, month_year)) = date.split_once('-') {
+            let (month, year) = month_year.split_once('-')?;
+            if year.len() != 2 {
+                return None;
+            }
+            let year = year.parse::<i64>().ok()?;
+            // Match Date.parse's interpretation of two-digit years.
+            let year = if year <= 49 { 2000 + year } else { 1900 + year };
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((
+                day.parse::<i64>().ok()?,
+                parse_http_month(month)?,
+                year,
+                time,
+            ))
+        } else {
+            let day = date.parse::<i64>().ok()?;
+            let month = parse_http_month(fields.next()?)?;
+            let year = fields.next()?.parse::<i64>().ok()?;
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((day, month, year, time))
+        }
+    } else {
+        // The asctime form has no timezone field; HTTP interprets it as GMT.
+        let mut fields = value.split_ascii_whitespace();
+        let _weekday = fields.next()?;
+        let month = parse_http_month(fields.next()?)?;
+        let day = fields.next()?.parse::<i64>().ok()?;
+        let time = fields.next()?;
+        let year = fields.next()?.parse::<i64>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some((day, month, year, time))
+    }
+}
+
+fn parse_http_month(value: &str) -> Option<i64> {
+    match value {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
