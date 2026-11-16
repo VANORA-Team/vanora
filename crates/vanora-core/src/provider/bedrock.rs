@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,7 +32,7 @@ use aws_smithy_runtime_api::client::{
 use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::{Blob, Document, Number, body::SdkBody};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
@@ -39,8 +40,9 @@ use crate::{
     ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage, StrictSampling,
     ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiImageContent,
+        PiInputContent, PiTextContent, PiThinkingContent, PiToolCall, ToolCall,
+        ToolCallArgumentsStream, ToolSpec,
     },
     model_catalog::{ModelRecord, find_model},
 };
@@ -253,11 +255,9 @@ impl BedrockProvider {
             }
 
             let response_headers = Arc::new(Mutex::new(None));
-            let mut customized = request.customize();
-            if options.on_response.is_some() {
-                customized =
-                    customized.interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
-            }
+            let mut customized = request
+                .customize()
+                .interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
             if let Some((model_id, body)) = payload_override {
                 customized = customized.map_request(move |mut request: HttpRequest| {
                     rewrite_bedrock_model_path(&mut request, &model_id)?;
@@ -308,13 +308,18 @@ impl BedrockProvider {
                 Err(error) => return Err(format_bedrock_sdk_error(&error)),
             }
         };
+        let response_metadata = response_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let response_request_id = response_metadata
+            .as_ref()
+            .and_then(bedrock_response_request_id);
         if let Some(hook) = options.on_response.as_ref() {
-            let response = response_headers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
+            let response = response_metadata
+                .as_ref()
                 .context("Bedrock SDK did not expose response metadata to the response hook")?;
-            invoke_response_hook(hook, &response, &self.model).await?;
+            invoke_response_hook(hook, response, &self.model).await?;
         }
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
@@ -325,6 +330,8 @@ impl BedrockProvider {
         let mut raw_stop_reason = None;
         let mut error_message = None;
         let mut usage = None;
+        let mut stream_error_code = None;
+        let mut stream_error_request_id = None;
 
         let call_context = bedrock_call_context(&self.model);
         let stream_result: Result<()> = async {
@@ -338,7 +345,12 @@ impl BedrockProvider {
                 } else {
                     response.stream.recv().await
                 };
-                let Some(event) = next_event.map_err(|error| format_bedrock_error(&error))? else {
+                let Some(event) = next_event.map_err(|error| {
+                    let (error_code, request_id) = bedrock_stream_error_metadata(&error);
+                    stream_error_code = error_code;
+                    stream_error_request_id = request_id;
+                    format_bedrock_error(&error)
+                })? else {
                     break;
                 };
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
@@ -364,7 +376,8 @@ impl BedrockProvider {
                                     PartialToolCall {
                                         id: id.clone(),
                                         name: tool_use.name().to_owned(),
-                                        arguments: String::new(),
+                                        arguments: ToolCallArgumentsStream::default(),
+                                        complete: false,
                                     },
                                 )
                                 .is_some()
@@ -430,7 +443,7 @@ impl BedrockProvider {
                         }
                         Some(ContentBlockDelta::ToolUse(delta)) => {
                             if let Some(partial) = tool_calls.get_mut(&index) {
-                                partial.arguments.push_str(delta.input());
+                                partial.arguments.append(delta.input());
                             }
                         }
                         // Pi retains text, signatures, and opaque encrypted reasoning bytes.
@@ -550,7 +563,15 @@ impl BedrockProvider {
                 }
                 ConverseStreamOutput::ContentBlockStop(event) => {
                     if let Some(mut open) = open_blocks.remove(&event.content_block_index()) {
+                        let completed_tool_call =
+                            matches!(&open.kind, BedrockOpenBlockKind::Tool);
                         flush_bedrock_redacted_content(&mut open, &mut content);
+                        if completed_tool_call
+                            && let Some(partial) =
+                                tool_calls.get_mut(&event.content_block_index())
+                        {
+                            partial.complete = true;
+                        }
                     }
                 }
                 // The TypeScript adapter only handles the event variants above and
@@ -583,6 +604,18 @@ impl BedrockProvider {
             error_message = Some(error);
         }
         let normalized_stop_reason = stop_reason.unwrap_or_else(|| "error".to_owned());
+        let diagnostics = if normalized_stop_reason == "error" {
+            bedrock_failure_diagnostic(
+                stream_error_code.as_deref(),
+                stream_error_request_id
+                    .as_deref()
+                    .or(response_request_id.as_deref()),
+            )
+            .into_iter()
+            .collect()
+        } else {
+            Vec::new()
+        };
         for open in open_blocks.values_mut() {
             flush_bedrock_redacted_content(open, &mut content);
         }
@@ -617,6 +650,7 @@ impl BedrockProvider {
             content,
             raw_stop_reason,
             error_message,
+            diagnostics,
             ..Completion::default()
         })
     }
@@ -1405,6 +1439,73 @@ fn is_reserved_header(name: &str) -> bool {
 
 #[derive(Debug)]
 struct BedrockResponseCapture(Arc<Mutex<Option<ProviderResponse>>>);
+
+fn bedrock_response_request_id(response: &ProviderResponse) -> Option<String> {
+    response
+        .headers
+        .iter()
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case("x-amzn-requestid")
+                || name.eq_ignore_ascii_case("x-amzn-request-id")
+                || name.eq_ignore_ascii_case("x-amz-request-id")
+        })
+        .and_then(|(_, value)| normalize_bedrock_diagnostic_value(value))
+}
+
+fn bedrock_stream_error_metadata(
+    error: &aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError,
+) -> (Option<String>, Option<String>) {
+    let metadata = error.meta();
+    let code = metadata
+        .code()
+        .filter(|code| code.ends_with("Exception"))
+        .and_then(normalize_bedrock_diagnostic_value);
+    // aws-types stores a stream event's request ID in ErrorMetadata under this
+    // public SDK metadata key; the HTTP response ID is the fallback below.
+    let request_id = metadata
+        .extra("aws_request_id")
+        .and_then(normalize_bedrock_diagnostic_value);
+    (code, request_id)
+}
+
+fn bedrock_failure_diagnostic(
+    error_code: Option<&str>,
+    request_id: Option<&str>,
+) -> Option<PiAssistantMessageDiagnostic> {
+    let mut details = Map::new();
+    if let Some(error_code) = error_code.and_then(normalize_bedrock_diagnostic_value) {
+        details.insert("errorCode".to_owned(), Value::String(error_code));
+    }
+    if let Some(request_id) = request_id.and_then(normalize_bedrock_diagnostic_value) {
+        details.insert("requestId".to_owned(), Value::String(request_id));
+    }
+    if details.is_empty() {
+        return None;
+    }
+    Some(PiAssistantMessageDiagnostic {
+        r#type: "bedrock_response_failure".to_owned(),
+        timestamp: bedrock_timestamp_ms(),
+        error: None,
+        details: Some(details),
+    })
+}
+
+fn normalize_bedrock_diagnostic_value(value: &str) -> Option<String> {
+    let value = value.trim_matches(is_ecmascript_whitespace);
+    if value.is_empty() || value.encode_utf16().count() > 200 {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn bedrock_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 impl Intercept for BedrockResponseCapture {
     fn name(&self) -> &'static str {
@@ -2468,12 +2569,17 @@ fn read_env(name: &str) -> Option<String> {
 struct PartialToolCall {
     id: String,
     name: String,
-    arguments: String,
+    arguments: ToolCallArgumentsStream,
+    complete: bool,
 }
 
 impl PartialToolCall {
     fn finish(self) -> Result<ToolCall> {
-        let (input, arguments_error) = parse_tool_call_arguments(&self.arguments);
+        let (input, arguments_error) = if self.complete {
+            self.arguments.finish()
+        } else {
+            (self.arguments.partial(), None)
+        };
         Ok(ToolCall {
             id: self.id,
             name: self.name,

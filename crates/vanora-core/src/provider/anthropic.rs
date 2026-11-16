@@ -24,7 +24,7 @@ use crate::{
     UserAgentMode, make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, parse_tool_call_arguments,
+        PiThinkingContent, PiToolCall, ToolCall, ToolCallArgumentsStream, ToolSpec,
     },
 };
 
@@ -1132,7 +1132,8 @@ impl AnthropicProvider {
                                     } else {
                                         name.to_owned()
                                     },
-                                    arguments: String::new(),
+                                    arguments: ToolCallArgumentsStream::default(),
+                                    complete: false,
                                 });
                                 let content_index = content.len();
                                 content.push(PiAssistantContent::ToolCall(PiToolCall {
@@ -1265,7 +1266,7 @@ impl AnthropicProvider {
                                 .get("partial_json")
                                 .and_then(Value::as_str)
                                 .context("Anthropic tool delta is missing partial_json")?;
-                            partial.arguments.push_str(fragment);
+                            partial.arguments.append(fragment);
                         }
                         _ => {}
                     }
@@ -1276,7 +1277,11 @@ impl AnthropicProvider {
                         .and_then(Value::as_u64)
                         .context("Anthropic content block stop is missing its index")?
                         as usize;
-                    open_blocks.remove(&index);
+                    if let Some(OpenBlock::Tool(call_index)) = open_blocks.remove(&index)
+                        && let Some(call) = calls.get_mut(call_index)
+                    {
+                        call.complete = true;
+                    }
                 }
                 "message_stop" => saw_message_stop = true,
                 _ => {}
@@ -3007,7 +3012,8 @@ enum OpenBlock {
 struct PartialToolCall {
     id: String,
     name: String,
-    arguments: String,
+    arguments: ToolCallArgumentsStream,
+    complete: bool,
 }
 
 impl PartialToolCall {
@@ -3015,7 +3021,11 @@ impl PartialToolCall {
         if self.id.is_empty() || self.name.is_empty() {
             bail!("Anthropic returned a tool use without an ID or name");
         }
-        let (input, arguments_error) = parse_tool_call_arguments(&self.arguments);
+        let (input, arguments_error) = if self.complete {
+            self.arguments.finish()
+        } else {
+            (self.arguments.partial(), None)
+        };
         Ok(ToolCall {
             id: self.id,
             name: self.name,

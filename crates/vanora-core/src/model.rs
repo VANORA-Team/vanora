@@ -428,6 +428,455 @@ pub(crate) fn parse_tool_call_arguments(raw: &str) -> (Value, Option<String>) {
     }
 }
 
+/// Incremental preview of one provider's streamed tool arguments.
+///
+/// Pi exposes the parsed object prefix while a tool-call block is still open,
+/// then parses the complete text once the block ends. Keep the raw text private
+/// to the adapter and retain the same distinction between `partial()` and
+/// `finish()` so an interrupted call keeps its useful JSON prefix.
+#[derive(Default)]
+pub(crate) struct ToolCallArgumentsStream {
+    text: String,
+    parser: StreamingJsonParser,
+}
+
+impl ToolCallArgumentsStream {
+    pub(crate) fn append(&mut self, delta: &str) {
+        self.text.push_str(delta);
+        self.parser.append(delta);
+    }
+
+    pub(crate) fn partial(&self) -> Value {
+        match self.parser.snapshot() {
+            Some(Value::Object(object)) => Value::Object(object),
+            _ => Value::Object(Map::new()),
+        }
+    }
+
+    pub(crate) fn finish(self) -> (Value, Option<String>) {
+        parse_tool_call_arguments(&self.text)
+    }
+}
+
+#[derive(Clone)]
+enum StreamJsonSlot {
+    Root,
+    Member(String),
+    Element(usize),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StreamJsonPhase {
+    Key,
+    Colon,
+    Value,
+    Comma,
+}
+
+struct StreamJsonFrame {
+    value: Value,
+    slot: Option<StreamJsonSlot>,
+    key: Option<String>,
+    phase: StreamJsonPhase,
+}
+
+#[derive(Clone)]
+enum StreamJsonStringTarget {
+    Key,
+    Value(Option<StreamJsonSlot>),
+}
+
+struct StreamJsonString {
+    target: StreamJsonStringTarget,
+    value: String,
+    escape: String,
+    high_surrogate: Option<u16>,
+}
+
+#[derive(Default)]
+struct StreamingJsonParser {
+    root: Option<Value>,
+    done: bool,
+    stack: Vec<StreamJsonFrame>,
+    string: Option<StreamJsonString>,
+    scalar: String,
+    scalar_slot: Option<StreamJsonSlot>,
+}
+
+impl StreamingJsonParser {
+    fn append(&mut self, text: &str) {
+        for character in text.chars() {
+            if self.done {
+                break;
+            }
+            if self.string.is_some() {
+                self.read_string_character(character);
+            } else if !self.scalar.is_empty() {
+                if is_stream_json_delimiter(character) {
+                    self.end_scalar();
+                    if !self.done {
+                        self.structural(character);
+                    }
+                } else {
+                    self.scalar.push(character);
+                }
+            } else {
+                self.structural(character);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Option<Value> {
+        let pending = self.pending_value();
+        if self.stack.is_empty() {
+            return pending
+                .filter(|(slot, _)| matches!(slot, StreamJsonSlot::Root))
+                .map(|(_, value)| value)
+                .or_else(|| self.root.clone());
+        }
+
+        let mut child = None;
+        let mut child_slot = None;
+        for (index, frame) in self.stack.iter().enumerate().rev() {
+            let mut copy = frame.value.clone();
+            if index == self.stack.len() - 1
+                && let Some((slot, value)) = pending.clone()
+            {
+                set_stream_json_slot(&mut copy, slot, value);
+            }
+            if let (Some(child_value), Some(slot)) = (child, child_slot.take()) {
+                set_stream_json_slot(&mut copy, slot, child_value);
+            }
+            child = Some(copy);
+            child_slot = frame.slot.clone();
+        }
+        if matches!(child_slot, Some(StreamJsonSlot::Root)) {
+            child
+        } else {
+            self.root.clone()
+        }
+    }
+
+    fn pending_scalar(&self) -> Option<(StreamJsonSlot, Value)> {
+        let slot = self.scalar_slot.clone()?;
+        if self.scalar.encode_utf16().count() > 64 {
+            return None;
+        }
+        pending_stream_json_scalar(&self.scalar).map(|value| (slot, value))
+    }
+
+    fn pending_value(&self) -> Option<(StreamJsonSlot, Value)> {
+        if let Some(string) = self.string.as_ref()
+            && let StreamJsonStringTarget::Value(Some(slot)) = &string.target
+        {
+            return Some((slot.clone(), Value::String(string.value.clone())));
+        }
+        self.pending_scalar()
+    }
+
+    fn structural(&mut self, character: char) {
+        match character {
+            ' ' | '\t' | '\n' | '\r' => {}
+            '"' => self.start_string(),
+            '{' => self.open_container(Value::Object(Map::new()), StreamJsonPhase::Key),
+            '[' => self.open_container(Value::Array(Vec::new()), StreamJsonPhase::Value),
+            '}' | ']' => self.close_container(),
+            ':' => {
+                if let Some(frame) = self.stack.last_mut()
+                    && frame.value.is_object()
+                    && frame.phase == StreamJsonPhase::Colon
+                {
+                    frame.phase = StreamJsonPhase::Value;
+                }
+            }
+            ',' => {
+                if let Some(frame) = self.stack.last_mut() {
+                    frame.phase = if frame.value.is_array() {
+                        StreamJsonPhase::Value
+                    } else {
+                        StreamJsonPhase::Key
+                    };
+                }
+            }
+            other => {
+                self.scalar.push(other);
+                self.scalar_slot = self.value_slot();
+            }
+        }
+    }
+
+    fn value_slot(&self) -> Option<StreamJsonSlot> {
+        let Some(frame) = self.stack.last() else {
+            return self.root.is_none().then_some(StreamJsonSlot::Root);
+        };
+        if let Some(array) = frame.value.as_array() {
+            return Some(StreamJsonSlot::Element(array.len()));
+        }
+        (matches!(frame.phase, StreamJsonPhase::Value | StreamJsonPhase::Colon))
+            .then(|| frame.key.clone().map(StreamJsonSlot::Member))
+            .flatten()
+    }
+
+    fn start_string(&mut self) {
+        let is_key = self.stack.last().is_some_and(|frame| {
+            frame.value.is_object()
+                && matches!(frame.phase, StreamJsonPhase::Key | StreamJsonPhase::Comma)
+        });
+        let target = if is_key {
+            StreamJsonStringTarget::Key
+        } else {
+            let slot = self.value_slot();
+            self.place(slot.clone(), Value::String(String::new()));
+            StreamJsonStringTarget::Value(slot)
+        };
+        self.string = Some(StreamJsonString {
+            target,
+            value: String::new(),
+            escape: String::new(),
+            high_surrogate: None,
+        });
+    }
+
+    fn read_string_character(&mut self, character: char) {
+        let Some(mut string) = self.string.take() else {
+            return;
+        };
+        let mut read_normally = true;
+        if string.escape == "\\" {
+            if let Some(decoded) = stream_json_simple_escape(character) {
+                string.escape.clear();
+                flush_stream_json_surrogate(&mut string);
+                string.value.push(decoded);
+                read_normally = false;
+            } else if character == 'u' {
+                string.escape.push('u');
+                read_normally = false;
+            } else {
+                string.escape.clear();
+                flush_stream_json_surrogate(&mut string);
+                string.value.push('\\');
+            }
+        } else if string.escape.starts_with("\\u") {
+            if character.is_ascii_hexdigit() {
+                string.escape.push(character);
+                if string.escape.len() == 6 {
+                    let unit = u16::from_str_radix(&string.escape[2..], 16).unwrap_or_default();
+                    string.escape.clear();
+                    append_stream_json_utf16(&mut string, unit);
+                    read_normally = false;
+                } else {
+                    read_normally = false;
+                }
+            } else {
+                let literal = std::mem::take(&mut string.escape);
+                flush_stream_json_surrogate(&mut string);
+                string.value.push_str(&literal);
+            }
+        }
+
+        if read_normally {
+            if character == '"' {
+                self.end_string(string);
+                return;
+            }
+            if character == '\\' {
+                string.escape.push('\\');
+            } else {
+                flush_stream_json_surrogate(&mut string);
+                string.value.push(character);
+            }
+        }
+
+        self.string = Some(string);
+    }
+
+    fn end_string(&mut self, mut string: StreamJsonString) {
+        flush_stream_json_surrogate(&mut string);
+        match string.target {
+            StreamJsonStringTarget::Key => {
+                if let Some(frame) = self.stack.last_mut() {
+                    frame.key = Some(string.value);
+                    frame.phase = StreamJsonPhase::Colon;
+                }
+            }
+            StreamJsonStringTarget::Value(slot) => {
+                self.place(slot, Value::String(string.value));
+                self.value_ended();
+            }
+        }
+    }
+
+    fn open_container(&mut self, value: Value, phase: StreamJsonPhase) {
+        let slot = self.value_slot();
+        self.place(slot.clone(), value.clone());
+        self.stack.push(StreamJsonFrame {
+            value,
+            slot,
+            key: None,
+            phase,
+        });
+    }
+
+    fn close_container(&mut self) {
+        let Some(frame) = self.stack.pop() else {
+            return;
+        };
+        self.place(frame.slot, frame.value);
+        self.value_ended();
+    }
+
+    fn end_scalar(&mut self) {
+        let scalar = std::mem::take(&mut self.scalar);
+        let slot = self.scalar_slot.take();
+        if let Some(value) = complete_stream_json_scalar(&scalar) {
+            self.place(slot, value);
+        }
+        self.value_ended();
+    }
+
+    fn value_ended(&mut self) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.phase = StreamJsonPhase::Comma;
+        } else if self.root.is_some() {
+            self.done = true;
+        }
+    }
+
+    fn place(&mut self, slot: Option<StreamJsonSlot>, value: Value) {
+        let Some(slot) = slot else {
+            return;
+        };
+        match slot {
+            StreamJsonSlot::Root => self.root = Some(value),
+            StreamJsonSlot::Member(key) => {
+                if let Some(object) = self
+                    .stack
+                    .last_mut()
+                    .and_then(|frame| frame.value.as_object_mut())
+                {
+                    object.insert(key, value);
+                }
+            }
+            StreamJsonSlot::Element(index) => {
+                if let Some(array) = self
+                    .stack
+                    .last_mut()
+                    .and_then(|frame| frame.value.as_array_mut())
+                {
+                    if index == array.len() {
+                        array.push(value);
+                    } else if index < array.len() {
+                        array[index] = value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn set_stream_json_slot(container: &mut Value, slot: StreamJsonSlot, value: Value) {
+    match slot {
+        StreamJsonSlot::Root => *container = value,
+        StreamJsonSlot::Member(key) => {
+            if let Some(object) = container.as_object_mut() {
+                object.insert(key, value);
+            }
+        }
+        StreamJsonSlot::Element(index) => {
+            if let Some(array) = container.as_array_mut() {
+                if index == array.len() {
+                    array.push(value);
+                } else if index < array.len() {
+                    array[index] = value;
+                }
+            }
+        }
+    }
+}
+
+fn is_stream_json_delimiter(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t' | '\n' | '\r' | ',' | ':' | '{' | '}' | '[' | ']' | '"'
+    )
+}
+
+fn stream_json_simple_escape(character: char) -> Option<char> {
+    match character {
+        '"' => Some('"'),
+        '\\' => Some('\\'),
+        '/' => Some('/'),
+        'b' => Some('\u{0008}'),
+        'f' => Some('\u{000c}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        _ => None,
+    }
+}
+
+fn append_stream_json_utf16(string: &mut StreamJsonString, unit: u16) {
+    if (0xd800..=0xdbff).contains(&unit) {
+        flush_stream_json_surrogate(string);
+        string.high_surrogate = Some(unit);
+    } else if (0xdc00..=0xdfff).contains(&unit) {
+        if let Some(high) = string.high_surrogate.take() {
+            let scalar = 0x1_0000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(unit) - 0xdc00);
+            string
+                .value
+                .push(char::from_u32(scalar).unwrap_or('\u{fffd}'));
+        } else {
+            string.value.push('\u{fffd}');
+        }
+    } else {
+        flush_stream_json_surrogate(string);
+        string
+            .value
+            .push(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'));
+    }
+}
+
+fn flush_stream_json_surrogate(string: &mut StreamJsonString) {
+    if string.high_surrogate.take().is_some() {
+        // Rust strings cannot represent an unpaired UTF-16 surrogate.
+        string.value.push('\u{fffd}');
+    }
+}
+
+fn complete_stream_json_scalar(token: &str) -> Option<Value> {
+    match token {
+        "true" => Some(Value::Bool(true)),
+        "false" => Some(Value::Bool(false)),
+        "null" => Some(Value::Null),
+        _ => serde_json::from_str::<Value>(token)
+            .ok()
+            .filter(Value::is_number),
+    }
+}
+
+fn pending_stream_json_scalar(token: &str) -> Option<Value> {
+    for (literal, value) in [
+        ("true", Value::Bool(true)),
+        ("false", Value::Bool(false)),
+        ("null", Value::Null),
+    ] {
+        if literal.starts_with(token) {
+            return Some(value);
+        }
+    }
+    if let Some(value) = complete_stream_json_scalar(token) {
+        return Some(value);
+    }
+    let exponent = token.find(|character| matches!(character, 'e' | 'E'))?;
+    let (mantissa, exponent) = token.split_at(exponent);
+    if matches!(exponent.get(1..), Some("" | "+" | "-")) {
+        return serde_json::from_str::<Value>(mantissa)
+            .ok()
+            .filter(Value::is_number);
+    }
+    None
+}
+
 /// Validate already-decoded provider arguments against Pi's object-only tool
 /// argument contract.
 pub(crate) fn normalize_tool_call_arguments(value: Value) -> (Value, Option<String>) {
