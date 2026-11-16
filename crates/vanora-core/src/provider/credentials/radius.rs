@@ -84,10 +84,12 @@ pub(super) async fn request_refresh(
         .try_into()
         .context("Radius OAuth refresh expiry is out of range")?;
     let mut token = RefreshedToken::new(access, refresh, expires);
-    if let Some(scope) = payload.get("scope").and_then(Value::as_str) {
-        token
-            .fields
-            .insert("scope".to_owned(), Value::String(scope.to_owned()));
+    if let Some(scope) = payload.get("scope") {
+        token.fields.insert("scope".to_owned(), scope.clone());
+    } else {
+        // Pi returns a fresh OAuth credential, so an omitted optional scope
+        // does not carry forward a value from the credential being refreshed.
+        token.remove_fields.push("scope".to_owned());
     }
     Ok(token)
 }
