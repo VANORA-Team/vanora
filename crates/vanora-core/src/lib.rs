@@ -1362,6 +1362,7 @@ pub struct AgentSession {
     goal: GoalState,
     todos: TodoState,
     codemode_store: codemode::CodeModeStore,
+    session_name: Arc<Mutex<SessionNameState>>,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
     background_subagents: BackgroundSubagentManager,
@@ -1490,11 +1491,53 @@ pub struct SessionReadHandle {
     id: SessionId,
 }
 
+/// Cloneable control for reading and changing one session's display name.
+#[derive(Clone)]
+pub struct SessionNameHandle {
+    state: Arc<Mutex<SessionNameState>>,
+}
+
+#[derive(Default)]
+struct SessionNameState {
+    name: Option<String>,
+    persistence: Option<(SessionStore, SessionId)>,
+}
+
+impl SessionNameHandle {
+    /// Return the current display name, if one is set.
+    pub fn get(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone()
+    }
+
+    /// Set the display name. Empty or whitespace-only names are rejected,
+    /// matching Pi's RPC behavior.
+    pub fn set(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("Session name cannot be empty");
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((store, id)) = &state.persistence {
+            store.set_display_name(*id, name.to_owned())?;
+        }
+        state.name = Some(name.to_owned());
+        Ok(())
+    }
+}
+
 /// A consistent view of the persisted active conversation and complete entry
 /// tree at the time [`SessionReadHandle::load`] read the session file.
 #[derive(Clone, Debug)]
 pub struct SessionReadSnapshot {
     pub session_id: SessionId,
+    pub session_name: Option<String>,
     pub message_count: usize,
     pub stats: SessionStatsSnapshot,
     /// Pi-shaped model information selected on the active branch.
@@ -1826,6 +1869,7 @@ impl SessionReadHandle {
             .collect();
         Ok(SessionReadSnapshot {
             session_id: snapshot.id,
+            session_name: snapshot.display_name().map(str::to_owned),
             message_count: messages.len(),
             stats,
             model,
@@ -1886,6 +1930,7 @@ impl AgentSession {
             goal: GoalState::default(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
+            session_name: Arc::new(Mutex::new(SessionNameState::default())),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
             background_subagents: BackgroundSubagentManager::new(),
@@ -2165,6 +2210,7 @@ impl AgentSession {
         let snapshot = store.create(metadata)?;
         let id = snapshot.id;
         session.persistence = Some(Persistence { store, id });
+        session.sync_session_name_state(None);
         session.persist_current_thinking_selection()?;
         Ok(session)
     }
@@ -2172,6 +2218,7 @@ impl AgentSession {
     /// Resume the active branch of a persistent Vanora conversation.
     pub fn resume(mut config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
+        let session_name = snapshot.display_name().map(str::to_owned);
         let persisted_selection = persisted_thinking_selection(&snapshot)?;
         let requested_selection = config.thinking_selection;
         config.thinking_selection = match requested_selection {
@@ -2192,6 +2239,7 @@ impl AgentSession {
         session.auto_compaction_enabled = settings.auto_compaction_enabled;
         session.auto_retry_enabled = settings.auto_retry_enabled;
         session.persistence = Some(Persistence { store, id });
+        session.sync_session_name_state(session_name);
         if selection_changed {
             session.persist_current_thinking_selection()?;
         }
@@ -2257,6 +2305,7 @@ impl AgentSession {
         self.codemode_store.clear();
         self.session_allowed_tools.clear();
         self.persistence = new_persistence;
+        self.sync_session_name_state(None);
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
 
@@ -2324,6 +2373,7 @@ impl AgentSession {
             }
         };
         let branch = store.create_branch(source_id, fork_at)?;
+        let branch_name = branch.display_name().map(str::to_owned);
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
         let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&branch)?;
@@ -2340,6 +2390,7 @@ impl AgentSession {
             .as_mut()
             .expect("persistent session checked above")
             .id = branch.id;
+        self.sync_session_name_state(branch_name);
         Ok(SessionForkResult {
             session_id: branch.id,
             selected_text,
@@ -2351,6 +2402,40 @@ impl AgentSession {
     /// with a session store.
     pub fn session_id(&self) -> Option<SessionId> {
         self.persistence.as_ref().map(|persistence| persistence.id)
+    }
+
+    /// Return this session's optional display name.
+    pub fn session_name(&self) -> Option<String> {
+        self.session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Set this session's display name and persist it when this session has a
+    /// session store.
+    pub fn set_session_name(&self, name: &str) -> Result<()> {
+        self.session_name_control_handle().set(name)
+    }
+
+    /// Return cloneable control for a frontend that may change the session
+    /// name while the agent is borrowed by an active operation.
+    pub fn session_name_control_handle(&self) -> SessionNameHandle {
+        SessionNameHandle {
+            state: Arc::clone(&self.session_name),
+        }
+    }
+
+    fn sync_session_name_state(&self, name: Option<String>) {
+        let mut state = self
+            .session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.name = name;
+        state.persistence = self
+            .persistence
+            .as_ref()
+            .map(|persistence| (persistence.store.clone(), persistence.id));
     }
 
     /// Return a reader for the latest persisted state, if this is a persistent

@@ -171,10 +171,10 @@ Both grant types may use these commands. `full` also allows the normal session
 control commands and interaction replies, but it does not allow a grant holder
 to create grants or change which session the connection is attached to.
 
-`get_state` includes `sessionId`, `messageCount`, `goal`, `todos`, and
-`isBusy`. For a live session worker, `isBusy` is true while a run or queued
-steering/follow-up work remains, and false when the worker is idle. A
-snapshot-only reader may omit `isBusy`.
+`get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
+`goal`, `todos`, and `isBusy`. For a live session worker, `isBusy` is true while
+a run or queued steering/follow-up work remains, and false when the worker is
+idle. A snapshot-only reader may omit `isBusy`.
 
 ## Forking sessions
 
@@ -214,6 +214,7 @@ The command records are:
   controlling work;
 - `bash` to run one direct shell command while the session is idle, and
   `abort_bash` to stop that command;
+- `set_session_name` to set the display name for the session;
 - `new_session` for replacing the session attached to this connection;
 - `fork` and `clone` for creating a separate branch session;
 - `get_state`, `get_messages`, `get_fork_messages`, `get_entries`, `get_tree`,
@@ -255,6 +256,12 @@ the complete output; it does not create a temporary full-output file. A
 read-only history or state command can run while Bash is active. Other session
 mutations must wait until Bash settles. `abort_bash` is a no-op when no direct
 Bash command is running.
+
+`set_session_name` accepts a `name` string, trims surrounding whitespace, and
+rejects an empty result. It updates the persisted session metadata and is
+available while a prompt, Bash command, or compaction is running. `get_state`
+includes `sessionName` when a name has been set; starting a fresh session clears
+the name, while a fork inherits the copied session metadata.
 
 The TUI displays events from every client on the shared session. It uses
 `runId` to update a local prompt's lifecycle state; if a runtime event arrives

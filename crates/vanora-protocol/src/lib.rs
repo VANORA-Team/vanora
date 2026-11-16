@@ -63,6 +63,8 @@ pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
 pub const COMMAND_BASH: &str = "bash";
 /// Abort a running direct bash command.
 pub const COMMAND_ABORT_BASH: &str = "abort_bash";
+/// Set the current session's display name.
+pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -181,6 +183,11 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    SetSessionName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -269,6 +276,7 @@ impl RpcCommand {
             | Self::AbortRetry { id }
             | Self::Bash { id, .. }
             | Self::AbortBash { id }
+            | Self::SetSessionName { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -300,6 +308,7 @@ impl RpcCommand {
             Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
             Self::Bash { .. } => COMMAND_BASH,
             Self::AbortBash { .. } => COMMAND_ABORT_BASH,
+            Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -420,6 +429,9 @@ pub struct NewSessionResult {
 pub struct RpcSessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Optional display name stored in session metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     /// The configured model selected on the active branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Value>,

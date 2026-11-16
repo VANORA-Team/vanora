@@ -50,8 +50,8 @@ use vanora_core::{
     ImageContent, InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
     PromptBehavior, QueueMode, RetryControlHandle, RunConfig, SessionError, SessionForkPosition,
-    SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionStore,
+    ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -1506,6 +1506,7 @@ fn authorize_rpc_input(
             | RpcCommand::AbortRetry { .. }
             | RpcCommand::Bash { .. }
             | RpcCommand::AbortBash { .. }
+            | RpcCommand::SetSessionName { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -2309,6 +2310,7 @@ async fn run_worker(
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
+    let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
     let interaction_ids = InteractionIdAllocator::new();
     while let Some(request) = commands.recv().await {
@@ -2335,6 +2337,7 @@ async fn run_worker(
                     session_reader.as_ref(),
                     &queue,
                     &bash_control,
+                    &session_name,
                 )
                 .await;
             }
@@ -2364,6 +2367,7 @@ async fn run_worker(
                     &interaction_ids,
                     session_reader.as_ref(),
                     &retry_control,
+                    &session_name,
                 )
                 .await;
             }
@@ -2381,6 +2385,7 @@ async fn run_worker(
                         request.response,
                         &mut commands,
                         session_reader.as_ref(),
+                        &session_name,
                     )
                     .await;
                 } else {
@@ -2409,6 +2414,7 @@ async fn run_bash(
     session_reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
     bash_control: &BashControlHandle,
+    session_name: &SessionNameHandle,
 ) {
     let command_id = id.clone();
     let event_command = command.clone();
@@ -2449,6 +2455,20 @@ async fn run_bash(
                         RpcInputRecord::Command(RpcCommand::AbortBash { id }) => {
                             bash_control.abort_bash();
                             send_response(request.response, RpcResponse::success(id, "abort_bash", None));
+                        }
+                        RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
+                            match session_name.set(&name) {
+                                Ok(()) => send_response(
+                                    request.response,
+                                    RpcResponse::success(id, "set_session_name", None),
+                                ),
+                                Err(error) => send_failure(
+                                    request.response,
+                                    id,
+                                    "set_session_name",
+                                    format!("{error:#}"),
+                                ),
+                            }
                         }
                         RpcInputRecord::Command(command @ (
                             RpcCommand::GetState { .. }
@@ -2498,6 +2518,7 @@ async fn run_compact(
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
     session_reader: Option<&SessionReadHandle>,
+    session_name: &SessionNameHandle,
 ) {
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
@@ -2535,6 +2556,20 @@ async fn run_compact(
                         request.response,
                         RpcResponse::success(id, "abort_bash", None),
                     ),
+                    RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
+                        match session_name.set(&name) {
+                            Ok(()) => send_response(
+                                request.response,
+                                RpcResponse::success(id, "set_session_name", None),
+                            ),
+                            Err(error) => send_failure(
+                                request.response,
+                                id,
+                                "set_session_name",
+                                format!("{error:#}"),
+                            ),
+                        }
+                    }
                     RpcInputRecord::Command(command @ (
                         RpcCommand::GetState { .. }
                         | RpcCommand::GetMessages { .. }
@@ -2755,10 +2790,15 @@ async fn handle_idle_command(
             agent.bash_control_handle().abort_bash();
             Ok(Some(success(id, "abort_bash", None)))
         }
+        RpcCommand::SetSessionName { id, name } => match agent.set_session_name(&name) {
+            Ok(()) => Ok(Some(success(id, "set_session_name", None))),
+            Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
+        },
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                session_name: agent.session_name(),
                 model: Some(agent.model_info().map_err(|error| format!("{error:#}"))?),
                 message_count: agent.message_count(),
                 is_busy: Some(
@@ -2816,6 +2856,7 @@ async fn run_prompt(
     interaction_ids: &InteractionIdAllocator,
     session_reader: Option<&SessionReadHandle>,
     retry_control: &RetryControlHandle,
+    session_name: &SessionNameHandle,
 ) {
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     *write_lock(pending_router) = Arc::clone(&pending);
@@ -2880,6 +2921,7 @@ async fn run_prompt(
                                 &run_id,
                                 session_reader,
                                 retry_control,
+                                session_name,
                                 &mut abort_responses,
                             );
                         }
@@ -2936,6 +2978,7 @@ fn handle_running_command(
     run_id: &str,
     session_reader: Option<&SessionReadHandle>,
     retry_control: &RetryControlHandle,
+    session_name: &SessionNameHandle,
     abort_responses: &mut Vec<(
         Option<String>,
         oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
@@ -3033,6 +3076,10 @@ fn handle_running_command(
         RpcCommand::AbortBash { id } => {
             send_response(response, RpcResponse::success(id, "abort_bash", None));
         }
+        RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
+            Ok(()) => send_response(response, RpcResponse::success(id, "set_session_name", None)),
+            Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
+        },
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             send_response(
@@ -3132,6 +3179,7 @@ fn session_read_response(
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(RpcSessionState {
                     session_id: Some(snapshot.session_id.to_string()),
+                    session_name: snapshot.session_name.clone(),
                     model: snapshot.model,
                     message_count: snapshot.message_count,
                     is_busy: queue.map(|queue| {
