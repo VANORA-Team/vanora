@@ -1967,13 +1967,39 @@ fn format_bedrock_sdk_error(
 }
 
 fn bedrock_error_body(response: &HttpResponse) -> Option<String> {
-    let body = std::str::from_utf8(response.body().bytes()?).ok()?.trim();
+    let body = std::str::from_utf8(response.body().bytes()?)
+        .ok()?
+        .trim_matches(is_ecmascript_whitespace);
     if body.is_empty()
         || matches!(serde_json::from_str::<Value>(body), Ok(Value::Object(object)) if object.is_empty())
     {
         return None;
     }
     Some(truncate_bedrock_error_body(body))
+}
+
+/// Pi trims provider error bodies with JavaScript `String.trim` semantics.
+/// Rust's `str::trim` includes U+0085 and excludes U+FEFF.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn truncate_bedrock_error_body(body: &str) -> String {
