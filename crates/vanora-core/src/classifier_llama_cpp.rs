@@ -12,6 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde::Serialize;
 use serde_json::{Value, json, ser::PrettyFormatter};
@@ -19,8 +20,9 @@ use tokio::sync::OnceCell;
 
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
-    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierStopReason, aborted_result,
-    identity_headers, with_signal,
+    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
+    ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
+    js_ordered_entries,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -55,24 +57,25 @@ impl ClassifierProvider for LlamaCppClassifier {
             // Pi creates the result before making the first request. Keep that
             // timestamp even when the caller aborts midway through a request.
             let timestamp = now_ms();
-            with_signal(options.signal.as_ref(), async {
-                let mut result = empty_result(model);
-                result.timestamp = timestamp;
-                match classify_request(model, context, options).await {
-                    Ok(answers) => result.answers = answers,
-                    Err(message) => {
-                        result.stop_reason = ClassifierStopReason::Error;
-                        result.error_message = Some(message);
+            let mut result = empty_result(model);
+            result.timestamp = timestamp;
+            match classify_request(model, context, options).await {
+                Ok(answers) => result.answers = answers,
+                Err(message) => {
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(ClassifierSignal::is_aborted)
+                    {
+                        let mut result = aborted_result(model);
+                        result.timestamp = timestamp;
+                        return result;
                     }
+                    result.stop_reason = ClassifierStopReason::Error;
+                    result.error_message = Some(message);
                 }
-                result
-            })
-            .await
-            .unwrap_or_else(|| {
-                let mut result = aborted_result(model);
-                result.timestamp = timestamp;
-                result
-            })
+            }
+            result
         })
     }
 }
@@ -89,7 +92,7 @@ async fn classify_request(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-) -> Result<BTreeMap<String, ClassifierAnswer>, String> {
+) -> Result<IndexMap<String, ClassifierAnswer>, String> {
     if model.api != ClassifierApi::LlamaCppClassify {
         return Err(format!(
             "Unsupported classifier API: {}",
@@ -110,7 +113,7 @@ async fn classify_request(
 
     // Validate every question before making any requests, so invalid later
     // questions do not leave a partially completed/billed classification.
-    for id in context.questions.keys() {
+    for (id, _) in js_ordered_entries(context.questions.iter()) {
         render_question(context, id)?;
     }
 
@@ -126,10 +129,10 @@ async fn classify_request(
         options,
     };
 
-    let mut answers = BTreeMap::new();
+    let mut answers = IndexMap::new();
     // Keep request ordering and common prompt prefix identical to pi-ai; the
     // llama-server prompt cache can then reuse the shared prefix per question.
-    for (id, question) in &context.questions {
+    for (id, question) in js_ordered_entries(context.questions.iter()) {
         let answer = classify_question(&request, context, id, question, temperature).await?;
         answers.insert(id.clone(), answer);
     }
@@ -141,7 +144,7 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
         model: model.id.clone(),
-        answers: BTreeMap::new(),
+        answers: IndexMap::new(),
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
@@ -252,7 +255,14 @@ async fn post(
                 if retry_index >= max_retries {
                     return Err(message);
                 }
-                retry_sleep(retry_index, None, request.options.max_retry_delay, &message).await?;
+                retry_sleep(
+                    retry_index,
+                    None,
+                    request.options.max_retry_delay,
+                    &message,
+                    request.options.signal.as_ref(),
+                )
+                .await?;
                 retry_index += 1;
             }
             Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
@@ -279,6 +289,7 @@ async fn post(
             retry_after,
             request.options.max_retry_delay,
             &message,
+            request.options.signal.as_ref(),
         )
         .await?;
         retry_index += 1;
@@ -416,6 +427,7 @@ async fn retry_sleep(
     server_delay: Option<Duration>,
     configured_max_delay: Option<Duration>,
     error_message: &str,
+    signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     let delay = server_delay.unwrap_or_else(|| {
         let seconds = (0.5 * 2_f64.powi(retry_index.min(4) as i32)).min(8.0);
@@ -433,15 +445,24 @@ async fn retry_sleep(
             max_delay.as_secs_f64().ceil()
         ));
     }
-    tokio::time::sleep(delay).await;
-    Ok(())
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err("Request aborted".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
 }
 
 fn render_state(state: &serde_json::Map<String, Value>) -> Result<String, String> {
     let mut output = Vec::new();
     let formatter = PrettyFormatter::with_indent(b" ");
     let mut serializer = serde_json::Serializer::with_formatter(&mut output, formatter);
-    state
+    js_order_classifier_value(Value::Object(state.clone()))
         .serialize(&mut serializer)
         .map_err(|error| format!("serialize {LABEL} classifier state: {error}"))?;
     let output = String::from_utf8(output)
@@ -471,7 +492,10 @@ fn question_labels(question: &ClassifierQuestion) -> Result<(Vec<String>, Vec<St
                     .take(count)
                     .map(|c| c.to_string())
                     .collect(),
-                criteria.keys().cloned().collect(),
+                js_ordered_entries(criteria.iter())
+                    .into_iter()
+                    .map(|(key, _)| key.clone())
+                    .collect(),
             ))
         }
         ClassifierQuestion::Score { criteria, .. } => {
@@ -508,8 +532,8 @@ fn render_task(question: &ClassifierQuestion, labels: Option<&[String]>) -> Stri
     let head = format!("Question: {}", question.instructions());
     match question {
         ClassifierQuestion::Choice { criteria, .. } => {
-            let lines = criteria
-                .iter()
+            let lines = js_ordered_entries(criteria.iter())
+                .into_iter()
                 .enumerate()
                 .map(|(index, (key, description))| {
                     let option = if description.is_empty() {
@@ -567,7 +591,7 @@ fn render_overview(context: &ClassifierContext) -> Result<String, String> {
     } else {
         "Task: answer each of the following questions about the state.".to_owned()
     });
-    for question in context.questions.values() {
+    for (_, question) in js_ordered_entries(context.questions.iter()) {
         sections.push(render_task(question, None));
     }
     Ok(sections.join("\n\n"))

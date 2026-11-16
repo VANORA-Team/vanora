@@ -6,14 +6,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, identity_headers,
-    parse_usage, with_signal,
+    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
+    identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -60,23 +61,26 @@ impl ClassifierProvider for TypesafeSystemOneClassifier {
         // Pi records the result timestamp when classify() is called, before the first await.
         let timestamp = now_ms();
         Box::pin(async move {
-            with_signal(options.signal.as_ref(), async {
-                let mut result = empty_result(model, timestamp);
-                match classify(model, context, options).await {
-                    Ok((answers, usage)) => {
-                        result.answers = answers;
-                        result.usage = usage;
-                    }
-                    Err(error) => {
-                        result.usage = error.usage;
-                        result.stop_reason = ClassifierStopReason::Error;
-                        result.error_message = Some(error.message);
-                    }
+            let mut result = empty_result(model, timestamp);
+            match classify(model, context, options).await {
+                Ok((answers, usage)) => {
+                    result.answers = answers;
+                    result.usage = usage;
                 }
-                result
-            })
-            .await
-            .unwrap_or_else(|| aborted_result(model, timestamp))
+                Err(error) => {
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(ClassifierSignal::is_aborted)
+                    {
+                        return aborted_result(model, timestamp);
+                    }
+                    result.usage = error.usage;
+                    result.stop_reason = ClassifierStopReason::Error;
+                    result.error_message = Some(error.message);
+                }
+            }
+            result
         })
     }
 }
@@ -85,7 +89,7 @@ async fn classify(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-) -> Result<(BTreeMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
     if model.api != ClassifierApi::TypesafeSystemOne {
         return Err(format!("Unsupported classifier API: {}", model.api.as_str()).into());
     }
@@ -131,6 +135,7 @@ async fn classify(
                         max_retries,
                         timeout,
                         options.max_retry_delay,
+                        options.signal.as_ref(),
                     )
                     .await?;
                     continue;
@@ -161,6 +166,7 @@ async fn classify(
             retry_after,
             options.max_retry_delay,
             Some(&provider_error_message),
+            options.signal.as_ref(),
         )
         .await?;
         retry_index += 1;
@@ -191,7 +197,7 @@ fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
         model: model.id.clone(),
-        answers: BTreeMap::new(),
+        answers: IndexMap::new(),
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
@@ -289,7 +295,7 @@ fn make_payload(
     let mut payload = Map::new();
     payload.insert("model".to_owned(), Value::String(model.id.clone()));
     payload.insert("questions".to_owned(), wire_questions(&context.questions)?);
-    let state = Value::Object(context.state.clone());
+    let state = js_order_classifier_value(Value::Object(context.state.clone()));
     if context.images.is_empty() {
         payload.insert("state".to_owned(), state);
         return Ok((Value::Object(payload), false));
@@ -382,9 +388,9 @@ fn validate_image_mime(mime_type: &str, model_id: &str) -> Result<(), String> {
     }
 }
 
-fn wire_questions(questions: &BTreeMap<String, ClassifierQuestion>) -> Result<Value, String> {
+fn wire_questions(questions: &IndexMap<String, ClassifierQuestion>) -> Result<Value, String> {
     let mut wire_questions = Map::new();
-    for (id, question) in questions {
+    for (id, question) in js_ordered_entries(questions.iter()) {
         let mut value = serde_json::to_value(question)
             .map_err(|error| format!("serialize System One question {id}: {error}"))?;
         if matches!(question, ClassifierQuestion::Bool { .. }) {
@@ -398,9 +404,9 @@ fn wire_questions(questions: &BTreeMap<String, ClassifierQuestion>) -> Result<Va
 fn parse_answers(
     response_answers: &Map<String, Value>,
     context: &ClassifierContext,
-) -> Result<BTreeMap<String, ClassifierAnswer>, String> {
-    let mut answers = BTreeMap::new();
-    for (id, question) in &context.questions {
+) -> Result<IndexMap<String, ClassifierAnswer>, String> {
+    let mut answers = IndexMap::new();
+    for (id, question) in js_ordered_entries(context.questions.iter()) {
         let answer = response_answers
             .get(id)
             .and_then(Value::as_object)
@@ -432,20 +438,21 @@ fn parse_answers(
                     .ok_or_else(|| {
                         format!("System One API did not return a choice answer for {id}")
                     })?;
-                let probabilities = answer
+                let probability_values = answer
                     .get("probabilities")
                     .and_then(Value::as_object)
                     .ok_or_else(|| {
                         format!("System One API returned invalid probabilities for {id}")
-                    })?
-                    .iter()
+                    })?;
+                let probabilities = js_ordered_entries(probability_values.iter())
+                    .into_iter()
                     .map(|(key, value)| {
                         Ok((
                             key.clone(),
                             required_number(Some(value), &format!("probability for {id}.{key}"))?,
                         ))
                     })
-                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                    .collect::<Result<IndexMap<_, _>, String>>()?;
                 ClassifierAnswer::Choice {
                     choice: choice.to_owned(),
                     probabilities,
@@ -500,11 +507,12 @@ async fn retry_timed_out_request(
     max_retries: u32,
     timeout: Duration,
     max_retry_delay: Option<Duration>,
+    signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     if *retry_index >= max_retries {
         return Err(format!("Request timed out after {}ms", timeout.as_millis()));
     }
-    pause_before_retry(*retry_index, None, max_retry_delay, None).await?;
+    pause_before_retry(*retry_index, None, max_retry_delay, None, signal).await?;
     *retry_index += 1;
     Ok(())
 }
@@ -642,6 +650,7 @@ async fn pause_before_retry(
     retry_after: Option<Duration>,
     max_retry_delay: Option<Duration>,
     provider_error_message: Option<&str>,
+    signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     let delay = match retry_after {
         Some(delay) => {
@@ -671,8 +680,17 @@ async fn pause_before_retry(
             Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
         }
     };
-    tokio::time::sleep(delay).await;
-    Ok(())
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err("Request aborted".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {

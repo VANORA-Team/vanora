@@ -37,9 +37,10 @@ pub use classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierChoiceQuestion,
     ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,
     ClassifierImage, ClassifierImageInput, ClassifierInputModality, ClassifierModel,
-    ClassifierOptions, ClassifierPayloadHook, ClassifierPayloadHookFuture, ClassifierProvider,
-    ClassifierQuestion, ClassifierResponseHook, ClassifierResponseHookFuture, ClassifierResult,
-    ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage, ClassifierUsageCost,
+    ClassifierOptions, ClassifierOrderedMap, ClassifierPayloadHook, ClassifierPayloadHookFuture,
+    ClassifierProvider, ClassifierQuestion, ClassifierResponseHook, ClassifierResponseHookFuture,
+    ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
+    ClassifierUsageCost,
 };
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{

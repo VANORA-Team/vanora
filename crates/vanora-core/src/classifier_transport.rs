@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, future::Future, time::Duration};
 use reqwest::{Client, Response, header::HeaderMap};
 use serde_json::Value;
 
+use crate::classifier::js_order_classifier_value;
 use crate::{
     ClassifierModel, ClassifierOptions, ClassifierSignal, ProviderHttpMethod, ProviderHttpRequest,
     ProviderResponse,
@@ -84,6 +85,9 @@ pub(crate) async fn prepare_classifier_payload(
         }
     }
 
+    // JavaScript JSON.stringify emits array-index properties numerically before the remaining
+    // string properties, even when a payload hook inserted them in another order.
+    let payload = js_order_classifier_value(payload);
     let body = serde_json::to_vec(&payload).map_err(|error| {
         ClassifierRequestError::new(ClassifierRequestErrorKind::Encode, error.to_string())
     })?;

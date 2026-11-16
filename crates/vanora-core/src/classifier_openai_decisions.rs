@@ -6,13 +6,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierInputModality, ClassifierModel,
-    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult,
-    ClassifierStopReason, aborted_result, identity_headers, parse_usage, with_signal,
+    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
+    ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
+    js_ordered_entries, js_ordered_indexmap, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -37,42 +39,42 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
             let request_timestamp = now_ms();
-            with_signal(options.signal.as_ref(), async {
-                let mut result = empty_result(model);
-                result.timestamp = request_timestamp;
-                match classify_request(model, context, options).await {
-                    Ok(body) => {
-                        if let Some(object) = body.as_object() {
-                            // Keep provider usage even when a later answer validation fails.
-                            result.usage = parse_usage(object.get("usage"), model);
-                            match parse_answers(object.get("answers"), context) {
-                                Ok(answers) => result.answers = answers,
-                                Err(error) => {
-                                    result.stop_reason = ClassifierStopReason::Error;
-                                    result.error_message = Some(error);
-                                }
+            let mut result = empty_result(model);
+            result.timestamp = request_timestamp;
+            match classify_request(model, context, options).await {
+                Ok(body) => {
+                    if let Some(object) = body.as_object() {
+                        // Keep provider usage even when a later answer validation fails.
+                        result.usage = parse_usage(object.get("usage"), model);
+                        match parse_answers(object.get("answers"), context) {
+                            Ok(answers) => result.answers = answers,
+                            Err(error) => {
+                                result.stop_reason = ClassifierStopReason::Error;
+                                result.error_message = Some(error);
                             }
-                        } else {
-                            result.stop_reason = ClassifierStopReason::Error;
-                            result.error_message =
-                                Some(format!("{LABEL} returned an unexpected response"));
                         }
-                    }
-                    Err(error) => {
+                    } else {
                         result.stop_reason = ClassifierStopReason::Error;
-                        result.error_message = Some(error);
+                        result.error_message =
+                            Some(format!("{LABEL} returned an unexpected response"));
                     }
                 }
-                result
-            })
-            .await
-            .unwrap_or_else(|| {
-                let mut result = aborted_result(model);
-                // Pi's adapter catches AbortError and keeps it on the result as an error message.
-                result.timestamp = request_timestamp;
-                result.error_message = Some("Request aborted".to_owned());
-                result
-            })
+                Err(error) => {
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(ClassifierSignal::is_aborted)
+                    {
+                        let mut result = aborted_result(model);
+                        result.timestamp = request_timestamp;
+                        result.error_message = Some("Request aborted".to_owned());
+                        return result;
+                    }
+                    result.stop_reason = ClassifierStopReason::Error;
+                    result.error_message = Some(error);
+                }
+            }
+            result
         })
     }
 }
@@ -133,9 +135,15 @@ async fn classify_request(
                 if retry_index >= max_retries {
                     return Err(message);
                 }
-                pause_before_retry(retry_index, None, options.max_retry_delay, &message)
-                    .await
-                    .map_err(|error| format!("{error}. {message}"))?;
+                pause_before_retry(
+                    retry_index,
+                    None,
+                    options.max_retry_delay,
+                    &message,
+                    options.signal.as_ref(),
+                )
+                .await
+                .map_err(|error| format!("{error}. {message}"))?;
                 retry_index += 1;
                 continue;
             }
@@ -171,6 +179,7 @@ async fn classify_request(
             retry_after,
             options.max_retry_delay,
             &provider_error_message,
+            options.signal.as_ref(),
         )
         .await?;
         retry_index += 1;
@@ -182,7 +191,7 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
         model: model.id.clone(),
-        answers: BTreeMap::new(),
+        answers: IndexMap::new(),
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
@@ -283,8 +292,10 @@ fn remove_header(headers: &mut HeaderMap, name: &str) -> Result<(), String> {
 }
 
 fn wire_input(context: &ClassifierContext) -> Result<Value, String> {
-    let state = serde_json::to_string(&context.state)
-        .map_err(|error| format!("serialize {LABEL} classifier state: {error}"))?;
+    let state = serde_json::to_string(&js_order_classifier_value(Value::Object(
+        context.state.clone(),
+    )))
+    .map_err(|error| format!("serialize {LABEL} classifier state: {error}"))?;
     if context.images.is_empty() {
         return Ok(Value::String(state));
     }
@@ -309,9 +320,9 @@ fn wire_input(context: &ClassifierContext) -> Result<Value, String> {
     }]))
 }
 
-fn wire_questions(questions: &BTreeMap<String, ClassifierQuestion>) -> Vec<Value> {
-    questions
-        .iter()
+fn wire_questions(questions: &IndexMap<String, ClassifierQuestion>) -> Vec<Value> {
+    js_ordered_entries(questions.iter())
+        .into_iter()
         .map(|(name, question)| match question {
             ClassifierQuestion::Bool {
                 instructions,
@@ -344,7 +355,7 @@ fn wire_questions(questions: &BTreeMap<String, ClassifierQuestion>) -> Vec<Value
                 "type": "choice",
                 "name": name,
                 "instructions": instructions,
-                "choices": criteria.iter().map(|(value, description)| {
+                "choices": js_ordered_entries(criteria.iter()).into_iter().map(|(value, description)| {
                     if description.is_empty() {
                         json!({"value": value})
                     } else {
@@ -368,7 +379,7 @@ fn wire_questions(questions: &BTreeMap<String, ClassifierQuestion>) -> Vec<Value
 fn parse_answers(
     value: Option<&Value>,
     context: &ClassifierContext,
-) -> Result<BTreeMap<String, ClassifierAnswer>, String> {
+) -> Result<IndexMap<String, ClassifierAnswer>, String> {
     let values = value
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{LABEL} returned an unexpected response"))?;
@@ -382,8 +393,8 @@ fn parse_answers(
         }
     }
 
-    let mut answers = BTreeMap::new();
-    for (id, question) in &context.questions {
+    let mut answers = IndexMap::new();
+    for (id, question) in js_ordered_entries(context.questions.iter()) {
         let answer = by_name
             .get(id)
             .copied()
@@ -442,11 +453,11 @@ fn parse_answers(
     Ok(answers)
 }
 
-fn choice_probabilities(value: Option<&Value>, id: &str) -> Result<BTreeMap<String, f64>, String> {
+fn choice_probabilities(value: Option<&Value>, id: &str) -> Result<IndexMap<String, f64>, String> {
     let probabilities = value
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{LABEL} returned invalid probabilities for {id}"))?;
-    let mut parsed = BTreeMap::new();
+    let mut parsed = IndexMap::new();
     for entry in probabilities {
         let entry = entry
             .as_object()
@@ -461,7 +472,7 @@ fn choice_probabilities(value: Option<&Value>, id: &str) -> Result<BTreeMap<Stri
         )?;
         parsed.insert(value.to_owned(), probability);
     }
-    Ok(parsed)
+    Ok(js_ordered_indexmap(parsed))
 }
 
 fn required_number(value: Option<&Value>, field: &str) -> Result<f64, String> {
@@ -649,6 +660,7 @@ async fn pause_before_retry(
     retry_after: Option<Duration>,
     max_retry_delay: Option<Duration>,
     provider_error_message: &str,
+    signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
     let delay = match retry_after {
@@ -676,6 +688,15 @@ async fn pause_before_retry(
             Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
         }
     };
-    tokio::time::sleep(delay).await;
-    Ok(())
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err("Request aborted".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
 }

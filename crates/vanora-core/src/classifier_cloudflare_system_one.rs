@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
@@ -13,7 +14,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
     ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
-    aborted_result, identity_headers, parse_usage,
+    aborted_result, identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -85,7 +86,7 @@ async fn classify_request(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-) -> Result<(BTreeMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
     if model.api != ClassifierApi::CloudflareWorkersAiSystemOne {
         return Err(ClassifierError::new(format!(
             "Unsupported classifier API: {}",
@@ -191,7 +192,7 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
         model: model.id.clone(),
-        answers: BTreeMap::new(),
+        answers: IndexMap::new(),
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
@@ -305,7 +306,7 @@ fn make_payload(
 
     let mut input = Map::new();
     input.insert("questions".to_owned(), wire_questions(&context.questions)?);
-    let state = Value::Object(context.state.clone());
+    let state = js_order_classifier_value(Value::Object(context.state.clone()));
     if context.images.is_empty() {
         input.insert("state".to_owned(), state);
     } else {
@@ -405,10 +406,10 @@ fn validate_data_url_image(mime_type: &str, model_id: &str) -> Result<(), Classi
 }
 
 fn wire_questions(
-    questions: &BTreeMap<String, ClassifierQuestion>,
+    questions: &IndexMap<String, ClassifierQuestion>,
 ) -> Result<Value, ClassifierError> {
     let mut wire_questions = Map::new();
-    for (id, question) in questions {
+    for (id, question) in js_ordered_entries(questions.iter()) {
         let mut value = serde_json::to_value(question).map_err(|error| {
             ClassifierError::new(format!("serialize {LABEL} question {id}: {error}"))
         })?;
@@ -492,9 +493,9 @@ fn js_string(value: Option<&Value>) -> String {
 fn parse_answers(
     response_answers: &Map<String, Value>,
     context: &ClassifierContext,
-) -> Result<BTreeMap<String, ClassifierAnswer>, String> {
-    let mut answers = BTreeMap::new();
-    for (id, question) in &context.questions {
+) -> Result<IndexMap<String, ClassifierAnswer>, String> {
+    let mut answers = IndexMap::new();
+    for (id, question) in js_ordered_entries(context.questions.iter()) {
         let answer = response_answers
             .get(id)
             .and_then(Value::as_object)
@@ -520,18 +521,19 @@ fn parse_answers(
                     .get("choice")
                     .and_then(Value::as_str)
                     .ok_or_else(|| format!("{LABEL} did not return a choice answer for {id}"))?;
-                let probabilities = answer
+                let probability_values = answer
                     .get("probabilities")
                     .and_then(Value::as_object)
-                    .ok_or_else(|| format!("{LABEL} returned invalid probabilities for {id}"))?
-                    .iter()
+                    .ok_or_else(|| format!("{LABEL} returned invalid probabilities for {id}"))?;
+                let probabilities = js_ordered_entries(probability_values.iter())
+                    .into_iter()
                     .map(|(key, value)| {
                         Ok((
                             key.clone(),
                             required_number(Some(value), &format!("probability for {id}.{key}"))?,
                         ))
                     })
-                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                    .collect::<Result<IndexMap<_, _>, String>>()?;
                 ClassifierAnswer::Choice {
                     choice: choice.to_owned(),
                     probabilities,

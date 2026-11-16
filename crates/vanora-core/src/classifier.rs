@@ -8,11 +8,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::{ProviderResponse, ProviderTransport};
+
+/// Insertion-preserving map used for classifier objects with JavaScript property-order rules.
+pub type ClassifierOrderedMap<V> = IndexMap<String, V>;
 
 /// A classifier API supported by Pi's current built-in provider catalog.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -145,7 +149,8 @@ pub struct ClassifierImage {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClassifierChoiceQuestion {
     pub instructions: String,
-    pub criteria: BTreeMap<String, String>,
+    #[serde(with = "js_ordered_indexmap_serde")]
+    pub criteria: ClassifierOrderedMap<String>,
 }
 
 /// Describes a numeric score against ordered rubric levels.
@@ -174,7 +179,8 @@ pub enum ClassifierQuestion {
     },
     Choice {
         instructions: String,
-        criteria: BTreeMap<String, String>,
+        #[serde(with = "js_ordered_indexmap_serde")]
+        criteria: ClassifierOrderedMap<String>,
     },
     Score {
         instructions: String,
@@ -187,12 +193,14 @@ pub enum ClassifierQuestion {
 #[serde(rename_all = "camelCase")]
 pub struct ClassifierContext {
     /// JSON object describing the state to evaluate.
+    #[serde(with = "js_ordered_json_object_serde")]
     pub state: Map<String, Value>,
     /// Optional images judged together with the state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ClassifierImage>,
     /// Stable question IDs and their type-specific descriptions.
-    pub questions: BTreeMap<String, ClassifierQuestion>,
+    #[serde(with = "js_ordered_indexmap_serde")]
+    pub questions: ClassifierOrderedMap<ClassifierQuestion>,
 }
 
 /// A typed classifier answer matching its corresponding question.
@@ -204,7 +212,8 @@ pub enum ClassifierAnswer {
     },
     Choice {
         choice: String,
-        probabilities: BTreeMap<String, f64>,
+        #[serde(with = "js_ordered_indexmap_serde")]
+        probabilities: ClassifierOrderedMap<f64>,
         confidence: f64,
     },
     Score {
@@ -229,7 +238,8 @@ pub struct ClassifierResult {
     pub api: ClassifierApi,
     pub provider: String,
     pub model: String,
-    pub answers: BTreeMap<String, ClassifierAnswer>,
+    #[serde(with = "js_ordered_indexmap_serde")]
+    pub answers: ClassifierOrderedMap<ClassifierAnswer>,
     /// Provider-reported token counts with cost estimated from the model catalog, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ClassifierUsage>,
@@ -238,6 +248,120 @@ pub struct ClassifierResult {
     pub error_message: Option<String>,
     /// Unix timestamp in milliseconds.
     pub timestamp: u64,
+}
+
+/// Return object entries in the order produced by JavaScript's `Object.keys`:
+/// array-index keys first in numeric order, followed by other string keys in insertion order.
+pub(crate) fn js_ordered_entries<'a, V>(
+    entries: impl Iterator<Item = (&'a String, &'a V)>,
+) -> Vec<(&'a String, &'a V)> {
+    let mut entries = entries.collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| compare_js_object_keys(left, right));
+    entries
+}
+
+pub(crate) fn js_ordered_indexmap<V>(map: IndexMap<String, V>) -> IndexMap<String, V> {
+    let mut entries = map.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| compare_js_object_keys(left, right));
+    entries.into_iter().collect()
+}
+
+/// Recursively reorder JSON objects to match JavaScript's `JSON.stringify` property order.
+pub(crate) fn js_order_classifier_value(value: Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries = object.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| compare_js_object_keys(left, right));
+            let mut ordered = Map::with_capacity(entries.len());
+            for (key, value) in entries {
+                ordered.insert(key, js_order_classifier_value(value));
+            }
+            Value::Object(ordered)
+        }
+        Value::Array(values) => {
+            Value::Array(values.into_iter().map(js_order_classifier_value).collect())
+        }
+        value => value,
+    }
+}
+
+fn compare_js_object_keys(left: &str, right: &str) -> std::cmp::Ordering {
+    match (js_array_index(left), js_array_index(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn js_array_index(key: &str) -> Option<u32> {
+    if key == "0" {
+        return Some(0);
+    }
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || !matches!(bytes[0], b'1'..=b'9')
+        || !bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    key.parse::<u64>()
+        .ok()
+        .filter(|index| *index <= u64::from(u32::MAX) - 1)
+        .map(|index| index as u32)
+}
+
+mod js_ordered_indexmap_serde {
+    use indexmap::IndexMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+
+    use super::{js_ordered_entries, js_ordered_indexmap};
+
+    pub fn serialize<S, V>(map: &IndexMap<String, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let mut serialized = serializer.serialize_map(Some(map.len()))?;
+        for (key, value) in js_ordered_entries(map.iter()) {
+            serialized.serialize_entry(key, value)?;
+        }
+        serialized.end()
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<IndexMap<String, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let map = IndexMap::<String, V>::deserialize(deserializer)?;
+        Ok(js_ordered_indexmap(map))
+    }
+}
+
+mod js_ordered_json_object_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+    use serde_json::{Map, Value};
+
+    use super::js_order_classifier_value;
+
+    pub fn serialize<S>(object: &Map<String, Value>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        js_order_classifier_value(Value::Object(object.clone())).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match js_order_classifier_value(value) {
+            Value::Object(object) => Ok(object),
+            _ => Err(D::Error::custom("classifier state must be a JSON object")),
+        }
+    }
 }
 
 /// Future returned by a classifier payload hook.
@@ -407,28 +531,13 @@ impl ClassifierClientIdentity {
     }
 }
 
-/// Race an adapter operation against its optional abort signal.
-pub(crate) async fn with_signal<T>(
-    signal: Option<&ClassifierSignal>,
-    operation: impl Future<Output = T>,
-) -> Option<T> {
-    match signal {
-        Some(signal) => tokio::select! {
-            biased;
-            _ = signal.aborted() => None,
-            result = operation => Some(result),
-        },
-        None => Some(operation.await),
-    }
-}
-
 /// Build the common aborted classifier result.
 pub(crate) fn aborted_result(model: &ClassifierModel) -> ClassifierResult {
     ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
         model: model.id.clone(),
-        answers: BTreeMap::new(),
+        answers: IndexMap::new(),
         usage: None,
         stop_reason: ClassifierStopReason::Aborted,
         error_message: None,
