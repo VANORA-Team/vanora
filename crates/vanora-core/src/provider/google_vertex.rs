@@ -562,10 +562,9 @@ fn google_thinking_config(
     }
 
     let Some(requested_level) = options.reasoning else {
-        // Pi's low-level stream API leaves Gemini's provider default untouched
-        // unless thinking was explicitly configured. `streamSimple` passes an
-        // explicit disabled setting when its caller turns reasoning off.
-        return Ok(None);
+        // The agent-facing Pi path uses streamSimple, whose absent reasoning
+        // option is normalized to "off" before reaching this adapter.
+        return disabled_google_thinking_config(model_id, model).map(Some);
     };
 
     let level = clamp_google_thinking_level(model_id, model, requested_level)?;
