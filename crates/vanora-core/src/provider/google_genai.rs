@@ -258,7 +258,12 @@ impl GoogleGenAiProvider {
                 }
             }
 
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            if let Some(reason) = candidate
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+            {
+                validate_google_finish_reason(reason)?;
                 finish_reason = Some(reason.to_owned());
             }
         }
@@ -301,8 +306,8 @@ impl GoogleGenAiProvider {
             | "MALFORMED_FUNCTION_CALL"
             | "UNEXPECTED_TOOL_CALL"
             | "TOO_MANY_TOOL_CALLS"
-            | "NO_IMAGE" => bail!("Google Generative AI stopped with reason {reason:?}"),
-            other => bail!("unknown Google Generative AI finish reason {other:?}"),
+            | "NO_IMAGE" => bail!("Provider stopped with: {reason}"),
+            other => bail!("Unhandled stop reason: {other}"),
         };
         let stop_reason = if stop_reason == "stop" && !calls.is_empty() {
             "toolUse"
@@ -317,6 +322,31 @@ impl GoogleGenAiProvider {
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
         })
+    }
+}
+
+fn validate_google_finish_reason(reason: &str) -> Result<()> {
+    match reason {
+        "STOP"
+        | "MAX_TOKENS"
+        | "CONTINUATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "SAFETY"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION"
+        | "IMAGE_OTHER"
+        | "RECITATION"
+        | "FINISH_REASON_UNSPECIFIED"
+        | "OTHER"
+        | "LANGUAGE"
+        | "MALFORMED_FUNCTION_CALL"
+        | "UNEXPECTED_TOOL_CALL"
+        | "TOO_MANY_TOOL_CALLS"
+        | "NO_IMAGE" => Ok(()),
+        other => bail!("Unhandled stop reason: {other}"),
     }
 }
 
@@ -1801,11 +1831,7 @@ fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
         total_tokens: value
             .get("totalTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                prompt_tokens
-                    .saturating_add(candidate_tokens)
-                    .saturating_add(thought_tokens)
-            }),
+            .unwrap_or_default(),
     })
 }
 
