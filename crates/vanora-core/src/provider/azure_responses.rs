@@ -403,20 +403,21 @@ impl AzureOpenAiResponsesProvider {
                             .get_mut(&index)
                             .filter(|partial| partial.is_custom && !partial.name.is_empty())
                         {
-                            let final_input =
-                                payload.get("input").and_then(Value::as_str).context(
-                                    "Azure Responses completed custom tool input is missing",
-                                )?;
+                            let final_input = match payload.get("input") {
+                                Some(Value::String(input)) => Some(input.as_str()),
+                                None => None,
+                                Some(other) => bail!(
+                                    "Azure Responses completed custom tool input must be a string, got {other}"
+                                ),
+                            };
                             let input_property = grammar_tool_input_properties
                                 .get(&partial.name)
                                 .map(String::as_str)
                                 .unwrap_or("input");
                             let buffer = partial.grammar_input.get_or_insert_default();
-                            if let Some(json_delta) = close_grammar_tool_input_json(
-                                buffer,
-                                input_property,
-                                Some(final_input),
-                            )? {
+                            if let Some(json_delta) =
+                                close_grammar_tool_input_json(buffer, input_property, final_input)?
+                            {
                                 partial.arguments.push_str(&json_delta);
                             }
                         }
@@ -891,7 +892,7 @@ fn azure_retry_delay(
                 requested_seconds.to_string()
             };
             bail!(
-                "server requested {}s retry delay (max: {}s)",
+                "Server requested {}s retry delay (max: {}s).",
                 requested_seconds,
                 max_delay_ms.div_ceil(1000)
             );
