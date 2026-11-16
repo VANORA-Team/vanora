@@ -18,8 +18,8 @@ use crate::{
     ProviderUsage, ProviderUsageCost, StandardUserAgent, StrictSampling, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessage, PiAssistantMessageDiagnostic,
-        PiMessage, PiStopReason, PiTextContent, PiThinkingContent, PiToolCall, ToolCall, ToolSpec,
-        normalize_tool_call_arguments, parse_tool_call_arguments,
+        PiDiagnosticErrorInfo, PiMessage, PiStopReason, PiTextContent, PiThinkingContent,
+        PiToolCall, ToolCall, ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
     },
     provider::SecretString,
 };
@@ -218,30 +218,13 @@ impl PiMessagesProvider {
             let body = response
                 .read_all_body(request_options.signal.as_ref())
                 .await?;
-            let reason = reqwest::StatusCode::from_u16(response_metadata.status)
-                .ok()
-                .and_then(|status| status.canonical_reason().map(str::to_owned))
-                .unwrap_or_default();
-            let parsed = serde_json::from_str::<Value>(&body).ok();
-            let error = parsed
-                .as_ref()
-                .and_then(|value| value.get("error"))
-                .and_then(Value::as_object);
-            let message = error
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or(&body);
-            let code = error
-                .and_then(|error| error.get("code"))
-                .and_then(Value::as_str);
-            let code_suffix = code
-                .filter(|code| !code.is_empty())
-                .map(|code| format!(" ({code})"))
-                .unwrap_or_default();
-            bail!(
-                "{} {reason}: {message}{code_suffix}",
-                response_metadata.status
-            );
+            return Ok(pi_messages_http_error(
+                &self.provider,
+                &self.model,
+                &endpoint,
+                &response_metadata,
+                &body,
+            ));
         }
 
         let mut text_blocks = BTreeMap::<usize, String>::new();
@@ -547,6 +530,87 @@ impl PiMessagesProvider {
             diagnostics,
             ..Completion::default()
         })
+    }
+}
+
+fn pi_messages_http_error(
+    provider: &str,
+    model: &str,
+    endpoint: &str,
+    response: &ProviderResponse,
+    body: &str,
+) -> Completion {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let error = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_object);
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(body);
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str);
+    let status_text = response
+        .status_text
+        .as_deref()
+        .or_else(|| {
+            reqwest::StatusCode::from_u16(response.status)
+                .ok()
+                .and_then(|status| status.canonical_reason())
+        })
+        .unwrap_or_default();
+    let code_suffix = code
+        .filter(|code| !code.is_empty())
+        .map(|code| format!(" ({code})"))
+        .unwrap_or_default();
+    let error_message = format!("{} {status_text}: {message}{code_suffix}", response.status);
+
+    let mut diagnostic_details = json!({
+        "version": 1,
+        "provider": provider,
+        "model": model,
+        "url": endpoint,
+        "status": response.status,
+        "statusText": status_text,
+        "timestampMs": unix_time_ms()
+    });
+    if let Some(error) = error {
+        diagnostic_details["error"] = Value::Object(error.clone());
+    } else {
+        diagnostic_details["body"] = json!(truncate_pi_messages_diagnostic_body(body));
+    }
+
+    let diagnostic = PiAssistantMessageDiagnostic {
+        r#type: "pi_messages_response_failure".to_owned(),
+        timestamp: unix_time_ms(),
+        error: Some(PiDiagnosticErrorInfo {
+            name: Some("PiMessagesResponseError".to_owned()),
+            message: error_message.clone(),
+            stack: None,
+            code: code.map(|code| Value::String(code.to_owned())),
+        }),
+        details: diagnostic_details.as_object().cloned(),
+    };
+
+    Completion {
+        stop_reason: Some("error".to_owned()),
+        error_message: Some(error_message),
+        diagnostics: vec![diagnostic],
+        ..Completion::default()
+    }
+}
+
+fn truncate_pi_messages_diagnostic_body(body: &str) -> String {
+    let mut units = body.encode_utf16();
+    let prefix = units.by_ref().take(8192).collect::<Vec<_>>();
+    if units.next().is_none() {
+        body.to_owned()
+    } else {
+        let mut truncated = String::from_utf16_lossy(&prefix);
+        truncated.push('…');
+        truncated
     }
 }
 
