@@ -70,8 +70,10 @@ pub struct ProviderSpec {
     /// Supported chat APIs in Pi's declaration order. A single API is the default;
     /// multi-API providers select the API per model or require an explicit choice.
     pub chat_apis: &'static [ChatApi],
-    /// Environment variables used by Pi's API-key discovery, excluding ambient
-    /// credentials and provider OAuth flows.
+    /// Environment variables recognized by Pi's API-key discovery, plus direct
+    /// bearer-token values the Rust adapter passes to requests. The Bedrock
+    /// bearer token is listed here; other ambient sources such as AWS profiles,
+    /// IAM credentials, and Google ADC, along with provider OAuth flows, are not.
     pub api_key_env: &'static [&'static str],
     pub classifier_apis: &'static [&'static str],
     pub image_apis: &'static [&'static str],
