@@ -1,7 +1,7 @@
 //! Native Pi Messages streaming adapter, used by Radius and compatible gateways.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,13 +13,13 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    ProviderUsageCost, StandardUserAgent, UserAgentMode,
+    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, ProviderUsageCost, StandardUserAgent, StrictSampling, UserAgentMode,
     model::{
-        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessage, PiAssistantMessageDiagnostic,
+        PiStopReason, PiTextContent, PiThinkingContent, PiToolCall, ToolCall, ToolSpec,
+        normalize_tool_call_arguments, parse_tool_call_arguments,
     },
     provider::SecretString,
 };
@@ -54,7 +54,7 @@ impl PiMessagesProvider {
             bail!("No API key provided for provider \"{}\"", self.provider);
         }
 
-        let context = pi_context(messages, system, tools, &self.provider, &self.model);
+        let context = pi_context(messages, system, tools, &self.provider, &self.model)?;
         let mut endpoint_url =
             reqwest::Url::parse(&format!("{}/messages", self.base_url.trim_end_matches('/')))
                 .context("invalid Pi Messages endpoint URL")?;
@@ -790,17 +790,8 @@ fn pi_context(
     tools: &[ToolSpec],
     provider: &str,
     model: &str,
-) -> Value {
-    let tool_definitions = tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema
-            })
-        })
-        .collect::<Vec<_>>();
+) -> Result<Value> {
+    let tool_definitions = tools.iter().map(pi_tool_definition).collect::<Vec<_>>();
     let mut transcript = Vec::new();
     if !system.is_empty() || !tool_definitions.is_empty() {
         let mut initial_system = json!({
@@ -814,15 +805,29 @@ fn pi_context(
         transcript.push(initial_system);
     }
     let mut tool_names = BTreeMap::<String, String>::new();
+    let mut pending_tool_calls = Vec::<(String, String)>::new();
+    let mut existing_tool_result_ids = BTreeSet::<String>::new();
 
     for message in messages {
         match message {
-            Message::User(content) => transcript.push(json!({
-                "role": "user",
-                "content": content,
-                "timestamp": 0
-            })),
+            Message::User(content) => {
+                close_pending_tool_calls(
+                    &mut transcript,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                transcript.push(json!({
+                    "role": "user",
+                    "content": content,
+                    "timestamp": 0
+                }));
+            }
             Message::UserWithImages { text, images } => {
+                close_pending_tool_calls(
+                    &mut transcript,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
                 let content = if images.is_empty() {
                     json!(text)
                 } else {
@@ -851,68 +856,247 @@ fn pi_context(
                 usage,
                 stop_reason,
                 response_id,
-                ..
+                replay,
             } => {
-                let mut content = Vec::new();
-                if !text.is_empty() {
-                    content.push(json!({"type": "text", "text": text}));
-                }
-                for call in tool_calls {
-                    tool_names.insert(call.id.clone(), call.name.clone());
-                    content.push(json!({
-                        "type": "toolCall",
-                        "id": call.id,
-                        "name": call.name,
-                        "arguments": call.input
-                    }));
-                }
-                let usage = usage.as_ref().map_or_else(empty_usage, |usage| {
-                    let mut value = json!({
-                        "input": usage.input_tokens,
-                        "output": usage.output_tokens,
-                        "cacheRead": usage.cache_read_tokens,
-                        "cacheWrite": usage.cache_write_tokens,
-                        "totalTokens": usage.total_tokens,
-                        "cost": pi_cost_value(usage.cost.as_ref())
-                    });
-                    if let Some(tokens) = usage.cache_write_1h_tokens {
-                        value["cacheWrite1h"] = json!(tokens);
+                close_pending_tool_calls(
+                    &mut transcript,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+
+                let (assistant, assistant_stop_reason, calls) = match replay {
+                    Some(replay) => {
+                        let assistant = replay_message_value(replay, provider, model)?;
+                        let calls = replay_tool_calls(replay);
+                        (assistant, stop_reason_value(replay.stop_reason), calls)
                     }
-                    if let Some(tokens) = usage.reasoning_tokens {
-                        value["reasoning"] = json!(tokens);
+                    None => {
+                        let assistant = legacy_assistant_value(
+                            text,
+                            tool_calls,
+                            usage.as_ref(),
+                            stop_reason.as_deref(),
+                            response_id.as_deref(),
+                            provider,
+                            model,
+                        );
+                        let calls = tool_calls
+                            .iter()
+                            .map(|call| (call.id.clone(), call.name.clone()))
+                            .collect();
+                        (
+                            assistant,
+                            stop_reason
+                                .as_deref()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    if tool_calls.is_empty() {
+                                        "stop".to_owned()
+                                    } else {
+                                        "toolUse".to_owned()
+                                    }
+                                }),
+                            calls,
+                        )
                     }
-                    value
-                });
-                let mut assistant = json!({
-                    "role": "assistant",
-                    "content": content,
-                    "api": "pi-messages",
-                    "provider": provider,
-                    "model": model,
-                    "usage": usage,
-                    "stopReason": stop_reason.as_deref().unwrap_or(if tool_calls.is_empty() { "stop" } else { "toolUse" }),
-                    "timestamp": 0
-                });
-                if let Some(response_id) = response_id {
-                    assistant["responseId"] = json!(response_id);
+                };
+
+                // Pi's transformMessages excludes incomplete failed turns before they
+                // are sent back as conversation history.
+                if matches!(assistant_stop_reason.as_str(), "error" | "aborted") {
+                    continue;
                 }
+
+                for (id, name) in &calls {
+                    tool_names.insert(id.clone(), name.clone());
+                }
+                pending_tool_calls = calls;
+                existing_tool_result_ids.clear();
                 transcript.push(assistant);
             }
             Message::ToolResult {
                 id,
                 content,
                 is_error,
-            } => transcript.push(json!({
-                "role": "toolResult",
-                "toolCallId": id,
-                "toolName": tool_names.get(id).cloned().unwrap_or_default(),
-                "content": [{"type": "text", "text": content}],
-                "isError": is_error,
-                "timestamp": 0
-            })),
+            } => {
+                existing_tool_result_ids.insert(id.clone());
+                transcript.push(json!({
+                    "role": "toolResult",
+                    "toolCallId": id,
+                    "toolName": tool_names.get(id).cloned().unwrap_or_default(),
+                    "content": [{"type": "text", "text": content}],
+                    "isError": is_error,
+                    "timestamp": 0
+                }));
+            }
         }
     }
-    json!({"messages": transcript})
+    close_pending_tool_calls(
+        &mut transcript,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+    );
+    Ok(json!({"messages": transcript}))
+}
+
+fn pi_tool_definition(tool: &ToolSpec) -> Value {
+    let mut definition = json!({
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.input_schema
+    });
+    match tool.constrained_sampling.as_ref() {
+        Some(ConstrainedSampling::JsonSchema { strict }) => {
+            definition["constrainedSampling"] = json!({
+                "type": "json_schema",
+                "strict": match strict {
+                    StrictSampling::Prefer => "prefer",
+                    StrictSampling::Require => "require",
+                }
+            });
+        }
+        Some(ConstrainedSampling::Grammar {
+            openai_lark,
+            openai_regex,
+        }) => {
+            let mut variants = serde_json::Map::new();
+            if let Some(lark) = openai_lark {
+                variants.insert("openai_lark".to_owned(), json!(lark));
+            }
+            if let Some(regex) = openai_regex {
+                variants.insert("openai_regex".to_owned(), json!(regex));
+            }
+            definition["constrainedSampling"] = json!({
+                "type": "grammar",
+                "variants": variants
+            });
+        }
+        None => {}
+    }
+    definition
+}
+
+fn replay_message_value(replay: &PiAssistantMessage, provider: &str, model: &str) -> Result<Value> {
+    let same_source =
+        replay.provider == provider && replay.api == "pi-messages" && replay.model == model;
+    let mut replay = replay.clone();
+    if !same_source {
+        replay.content = replay
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                PiAssistantContent::Text(mut text) => {
+                    text.text_signature = None;
+                    Some(PiAssistantContent::Text(text))
+                }
+                PiAssistantContent::Thinking(_) => None,
+                PiAssistantContent::ToolCall(mut call) => {
+                    call.thought_signature = None;
+                    Some(PiAssistantContent::ToolCall(call))
+                }
+            })
+            .collect();
+    }
+    serde_json::to_value(replay).context("encode Pi Messages assistant replay")
+}
+
+fn replay_tool_calls(replay: &PiAssistantMessage) -> Vec<(String, String)> {
+    replay
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            PiAssistantContent::ToolCall(call) => Some((call.id.clone(), call.name.clone())),
+            PiAssistantContent::Text(_) | PiAssistantContent::Thinking(_) => None,
+        })
+        .collect()
+}
+
+fn stop_reason_value(reason: PiStopReason) -> String {
+    match reason {
+        PiStopReason::Pending => "pending",
+        PiStopReason::Stop => "stop",
+        PiStopReason::Length => "length",
+        PiStopReason::ToolUse => "toolUse",
+        PiStopReason::Error => "error",
+        PiStopReason::Aborted => "aborted",
+        PiStopReason::Deferred => "deferred",
+    }
+    .to_owned()
+}
+
+fn legacy_assistant_value(
+    text: &str,
+    tool_calls: &[ToolCall],
+    usage: Option<&ProviderUsage>,
+    stop_reason: Option<&str>,
+    response_id: Option<&str>,
+    provider: &str,
+    model: &str,
+) -> Value {
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    for call in tool_calls {
+        content.push(json!({
+            "type": "toolCall",
+            "id": call.id,
+            "name": call.name,
+            "arguments": call.input
+        }));
+    }
+    let usage = usage.map_or_else(empty_usage, |usage| {
+        let mut value = json!({
+            "input": usage.input_tokens,
+            "output": usage.output_tokens,
+            "cacheRead": usage.cache_read_tokens,
+            "cacheWrite": usage.cache_write_tokens,
+            "totalTokens": usage.total_tokens,
+            "cost": pi_cost_value(usage.cost.as_ref())
+        });
+        if let Some(tokens) = usage.cache_write_1h_tokens {
+            value["cacheWrite1h"] = json!(tokens);
+        }
+        if let Some(tokens) = usage.reasoning_tokens {
+            value["reasoning"] = json!(tokens);
+        }
+        value
+    });
+    let mut assistant = json!({
+        "role": "assistant",
+        "content": content,
+        "api": "pi-messages",
+        "provider": provider,
+        "model": model,
+        "usage": usage,
+        "stopReason": stop_reason.unwrap_or(if tool_calls.is_empty() { "stop" } else { "toolUse" }),
+        "timestamp": 0
+    });
+    if let Some(response_id) = response_id {
+        assistant["responseId"] = json!(response_id);
+    }
+    assistant
+}
+
+fn close_pending_tool_calls(
+    transcript: &mut Vec<Value>,
+    pending_tool_calls: &mut Vec<(String, String)>,
+    existing_tool_result_ids: &mut BTreeSet<String>,
+) {
+    for (id, name) in pending_tool_calls.drain(..) {
+        if existing_tool_result_ids.contains(&id) {
+            continue;
+        }
+        transcript.push(json!({
+            "role": "toolResult",
+            "toolCallId": id,
+            "toolName": name,
+            "content": [{"type": "text", "text": "No result provided"}],
+            "isError": true,
+            "timestamp": unix_time_ms()
+        }));
+    }
+    existing_tool_result_ids.clear();
 }
 
 fn empty_usage() -> Value {
