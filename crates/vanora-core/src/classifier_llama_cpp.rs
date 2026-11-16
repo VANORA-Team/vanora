@@ -228,9 +228,9 @@ async fn post(
     let mut retry_index = 0;
 
     loop {
-        // Pi's retryProviderRequest retries HTTP errors that carry status and
-        // headers. Fetch failures, timeouts, and response decoding failures do
-        // not carry that shape and are returned immediately.
+        // Pi retries HTTP errors and its explicit timeout errors. Ordinary
+        // fetch failures and response decoding errors lack the provider-error
+        // shape and are returned immediately.
         let error = match post_classifier_json(
             &request.client,
             LABEL,
@@ -243,6 +243,18 @@ async fn post(
         .await
         {
             Ok(body) => return Ok(body),
+            // Pi's timeout error carries an undefined status and headers, which
+            // the shared provider retry policy treats as retryable. Its other
+            // fetch/decoding failures have no provider-error shape and fail at
+            // once, so keep those distinct from explicit request timeouts.
+            Err(error) if error.kind == ClassifierRequestErrorKind::Timeout => {
+                let message = error.message;
+                if retry_index >= max_retries {
+                    return Err(message);
+                }
+                retry_sleep(retry_index, None, request.options.max_retry_delay, &message).await?;
+                retry_index += 1;
+            }
             Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
             Err(error) => return Err(error.message),
         };
