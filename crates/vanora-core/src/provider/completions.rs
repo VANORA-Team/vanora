@@ -525,7 +525,9 @@ impl OpenAiCompletionsProvider {
         let mut event_stream = CompletionsSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
             if event == "[DONE]" {
-                continue;
+                // The pinned OpenAI SDK ends iteration at the completion
+                // sentinel and ignores any frames the server sends afterward.
+                break;
             }
 
             let payload: Value = serde_json::from_str(&event)
