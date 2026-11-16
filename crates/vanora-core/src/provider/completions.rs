@@ -520,7 +520,9 @@ impl OpenAiCompletionsProvider {
         let mut text = String::new();
         let mut streamed_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
-        let mut usage = None;
+        // Pi starts every assistant message with a zeroed usage record and
+        // replaces it only when the provider emits usage data.
+        let mut usage = Some(ProviderUsage::default());
         let mut response_id = None;
         let mut event_stream = CompletionsSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -536,10 +538,7 @@ impl OpenAiCompletionsProvider {
                 hook(&payload, &call_context).await?;
             }
             if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
-                bail!(
-                    "OpenAI Chat Completions stream error: {}",
-                    provider_error_message(error)
-                );
+                bail!("{}", provider_error_message(error));
             }
             let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
             if let Some(reported_usage) = payload.get("usage").and_then(parse_chat_usage) {
@@ -732,6 +731,22 @@ impl CompletionsResponse {
             None => next.await,
         }
     }
+
+    async fn read_body_text(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk(signal).await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+struct CompletionsRetryDelay {
+    delay: Duration,
+    requested_ms: Option<f64>,
 }
 
 async fn send_completions_request(
@@ -824,11 +839,26 @@ async fn send_completions_request(
         };
 
         match attempt {
-            Ok(response) => {
+            Ok(mut response) => {
                 if is_retryable_completions_response(&response) && retry_index < max_retries {
-                    let delay = completions_retry_delay(&response, retry_index, options)?;
+                    let retry_delay = completions_retry_delay(&response, retry_index);
+                    if let Some(requested_ms) = retry_delay.requested_ms {
+                        let max_delay_ms = options
+                            .max_retry_delay_ms
+                            .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
+                        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+                            let status = response.status();
+                            let body = response.read_body_text(options.signal.as_ref()).await?;
+                            let provider_error = format_completions_http_error(status, &body);
+                            bail!(
+                                "Server requested {}s retry delay (max: {}s). {provider_error}",
+                                (requested_ms / 1000.0).ceil() as u64,
+                                max_delay_ms.div_ceil(1000)
+                            );
+                        }
+                    }
                     retry_index += 1;
-                    sleep_completions_retry(delay, options.signal.as_ref()).await?;
+                    sleep_completions_retry(retry_delay.delay, options.signal.as_ref()).await?;
                     continue;
                 }
                 return Ok(response);
@@ -845,6 +875,11 @@ async fn send_completions_request(
 }
 
 fn is_retryable_completions_response(response: &CompletionsResponse) -> bool {
+    // The OpenAI SDK only retries API errors. A successful response remains
+    // successful even if a proxy adds an x-should-retry header.
+    if (200..300).contains(&response.status()) {
+        return false;
+    }
     match response.header("x-should-retry").as_deref() {
         Some("true") => true,
         Some("false") => false,
@@ -855,8 +890,7 @@ fn is_retryable_completions_response(response: &CompletionsResponse) -> bool {
 fn completions_retry_delay(
     response: &CompletionsResponse,
     retry_index: u32,
-    options: &ProviderRequestOptions,
-) -> Result<Duration> {
+) -> CompletionsRetryDelay {
     let requested_ms = response
         .header("retry-after-ms")
         .and_then(|value| parse_float_prefix(&value))
@@ -872,19 +906,16 @@ fn completions_retry_delay(
             })
         });
     if let Some(requested_ms) = requested_ms {
-        let max_delay_ms = options
-            .max_retry_delay_ms
-            .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
-        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
-            bail!(
-                "server requested {}s retry delay (max: {}s)",
-                (requested_ms / 1000.0).ceil() as u64,
-                max_delay_ms.div_ceil(1000)
-            );
+        CompletionsRetryDelay {
+            delay: Duration::from_millis(requested_ms.max(0.0).ceil() as u64),
+            requested_ms: Some(requested_ms),
         }
-        return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
+    } else {
+        CompletionsRetryDelay {
+            delay: completions_backoff_delay(retry_index),
+            requested_ms: None,
+        }
     }
-    Ok(completions_backoff_delay(retry_index))
 }
 
 fn completions_backoff_delay(retry_index: u32) -> Duration {
@@ -2532,39 +2563,20 @@ async fn check_completions_response(
         return Ok(response);
     }
     let status = response.status();
-    let mut body = Vec::new();
-    while let Some(chunk) = response.next_chunk(signal).await? {
-        body.extend_from_slice(&chunk);
-    }
-    let body = String::from_utf8_lossy(&body).into_owned();
-    let status = reqwest::StatusCode::from_u16(status)
-        .map(|status| status.to_string())
-        .unwrap_or_else(|_| status.to_string());
-    let detail = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .filter(|error| !error.is_null())
-                .or_else(|| value.get("message").filter(|message| !message.is_null()))
-                .map(provider_error_message)
-        })
-        .filter(|message| !message.is_empty())
-        .unwrap_or(body);
-    bail!("OpenAI Chat Completions request failed with HTTP {status}: {detail}")
+    let body = response.read_body_text(signal).await?;
+    bail!("{}", format_completions_http_error(status, &body))
 }
 
 fn provider_error_message(error: &Value) -> String {
     let mut message = if let Some(message) = error.as_str() {
         message.to_owned()
-    } else if let Some(message) = error.get("message").and_then(Value::as_str) {
-        let kind = error
-            .get("type")
-            .and_then(Value::as_str)
-            .or_else(|| error.get("code").and_then(Value::as_str));
-        match kind {
-            Some(kind) if !kind.is_empty() => format!("{message} ({kind})"),
-            _ => message.to_owned(),
+    } else if let Some(message) = error
+        .get("message")
+        .filter(|message| is_truthy_json(message))
+    {
+        match message {
+            Value::String(message) => message.clone(),
+            message => message.to_string(),
         }
     } else {
         error.to_string()
@@ -2579,6 +2591,73 @@ fn provider_error_message(error: &Value) -> String {
         message.push_str(raw);
     }
     message
+}
+
+fn format_completions_http_error(status: u16, body: &str) -> String {
+    let body = body.trim();
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let fallback_message = parsed
+        .as_ref()
+        .filter(|value| !is_truthy_json(value))
+        .map(|_| body)
+        .or_else(|| parsed.is_none().then_some(body))
+        .filter(|message| !message.is_empty());
+    let sdk_error = parsed.as_ref().and_then(|value| match value {
+        Value::Object(object) if object.get("error").is_none_or(Value::is_null) => {
+            Some(value.clone())
+        }
+        Value::Object(object) => object.get("error").cloned(),
+        Value::Array(_) => Some(value.clone()),
+        _ => None,
+    });
+    let sdk_message = sdk_error
+        .as_ref()
+        .and_then(|error| match error {
+            Value::Object(object) => object
+                .get("message")
+                .filter(|message| is_truthy_json(message))
+                .map(|message| match message {
+                    Value::String(message) => message.clone(),
+                    message => message.to_string(),
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            sdk_error
+                .as_ref()
+                .filter(|error| is_truthy_json(error))
+                .map(Value::to_string)
+        })
+        .or_else(|| fallback_message.map(str::to_owned));
+    let sdk_message = match sdk_message {
+        Some(message) if !message.is_empty() => format!("{status} {message}"),
+        _ => format!("{status} status code (no body)"),
+    };
+    let extracted_body = sdk_error
+        .as_ref()
+        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
+        .map(Value::to_string)
+        .map(|body| truncate_completions_error_body(&body));
+    match extracted_body.as_deref() {
+        Some(extracted_body) if !sdk_message.contains(extracted_body) => {
+            format!("{status}: {extracted_body}")
+        }
+        _ => sdk_message,
+    }
+}
+
+fn truncate_completions_error_body(body: &str) -> String {
+    let body = body.trim();
+    let utf16 = body.encode_utf16().collect::<Vec<_>>();
+    if utf16.len() > 4_000 {
+        format!(
+            "{}... [truncated {} chars]",
+            String::from_utf16_lossy(&utf16[..4_000]),
+            utf16.len() - 4_000
+        )
+    } else {
+        body.to_owned()
+    }
 }
 
 fn parse_chat_usage(value: &Value) -> Option<ProviderUsage> {
