@@ -6,6 +6,7 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     future::Future,
     pin::Pin,
     sync::{
@@ -485,6 +486,82 @@ pub async fn generate_images(
     }
 
     result
+}
+
+/// Generate images using the same provider credential sources as Pi's
+/// `Models.generateImages`: an explicit request key, Pi's stored provider
+/// credential, then the provider's declared environment variables.
+///
+/// [`generate_images`] remains the low-level adapter entry point and accepts
+/// credentials only through [`ImagesOptions::api_key`]. This helper provides
+/// the higher-level credential resolution Pi performs before dispatching to
+/// that adapter.
+pub async fn generate_images_with_pi_credentials(
+    model: &ImagesModel,
+    context: &ImagesContext,
+    options: &ImagesOptions,
+) -> AssistantImages {
+    if options.api_key.is_some() {
+        return generate_images(model, context, options).await;
+    }
+
+    if options
+        .cancellation
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        let mut result = AssistantImages::new(model);
+        result.abort();
+        return result;
+    }
+
+    // Resolve only providers that advertise this image API, matching Pi's
+    // provider lookup before it resolves authentication.
+    let provider = crate::all_providers().iter().find(|provider| {
+        provider.id == model.provider && provider.image_apis.contains(&model.api.as_str())
+    });
+    let Some(provider) = provider else {
+        let mut result = AssistantImages::new(model);
+        result.fail(format!(
+            "Provider {} does not support image generation",
+            model.provider
+        ));
+        return result;
+    };
+
+    let api_key = match crate::resolve_pi_credential_token(&model.provider).await {
+        Ok(Some(api_key)) if !api_key.is_empty() => Some(api_key),
+        Ok(_) => provider
+            .api_key_env
+            .iter()
+            .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty())),
+        Err(error) => {
+            let mut result = AssistantImages::new(model);
+            if options
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                result.abort();
+            } else {
+                result.fail(format!(
+                    "resolve Pi credentials for provider {}: {error:#}",
+                    model.provider
+                ));
+            }
+            return result;
+        }
+    };
+
+    let Some(api_key) = api_key else {
+        let mut result = AssistantImages::new(model);
+        result.fail(format!("Provider is not configured: {}", model.provider));
+        return result;
+    };
+
+    let mut resolved_options = options.clone();
+    resolved_options.api_key = Some(api_key);
+    generate_images(model, context, &resolved_options).await
 }
 
 fn fail_or_abort(
