@@ -57,8 +57,8 @@ impl GoogleGenAiProvider {
             .as_ref()
             .map(|key| key.expose_secret())
             .unwrap_or(self.api_key.as_str());
-        if api_key.trim().is_empty() {
-            bail!("No API key for provider: google-generative-ai");
+        if api_key.is_empty() {
+            bail!("No API key for provider: {}", self.provider);
         }
 
         if options
@@ -1778,15 +1778,19 @@ fn requires_tool_call_id(model: &str) -> bool {
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
+    // Pi's regex and subsequent slice operate on UTF-16 code units. Replacing
+    // each unit before truncating keeps IDs consistent for non-BMP characters.
+    id.encode_utf16()
         .take(64)
+        .map(|unit| {
+            if unit <= 0x7f {
+                let character = unit as u8 as char;
+                if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                    return character;
+                }
+            }
+            '_'
+        })
         .collect()
 }
 
