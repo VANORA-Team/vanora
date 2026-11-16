@@ -337,13 +337,6 @@ pub async fn generate_images(
         return result;
     };
 
-    let headers = match request_headers(model, options) {
-        Ok(headers) => headers,
-        Err(error) => {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
-    };
     let client = if let Some(client) = &options.http_client {
         client.clone()
     } else {
@@ -392,6 +385,16 @@ pub async fn generate_images(
             }
         }
     }
+    // Pi constructs plain default-header records with the client, but the OpenAI SDK validates
+    // them while making the request, after onPayload has run. Keep malformed headers from
+    // preventing the payload hook from observing the logical request.
+    let headers = match request_headers(model, options) {
+        Ok(headers) => headers,
+        Err(error) => {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
+    };
     let endpoint = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
     let response =
         match send_with_retry(&client, &endpoint, api_key, &headers, &body, options).await {
