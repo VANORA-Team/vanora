@@ -11,8 +11,8 @@ use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
-    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierInputModality, ClassifierModel,
-    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
+    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
+    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
     ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
     js_ordered_entries, js_ordered_indexmap, parse_usage,
 };
@@ -87,12 +87,6 @@ async fn classify_request(
         return Err(format!(
             "Unsupported classifier API: {}",
             model.api.as_str()
-        ));
-    }
-    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
-        return Err(format!(
-            "Model {}/{} does not accept image input",
-            model.provider, model.id
         ));
     }
     let endpoint = endpoint(&model.base_url)?;
@@ -420,13 +414,11 @@ fn parse_answers(
                 }
             }
             ClassifierQuestion::Choice { .. } => {
-                if answer_type != Some("choice") {
-                    return Err(format!("{LABEL} did not return a choice answer for {id}"));
-                }
                 let choice = answer
                     .get("choice")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{LABEL} returned an invalid choice for {id}"))?;
+                    .filter(|_| answer_type == Some("choice"))
+                    .ok_or_else(|| format!("{LABEL} did not return a choice answer for {id}"))?;
                 ClassifierAnswer::Choice {
                     choice: choice.to_owned(),
                     probabilities: choice_probabilities(answer.get("probabilities"), id)?,
@@ -490,23 +482,44 @@ fn is_retryable(status: StatusCode) -> bool {
         || status.is_server_error()
 }
 
-fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
+#[derive(Clone, Copy)]
+struct RetryDelay {
+    sleep: Duration,
+    requested_ms: f64,
+}
+
+impl RetryDelay {
+    fn from_millis(requested_ms: f64) -> Option<Self> {
+        if !requested_ms.is_finite() {
+            return None;
+        }
+        Some(Self {
+            sleep: Duration::from_millis(requested_ms.max(0.0).min(u64::MAX as f64) as u64),
+            requested_ms,
+        })
+    }
+
+    fn from_duration(sleep: Duration) -> Self {
+        Self {
+            requested_ms: sleep.as_secs_f64() * 1000.0,
+            sleep,
+        }
+    }
+}
+
+fn retry_after(headers: &BTreeMap<String, String>) -> Option<RetryDelay> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .map(String::as_str)
         .and_then(parse_finite_f64)
     {
-        return Some(Duration::from_millis(
-            millis.max(0.0).min(u64::MAX as f64) as u64
-        ));
+        return RetryDelay::from_millis(millis);
     }
     let retry_after = headers.get("retry-after").map(String::as_str)?;
     if let Some(seconds) = parse_finite_f64(retry_after) {
-        return Some(Duration::from_millis(
-            (seconds.max(0.0) * 1000.0).min(u64::MAX as f64) as u64,
-        ));
+        return RetryDelay::from_millis(seconds * 1000.0);
     }
-    parse_http_date_delay(retry_after)
+    parse_http_date_delay(retry_after).map(RetryDelay::from_duration)
 }
 
 fn parse_finite_f64(value: &str) -> Option<f64> {
@@ -688,7 +701,7 @@ fn truncate_error_body(body: &str) -> String {
 
 async fn pause_before_retry(
     retry_index: u32,
-    retry_after: Option<Duration>,
+    retry_after: Option<RetryDelay>,
     max_retry_delay: Option<Duration>,
     provider_error_message: &str,
     signal: Option<&ClassifierSignal>,
@@ -696,14 +709,14 @@ async fn pause_before_retry(
     let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
     let delay = match retry_after {
         Some(delay) => {
-            if !max_delay.is_zero() && delay > max_delay {
+            if !max_delay.is_zero() && delay.requested_ms > max_delay.as_secs_f64() * 1000.0 {
                 return Err(format!(
                     "Server requested {}s retry delay (max: {}s). {provider_error_message}",
-                    delay.as_secs_f64().ceil(),
+                    (delay.requested_ms / 1000.0).ceil(),
                     max_delay.as_secs_f64().ceil()
                 ));
             }
-            delay
+            delay.sleep
         }
         None => {
             let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
