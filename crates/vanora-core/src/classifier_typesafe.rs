@@ -11,10 +11,10 @@ use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
-    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
-    ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
-    identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
+    ClassifierAnswer, ClassifierApi, ClassifierClientIdentity, ClassifierContext,
+    ClassifierImageInput, ClassifierInputModality, ClassifierModel, ClassifierOptions,
+    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
+    ClassifierStopReason, ClassifierUsage, js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -154,7 +154,7 @@ async fn classify(
         })?;
         let retry_override = response.headers.get("x-should-retry").map(String::as_str);
         let retry_after = retry_after(&response.headers);
-        let body_text = error.body.as_deref().unwrap_or_default().trim();
+        let body_text = trim_error_body(error.body.as_deref().unwrap_or_default());
         let message = format_http_error(status, body_text);
 
         if retry_index >= max_retries || !is_retryable(status, retry_override) {
@@ -233,7 +233,7 @@ fn make_headers(
     image_opt_in: bool,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    for (name, value) in identity_headers(model, options.identity.as_ref()) {
+    for (name, value) in typesafe_identity_headers(model, options.identity.as_ref()) {
         insert_header(&mut headers, &name, &value)?;
     }
     insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
@@ -253,6 +253,55 @@ fn make_headers(
         }
     }
     Ok(headers)
+}
+
+/// Match pi-ai's provider ID and URL-hostname checks for attribution headers within this
+/// adapter, leaving the shared classifier identity helper and other adapters unchanged.
+fn typesafe_identity_headers(
+    model: &ClassifierModel,
+    identity: Option<&ClassifierClientIdentity>,
+) -> BTreeMap<String, String> {
+    let identity = identity.cloned().unwrap_or_default();
+    let mut headers = BTreeMap::from([("user-agent".to_owned(), identity.format_user_agent())]);
+    let Some(attribution) = identity.attribution else {
+        return headers;
+    };
+
+    let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    if openrouter {
+        headers.insert("HTTP-Referer".to_owned(), attribution.url);
+        headers.insert("X-OpenRouter-Title".to_owned(), attribution.name);
+        if !attribution.categories.is_empty() {
+            headers.insert(
+                "X-OpenRouter-Categories".to_owned(),
+                attribution.categories.join(","),
+            );
+        }
+    } else if model.provider == "nvidia"
+        || base_url_has_hostname(&model.base_url, "integrate.api.nvidia.com")
+    {
+        let mut chars = attribution.name.chars();
+        let origin = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        headers.insert("X-BILLING-INVOKE-ORIGIN".to_owned(), origin);
+    } else if matches!(model.provider.as_str(), "opencode" | "opencode-go")
+        || base_url_has_hostname(&model.base_url, "opencode.ai")
+    {
+        headers.insert("x-opencode-client".to_owned(), attribution.name);
+    }
+    headers
+}
+
+fn base_url_has_hostname(base_url: &str, expected: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|hostname| hostname.eq_ignore_ascii_case(expected))
+        })
+        .unwrap_or(false)
 }
 
 fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(), String> {
@@ -295,8 +344,9 @@ fn make_payload(
     let mut payload = Map::new();
     payload.insert("model".to_owned(), Value::String(model.id.clone()));
     let questions = wire_questions(&context.questions)?;
-    let state = js_order_classifier_value(Value::Object(context.state.clone()));
-    // Pi builds `{ model, ...{ state, questions, imageField? } }`; keep that order for hooks and JSON output.
+    let state = Value::Object(context.state.clone());
+    // Pi lets onPayload observe the original state ordering, then JSON.stringify applies
+    // JavaScript's key order. The shared request preparation mirrors that after the hook.
     if context.images.is_empty() {
         payload.insert("state".to_owned(), state);
         payload.insert("questions".to_owned(), questions);
@@ -710,6 +760,34 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
     } else {
         format!("System One API error ({}): {body}", status.as_u16())
     }
+}
+
+/// Rust's `str::trim` includes U+0085 and excludes U+FEFF, unlike JavaScript's `String.trim`.
+/// Pi trims provider error bodies with JavaScript whitespace semantics before formatting them.
+fn trim_error_body(body: &str) -> &str {
+    body.trim_matches(is_ecmascript_whitespace)
+}
+
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
