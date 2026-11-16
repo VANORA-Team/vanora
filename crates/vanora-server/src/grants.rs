@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vanora_core::SessionId;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BEARER_TOKEN_PREFIX: &str = "vgr_";
 
 const SCHEMA_SQL: &str = r#"
@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS session_grants (
     permission TEXT NOT NULL CHECK (permission IN ('view', 'full')),
     token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0)
+    revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
+    expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0)
 );
 CREATE INDEX IF NOT EXISTS session_grants_by_active_session
     ON session_grants(session_id, created_at_ms, grant_id)
@@ -99,6 +100,7 @@ pub(crate) struct SessionGrant {
     pub(crate) permission: SessionGrantPermission,
     pub(crate) created_at_ms: u64,
     pub(crate) revoked_at_ms: Option<u64>,
+    pub(crate) expires_at_ms: Option<u64>,
 }
 
 /// Grant metadata and the one-time bearer token returned at creation.
@@ -169,25 +171,30 @@ impl SessionGrantStore {
         &self,
         session_id: SessionId,
         permission: SessionGrantPermission,
+        expires_in_ms: Option<u64>,
     ) -> Result<CreatedSessionGrant> {
         let id = SessionGrantId::new();
         let bearer_token = new_bearer_token();
         let digest = token_digest(&bearer_token);
-        let created_at_ms = now_ms()?;
-
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created_at_ms = now_ms()?;
+        let expires_at_ms = expires_in_ms
+            .map(|duration| checked_expiry_at_ms(created_at_ms, duration))
+            .transpose()?;
+
         transaction
             .execute(
                 "INSERT INTO session_grants \
-                    (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
                 params![
                     id.to_string(),
                     session_id.to_string(),
                     permission.as_db_value(),
                     digest.as_slice(),
                     created_at_ms,
+                    expires_at_ms,
                 ],
             )
             .with_context(|| {
@@ -205,6 +212,7 @@ impl SessionGrantStore {
                 permission,
                 created_at_ms: created_at_ms as u64,
                 revoked_at_ms: None,
+                expires_at_ms: expires_at_ms.map(|timestamp| timestamp as u64),
             },
             bearer_token,
         })
@@ -214,12 +222,14 @@ impl SessionGrantStore {
     pub(crate) fn lookup_token(&self, token: &str) -> Result<Option<SessionGrant>> {
         let digest = token_digest(token);
         let connection = self.connection()?;
+        let now_ms = now_ms()?;
         let raw = connection
             .query_row(
-                "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms \
+                "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms \
                  FROM session_grants \
-                 WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
-                params![digest.as_slice()],
+                 WHERE token_hash = ?1 AND revoked_at_ms IS NULL \
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+                params![digest.as_slice(), now_ms],
                 read_grant_row,
             )
             .optional()
@@ -235,13 +245,15 @@ impl SessionGrantStore {
         session_id: SessionId,
     ) -> Result<Vec<SessionGrant>> {
         let connection = self.connection()?;
+        let now_ms = now_ms()?;
         let mut statement = connection.prepare(
-            "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms \
+            "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms \
              FROM session_grants \
              WHERE session_id = ?1 AND revoked_at_ms IS NULL \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?2) \
              ORDER BY created_at_ms, grant_id",
         )?;
-        let rows = statement.query_map([session_id.to_string()], read_grant_row)?;
+        let rows = statement.query_map(params![session_id.to_string(), now_ms], read_grant_row)?;
         rows.map(|row| RawSessionGrant::decode(row?)).collect()
     }
 
@@ -249,14 +261,17 @@ impl SessionGrantStore {
     pub(crate) fn list_session_ids_for_token(&self, token: &str) -> Result<Vec<SessionId>> {
         let digest = token_digest(token);
         let connection = self.connection()?;
+        let now_ms = now_ms()?;
         let mut statement = connection.prepare(
             "SELECT DISTINCT session_id \
              FROM session_grants \
              WHERE token_hash = ?1 AND revoked_at_ms IS NULL \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?2) \
              ORDER BY session_id",
         )?;
-        let rows =
-            statement.query_map(params![digest.as_slice()], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map(params![digest.as_slice(), now_ms], |row| {
+            row.get::<_, String>(0)
+        })?;
         rows.map(|row| {
             let raw_id = row?;
             SessionId::from_str(&raw_id).with_context(|| {
@@ -299,6 +314,7 @@ struct RawSessionGrant {
     permission: String,
     created_at_ms: i64,
     revoked_at_ms: Option<i64>,
+    expires_at_ms: Option<i64>,
 }
 
 impl RawSessionGrant {
@@ -318,6 +334,11 @@ impl RawSessionGrant {
             .map(u64::try_from)
             .transpose()
             .context("negative revocation timestamp in grants database")?;
+        let expires_at_ms = self
+            .expires_at_ms
+            .map(u64::try_from)
+            .transpose()
+            .context("negative expiration timestamp in grants database")?;
 
         Ok(SessionGrant {
             id: SessionGrantId(id),
@@ -325,6 +346,7 @@ impl RawSessionGrant {
             permission: SessionGrantPermission::from_str(&self.permission)?,
             created_at_ms,
             revoked_at_ms,
+            expires_at_ms,
         })
     }
 }
@@ -336,6 +358,7 @@ fn read_grant_row(row: &Row<'_>) -> rusqlite::Result<RawSessionGrant> {
         permission: row.get(2)?,
         created_at_ms: row.get(3)?,
         revoked_at_ms: row.get(4)?,
+        expires_at_ms: row.get(5)?,
     })
 }
 
@@ -347,6 +370,15 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute_batch(SCHEMA_SQL)?;
+            migrate_expiry_column(&transaction)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
+        }
+        1 => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            migrate_expiry_column(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(())
@@ -357,6 +389,46 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         version => bail!("no migration is available for grants database schema version {version}"),
     }
 }
+
+fn migrate_expiry_column(connection: &Connection) -> Result<()> {
+    let has_expiry_column = {
+        let mut statement = connection.prepare("PRAGMA table_info(session_grants)")?;
+        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+        columns
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "expires_at_ms")
+    };
+    if !has_expiry_column {
+        connection.execute_batch(
+            "ALTER TABLE session_grants ADD COLUMN expires_at_ms INTEGER \
+             CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0);",
+        )?;
+    }
+    Ok(())
+}
+
+fn checked_expiry_at_ms(created_at_ms: i64, expires_in_ms: u64) -> Result<i64> {
+    if expires_in_ms == 0 {
+        return Err(anyhow::Error::new(InvalidGrantExpiry));
+    }
+    let duration =
+        i64::try_from(expires_in_ms).map_err(|_| anyhow::Error::new(InvalidGrantExpiry))?;
+    created_at_ms
+        .checked_add(duration)
+        .ok_or_else(|| anyhow::Error::new(InvalidGrantExpiry))
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidGrantExpiry;
+
+impl std::fmt::Display for InvalidGrantExpiry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("grant expiration must be positive and fit in a SQLite timestamp")
+    }
+}
+
+impl std::error::Error for InvalidGrantExpiry {}
 
 fn lock_path_for(database_path: &Path) -> PathBuf {
     let mut path = database_path.as_os_str().to_owned();

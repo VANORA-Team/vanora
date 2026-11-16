@@ -32,7 +32,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use grants::{
-    CreatedSessionGrant, SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore,
+    CreatedSessionGrant, InvalidGrantExpiry, SessionGrant, SessionGrantId, SessionGrantPermission,
+    SessionGrantStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1026,6 +1027,7 @@ async fn access_info(
             "grantId": grant.id.to_string(),
             "sessionId": grant.session_id.to_string(),
             "permission": grant.permission,
+            "expiresAtMs": grant.expires_at_ms,
         }),
     };
     Ok(Json(json!({
@@ -1122,6 +1124,8 @@ async fn fork_session(
 #[serde(rename_all = "camelCase")]
 struct CreateSessionGrantRequest {
     permission: SessionGrantPermission,
+    #[serde(default)]
+    expires_in_ms: Option<u64>,
 }
 
 async fn list_session_grants(
@@ -1157,8 +1161,14 @@ async fn create_session_grant(
         bearer_token,
     } = state
         .grants
-        .create(session_id, request.permission)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .create(session_id, request.permission, request.expires_in_ms)
+        .map_err(|error| {
+            if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
     let mut response = grant_metadata(&grant);
     response["protocolVersion"] = json!(PROTOCOL_VERSION);
     response["bearerToken"] = json!(bearer_token);
@@ -1194,6 +1204,7 @@ fn grant_metadata(grant: &SessionGrant) -> serde_json::Value {
         "permission": grant.permission,
         "createdAtMs": grant.created_at_ms,
         "revokedAtMs": grant.revoked_at_ms,
+        "expiresAtMs": grant.expires_at_ms,
     })
 }
 
@@ -1391,6 +1402,29 @@ fn active_grant_for_connection(
         return Ok(None);
     }
     Ok(Some(current_grant))
+}
+
+fn grant_recheck_delay(principal: &AuthenticatedPrincipal) -> std::time::Duration {
+    let AuthenticatedPrincipal::Grant { grant, .. } = principal else {
+        return std::time::Duration::from_secs(1);
+    };
+    let Some(expires_at_ms) = grant.expires_at_ms else {
+        return std::time::Duration::from_secs(1);
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return std::time::Duration::from_secs(1);
+    };
+    let Ok(now_ms) = u64::try_from(now.as_millis()) else {
+        return std::time::Duration::from_secs(1);
+    };
+    if expires_at_ms <= now_ms {
+        return std::time::Duration::ZERO;
+    }
+
+    // Recheck at the expiry boundary when it is nearby; otherwise the regular
+    // one-second check is already the earliest useful wakeup.
+    let remaining_ms = expires_at_ms.saturating_sub(now_ms);
+    std::time::Duration::from_millis(remaining_ms.min(1_000))
 }
 
 fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
@@ -1683,7 +1717,9 @@ async fn websocket_connection(
         sessions,
         subscription_switches,
     ));
-    let mut grant_recheck = tokio::time::interval(std::time::Duration::from_secs(1));
+    let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
+    let mut grant_recheck =
+        tokio::time::interval_at(grant_recheck_at, std::time::Duration::from_secs(1));
     grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {

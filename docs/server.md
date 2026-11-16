@@ -57,8 +57,8 @@ by route.
 | `GET` | `/v2/sessions` | Owner or grant | List persisted session IDs; a grant sees only its granted session. |
 | `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
-| `GET` | `/v2/sessions/{session_id}/grants` | Owner | List active grants for a session. |
-| `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant for a session. |
+| `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
+| `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
@@ -100,22 +100,30 @@ use idempotency keys where an external service supports them.
 Responses include `protocolVersion: 3`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
 `principal: {"kind":"owner"}` for the owner or a grant principal containing
-`grantId`, `sessionId`, and `permission`. `GET /v2/sessions` returns a
-`sessions` array. A grant token is bound to one session, so its session list
-contains only that session while the grant is active.
+`grantId`, `sessionId`, `permission`, and `expiresAtMs`.
+`GET /v2/sessions` returns a `sessions` array. A grant token is bound to one
+session, so its session list contains only that session while the grant is
+active.
 
 Create a grant with a JSON body such as `{"permission":"view"}` or
-`{"permission":"full"}`. The response includes its `grantId`, `sessionId`,
-permission, timestamps, and `bearerToken`. The bearer token is returned only at
-creation; it cannot be recovered from the grants database. `GET` on the grants
-route returns active grant metadata without bearer tokens. Revoke using the
-grant ID; revoking an unknown or already-revoked grant returns `404`.
+`{"permission":"full"}`. Add a positive `expiresInMs` integer to set its
+lifetime relative to creation, for example
+`{"permission":"view","expiresInMs":3600000}` for one hour. Omitting it
+preserves the current non-expiring behavior; zero or a duration that overflows
+the stored timestamp returns `400`. The response includes its `grantId`,
+`sessionId`, permission, `createdAtMs`, `revokedAtMs`, `expiresAtMs`, and
+`bearerToken`. `expiresAtMs` is `null` when no expiry was requested. The bearer
+token is returned only at creation; it cannot be recovered from the grants
+database. `GET` on the grants route returns active grant metadata without
+bearer tokens and excludes expired grants. Expired grants may still be revoked
+by ID; revoking an unknown or already-revoked grant returns `404`.
 
-Grant revocation is enforced on each incoming WebSocket RPC. An established
-grant connection is also closed when revocation is observed; the server checks
-the stored grant periodically as a fallback. Work already accepted by a
-session worker may finish, but the revoked token cannot submit another RPC or
-reconnect.
+Grant revocation and expiry are enforced on each incoming WebSocket RPC. An
+established grant connection is also closed when revocation is observed or its
+expiry time is reached; idle connections recheck the stored grant once per
+second and close no later than one second after expiry. Work already accepted
+by a session worker may finish, but the expired or revoked token cannot submit
+another RPC or reconnect.
 
 ## `view` and `full` access
 
