@@ -89,21 +89,25 @@ async fn classify(
     if model.api != ClassifierApi::TypesafeSystemOne {
         return Err(format!("Unsupported classifier API: {}", model.api.as_str()).into());
     }
+
+    // Pi constructs and validates the System One image payload and URL before checking
+    // credentials. Keep that order so local input/URL errors are not hidden by a missing key.
+    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
+    let endpoint = endpoint(&model.base_url)?;
     let api_key = options
         .api_key
         .as_deref()
         .filter(|key| !key.is_empty())
         .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
 
-    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
-    let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
-    let endpoint = endpoint(&model.base_url)?;
-    let client = Client::builder()
-        .build()
-        .map_err(|error| format!("build System One HTTP client: {error}"))?;
+    // pi-ai invokes the payload hook before it materializes request headers.
     let payload = prepare_classifier_payload(model, options, payload)
         .await
         .map_err(|error| ClassifierError::new(error.message))?;
+    let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
+    let client = Client::builder()
+        .build()
+        .map_err(|error| format!("build System One HTTP client: {error}"))?;
 
     let max_retries = options.max_retries.unwrap_or(2);
     let mut retry_index = 0;
