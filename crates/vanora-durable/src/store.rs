@@ -257,6 +257,9 @@ impl DurableStore {
                 && let Some(record) =
                     load_submission_by_request(transaction, create.conversation_id, request_id)?
             {
+                if record.kind != create.kind {
+                    bail!("submission request ID was already used with another kind");
+                }
                 return Ok(record);
             }
 
@@ -323,8 +326,8 @@ impl DurableStore {
             {
                 match load_submission_by_request(transaction, create.conversation_id, request_id)? {
                     Some(record) => {
-                        if record.kind != create.kind || record.payload != create.payload {
-                            bail!("submission request ID was already used with different input");
+                        if record.kind != create.kind {
+                            bail!("submission request ID was already used with another kind");
                         }
                         (record, true)
                     }
