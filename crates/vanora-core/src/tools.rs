@@ -1836,14 +1836,17 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .resolve_existing(&workspace.root, path_arg)
         .await?;
     let edits = parse_edit_replacements(input)?;
-    let mut content = workspace
+    let raw_content = workspace
         .file_system
         .read_text(&path)
         .await
         .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
+    let normalized = NormalizedFileContent::new(&raw_content);
+    let content = &normalized.text;
 
     let mut replacements = Vec::with_capacity(edits.len());
     for (edit_index, (old_text, new_text)) in edits.iter().enumerate() {
+        let old_text = normalize_edit_newlines(old_text);
         if old_text.is_empty() {
             if edits.len() == 1 {
                 bail!("oldText must not be empty in {path_arg}.");
@@ -1851,7 +1854,7 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
             bail!("edits[{edit_index}].oldText must not be empty in {path_arg}.");
         }
         let matches = content
-            .match_indices(old_text)
+            .match_indices(&old_text)
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if matches.is_empty() {
@@ -1892,11 +1895,11 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         }
     }
 
-    let original_content = content.clone();
+    let mut new_content = content.to_owned();
     for (start, length, _, new_text) in replacements.iter().rev() {
-        content.replace_range(*start..*start + *length, new_text);
+        new_content.replace_range(*start..*start + *length, &normalize_edit_newlines(new_text));
     }
-    if content == original_content {
+    if new_content == *content {
         if edits.len() == 1 {
             bail!("No changes made to {path_arg}. The replacement produced identical content.");
         }
@@ -1904,13 +1907,103 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     }
     workspace
         .file_system
-        .write(&path, content.into_bytes())
+        .write(
+            &path,
+            apply_edit_replacements_to_original(&raw_content, &normalized, &replacements)
+                .into_bytes(),
+        )
         .await
         .with_context(|| format!("write {}", path.as_str()))?;
     Ok(format!(
         "Successfully replaced {} block(s) in {path_arg}.",
         edits.len()
     ))
+}
+
+/// Text used for edit matching, with normalized byte offsets mapped back to the
+/// original file so untouched LF and CRLF line endings can be preserved.
+struct NormalizedFileContent {
+    text: String,
+    original_offsets: Vec<usize>,
+}
+
+impl NormalizedFileContent {
+    fn new(original: &str) -> Self {
+        let mut text = String::with_capacity(original.len());
+        let mut original_offsets = vec![0; 1];
+        let mut chars = original.char_indices().peekable();
+
+        while let Some((original_start, ch)) = chars.next() {
+            let original_end = if ch == '\r' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    chars
+                        .next()
+                        .map_or(original_start + ch.len_utf8(), |(index, next)| {
+                            index + next.len_utf8()
+                        })
+                } else {
+                    original_start + ch.len_utf8()
+                }
+            } else {
+                original_start + ch.len_utf8()
+            };
+            let normalized_char = if ch == '\r' { '\n' } else { ch };
+            let normalized_start = text.len();
+            text.push(normalized_char);
+            let normalized_end = text.len();
+            if original_offsets.len() <= normalized_end {
+                original_offsets.resize(normalized_end + 1, original_end);
+            }
+            original_offsets[normalized_start] = original_start;
+            for offset in normalized_start + 1..normalized_end {
+                original_offsets[offset] = original_start;
+            }
+            original_offsets[normalized_end] = original_end;
+        }
+
+        Self {
+            text,
+            original_offsets,
+        }
+    }
+}
+
+fn normalize_edit_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn apply_edit_replacements_to_original(
+    original: &str,
+    normalized: &NormalizedFileContent,
+    replacements: &[(usize, usize, usize, &str)],
+) -> String {
+    let mut result = original.to_owned();
+    for (start, length, _, new_text) in replacements.iter().rev() {
+        let original_start = normalized.original_offsets[*start];
+        let original_end = normalized.original_offsets[*start + *length];
+        let line_ending = edit_line_ending_at(original, original_start);
+        let replacement = normalize_edit_newlines(new_text).replace('\n', line_ending);
+        result.replace_range(original_start..original_end, &replacement);
+    }
+    result
+}
+
+fn edit_line_ending_at(content: &str, offset: usize) -> &str {
+    let bytes = content.as_bytes();
+    let next_lf = bytes
+        .get(offset..)
+        .and_then(|remaining| remaining.iter().position(|byte| *byte == b'\n'))
+        .map(|relative| offset + relative);
+    let previous_lf = bytes
+        .get(..=offset.min(bytes.len().saturating_sub(1)))
+        .and_then(|prefix| prefix.iter().rposition(|byte| *byte == b'\n'));
+    let line_feed = next_lf.or(previous_lf);
+    match line_feed {
+        Some(index) if index > 0 && bytes[index - 1] == b'\r' => "\r\n",
+        Some(_) => "\n",
+        None if bytes.contains(&b'\r') => "\r",
+        None => "\n",
+    }
 }
 
 fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
