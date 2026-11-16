@@ -36,8 +36,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
-    GoalStatus, ImageContent, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
-    ProviderRequestOptions, ProviderUsage, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    GoalStatus, ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
+    ProviderUsage, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
     ThinkingSelection, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
@@ -471,7 +471,7 @@ struct StreamingTextContent {
 
 struct TuiPrompt {
     text: String,
-    images: Vec<ImageContent>,
+    images: Vec<RawImageContent>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -501,7 +501,7 @@ struct QueuedInputRequest {
     mode: QueueInputMode,
     command: String,
     message: String,
-    images: Vec<ImageContent>,
+    images: Vec<RawImageContent>,
 }
 
 #[derive(Clone)]
@@ -1516,7 +1516,7 @@ fn handle_tui_queue_input_command(
     true
 }
 
-fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
+fn load_prompt_image(argument: &str) -> Result<(RawImageContent, String)> {
     let path_text = unquote_image_path(argument.trim());
     if path_text.is_empty() {
         bail!("provide a file path");
@@ -1539,7 +1539,7 @@ fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
         bail!("image file is empty");
     }
 
-    let image = ImageContent::from_image_bytes(&bytes).context("prepare image for the model")?;
+    let image = RawImageContent::from_image_bytes(&bytes).context("read image attachment")?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1658,7 +1658,7 @@ struct App {
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
-    pending_images: Vec<ImageContent>,
+    pending_images: Vec<RawImageContent>,
     transcript: Transcript,
     status: String,
     last_response_usage: Option<String>,
@@ -5277,6 +5277,10 @@ fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt
     while prompt_rx.try_recv().is_ok() {}
 }
 
+fn rpc_image_values(images: &[RawImageContent]) -> Vec<Value> {
+    images.iter().map(RawImageContent::to_rpc_value).collect()
+}
+
 async fn request_remote_session_stats(
     tab_id: usize,
     writer: &mut RemoteSessionWriter,
@@ -5408,11 +5412,7 @@ async fn run_remote_session_connection(
                 *next_command_id += 1;
                 pending_settlements.clear();
                 active_prompt.begin(id.clone());
-                let images = prompt
-                    .images
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let images = rpc_image_values(&prompt.images);
                 writer.send_record(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some(id),
                     message: prompt.text,
@@ -5476,11 +5476,7 @@ async fn run_remote_session_connection(
                                 .await?;
                         }
                         SessionSettingRequest::QueueInput(request) => {
-                            let images = request
-                                .images
-                                .iter()
-                                .map(serde_json::to_value)
-                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            let images = rpc_image_values(&request.images);
                             pending_settings.insert(
                                 id.clone(),
                                 SessionSettingRequest::QueueInput(request.clone()),
@@ -5510,11 +5506,7 @@ async fn run_remote_session_connection(
                 if let Some(request) = request {
                     let id = format!("t{tab_id}-queue-{}", *next_command_id);
                     *next_command_id += 1;
-                    let images = request
-                        .images
-                        .iter()
-                        .map(serde_json::to_value)
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let images = rpc_image_values(&request.images);
                     let command = match request.mode {
                         QueueInputMode::Steer => RpcCommand::Steer {
                             id: Some(id.clone()),
@@ -6677,9 +6669,10 @@ async fn run_session_worker(
             request = queue_rx.recv(), if queue_channel_open => {
                 if let Some(request) = request {
                     let queue = session.queue_handle();
-                    tracked_queue_inputs.push(request.clone());
+                    let event = queue_local_input(&queue, request).await;
+                    track_successful_queue_input(&mut tracked_queue_inputs, &event);
                     event_tx
-                        .send((tab_id, queue_local_input(&queue, request)))
+                        .send((tab_id, event))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 } else {
                     queue_channel_open = false;
@@ -6788,9 +6781,10 @@ async fn run_session_worker(
                         }
                         SessionSettingRequest::QueueInput(request) => {
                             let queue = session.queue_handle();
-                            tracked_queue_inputs.push(request.clone());
+                            let event = queue_local_input(&queue, request).await;
+                            track_successful_queue_input(&mut tracked_queue_inputs, &event);
                             event_tx
-                                .send((tab_id, queue_local_input(&queue, request)))
+                                .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -6814,21 +6808,31 @@ async fn run_session_worker(
         };
         let cancellation = CancellationToken::new();
         let prompt_queue = session.queue_handle();
-        let mut prompt_future = Box::pin(session.prompt_with_images_with_cancel(
+        let mut prompt_future = Box::pin(session.prompt_with_raw_images_with_cancel(
             prompt.text,
             prompt.images,
             &cancellation,
             &mut sink,
         ));
+        let mut queue_admissions = tokio::task::JoinSet::new();
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
+                Some(admission) = queue_admissions.join_next(), if !queue_admissions.is_empty() => {
+                    let (admission_tab_id, event) = admission
+                        .context("queued image admission task failed")?;
+                    track_successful_queue_input(&mut tracked_queue_inputs, &event);
+                    event_tx
+                        .send((admission_tab_id, event))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
                 request = queue_rx.recv(), if queue_channel_open => {
                     if let Some(request) = request {
-                        tracked_queue_inputs.push(request.clone());
-                        event_tx
-                            .send((tab_id, queue_local_input(&prompt_queue, request)))
-                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        let queue = prompt_queue.clone();
+                        queue_admissions.spawn(async move {
+                            let event = queue_local_input(&queue, request).await;
+                            (tab_id, event)
+                        });
                     } else {
                         queue_channel_open = false;
                     }
@@ -6856,6 +6860,14 @@ async fn run_session_worker(
                 }
             }
         };
+        while let Some(admission) = queue_admissions.join_next().await {
+            let (admission_tab_id, event) =
+                admission.context("queued image admission task failed")?;
+            track_successful_queue_input(&mut tracked_queue_inputs, &event);
+            event_tx
+                .send((admission_tab_id, event))
+                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+        }
         let outcome = match result {
             Some(result) => PromptOutcome::Finished(result),
             None => {
@@ -6908,26 +6920,35 @@ async fn run_session_worker(
                 )?;
                 let mut uncertain_queue_inputs = Vec::new();
                 let mut preserved_queue_inputs = Vec::new();
+                let mut failed_queue_inputs = Vec::new();
                 if let Some(queued_to_preserve) = queued_to_preserve {
                     let queue = session.queue_handle();
-                    for request in &queued_to_preserve {
-                        match request.mode {
+                    for request in queued_to_preserve {
+                        let result = match request.mode {
                             QueueInputMode::Steer => {
-                                queue.steer_with_images(
-                                    request.message.clone(),
-                                    request.images.clone(),
-                                );
+                                queue
+                                    .steer_with_raw_images(
+                                        request.message.clone(),
+                                        request.images.clone(),
+                                    )
+                                    .await
                             }
                             QueueInputMode::FollowUp => {
-                                queue.follow_up_with_images(
-                                    request.message.clone(),
-                                    request.images.clone(),
-                                );
+                                queue
+                                    .follow_up_with_raw_images(
+                                        request.message.clone(),
+                                        request.images.clone(),
+                                    )
+                                    .await
                             }
+                        };
+                        if let Err(error) = result {
+                            failed_queue_inputs.push((request, format!("{error:#}")));
+                        } else {
+                            preserved_queue_inputs.push(request);
                         }
                     }
-                    tracked_queue_inputs = queued_to_preserve.clone();
-                    preserved_queue_inputs = queued_to_preserve;
+                    tracked_queue_inputs = preserved_queue_inputs.clone();
                 } else {
                     uncertain_queue_inputs = tracked_queue_inputs.drain(..).collect();
                 }
@@ -6968,6 +6989,18 @@ async fn run_session_worker(
                         ))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 }
+                for (request, error) in failed_queue_inputs {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::QueueInputFinished {
+                                request,
+                                error: Some(format!("could not preserve queued input: {error}")),
+                                uncertain: false,
+                            },
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
             }
             PromptOutcome::Interrupted => {
                 event_tx
@@ -6979,19 +7012,32 @@ async fn run_session_worker(
     }
 }
 
-fn queue_local_input(queue: &AgentQueueHandle, request: QueuedInputRequest) -> UiEvent {
-    match request.mode {
-        QueueInputMode::Steer => {
-            queue.steer_with_images(request.message.clone(), request.images.clone());
-        }
-        QueueInputMode::FollowUp => {
-            queue.follow_up_with_images(request.message.clone(), request.images.clone());
-        }
-    }
+async fn queue_local_input(queue: &AgentQueueHandle, request: QueuedInputRequest) -> UiEvent {
+    let result = match request.mode {
+        QueueInputMode::Steer => queue
+            .steer_with_raw_images(request.message.clone(), request.images.clone())
+            .await
+            .map(|_| ()),
+        QueueInputMode::FollowUp => queue
+            .follow_up_with_raw_images(request.message.clone(), request.images.clone())
+            .await
+            .map(|_| ()),
+    };
     UiEvent::QueueInputFinished {
         request,
-        error: None,
+        error: result.err().map(|error| format!("{error:#}")),
         uncertain: false,
+    }
+}
+
+fn track_successful_queue_input(tracked: &mut Vec<QueuedInputRequest>, event: &UiEvent) {
+    if let UiEvent::QueueInputFinished {
+        request,
+        error: None,
+        ..
+    } = event
+    {
+        tracked.push(request.clone());
     }
 }
 
