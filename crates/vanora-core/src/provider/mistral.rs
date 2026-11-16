@@ -1157,7 +1157,10 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
     let position = calls.iter().position(|call| {
         key_by_index
             .map(|idx| call.index == Some(idx))
-            .unwrap_or_else(|| call.id == id)
+            // Pi keys each delta with `index ?? callId`. An indexed call must
+            // not be matched by its derived ID when a later delta omits index:
+            // those are different keys in Pi's Map and open separate calls.
+            .unwrap_or_else(|| call.index.is_none() && call.id == id)
     });
 
     let function = delta.get("function");
