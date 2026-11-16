@@ -22,6 +22,7 @@ use crate::classifier_transport::{
 
 const LABEL: &str = "Cloudflare Workers AI";
 const ACCOUNT_ID_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
+const GATEWAY_ID_PLACEHOLDER: &str = "{CLOUDFLARE_GATEWAY_ID}";
 const DEFAULT_MAX_RETRIES: u32 = 2;
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -224,9 +225,12 @@ fn now_ms() -> u64 {
 
 fn endpoint(base_url: &str, options: &ClassifierOptions) -> Result<Url, ClassifierError> {
     let mut resolved_base = base_url.trim_end_matches('/').to_owned();
-    if resolved_base.contains(ACCOUNT_ID_PLACEHOLDER) {
-        if let Some(account_id) = options.env.get("CLOUDFLARE_ACCOUNT_ID") {
-            resolved_base = resolved_base.replace(ACCOUNT_ID_PLACEHOLDER, account_id);
+    for (placeholder, env_name) in [
+        (ACCOUNT_ID_PLACEHOLDER, "CLOUDFLARE_ACCOUNT_ID"),
+        (GATEWAY_ID_PLACEHOLDER, "CLOUDFLARE_GATEWAY_ID"),
+    ] {
+        if let Some(value) = options.env.get(env_name) {
+            resolved_base = resolved_base.replace(placeholder, value);
         }
     }
 

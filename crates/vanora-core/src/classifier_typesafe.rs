@@ -97,7 +97,14 @@ async fn classify(
     // Pi constructs and validates the System One image payload and URL before checking
     // credentials. Keep that order so local input/URL errors are not hidden by a missing key.
     let (payload, send_image_opt_in_header) = make_payload(model, context)?;
-    let endpoint = endpoint(&model.base_url)?;
+    // pi-ai's GitHub Copilot classifier wrapper adds `/v1` to the model URL;
+    // the chat endpoints use the unversioned host.
+    let endpoint_base = if model.provider == "github-copilot" {
+        format!("{}/v1", model.base_url.trim_end_matches('/'))
+    } else {
+        model.base_url.clone()
+    };
+    let endpoint = endpoint(&endpoint_base)?;
     let api_key = options
         .api_key
         .as_deref()
