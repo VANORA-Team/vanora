@@ -187,10 +187,12 @@ pub(crate) async fn post_classifier_json(
         .with_response(metadata, Some(response_text)));
     }
 
-    // Fetch's Response.json() decodes UTF-8 with BOM handling before parsing. Match that
-    // behavior for classifier responses instead of passing the BOM to serde_json.
-    let json_body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
-    let value = serde_json::from_slice::<Value>(json_body).map_err(|error| {
+    // Fetch's Response.json() decodes UTF-8 with replacement and strips a leading BOM before
+    // parsing. `response_text` already has Fetch-compatible replacement decoding.
+    let json_text = response_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&response_text);
+    let value = serde_json::from_str::<Value>(json_text).map_err(|error| {
         ClassifierRequestError::new(ClassifierRequestErrorKind::InvalidJson, error.to_string())
             .with_response(metadata.clone(), Some(response_text))
     })?;
