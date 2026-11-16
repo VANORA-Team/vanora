@@ -52,12 +52,13 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
         );
     }
     let access = require_string(&body, "access_token")?;
-    let refresh = body
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| refresh_token.to_owned());
+    let refresh = match body.get("refresh_token") {
+        // Pi reuses the previous refresh token only when xAI omits the field.
+        // A present but malformed value is a bad response and must not silently
+        // keep a token that xAI may have rotated.
+        None => refresh_token.to_owned(),
+        Some(_) => require_string(&body, "refresh_token")?,
+    };
     let expires_in = match body.get("expires_in") {
         None => DEFAULT_TOKEN_LIFETIME_SECONDS,
         Some(value) => value
