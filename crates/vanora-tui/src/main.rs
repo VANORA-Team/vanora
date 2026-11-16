@@ -403,6 +403,7 @@ struct App {
     model_label: String,
     prompt: String,
     cursor: usize,
+    prompt_vertical_column: Option<usize>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
@@ -559,6 +560,7 @@ impl App {
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
             cursor: prompt.graphemes(true).count(),
+            prompt_vertical_column: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -592,6 +594,7 @@ impl App {
     fn set_prompt(&mut self, prompt: String) {
         self.prompt = normalize_prompt_newlines(prompt);
         self.cursor = self.prompt.graphemes(true).count();
+        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
     }
 
@@ -1117,6 +1120,7 @@ impl App {
     }
 
     fn navigate_prompt_history(&mut self, direction: i8) {
+        self.prompt_vertical_column = None;
         if self.prompt_history.is_empty() {
             return;
         }
@@ -1161,57 +1165,48 @@ impl App {
         self.prompt_history_draft = None;
     }
 
-    fn prompt_line_bounds(&self) -> (usize, usize) {
-        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let cursor = self.cursor.min(graphemes.len());
-        let start = graphemes[..cursor]
+    fn move_prompt_cursor_to_visual_row(&mut self, layout: &PromptLayout, direction: i8) {
+        let target_row = if direction < 0 {
+            layout.cursor_row.saturating_sub(1)
+        } else {
+            layout.cursor_row + 1
+        };
+        let target_column = self.prompt_vertical_column.unwrap_or(layout.cursor_column);
+        let target_cursor = layout
+            .cursor_positions
             .iter()
-            .rposition(|grapheme| *grapheme == "\n")
-            .map_or(0, |index| index + 1);
-        let end = graphemes[cursor..]
-            .iter()
-            .position(|grapheme| *grapheme == "\n")
-            .map_or(graphemes.len(), |offset| cursor + offset);
-        (start, end)
+            .enumerate()
+            .filter_map(|(index, (row, column))| (*row == target_row).then_some((index, *column)))
+            .min_by_key(|(_, column)| column.abs_diff(target_column))
+            .map(|(index, _)| index);
+        if let Some(index) = target_cursor {
+            self.cursor = index;
+            self.prompt_vertical_column = Some(target_column);
+        }
     }
 
     fn move_prompt_cursor_to_line_start(&mut self) {
-        self.cursor = self.prompt_line_bounds().0;
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        self.cursor = graphemes[..cursor]
+            .iter()
+            .rposition(|grapheme| *grapheme == "\n")
+            .map_or(0, |index| index + 1);
+        self.prompt_vertical_column = None;
     }
 
     fn move_prompt_cursor_to_line_end(&mut self) {
-        self.cursor = self.prompt_line_bounds().1;
-    }
-
-    fn move_prompt_cursor_vertical(&mut self, direction: i8) -> bool {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let (start, end) = self.prompt_line_bounds();
-        let column = self.cursor.saturating_sub(start);
-        if direction < 0 {
-            if start == 0 {
-                return false;
-            }
-            let previous_end = start - 1;
-            let previous_start = graphemes[..previous_end]
-                .iter()
-                .rposition(|grapheme| *grapheme == "\n")
-                .map_or(0, |index| index + 1);
-            self.cursor = previous_start + column.min(previous_end - previous_start);
-        } else {
-            if end >= graphemes.len() {
-                return false;
-            }
-            let next_start = end + 1;
-            let next_end = graphemes[next_start..]
-                .iter()
-                .position(|grapheme| *grapheme == "\n")
-                .map_or(graphemes.len(), |offset| next_start + offset);
-            self.cursor = next_start + column.min(next_end - next_start);
-        }
-        true
+        let cursor = self.cursor.min(graphemes.len());
+        self.cursor = graphemes[cursor..]
+            .iter()
+            .position(|grapheme| *grapheme == "\n")
+            .map_or(graphemes.len(), |offset| cursor + offset);
+        self.prompt_vertical_column = None;
     }
 
     fn insert_char(&mut self, ch: char) {
+        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
         let byte = self
             .prompt
@@ -1224,6 +1219,7 @@ impl App {
     }
 
     fn delete_before_cursor(&mut self) {
+        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
         if self.cursor == 0 {
             return;
@@ -1241,6 +1237,7 @@ impl App {
     }
 
     fn delete_at_cursor(&mut self) {
+        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let Some(&(start, _)) = graphemes.get(self.cursor) else {
@@ -1605,7 +1602,10 @@ async fn main() -> Result<()> {
         if event::poll(Duration::ZERO).context("poll terminal input")? {
             match event::read().context("read terminal input")? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let action = handle_key(&mut tabs[active_tab].app, key);
+                    let input_width = usize::from(width.max(1))
+                        .saturating_sub(display_width("> "))
+                        .max(1);
+                    let action = handle_key(&mut tabs[active_tab].app, key, input_width);
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
@@ -3663,7 +3663,7 @@ enum AccessAction {
     AcknowledgeToken,
 }
 
-fn handle_key(app: &mut App, key: KeyEvent) -> Action {
+fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
@@ -3798,6 +3798,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 app.exit_prompt_history_browsing();
                 app.prompt.clear();
                 app.cursor = 0;
+                app.prompt_vertical_column = None;
                 Action::None
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3818,10 +3819,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             KeyCode::Left => {
                 app.cursor = app.cursor.saturating_sub(1);
+                app.prompt_vertical_column = None;
                 Action::None
             }
             KeyCode::Right => {
                 app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
+                app.prompt_vertical_column = None;
                 Action::None
             }
             KeyCode::Home => {
@@ -3833,31 +3836,45 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 Action::None
             }
             KeyCode::Up => {
-                let (line_start, _) = app.prompt_line_bounds();
-                if line_start == 0 {
+                let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
+                if layout.cursor_row == 0 {
                     if app.prompt_history_index.is_some()
                         || app.prompt.is_empty()
-                        || app.cursor == 0
+                        || layout.cursor_column == 0
                     {
                         app.navigate_prompt_history(-1);
                     } else {
-                        app.move_prompt_cursor_to_line_start();
+                        app.cursor = layout
+                            .cursor_positions
+                            .iter()
+                            .position(|(row, _)| *row == 0)
+                            .unwrap_or(0);
+                        app.prompt_vertical_column = None;
                     }
                 } else {
-                    app.move_prompt_cursor_vertical(-1);
+                    app.move_prompt_cursor_to_visual_row(&layout, -1);
                 }
                 Action::None
             }
             KeyCode::Down => {
-                let (_, line_end) = app.prompt_line_bounds();
-                if line_end == app.prompt.graphemes(true).count() {
+                let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
+                if layout.cursor_row + 1 >= layout.lines.len() {
                     if app.prompt_history_index.is_some() {
                         app.navigate_prompt_history(1);
                     } else {
-                        app.move_prompt_cursor_to_line_end();
+                        if let Some((index, _)) = layout
+                            .cursor_positions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (row, _))| *row == layout.cursor_row)
+                            .last()
+                        {
+                            app.cursor = index;
+                        }
+                        app.prompt_vertical_column = None;
                     }
                 } else {
-                    app.move_prompt_cursor_vertical(1);
+                    app.move_prompt_cursor_to_visual_row(&layout, 1);
                 }
                 Action::None
             }
@@ -4546,6 +4563,7 @@ struct PromptLayout {
     lines: Vec<String>,
     cursor_row: usize,
     cursor_column: usize,
+    cursor_positions: Vec<(usize, usize)>,
 }
 
 fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayout {
@@ -4554,17 +4572,15 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
     let cursor = cursor.min(graphemes.len());
     let mut lines = vec![String::new()];
     let mut line_width = 0usize;
-    let mut cursor_position = None;
+    let mut cursor_positions = Vec::with_capacity(graphemes.len() + 1);
 
-    for (index, grapheme) in graphemes.iter().copied().enumerate() {
+    for grapheme in graphemes.iter().copied() {
         if grapheme == "\n" {
-            if index == cursor {
-                cursor_position = if line_width >= width {
-                    Some((lines.len(), 0))
-                } else {
-                    Some((lines.len() - 1, line_width))
-                };
-            }
+            cursor_positions.push(if line_width >= width {
+                (lines.len(), 0)
+            } else {
+                (lines.len() - 1, line_width)
+            });
             lines.push(String::new());
             line_width = 0;
             continue;
@@ -4575,9 +4591,7 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
             lines.push(String::new());
             line_width = 0;
         }
-        if index == cursor {
-            cursor_position = Some((lines.len() - 1, line_width));
-        }
+        cursor_positions.push((lines.len() - 1, line_width));
         lines
             .last_mut()
             .expect("prompt layout has an input line")
@@ -4585,19 +4599,18 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
         line_width = line_width.saturating_add(grapheme_width);
     }
 
-    if cursor == graphemes.len() {
-        if line_width >= width {
-            lines.push(String::new());
-            cursor_position = Some((lines.len() - 1, 0));
-        } else {
-            cursor_position = Some((lines.len() - 1, line_width));
-        }
+    if line_width >= width {
+        lines.push(String::new());
+        cursor_positions.push((lines.len() - 1, 0));
+    } else {
+        cursor_positions.push((lines.len() - 1, line_width));
     }
-    let (cursor_row, cursor_column) = cursor_position.unwrap_or((0, 0));
+    let (cursor_row, cursor_column) = cursor_positions[cursor];
     PromptLayout {
         lines,
         cursor_row,
         cursor_column,
+        cursor_positions,
     }
 }
 
