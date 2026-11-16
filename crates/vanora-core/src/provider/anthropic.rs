@@ -15,6 +15,8 @@ use reqwest::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::AnthropicThinkingDisplay;
+
 use crate::{
     CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
@@ -566,6 +568,12 @@ impl AnthropicProvider {
                 .unwrap_or(model_max_tokens),
             "stream": true
         });
+        let model_supports_reasoning =
+            crate::model_catalog::find_model(&self.provider, &self.model)
+                .map(|model| model.capabilities.reasoning)
+                // Custom, unlisted models have no capability metadata. Preserve the
+                // existing explicit-reasoning behavior for those model IDs.
+                .unwrap_or(true);
         let allowed_fallbacks = self
             .compat
             .as_ref()
@@ -591,6 +599,7 @@ impl AnthropicProvider {
             model_max_tokens,
             self.compat.as_ref(),
             self.thinking_level_map.as_ref(),
+            model_supports_reasoning,
             options,
         )?;
         if is_oauth_token || !system.is_empty() {
@@ -680,7 +689,11 @@ impl AnthropicProvider {
             .and_then(|compat| compat.get("forceAdaptiveThinking"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if options.reasoning.is_some() && !force_adaptive_thinking {
+        if model_supports_reasoning
+            && options.reasoning.is_some()
+            && options.interleaved_thinking.unwrap_or(true)
+            && !force_adaptive_thinking
+        {
             beta_features.push(INTERLEAVED_THINKING_BETA.to_owned());
         }
         if allowed_fallbacks.is_some() {
@@ -1566,6 +1579,7 @@ fn apply_generation_options(
     model_max_tokens: u64,
     compat: Option<&Value>,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    model_supports_reasoning: bool,
     options: &ProviderRequestOptions,
 ) -> Result<()> {
     let supports_temperature = compat
@@ -1585,7 +1599,7 @@ fn apply_generation_options(
         request_body["temperature"] = json!(temperature);
     }
 
-    let Some(reasoning) = options.reasoning else {
+    let Some(reasoning) = options.reasoning.filter(|_| model_supports_reasoning) else {
         return Ok(());
     };
 
@@ -1596,8 +1610,15 @@ fn apply_generation_options(
     if supports_mid_conversation_effort {
         bail!("Anthropic mid-conversation effort requires transcript message support");
     }
+    let thinking_display = match options
+        .thinking_display
+        .unwrap_or(AnthropicThinkingDisplay::Summarized)
+    {
+        AnthropicThinkingDisplay::Summarized => "summarized",
+        AnthropicThinkingDisplay::Omitted => "omitted",
+    };
     if force_adaptive {
-        request_body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        request_body["thinking"] = json!({"type": "adaptive", "display": thinking_display});
         request_body["output_config"] =
             json!({"effort": anthropic_effort(reasoning, thinking_level_map)});
         return Ok(());
@@ -1623,7 +1644,7 @@ fn apply_generation_options(
     request_body["thinking"] = json!({
         "type": "enabled",
         "budget_tokens": budget,
-        "display": "summarized"
+        "display": thinking_display
     });
     Ok(())
 }

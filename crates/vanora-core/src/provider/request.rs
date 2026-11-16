@@ -254,15 +254,19 @@ pub struct GoogleThinkingOptions {
     pub level: Option<GoogleThinkingLevel>,
 }
 
-/// How Bedrock returns Anthropic Claude reasoning content.
+/// How Anthropic Messages and Bedrock return Claude thinking content.
+/// Serde accepts the wire values `"summarized"` and `"omitted"`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BedrockThinkingDisplay {
-    /// Return summarized reasoning text.
+    /// Return summarized thinking text.
     Summarized,
-    /// Redact reasoning content while preserving its signature.
+    /// Return an empty thinking field while preserving its signature for continuity.
     Omitted,
 }
+
+/// Anthropic Messages spelling of the shared Claude thinking display option.
+pub type AnthropicThinkingDisplay = BedrockThinkingDisplay;
 
 /// Token budgets requested for reasoning levels on providers that accept them.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -524,9 +528,13 @@ pub struct ProviderRequestOptions {
     pub region: Option<String>,
     /// Bedrock AWS shared-credentials profile override.
     pub profile: Option<String>,
-    /// Bedrock Claude reasoning display mode.
-    pub thinking_display: Option<BedrockThinkingDisplay>,
-    /// Whether to enable interleaved thinking for token-budget Claude models.
+    /// Claude thinking-block display mode for Anthropic Messages and Bedrock.
+    /// When reasoning is enabled, defaults to `summarized`; `omitted` returns
+    /// an empty thinking field while retaining the signature for continuity.
+    pub thinking_display: Option<AnthropicThinkingDisplay>,
+    /// Whether to request Anthropic's interleaved-thinking beta or enable it in
+    /// Bedrock's token-budget configuration. Defaults to true; adaptive models
+    /// have the capability built in and do not need the beta/config flag.
     pub interleaved_thinking: Option<bool>,
     /// OpenAI service tier, where supported by the selected API.
     pub service_tier: Option<String>,

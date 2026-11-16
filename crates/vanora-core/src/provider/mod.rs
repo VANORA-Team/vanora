@@ -54,8 +54,8 @@ pub use radius_config::{
     radius_models_store_entry,
 };
 pub use request::{
-    BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
-    DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
+    AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
+    ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
     GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
     OnProviderStreamEventHook, OnResponseHook, PreferredTransport, ProviderBodySender,
     ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture, ProviderHttpMethod,
@@ -440,6 +440,8 @@ impl ProviderClient {
                 "tool_choice",
                 "reasoning",
                 "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
                 "cache_retention",
                 "session_id",
                 "disable_continuation",
