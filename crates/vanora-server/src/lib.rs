@@ -10,7 +10,10 @@ mod grants;
 use std::{
     collections::{HashMap, VecDeque},
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -461,6 +464,7 @@ struct ServerState {
     sessions: SessionManager,
     owner_token: Arc<str>,
     grants: Arc<SessionGrantStore>,
+    grant_revocations: broadcast::Sender<SessionGrantId>,
 }
 
 enum AuthenticatedPrincipal {
@@ -491,11 +495,13 @@ pub async fn serve(
     }
     validate_owner_token(&owner_token)?;
     let grants = SessionGrantStore::open(grants_database)?;
+    let (grant_revocations, _) = broadcast::channel(32);
 
     let state = ServerState {
         sessions,
         owner_token: Arc::from(owner_token),
         grants: Arc::new(grants),
+        grant_revocations,
     };
     let app = Router::new()
         .route("/v2/health", get(health))
@@ -702,6 +708,7 @@ async fn revoke_session_grant(
     if !revoked {
         return Err(StatusCode::NOT_FOUND);
     }
+    let _ = state.grant_revocations.send(grant_id);
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "grantId": grant_id.to_string(),
@@ -744,6 +751,7 @@ async fn session_websocket(
     websocket: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let principal = authenticate(&headers, &state)?;
+    let revocations = state.grant_revocations.subscribe();
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -772,6 +780,13 @@ async fn session_websocket(
             SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
             SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
+    if matches!(&principal, AuthenticatedPrincipal::Grant { .. })
+        && active_grant_for_connection(&principal, session_id, &state.grants)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_none()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let sessions = state.sessions.clone();
     let grants = Arc::clone(&state.grants);
     Ok(websocket
@@ -779,7 +794,7 @@ async fn session_websocket(
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .protocols([WEBSOCKET_SUBPROTOCOL])
         .on_upgrade(move |socket| {
-            websocket_connection(socket, session, sessions, grants, principal)
+            websocket_connection(socket, session, sessions, grants, principal, revocations)
         }))
 }
 
@@ -939,8 +954,14 @@ async fn websocket_connection(
     sessions: SessionManager,
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
+    mut revocations: broadcast::Receiver<SessionGrantId>,
 ) {
     let attached_session_id = session.session_id();
+    let grant_id = match &principal {
+        AuthenticatedPrincipal::Grant { grant, .. } => Some(grant.id),
+        AuthenticatedPrincipal::Owner => None,
+    };
+    let connection_revoked = Arc::new(AtomicBool::new(false));
     let mut subscription = session.subscribe();
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
     let event_sender = outbound.clone();
@@ -977,8 +998,13 @@ async fn websocket_connection(
     });
 
     let (mut socket_sender, mut socket_receiver) = socket.split();
-    let writer_task = tokio::spawn(async move {
+    let writer_revoked = Arc::clone(&connection_revoked);
+    let mut writer_task = tokio::spawn(async move {
         while let Some(output) = outbound_receiver.recv().await {
+            if writer_revoked.load(Ordering::SeqCst) {
+                let _ = socket_sender.send(Message::Close(None)).await;
+                break;
+            }
             let message = match output {
                 SocketOutput::Record(record) => match serde_json::to_string(&record) {
                     Ok(json) => Message::Text(json.into()),
@@ -1013,12 +1039,38 @@ async fn websocket_connection(
 
     loop {
         tokio::select! {
+            revocation = revocations.recv(), if grant_id.is_some() => {
+                match revocation {
+                    Ok(revoked_id) if Some(revoked_id) == grant_id => {
+                        connection_revoked.store(true, Ordering::SeqCst);
+                        let _ = outbound.try_send(SocketOutput::Close);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        match active_grant_for_connection(&principal, attached_session_id, &grants) {
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => {
+                                connection_revoked.store(true, Ordering::SeqCst);
+                                let _ = outbound.try_send(SocketOutput::Close);
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        connection_revoked.store(true, Ordering::SeqCst);
+                        let _ = outbound.try_send(SocketOutput::Close);
+                        break;
+                    }
+                }
+            }
             _ = grant_recheck.tick() => {
                 if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
                     match active_grant_for_connection(&principal, attached_session_id, &grants) {
                         Ok(Some(_)) => {}
                         Ok(None) | Err(_) => {
-                            let _ = outbound.send(SocketOutput::Close).await;
+                            connection_revoked.store(true, Ordering::SeqCst);
+                            let _ = outbound.try_send(SocketOutput::Close);
                             break;
                         }
                     }
@@ -1049,7 +1101,8 @@ async fn websocket_connection(
                                     }
                                 }
                                 Ok(RpcAccess::Revoked) | Err(_) => {
-                                    let _ = outbound.send(SocketOutput::Close).await;
+                                    connection_revoked.store(true, Ordering::SeqCst);
+                                    let _ = outbound.try_send(SocketOutput::Close);
                                     break;
                                 }
                             }
@@ -1088,10 +1141,20 @@ async fn websocket_connection(
         }
     }
 
+    let revoked = connection_revoked.load(Ordering::SeqCst);
     drop(requests);
     dispatch_task.abort();
     event_task.abort();
-    writer_task.abort();
+    if revoked {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
+    } else {
+        writer_task.abort();
+    }
 }
 
 async fn dispatch_requests(
