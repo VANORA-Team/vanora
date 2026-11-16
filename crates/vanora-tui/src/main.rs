@@ -1179,16 +1179,10 @@ impl App {
                     self.status = status;
                 }
             }
-            AgentEvent::AgentError { message } => {
+            AgentEvent::AgentError { .. } => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
-                self.transcript.push_str(&format!(
-                    "\n[agent error] {}\n",
-                    sanitize_terminal_text(&message)
-                ));
-                self.status = "Request failed · recovering session…".to_owned();
-                self.follow_output();
             }
             AgentEvent::AgentEnd => {
                 self.streaming_tool_calls.clear();
@@ -1500,7 +1494,9 @@ impl App {
                 self.cursor = 0;
                 self.state = RunState::Editing;
                 if error.is_some() {
-                    if let Some(message) = &error {
+                    let turn_failure_already_rendered =
+                        self.status.starts_with("Turn ") && self.status.ends_with(" failed");
+                    if !turn_failure_already_rendered && let Some(message) = &error {
                         self.transcript.push_str(&format!(
                             "\n[request failed] {}\n",
                             sanitize_terminal_text(message)
@@ -1663,11 +1659,15 @@ impl App {
                 self.abandon_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
-                self.transcript.push_str(&format!(
-                    "\n[remote command failed] {}\n",
-                    sanitize_terminal_text(&message)
-                ));
-                self.follow_output();
+                let turn_failure_already_rendered =
+                    self.status.starts_with("Turn ") && self.status.ends_with(" failed");
+                if !turn_failure_already_rendered {
+                    self.transcript.push_str(&format!(
+                        "\n[remote command failed] {}\n",
+                        sanitize_terminal_text(&message)
+                    ));
+                    self.follow_output();
+                }
                 self.state = RunState::Editing;
                 self.status = "Remote request failed · enter another prompt".to_owned();
             }

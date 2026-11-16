@@ -163,7 +163,6 @@ impl PiJsonEventMapper {
             }
             AgentEvent::AgentError { message } => {
                 records.push(serde_json::to_value(AgentEvent::AgentError { message })?);
-                records.push(self.agent_end_record(false));
             }
             AgentEvent::AutoRetryStart {
                 attempt,

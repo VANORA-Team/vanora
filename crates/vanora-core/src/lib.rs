@@ -26,6 +26,7 @@ mod tool_fs;
 mod tool_sampling;
 pub mod tools;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1446,6 +1447,45 @@ fn append_session_entry(
     Ok(entry)
 }
 
+fn terminal_failure_assistant_message(
+    provider: &provider::ProviderClient,
+    error_message: &str,
+    aborted: bool,
+    partial_text: &str,
+) -> Result<(model::Message, Value)> {
+    let (provider_id, api, model_id) = provider.history_identity();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let stop_reason = if aborted { "aborted" } else { "error" };
+    let usage = ProviderUsage::default();
+    let completion = model::Completion {
+        text: partial_text.to_owned(),
+        usage: Some(usage.clone()),
+        stop_reason: Some(stop_reason.to_owned()),
+        error_message: Some(error_message.to_owned()),
+        content: vec![model::PiAssistantContent::Text(model::PiTextContent {
+            text: partial_text.to_owned(),
+            text_signature: None,
+        })],
+        ..model::Completion::default()
+    };
+    let replay =
+        completion.to_pi_assistant_message(provider_id, api, model_id, None, "", timestamp, None);
+    let message = model::Message::Assistant {
+        text: partial_text.to_owned(),
+        tool_calls: Vec::new(),
+        usage: Some(usage),
+        stop_reason: Some(stop_reason.to_owned()),
+        response_id: None,
+        replay: Some(replay),
+    };
+    let event = message.pi_event_value(timestamp)?;
+    Ok((message, event))
+}
+
 struct QueueRunGuard(AgentQueueHandle);
 
 impl Drop for QueueRunGuard {
@@ -2805,8 +2845,54 @@ impl AgentSession {
         let auto_compaction_enabled = self.auto_compaction_enabled;
         let auto_retry_enabled = self.auto_retry_enabled;
         queue.start(cancellation.clone())?;
+        let sink_failed = Cell::new(false);
+        let pass_open = Cell::new(false);
+        let turn_finished = Cell::new(false);
+        let assistant_message_open = Cell::new(false);
+        let assistant_text = RefCell::new(String::new());
+        let current_turn = Cell::new(1_usize);
+        let mut tracked_sink = |event| {
+            match &event {
+                AgentEvent::AgentStart => {
+                    if !pass_open.get() {
+                        current_turn.set(1);
+                    }
+                    pass_open.set(true);
+                }
+                AgentEvent::TurnStart { turn } => {
+                    current_turn.set(*turn);
+                    turn_finished.set(false);
+                }
+                AgentEvent::TurnEnd { turn, .. } => {
+                    current_turn.set((*turn).saturating_add(1));
+                    turn_finished.set(true);
+                }
+                AgentEvent::MessageStart { message }
+                    if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+                {
+                    assistant_message_open.set(true);
+                    assistant_text.borrow_mut().clear();
+                }
+                AgentEvent::MessageEnd { message }
+                    if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+                {
+                    assistant_message_open.set(false);
+                    assistant_text.borrow_mut().clear();
+                }
+                AgentEvent::TextDelta { text } if assistant_message_open.get() => {
+                    assistant_text.borrow_mut().push_str(text);
+                }
+                AgentEvent::AgentEnd => pass_open.set(false),
+                _ => {}
+            }
+            let result = sink(event);
+            if result.is_err() {
+                sink_failed.set(true);
+            }
+            result
+        };
         let result = async {
-            sink(AgentEvent::AgentStart)?;
+            tracked_sink(AgentEvent::AgentStart)?;
             let Self {
                 provider,
                 tool_dir,
@@ -2830,7 +2916,7 @@ impl AgentSession {
             } = self;
             mcp.connect().await?;
             for message in mcp.take_diagnostics() {
-                sink(AgentEvent::Warning { message })?;
+                tracked_sink(AgentEvent::Warning { message })?;
             }
             let persistence = persistence.as_ref();
             let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
@@ -2923,18 +3009,18 @@ impl AgentSession {
                     &retry_control,
                     retry_excluded_messages,
                     &mut persist_retry_exclusion,
-                    sink,
+                    &mut tracked_sink,
                 )
                 .await?;
                 if cancelled {
                     // Pi emits `agent_end` after an aborted run as well. Keep
                     // that completion marker before releasing idle waiters so
                     // headless consumers can settle the prompt consistently.
-                    sink(AgentEvent::AgentEnd)?;
+                    tracked_sink(AgentEvent::AgentEnd)?;
                     return Ok(true);
                 }
 
-                sink(AgentEvent::AgentEnd)?;
+                tracked_sink(AgentEvent::AgentEnd)?;
                 if queue.settle_if_empty() {
                     return Ok(false);
                 }
@@ -2945,7 +3031,7 @@ impl AgentSession {
 
                 // Input queued by an `agent_end` observer starts one more pass
                 // against the same transcript before the session settles.
-                sink(AgentEvent::AgentStart)?;
+                tracked_sink(AgentEvent::AgentStart)?;
             }
         }
         .await;
@@ -2955,18 +3041,75 @@ impl AgentSession {
         // observe a settled queue while its final lifecycle event is pending.
         match result {
             Ok(aborted) => {
-                let settled = sink(AgentEvent::AgentSettled { aborted });
+                let settled = tracked_sink(AgentEvent::AgentSettled { aborted });
                 queue.finish();
                 settled?;
                 Ok(())
             }
             Err(error) => {
-                let _ = sink(AgentEvent::AgentError {
-                    message: format!("{error:#}"),
-                });
-                let _ = sink(AgentEvent::AgentSettled {
-                    aborted: cancellation.is_cancelled(),
-                });
+                let message = format!("{error:#}");
+                let partial_text = if assistant_message_open.get() {
+                    assistant_text.borrow().clone()
+                } else {
+                    String::new()
+                };
+                if !sink_failed.get()
+                    && pass_open.get()
+                    && !turn_finished.get()
+                    && let Ok((failure_message, event_value)) = terminal_failure_assistant_message(
+                        &self.provider,
+                        &message,
+                        cancellation.is_cancelled(),
+                        &partial_text,
+                    )
+                {
+                    self.messages.push(failure_message.clone());
+                    if let Ok(data) = serde_json::to_value(&failure_message) {
+                        let _ = append_session_entry(
+                            self.persistence.as_ref(),
+                            &self.read_snapshot,
+                            "message",
+                            data,
+                        );
+                    }
+                    if !assistant_message_open.get() {
+                        let _ = tracked_sink(AgentEvent::MessageStart {
+                            message: event_value.clone(),
+                        });
+                    }
+                    if !sink_failed.get() {
+                        let _ = tracked_sink(AgentEvent::MessageEnd {
+                            message: event_value.clone(),
+                        });
+                    }
+                    if !sink_failed.get() {
+                        let aborted = cancellation.is_cancelled();
+                        let stop_reason = if aborted { "aborted" } else { "error" };
+                        let _ = tracked_sink(AgentEvent::TurnEnd {
+                            turn: current_turn.get(),
+                            tool_calls: 0,
+                            usage: Some(ProviderUsage::default()),
+                            stop_reason: Some(stop_reason.to_owned()),
+                            response_id: None,
+                            error_message: Some(message.clone()),
+                            message: Some(event_value),
+                            tool_results: Vec::new(),
+                        });
+                    }
+                }
+                if !sink_failed.get() {
+                    let _ = tracked_sink(AgentEvent::AgentError {
+                        message: message.clone(),
+                    });
+                }
+                if !sink_failed.get() && pass_open.get() {
+                    let _ = tracked_sink(AgentEvent::AgentEnd);
+                }
+                if !sink_failed.get() {
+                    let _ = tracked_sink(AgentEvent::AgentSettled {
+                        aborted: cancellation.is_cancelled(),
+                    });
+                }
                 queue.finish();
                 Err(error)
             }

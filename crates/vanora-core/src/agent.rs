@@ -839,7 +839,28 @@ where
             replay: Some(replay),
         };
         let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
-        append_message(messages, assistant_message, persist)?;
+        if let Err(error) = persist(&assistant_message) {
+            // The streamed assistant response is complete even though the
+            // session store rejected it. Keep the in-memory snapshot and close
+            // the emitted stream with its full typed content before surfacing
+            // the persistence error to the outer run lifecycle.
+            messages.push(assistant_message);
+            sink(AgentEvent::MessageEnd {
+                message: assistant_event_value.clone(),
+            })?;
+            sink(AgentEvent::TurnEnd {
+                turn,
+                tool_calls: 0,
+                usage,
+                stop_reason: Some("error".to_owned()),
+                response_id,
+                error_message: Some(format!("Could not persist assistant response: {error:#}")),
+                message: Some(assistant_event_value),
+                tool_results: Vec::new(),
+            })?;
+            return Err(error);
+        }
+        messages.push(assistant_message);
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
