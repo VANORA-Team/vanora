@@ -67,6 +67,7 @@ impl ClassifierProvider for LlamaCppClassifier {
                     {
                         let mut result = aborted_result(model);
                         result.timestamp = timestamp;
+                        result.error_message = Some(message);
                         return result;
                     }
                     result.stop_reason = ClassifierStopReason::Error;
