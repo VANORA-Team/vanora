@@ -27,7 +27,7 @@ use crate::{
     CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig, TodoState,
     ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
-    model::ToolCall,
+    model::{PiInputContent, ToolCall},
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolResult},
 };
@@ -41,6 +41,8 @@ const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_QUEUE: usize = 8;
 const MAX_NESTED_ARGUMENTS_BYTES: usize = 256 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
+const MAX_CODEMODE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CODEMODE_IMAGE_ITEMS: usize = 16;
 const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
 const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
 const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
@@ -158,7 +160,7 @@ struct NestedToolCall {
 struct BridgeReply {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<String>,
+    value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -300,6 +302,7 @@ pub(crate) async fn execute(
     });
     tokio::pin!(script);
     let mut stop_sender = Some(stop_sender);
+    let mut nested_image_bytes = 0usize;
 
     let response = loop {
         tokio::select! {
@@ -385,16 +388,44 @@ pub(crate) async fn execute(
                     );
                     result.is_error = true;
                 }
+                let image = result.content_blocks.iter().find_map(|block| match block {
+                    PiInputContent::Image(image) => Some(image),
+                    PiInputContent::Text(_) => None,
+                });
                 let reply = if result.is_error {
                     BridgeReply {
                         ok: false,
                         value: None,
                         error: Some(result.content),
                     }
+                } else if let Some(image) = image {
+                    let image_bytes = image.data.len();
+                    if nested_image_bytes.saturating_add(image_bytes) > MAX_CODEMODE_IMAGE_BYTES {
+                        BridgeReply {
+                            ok: false,
+                            value: None,
+                            error: Some(format!(
+                                "nested image data exceeded the {} MiB CodeMode limit",
+                                MAX_CODEMODE_IMAGE_BYTES / (1024 * 1024)
+                            )),
+                        }
+                    } else {
+                        nested_image_bytes += image_bytes;
+                        BridgeReply {
+                            ok: true,
+                            value: Some(serde_json::json!({
+                                "type": "image",
+                                "data": image.data,
+                                "mimeType": image.mime_type,
+                                "note": result.content,
+                            })),
+                            error: None,
+                        }
+                    }
                 } else {
                     BridgeReply {
                         ok: true,
-                        value: Some(result.content),
+                        value: Some(Value::String(result.content)),
                         error: None,
                     }
                 };
@@ -486,7 +517,38 @@ pub(crate) async fn execute(
         output.push('\n');
     }
 
-    ToolResult::text(truncate_output(output), !succeeded)
+    let mut content_blocks = Vec::new();
+    if succeeded && let Some(images) = response.get("imageOutput").and_then(Value::as_array) {
+        if images.len() > MAX_CODEMODE_IMAGE_ITEMS {
+            return error_result("codemode returned too many images");
+        }
+        let mut image_bytes = 0usize;
+        for image in images {
+            match serde_json::from_value::<PiInputContent>(image.clone()) {
+                Ok(PiInputContent::Image(image)) => {
+                    image_bytes = image_bytes.saturating_add(image.data.len());
+                    if image_bytes > MAX_CODEMODE_IMAGE_BYTES {
+                        return error_result("codemode image output exceeded the 8 MiB limit");
+                    }
+                    content_blocks.push(PiInputContent::Image(image));
+                }
+                Ok(PiInputContent::Text(_)) => {
+                    return error_result("codemode returned text in its image output");
+                }
+                Err(error) => {
+                    return error_result(format!(
+                        "codemode returned an invalid image block: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    ToolResult {
+        content: truncate_output(output),
+        is_error: !succeeded,
+        content_blocks,
+    }
 }
 
 async fn run_script(
@@ -668,6 +730,8 @@ const __storeWrites = new Map();
 const __storeDeletes = new Set();
 const __MAX_STORE_VALUE_CHARS = {max_store_value_chars};
 const __MAX_STORE_TOTAL_CHARS = {max_store_total_chars};
+const __MAX_IMAGE_OUTPUT_BYTES = {max_image_output_bytes};
+const __MAX_IMAGE_OUTPUT_ITEMS = {max_image_output_items};
 function store(key, value) {{
     if (typeof key !== "string") throw new TypeError("store key must be a string");
     if (value === undefined) {{
@@ -719,6 +783,8 @@ const __output = [];
 let __outputSize = 0;
 let __fatalOutputError;
 const __MAX_OUTPUT_CHARS = 16 * 1024;
+const __imageOutput = [];
+let __imageOutputSize = 0;
 function __render(value) {{
     if (typeof value === "string") return value;
     if (value instanceof Error) return value.stack || `${{value.name}}: ${{value.message}}`;
@@ -740,6 +806,25 @@ function __emit(value) {{
     __output.push(rendered);
 }}
 const text = value => __emit(value);
+function image(value) {{
+    if (!value || value.type !== "image" || typeof value.data !== "string" || typeof value.mimeType !== "string") {{
+        throw new TypeError("image() expects an image block returned by a tool");
+    }}
+    if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(value.mimeType)) {{
+        throw new TypeError(`image() does not support ${{value.mimeType}}`);
+    }}
+    if (__imageOutput.length >= __MAX_IMAGE_OUTPUT_ITEMS) {{
+        __fatalOutputError = `script image output exceeded the ${{__MAX_IMAGE_OUTPUT_ITEMS}} image limit`;
+        throw new RangeError(__fatalOutputError);
+    }}
+    if (__imageOutputSize + value.data.length > __MAX_IMAGE_OUTPUT_BYTES) {{
+        __fatalOutputError = `script image output exceeded the ${{__MAX_IMAGE_OUTPUT_BYTES / (1024 * 1024)}} MiB limit`;
+        throw new RangeError(__fatalOutputError);
+    }}
+    if (typeof value.note === "string" && value.note.length > 0) __emit(value.note);
+    __imageOutput.push({{ type: "image", data: value.data, mimeType: value.mimeType }});
+    __imageOutputSize += value.data.length;
+}}
 const console = Object.freeze(Object.fromEntries(
     ["log", "info", "warn", "error", "debug"].map(level => [level, (...values) => __emit("[console] " + values.map(__render).join(" "))])
 ));
@@ -765,9 +850,9 @@ const __exit = Object.freeze({{}});
 function exit() {{ throw __exit; }}
 let __value;
 const __AsyncFunction = Object.getPrototypeOf(async function() {{}}).constructor;
-const __run = new __AsyncFunction("tools", "ALL_TOOLS", "searchTools", "describeTool", "describeNamespace", "text", "console", "store", "load", "exit", {code});
+const __run = new __AsyncFunction("tools", "ALL_TOOLS", "searchTools", "describeTool", "describeNamespace", "text", "image", "console", "store", "load", "exit", {code});
 try {{
-    __value = await __run(tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, text, console, store, load, exit);
+    __value = await __run(tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, text, image, console, store, load, exit);
 }} catch (error) {{
     if (error !== __exit) {{
         return __jsonStringify({{ ok: false, output: __output, error: __render(error) }});
@@ -776,10 +861,12 @@ try {{
 if (__fatalOutputError) return __jsonStringify({{ ok: false, output: __output, error: __fatalOutputError }});
 const __storeSet = Object.create(null);
 for (const [key, serialized] of __storeWrites) __storeSet[key] = __jsonParse(serialized);
-return __jsonStringify({{ ok: true, output: __output, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
+return __jsonStringify({{ ok: true, output: __output, imageOutput: __imageOutput, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
 }})()"#,
         max_store_value_chars = MAX_STORE_VALUE_CHARS,
         max_store_total_chars = MAX_STORE_TOTAL_CHARS,
+        max_image_output_bytes = MAX_CODEMODE_IMAGE_BYTES,
+        max_image_output_items = MAX_CODEMODE_IMAGE_ITEMS,
     )
 }
 
