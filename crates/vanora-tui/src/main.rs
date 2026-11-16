@@ -397,6 +397,13 @@ enum CancelCommand {
     Shutdown,
 }
 
+const MAX_PROMPT_UNDO_STEPS: usize = 100;
+
+struct PromptSnapshot {
+    prompt: String,
+    cursor: usize,
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -404,6 +411,9 @@ struct App {
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
+    prompt_undo: Vec<PromptSnapshot>,
+    prompt_redo: Vec<PromptSnapshot>,
+    last_prompt_edit_was_word: bool,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
@@ -561,6 +571,9 @@ impl App {
             model_label: sanitize_terminal_text(model.as_ref()),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
+            prompt_undo: Vec::new(),
+            prompt_redo: Vec::new(),
+            last_prompt_edit_was_word: false,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -595,7 +608,67 @@ impl App {
         self.prompt = normalize_prompt_newlines(prompt);
         self.cursor = self.prompt.graphemes(true).count();
         self.prompt_vertical_column = None;
+        self.prompt_undo.clear();
+        self.prompt_redo.clear();
+        self.last_prompt_edit_was_word = false;
         self.exit_prompt_history_browsing();
+    }
+
+    fn push_prompt_snapshot(stack: &mut Vec<PromptSnapshot>, prompt: &str, cursor: usize) {
+        if stack.len() == MAX_PROMPT_UNDO_STEPS {
+            stack.remove(0);
+        }
+        stack.push(PromptSnapshot {
+            prompt: prompt.to_owned(),
+            cursor,
+        });
+    }
+
+    fn record_prompt_atomic_edit(&mut self) {
+        Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+        self.prompt_redo.clear();
+        self.last_prompt_edit_was_word = false;
+        self.prompt_vertical_column = None;
+    }
+
+    fn record_prompt_character_edit(&mut self, ch: char) {
+        if ch == '\n' || ch.is_whitespace() || !self.last_prompt_edit_was_word {
+            Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+        }
+        self.prompt_redo.clear();
+        self.last_prompt_edit_was_word = ch != '\n';
+        self.prompt_vertical_column = None;
+    }
+
+    fn undo_prompt(&mut self) {
+        let Some(snapshot) = self.prompt_undo.pop() else {
+            return;
+        };
+        self.exit_prompt_history_browsing();
+        Self::push_prompt_snapshot(&mut self.prompt_redo, &self.prompt, self.cursor);
+        self.prompt = snapshot.prompt;
+        self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+    }
+
+    fn redo_prompt(&mut self) {
+        let Some(snapshot) = self.prompt_redo.pop() else {
+            return;
+        };
+        self.exit_prompt_history_browsing();
+        Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+        self.prompt = snapshot.prompt;
+        self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+    }
+
+    fn reset_prompt_undo_after_submit(&mut self) {
+        self.prompt_undo.clear();
+        self.prompt_redo.clear();
+        self.last_prompt_edit_was_word = false;
+        self.prompt_vertical_column = None;
     }
 
     #[allow(unreachable_patterns)]
@@ -1121,6 +1194,8 @@ impl App {
 
     fn navigate_prompt_history(&mut self, direction: i8) {
         self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.prompt_redo.clear();
         if self.prompt_history.is_empty() {
             return;
         }
@@ -1129,6 +1204,7 @@ impl App {
             (-1, Some(index)) if index + 1 < self.prompt_history.len() => Some(index + 1),
             (-1, Some(_)) => return,
             (-1, None) => {
+                self.record_prompt_atomic_edit();
                 self.prompt_history_draft = Some((self.prompt.clone(), self.cursor));
                 Some(0)
             }
@@ -1141,6 +1217,7 @@ impl App {
                     self.prompt.clear();
                     self.cursor = 0;
                 }
+                self.prompt_vertical_column = None;
                 return;
             }
             (1, Some(index)) => Some(index - 1),
@@ -1158,6 +1235,7 @@ impl App {
                 };
             }
         }
+        self.prompt_vertical_column = None;
     }
 
     fn exit_prompt_history_browsing(&mut self) {
@@ -1182,6 +1260,7 @@ impl App {
         if let Some(index) = target_cursor {
             self.cursor = index;
             self.prompt_vertical_column = Some(target_column);
+            self.last_prompt_edit_was_word = false;
         }
     }
 
@@ -1193,6 +1272,7 @@ impl App {
             .rposition(|grapheme| *grapheme == "\n")
             .map_or(0, |index| index + 1);
         self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
     }
 
     fn move_prompt_cursor_to_line_end(&mut self) {
@@ -1203,10 +1283,11 @@ impl App {
             .position(|grapheme| *grapheme == "\n")
             .map_or(graphemes.len(), |offset| cursor + offset);
         self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
     }
 
     fn insert_char(&mut self, ch: char) {
-        self.prompt_vertical_column = None;
+        self.record_prompt_character_edit(ch);
         self.exit_prompt_history_browsing();
         let byte = self
             .prompt
@@ -1219,7 +1300,6 @@ impl App {
     }
 
     fn delete_before_cursor(&mut self) {
-        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
         if self.cursor == 0 {
             return;
@@ -1229,6 +1309,7 @@ impl App {
         let Some(&(start, _)) = cursor.checked_sub(1).and_then(|index| graphemes.get(index)) else {
             return;
         };
+        self.record_prompt_atomic_edit();
         let end = graphemes
             .get(cursor)
             .map_or(self.prompt.len(), |(byte, _)| *byte);
@@ -1237,12 +1318,12 @@ impl App {
     }
 
     fn delete_at_cursor(&mut self) {
-        self.prompt_vertical_column = None;
         self.exit_prompt_history_browsing();
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let Some(&(start, _)) = graphemes.get(self.cursor) else {
             return;
         };
+        self.record_prompt_atomic_edit();
         let end = graphemes
             .get(self.cursor + 1)
             .map_or(self.prompt.len(), |(byte, _)| *byte);
@@ -1631,6 +1712,7 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.follow_output();
                                 tabs[active_tab].app.prompt.clear();
                                 tabs[active_tab].app.cursor = 0;
+                                tabs[active_tab].app.reset_prompt_undo_after_submit();
                             } else {
                                 tabs[active_tab].app.state = RunState::Unavailable;
                                 tabs[active_tab].app.status =
@@ -3794,8 +3876,25 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     Action::Submit(prompt)
                 }
             }
+            KeyCode::Char('-') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.undo_prompt();
+                Action::None
+            }
+            KeyCode::Char('Z' | 'z')
+                if key
+                    .modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+            {
+                app.redo_prompt();
+                Action::None
+            }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.exit_prompt_history_browsing();
+                if app.prompt.is_empty() {
+                    app.last_prompt_edit_was_word = false;
+                } else {
+                    app.record_prompt_atomic_edit();
+                }
                 app.prompt.clear();
                 app.cursor = 0;
                 app.prompt_vertical_column = None;
@@ -3820,11 +3919,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Left => {
                 app.cursor = app.cursor.saturating_sub(1);
                 app.prompt_vertical_column = None;
+                app.last_prompt_edit_was_word = false;
                 Action::None
             }
             KeyCode::Right => {
                 app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
                 app.prompt_vertical_column = None;
+                app.last_prompt_edit_was_word = false;
                 Action::None
             }
             KeyCode::Home => {
@@ -3850,6 +3951,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             .position(|(row, _)| *row == 0)
                             .unwrap_or(0);
                         app.prompt_vertical_column = None;
+                        app.last_prompt_edit_was_word = false;
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, -1);
@@ -3872,6 +3974,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             app.cursor = index;
                         }
                         app.prompt_vertical_column = None;
+                        app.last_prompt_edit_was_word = false;
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, 1);
@@ -4387,7 +4490,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         })
         .collect::<Vec<_>>();
     let editor_hint = if app.state == RunState::Editing {
-        " · ↑/↓ history · Shift+Enter/Ctrl+J newline"
+        " · ↑/↓ move/history · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter/Ctrl+J newline"
     } else {
         ""
     };
