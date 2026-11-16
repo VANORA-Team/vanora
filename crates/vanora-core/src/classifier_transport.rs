@@ -79,7 +79,7 @@ pub(crate) async fn prepare_classifier_payload(
             Err(error) => {
                 return Err(ClassifierRequestError::new(
                     ClassifierRequestErrorKind::Hook,
-                    error.to_string(),
+                    with_anyhow_source_detail(&error),
                 ));
             }
         }
@@ -199,7 +199,10 @@ pub(crate) async fn post_classifier_json(
 
     if let Some(hook) = options.on_response.as_ref() {
         hook(&metadata, model).await.map_err(|error| {
-            ClassifierRequestError::new(ClassifierRequestErrorKind::Hook, error.to_string())
+            ClassifierRequestError::new(
+                ClassifierRequestErrorKind::Hook,
+                with_anyhow_source_detail(&error),
+            )
         })?;
     }
 
@@ -287,7 +290,51 @@ fn request_error_from_reqwest(
             return timeout_error(Some(timeout));
         }
     }
-    transport_error(error.to_string())
+    transport_error(with_source_detail(&error))
+}
+
+/// Preserve the useful cause detail before the reqwest error is reduced to the public message.
+/// This mirrors pi-ai's `withCauseDetail`: when no provider status/body is available, append the
+/// deepest cause (up to five links) unless the outer message already contains it.
+fn with_source_detail(error: &(dyn std::error::Error + 'static)) -> String {
+    const MAX_CAUSE_DEPTH: usize = 5;
+
+    let message = error.to_string();
+    let mut source = error.source();
+    let mut deepest = None;
+    for _ in 0..MAX_CAUSE_DEPTH {
+        let Some(cause) = source else {
+            break;
+        };
+        deepest = Some(cause);
+        source = cause.source();
+    }
+
+    with_deepest_source_detail(message, deepest)
+}
+
+fn with_anyhow_source_detail(error: &anyhow::Error) -> String {
+    let deepest = error.chain().skip(1).take(5).last();
+    with_deepest_source_detail(error.to_string(), deepest)
+}
+
+fn with_deepest_source_detail(
+    message: String,
+    deepest: Option<&(dyn std::error::Error + 'static)>,
+) -> String {
+    let Some(deepest) = deepest else {
+        return message;
+    };
+    let detail = deepest.to_string();
+    let detail = detail.trim();
+    if detail.is_empty() || message.contains(detail) {
+        return message;
+    }
+    if message.is_empty() {
+        detail.to_owned()
+    } else {
+        format!("{message}: {detail}")
+    }
 }
 
 fn duration_millis(duration: Duration) -> u64 {
