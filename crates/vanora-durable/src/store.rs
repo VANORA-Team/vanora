@@ -95,7 +95,8 @@ impl DurableStore {
             })?;
         }
 
-        let mut lock_name = path.as_os_str().to_owned();
+        let lock_base = canonical_database_path(path)?;
+        let mut lock_name = lock_base.as_os_str().to_owned();
         lock_name.push(".owner.lock");
         let lock_path = PathBuf::from(lock_name);
         let owner_lock = OpenOptions::new()
@@ -1096,6 +1097,54 @@ impl DurableStore {
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
         Ok(result)
+    }
+}
+
+/// Resolve relative and symbolic-link path aliases before deriving the process
+/// owner lock. The database itself is still opened through the caller's path,
+/// but those path aliases must contend on one lock file so restart recovery
+/// cannot overlap a live owner.
+fn canonical_database_path(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let file_name = path.file_name().with_context(|| {
+                format!("Durable database path has no file name: {}", path.display())
+            })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canonical_parent = fs::canonicalize(parent).with_context(|| {
+                format!(
+                    "canonicalize Durable database directory {}",
+                    parent.display()
+                )
+            })?;
+            let candidate = canonical_parent.join(file_name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let target = fs::read_link(&candidate).with_context(|| {
+                        format!("read Durable database symlink {}", candidate.display())
+                    })?;
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        canonical_parent.join(target)
+                    };
+                    canonical_database_path(&target)
+                }
+                Ok(_) => fs::canonicalize(&candidate).with_context(|| {
+                    format!("canonicalize Durable database path {}", candidate.display())
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
+                Err(error) => Err(error).with_context(|| {
+                    format!("inspect Durable database path {}", candidate.display())
+                }),
+            }
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("canonicalize Durable database path {}", path.display())),
     }
 }
 
