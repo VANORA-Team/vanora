@@ -28,6 +28,9 @@ use super::strict_tool_limits::{
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+// Pi pins @anthropic-ai/sdk 0.129.0. Its credential resolver uses
+// Client.getUserAgent() for federation exchanges, independent of app headers.
+const ANTHROPIC_SDK_USER_AGENT: &str = "Anthropic/JS 0.129.0";
 const CLAUDE_CODE_VERSION: &str = "2.1.322";
 const UNKNOWN_MODEL_MAX_TOKENS: u64 = 8192;
 const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
@@ -333,35 +336,30 @@ async fn send_anthropic_body(
         // Request headers are already merged, but an explicit null
         // Authorization has been removed from that map. Consult the original
         // options as well so it cannot be reintroduced by federation.
-        let federation = federation.filter(|_| {
-            !has_explicit_authorization_header(request_headers, options.headers.as_ref())
-        });
+        let explicit_authorization =
+            has_explicit_authorization_header(request_headers, options.headers.as_ref());
         if let Some(federation) = federation {
-            let identity_headers =
-                anthropic_identity_headers(&federation.base_url, options.identity.as_ref())?;
-            let user_agent = identity_headers
-                .get(reqwest::header::USER_AGENT)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            let (token, key) = super::credentials::resolve_anthropic_federation_token(
-                client,
-                &federation.base_url,
-                &federation.rule_id,
-                &federation.organization_id,
-                federation.service_account_id.as_deref(),
-                federation.workspace_id.as_deref(),
-                &federation.identity_token_file,
-                user_agent,
-                options.http_transport.clone(),
-                timeout,
-                options.signal.as_ref(),
-            )
-            .await?;
-            let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-                .context("invalid Anthropic federation access token")?;
-            attempt_headers.insert(reqwest::header::AUTHORIZATION, authorization);
+            if !explicit_authorization {
+                let (token, key) = super::credentials::resolve_anthropic_federation_token(
+                    client,
+                    &federation.base_url,
+                    &federation.rule_id,
+                    &federation.organization_id,
+                    federation.service_account_id.as_deref(),
+                    federation.workspace_id.as_deref(),
+                    &federation.identity_token_file,
+                    ANTHROPIC_SDK_USER_AGENT,
+                    options.http_transport.clone(),
+                    timeout,
+                    options.signal.as_ref(),
+                )
+                .await?;
+                let authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .context("invalid Anthropic federation access token")?;
+                attempt_headers.insert(reqwest::header::AUTHORIZATION, authorization);
+                federation_cache_key = Some(key);
+            }
             append_anthropic_beta(&mut attempt_headers, "oauth-2025-04-20")?;
-            federation_cache_key = Some(key);
         }
         let wire_headers = anthropic_wire_headers(&attempt_headers)?;
 
