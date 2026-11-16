@@ -81,8 +81,8 @@ impl GoogleVertexProvider {
                 bail!("Vertex AI base URL must use http or https");
             }
         }
-        let project = project.filter(|value| !value.trim().is_empty());
-        let location = location.filter(|value| !value.trim().is_empty());
+        let project = project.filter(|value| !value.is_empty());
+        let location = location.filter(|value| !value.is_empty());
 
         Ok(Self {
             client,
@@ -1029,21 +1029,12 @@ fn request_env_value(options: &ProviderRequestOptions, name: &str) -> Option<Str
         .as_ref()
         .and_then(|env| env.get(name))
         .cloned()
-        .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
+        .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
 fn request_option_value(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    value.filter(|value| !value.is_empty()).map(str::to_owned)
 }
 
 fn valid_api_key(value: &str) -> Option<String> {
