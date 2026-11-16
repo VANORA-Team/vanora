@@ -1696,6 +1696,8 @@ pub struct SessionReadSnapshot {
     pub thinking_selection: ThinkingSelection,
     /// Whether automatic context compaction is enabled on the active branch.
     pub auto_compaction_enabled: bool,
+    /// Whether automatic transient-error retries are enabled on the active branch.
+    pub auto_retry_enabled: bool,
     pub goal: Value,
     pub todos: Value,
     pub messages: Vec<Value>,
@@ -2071,6 +2073,7 @@ impl SessionReadHandle {
             model,
             thinking_selection,
             auto_compaction_enabled: agent_settings.auto_compaction_enabled,
+            auto_retry_enabled: agent_settings.auto_retry_enabled,
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
             messages,

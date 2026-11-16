@@ -1244,6 +1244,7 @@ fn session_read_response(
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),
                     auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                    auto_retry_enabled: snapshot.auto_retry_enabled,
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)

@@ -474,6 +474,9 @@ pub struct RpcSessionState {
     /// Whether automatic context compaction is enabled for this session.
     #[serde(default = "default_true")]
     pub auto_compaction_enabled: bool,
+    /// Whether automatic transient-error retries are enabled for this session.
+    #[serde(default = "default_true")]
+    pub auto_retry_enabled: bool,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]

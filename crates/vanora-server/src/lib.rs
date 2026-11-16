@@ -2964,6 +2964,7 @@ async fn handle_idle_command(
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 auto_compaction_enabled: agent.auto_compaction_enabled(),
+                auto_retry_enabled: agent.auto_retry_enabled(),
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
                 todos: serde_json::to_value(agent.todo_state())
@@ -3352,6 +3353,7 @@ fn session_read_response(
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),
                     auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                    auto_retry_enabled: snapshot.auto_retry_enabled,
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)
