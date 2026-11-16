@@ -428,21 +428,33 @@ impl OpenAiCodexResponsesProvider {
         F: FnMut(&str) -> Result<()>,
     {
         let shared_state = self.shared_websocket_state(api_key, account_id, session_id);
-        let mut state = if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => {
-                    return Err(WebSocketFailure {
-                        error: anyhow::anyhow!("OpenAI Codex request was aborted"),
-                        saw_event: false,
-                        retry_with_full_context: false,
-                        remember_sse_fallback: false,
-                    });
-                }
-                state = shared_state.lock() => state,
+        if codex_request_cancelled(options) {
+            return Err(WebSocketFailure {
+                error: anyhow::anyhow!("OpenAI Codex request was aborted"),
+                saw_event: false,
+                retry_with_full_context: false,
+                remember_sse_fallback: false,
+            });
+        }
+
+        // Pi opens an uncached socket when the session's cached socket is busy.
+        // Do the same instead of holding this request behind the full model turn.
+        let mut request_state = None;
+        let mut state = match shared_state.try_lock() {
+            Ok(state) => state,
+            Err(_) => {
+                request_state = Some(Arc::new(Mutex::new(CodexWebSocketState {
+                    session_id: session_id
+                        .map(str::to_owned)
+                        .unwrap_or_else(next_codex_session_id),
+                    ..CodexWebSocketState::default()
+                })));
+                request_state
+                    .as_ref()
+                    .expect("request-local Codex state was just initialized")
+                    .lock()
+                    .await
             }
-        } else {
-            shared_state.lock().await
         };
         let now = Instant::now();
         if state.socket.is_some()
@@ -723,8 +735,12 @@ impl OpenAiCodexResponsesProvider {
         } else {
             None
         };
-        state.last_used_at = Some(Instant::now());
-        schedule_websocket_expiry(Arc::downgrade(&shared_state));
+        if session_id.is_some() && request_state.is_none() {
+            state.last_used_at = Some(Instant::now());
+            schedule_websocket_expiry(Arc::downgrade(&shared_state));
+        } else {
+            clear_websocket_session(&mut state);
+        }
         Ok(completion)
     }
 
