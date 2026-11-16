@@ -329,9 +329,16 @@ impl MistralProvider {
                 MAX_MISTRAL_ERROR_BODY_CHARS,
             );
             if body.is_empty() {
-                let detail = reqwest::StatusCode::from_u16(metadata.status)
-                    .ok()
-                    .and_then(|status| status.canonical_reason().map(str::to_owned))
+                let detail = metadata
+                    .status_text
+                    .as_deref()
+                    .filter(|status_text| !status_text.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        reqwest::StatusCode::from_u16(metadata.status)
+                            .ok()
+                            .and_then(|status| status.canonical_reason().map(str::to_owned))
+                    })
                     .unwrap_or_else(|| format!("Request failed with status {}", metadata.status));
                 bail!("Mistral API error ({}): {detail}", metadata.status);
             }
