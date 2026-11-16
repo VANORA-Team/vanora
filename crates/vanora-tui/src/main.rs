@@ -4724,7 +4724,6 @@ async fn run_session_worker(
         let cancellation = CancellationToken::new();
         let mut prompt_future =
             Box::pin(session.prompt_with_cancel(prompt, &cancellation, &mut sink));
-        let mut user_cancelled = false;
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
@@ -4737,7 +4736,6 @@ async fn run_session_worker(
                     match command {
                         CancelCommand::User => {
                             cancellation.cancel();
-                            user_cancelled = true;
                             break None;
                         }
                         CancelCommand::Shutdown => {
@@ -4752,24 +4750,12 @@ async fn run_session_worker(
                 }
             }
         };
-        if !user_cancelled && cancel_rx.has_changed().unwrap_or(false) {
-            match *cancel_rx.borrow_and_update() {
-                CancelCommand::User => {
-                    cancellation.cancel();
-                    user_cancelled = true;
-                }
-                CancelCommand::Shutdown => {
-                    cancellation.cancel();
-                    return Ok(());
-                }
-                CancelCommand::Idle => {}
+        let outcome = match result {
+            Some(result) => PromptOutcome::Finished(result),
+            None => {
+                let _ = prompt_future.as_mut().await;
+                PromptOutcome::Interrupted
             }
-        }
-        let outcome = if user_cancelled {
-            let _ = prompt_future.as_mut().await;
-            PromptOutcome::Interrupted
-        } else {
-            PromptOutcome::Finished(result.expect("prompt future completed"))
         };
         drop(prompt_future);
         drop(sink);
