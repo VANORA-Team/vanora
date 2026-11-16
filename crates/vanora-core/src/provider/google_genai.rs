@@ -1413,9 +1413,14 @@ fn google_contents(messages: &[Message], model: &str, supports_images: bool) -> 
                     normalized_ids.insert(call.id.clone(), wire_id.clone());
                     tool_names.insert(call.id.clone(), call.name.clone());
                     pending_tool_calls.push((call.id.clone(), call.name.clone()));
+                    let args = if call.input.is_null() {
+                        json!({})
+                    } else {
+                        call.input.clone()
+                    };
                     let mut function_call = json!({
                         "name": call.name,
-                        "args": call.input,
+                        "args": args,
                     });
                     if include_tool_ids {
                         function_call["id"] = json!(wire_id);
