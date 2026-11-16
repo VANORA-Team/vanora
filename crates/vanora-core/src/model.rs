@@ -21,6 +21,24 @@ fn image_content_type() -> String {
 }
 
 impl ImageContent {
+    /// Decode, bound, and normalize local image bytes into provider-safe
+    /// inline content. The accepted formats and output limits match the
+    /// built-in `read` tool.
+    pub fn from_image_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+        if bytes.len() > MAX_SOURCE_BYTES {
+            anyhow::bail!("image source exceeds the 32 MiB limit");
+        }
+        let mime_type = crate::tool_image::detect_supported_image_mime_type(bytes)
+            .ok_or_else(|| anyhow::anyhow!("image is not a supported raster format"))?;
+        let image = crate::tool_image::process_image(bytes, mime_type)?;
+        Ok(Self {
+            kind: "image".to_owned(),
+            data: image.data,
+            mime_type: image.mime_type,
+        })
+    }
+
     /// Build the data URL form used by OpenAI-compatible image parts.
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime_type, self.data)

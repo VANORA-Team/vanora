@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
+    fs::File,
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
     path::PathBuf,
@@ -19,11 +20,11 @@ use vanora_core::model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models,
 };
 use vanora_core::{
-    AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
-    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
-    ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection,
-    fetch_radius_gateway_config, load_legacy_radius_gateway_config, radius_gateway_models,
-    radius_models_store_entry,
+    AgentEvent, AgentSession, ImageContent, InteractionClient, InteractionKind,
+    InteractionReceiver, InteractionResponse, ModelConfig, PermissionDecision, PermissionMode,
+    ProviderApi, ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    ThinkingSelection, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
+    radius_gateway_models, radius_models_store_entry,
 };
 
 mod json_events;
@@ -123,6 +124,10 @@ struct Args {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
+    /// Attach a local raster image to the initial prompt. May be repeated.
+    #[arg(long = "image", value_name = "PATH")]
+    images: Vec<PathBuf>,
+
     #[arg(short, long)]
     print: bool,
 
@@ -188,6 +193,16 @@ async fn run_agent(mut args: Args) -> Result<()> {
     if rpc_mode && !args.prompt.is_empty() {
         bail!("--mode rpc reads commands from stdin and does not accept an initial prompt");
     }
+    if rpc_mode && !args.images.is_empty() {
+        bail!(
+            "--image cannot be used with --mode rpc; include image blocks in RPC prompt commands"
+        );
+    }
+    let images = if rpc_mode {
+        Vec::new()
+    } else {
+        load_cli_images(&args.images)?
+    };
     let prompt = if rpc_mode {
         None
     } else {
@@ -287,8 +302,9 @@ async fn run_agent(mut args: Args) -> Result<()> {
         Ok(())
     };
     let result = agent
-        .prompt(
+        .prompt_with_images(
             prompt.expect("non-RPC mode always reads a prompt"),
+            images,
             &mut sink,
         )
         .await;
@@ -299,6 +315,54 @@ async fn run_agent(mut args: Args) -> Result<()> {
         }
     }
     result
+}
+
+fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<ImageContent>> {
+    const MAX_IMAGES: usize = 16;
+    const MAX_IMAGE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_TOTAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+    if paths.len() > MAX_IMAGES {
+        bail!("at most {MAX_IMAGES} images may be attached to one prompt");
+    }
+
+    let mut total_bytes = 0u64;
+    let mut images = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = File::open(path).with_context(|| format!("open image {}", path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("inspect image {}", path.display()))?
+            .len();
+        if length > MAX_IMAGE_SOURCE_BYTES {
+            bail!("image {} exceeds the 32 MiB source limit", path.display());
+        }
+        let remaining_total = MAX_TOTAL_SOURCE_BYTES.saturating_sub(total_bytes);
+        if length > remaining_total {
+            bail!("attached images exceed the 64 MiB combined source limit");
+        }
+
+        let mut bytes = Vec::with_capacity(length as usize);
+        let read_limit = MAX_IMAGE_SOURCE_BYTES.min(remaining_total);
+        file.take(read_limit + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read image {}", path.display()))?;
+        if bytes.len() as u64 > read_limit {
+            if read_limit < MAX_IMAGE_SOURCE_BYTES {
+                bail!("attached images exceed the 64 MiB combined source limit");
+            }
+            bail!(
+                "image {} grew past the 32 MiB source limit while being read",
+                path.display()
+            );
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        images.push(
+            ImageContent::from_image_bytes(&bytes)
+                .with_context(|| format!("prepare image {}", path.display()))?,
+        );
+    }
+    Ok(images)
 }
 
 fn write_json_line(output: &mut impl Write, value: &impl serde::Serialize) -> Result<()> {
