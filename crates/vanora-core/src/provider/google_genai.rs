@@ -1043,7 +1043,24 @@ impl GoogleSseReader {
                 let tail = String::from_utf8_lossy(&self.buffer);
                 if !tail
                     .trim_matches(|character: char| {
-                        character.is_whitespace() || character == '\u{feff}'
+                        matches!(
+                            character,
+                            '\u{0009}'
+                                | '\u{000a}'
+                                | '\u{000b}'
+                                | '\u{000c}'
+                                | '\u{000d}'
+                                | '\u{0020}'
+                                | '\u{00a0}'
+                                | '\u{1680}'
+                                | '\u{2000}'..='\u{200a}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{202f}'
+                                | '\u{205f}'
+                                | '\u{3000}'
+                                | '\u{feff}'
+                        )
                     })
                     .is_empty()
                 {
@@ -1458,31 +1475,25 @@ fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
         .query_pairs()
         .map(|(name, value)| (name.into_owned(), value.into_owned()))
         .collect::<Vec<_>>();
-    let first_alt = query_pairs
-        .iter()
-        .find(|(name, _)| name == "alt")
-        .map(|(_, value)| value.as_str());
-    if first_alt != Some("sse") {
-        let mut updated_pairs = Vec::with_capacity(query_pairs.len() + 1);
-        let mut replaced_alt = false;
-        for (name, value) in query_pairs {
-            if name == "alt" {
-                if !replaced_alt {
-                    updated_pairs.push((name, "sse".to_owned()));
-                    replaced_alt = true;
-                }
-            } else {
-                updated_pairs.push((name, value));
+    let mut updated_pairs = Vec::with_capacity(query_pairs.len() + 1);
+    let mut replaced_alt = false;
+    for (name, value) in query_pairs {
+        if name == "alt" {
+            if !replaced_alt {
+                updated_pairs.push((name, "sse".to_owned()));
+                replaced_alt = true;
             }
+        } else {
+            updated_pairs.push((name, value));
         }
-        if !replaced_alt {
-            updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
-        }
-        let mut query = url.query_pairs_mut();
-        query.clear();
-        for (name, value) in updated_pairs {
-            query.append_pair(&name, &value);
-        }
+    }
+    if !replaced_alt {
+        updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
+    }
+    let mut query = url.query_pairs_mut();
+    query.clear();
+    for (name, value) in updated_pairs {
+        query.append_pair(&name, &value);
     }
     Ok(url)
 }
