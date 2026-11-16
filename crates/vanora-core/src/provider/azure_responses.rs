@@ -283,7 +283,10 @@ impl AzureOpenAiResponsesProvider {
         if !(200..300).contains(&response.status()) {
             let status = response.status();
             let response_body = response.read_all_body(options.signal.as_ref()).await?;
-            bail!("provider returned HTTP {status}: {response_body}");
+            bail!(
+                "{}",
+                format_azure_responses_http_error(status, &response_body)
+            );
         }
         if let Some(hook) = options.on_response.as_ref() {
             hook(&metadata, &call_context).await?;
@@ -520,7 +523,7 @@ impl AzureOpenAiResponsesProvider {
             if let Some(signal) = options.signal.as_ref() {
                 tokio::select! {
                     biased;
-                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    _ = signal.cancelled() => bail!("Request aborted"),
                     result = &mut stream_result => result?,
                 }
             } else {
@@ -724,7 +727,7 @@ impl AzureResponsesResponse {
         match signal {
             Some(signal) => tokio::select! {
                 biased;
-                _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                _ = signal.cancelled() => bail!("Request aborted"),
                 chunk = next => chunk,
             },
             None => next.await,
@@ -762,7 +765,7 @@ async fn send_azure_responses_request(
             .as_ref()
             .is_some_and(crate::CancellationToken::is_cancelled)
         {
-            bail!("Azure OpenAI Responses request was aborted");
+            bail!("Request aborted");
         }
 
         let mut request_builder = client.post(endpoint.clone()).body(body.to_vec());
@@ -805,7 +808,7 @@ async fn send_azure_responses_request(
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
-                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    _ = signal.cancelled() => bail!("Request aborted"),
                     result = send => result,
                 },
                 None => send.await,
@@ -822,7 +825,7 @@ async fn send_azure_responses_request(
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
-                    _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+                    _ = signal.cancelled() => bail!("Request aborted"),
                     result = send => result,
                 },
                 None => send.await,
@@ -1012,6 +1015,48 @@ fn parse_azure_retry_month(value: &str) -> Option<i64> {
     })
 }
 
+fn format_azure_responses_http_error(status: u16, body: &str) -> String {
+    let body = body.trim_matches(is_azure_js_trim_character);
+    let body = if body.is_empty() {
+        format!("{status} status code (no body)")
+    } else {
+        let utf16 = body.encode_utf16().collect::<Vec<_>>();
+        if utf16.len() > 4_000 {
+            format!(
+                "{}... [truncated {} chars]",
+                String::from_utf16_lossy(&utf16[..4_000]),
+                utf16.len() - 4_000
+            )
+        } else {
+            body.to_owned()
+        }
+    };
+    format!("Azure OpenAI API error ({status}): {body}")
+}
+
+fn is_azure_js_trim_character(character: char) -> bool {
+    // Match JavaScript String.trim; Rust's `char::is_whitespace` also strips U+0085.
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
 /// Match JavaScript `Number.parseFloat` prefix parsing used by Pi's retry helper.
 fn parse_azure_float_prefix(value: &str) -> Option<f64> {
     let value = value.trim_start();
@@ -1072,7 +1117,7 @@ async fn sleep_azure_retry(
     match signal {
         Some(signal) => tokio::select! {
             biased;
-            _ = signal.cancelled() => bail!("Azure OpenAI Responses request was aborted"),
+            _ = signal.cancelled() => bail!("Request aborted"),
             _ = tokio::time::sleep(duration) => Ok(()),
         },
         None => {
@@ -1129,20 +1174,31 @@ impl AzureResponsesSseReader {
 }
 
 fn find_azure_sse_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    for index in 0..buffer.len() {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            return Some((index, 4));
+    let line_ending_len = |index: usize| match buffer.get(index) {
+        Some(&b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
+        Some(&b'\r' | &b'\n') => Some(1),
+        _ => None,
+    };
+    let mut index = 0;
+    while index < buffer.len() {
+        let Some(first_ending_len) = line_ending_len(index) else {
+            index += 1;
+            continue;
+        };
+        let second_ending = index + first_ending_len;
+        if let Some(second_ending_len) = line_ending_len(second_ending) {
+            return Some((index, first_ending_len + second_ending_len));
         }
-        if buffer.get(index..index + 2) == Some(b"\n\n") {
-            return Some((index, 2));
-        }
+        index += first_ending_len;
     }
     None
 }
 
 fn azure_sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
-        .lines()
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(frame)
+        .split(['\r', '\n'])
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|line| line.strip_prefix(' ').unwrap_or(line))
         .collect::<Vec<_>>();
