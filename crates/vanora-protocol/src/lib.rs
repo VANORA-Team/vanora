@@ -45,6 +45,10 @@ pub const COMMAND_FOLLOW_UP: &str = "follow_up";
 pub const COMMAND_ABORT: &str = "abort";
 /// Clear pending steering and follow-up messages.
 pub const COMMAND_CLEAR_QUEUE: &str = "clear_queue";
+/// Set the number of steering inputs consumed at each turn boundary.
+pub const COMMAND_SET_STEERING_MODE: &str = "set_steering_mode";
+/// Set the number of queued follow-ups consumed after each completed run.
+pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
 /// connected and are rebound to the new session when the command succeeds.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
@@ -107,6 +111,16 @@ pub enum RpcCommand {
     ClearQueue {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+    },
+    SetSteeringMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        mode: RpcQueueMode,
+    },
+    SetFollowUpMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        mode: RpcQueueMode,
     },
     NewSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +187,8 @@ impl RpcCommand {
             | Self::FollowUp { id, .. }
             | Self::Abort { id }
             | Self::ClearQueue { id }
+            | Self::SetSteeringMode { id, .. }
+            | Self::SetFollowUpMode { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
             | Self::Clone { id }
@@ -193,6 +209,8 @@ impl RpcCommand {
             Self::FollowUp { .. } => COMMAND_FOLLOW_UP,
             Self::Abort { .. } => COMMAND_ABORT,
             Self::ClearQueue { .. } => COMMAND_CLEAR_QUEUE,
+            Self::SetSteeringMode { .. } => COMMAND_SET_STEERING_MODE,
+            Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
             Self::Clone { .. } => COMMAND_CLONE,
@@ -204,6 +222,14 @@ impl RpcCommand {
             Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
         }
     }
+}
+
+/// Number of queued inputs consumed at each queue boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RpcQueueMode {
+    All,
+    OneAtATime,
 }
 
 /// How to handle a prompt received while the agent is streaming.
@@ -281,6 +307,10 @@ pub struct RpcSessionState {
     /// readers may omit the field when the runtime is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_busy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_mode: Option<RpcQueueMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_mode: Option<RpcQueueMode>,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]

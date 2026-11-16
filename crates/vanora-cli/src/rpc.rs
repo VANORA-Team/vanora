@@ -11,17 +11,17 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, ImageContent, InteractionIdAllocator,
-    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, PromptBehavior, SessionForkPosition,
-    SessionReadHandle, SessionReadSnapshot, parse_image_contents,
+    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, ImageContent,
+    InteractionIdAllocator, InteractionKind as CoreInteractionKind, InteractionReceiver,
+    InteractionRequest, InteractionResponse as CoreInteractionResponse, PromptBehavior, QueueMode,
+    SessionForkPosition, SessionReadHandle, SessionReadSnapshot, parse_image_contents,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetTreeResult, InteractionKind, InteractionRequestMessage,
     InteractionRequestType, InteractionResponseMessage, RpcCommand, RpcInputRecord,
-    RpcOutputRecord, RpcResponse, RpcSessionState, StreamingBehavior, parse_input_record,
-    serialize_jsonl_record,
+    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, StreamingBehavior,
+    parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -184,6 +184,20 @@ fn close_pending_interactions(pending: &PendingInteractions) {
     let mut state = lock(pending);
     state.closed = true;
     state.requests.clear();
+}
+
+fn core_queue_mode(mode: RpcQueueMode) -> QueueMode {
+    match mode {
+        RpcQueueMode::All => QueueMode::All,
+        RpcQueueMode::OneAtATime => QueueMode::OneAtATime,
+    }
+}
+
+fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
+    match mode {
+        QueueMode::All => RpcQueueMode::All,
+        QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
 }
 
 fn respond_new_session(
@@ -356,6 +370,14 @@ fn handle_idle_command(
                 ),
             )
         }
+        RpcCommand::SetSteeringMode { id, mode } => {
+            queue.set_steering_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_steering_mode", None))
+        }
+        RpcCommand::SetFollowUpMode { id, mode } => {
+            queue.set_follow_up_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
+        }
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session)
         }
@@ -396,13 +418,15 @@ fn handle_idle_command(
             Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
         },
         RpcCommand::GetState { id } => {
+            let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 message_count: agent.message_count(),
-                is_busy: Some({
-                    let queue = queue.snapshot();
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
-                }),
+                is_busy: Some(
+                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
+                ),
+                steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
+                follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
                 goal: serde_json::to_value(agent.goal_state())?,
                 todos: serde_json::to_value(agent.todo_state())?,
             };
@@ -417,8 +441,12 @@ fn handle_idle_command(
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => write_response(
             output,
-            session_read_response(&command, agent.session_read_handle().as_ref(), None)
-                .expect("matched session read command"),
+            session_read_response(
+                &command,
+                agent.session_read_handle().as_ref(),
+                Some(&queue.snapshot()),
+            )
+            .expect("matched session read command"),
         ),
         RpcCommand::Prompt { .. } => {
             unreachable!("prompt commands are handled by the session loop")
@@ -621,6 +649,14 @@ fn handle_running_command(
                 ),
             )
         }
+        RpcCommand::SetSteeringMode { id, mode } => {
+            queue.set_steering_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_steering_mode", None))
+        }
+        RpcCommand::SetFollowUpMode { id, mode } => {
+            queue.set_follow_up_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
+        }
         RpcCommand::NewSession { id, parent_session } => {
             *pending_new_session = Some(PendingNewSession { id, parent_session });
             Ok(())
@@ -638,15 +674,8 @@ fn handle_running_command(
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }) => write_response(
             output,
-            session_read_response(
-                &command,
-                session_reader,
-                Some({
-                    let queue = queue.snapshot();
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
-                }),
-            )
-            .expect("matched session read command"),
+            session_read_response(&command, session_reader, Some(&queue.snapshot()))
+                .expect("matched session read command"),
         ),
         unsupported => write_failure(
             output,
@@ -660,7 +689,7 @@ fn handle_running_command(
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
-    is_busy: Option<bool>,
+    queue: Option<&AgentQueueSnapshot>,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetState { id } => (
@@ -670,7 +699,11 @@ fn session_read_response(
                 Ok(serde_json::to_value(RpcSessionState {
                     session_id: Some(snapshot.session_id.to_string()),
                     message_count: snapshot.message_count,
-                    is_busy,
+                    is_busy: queue.map(|queue| {
+                        queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
+                    }),
+                    steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
+                    follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)
