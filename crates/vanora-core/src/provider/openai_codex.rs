@@ -58,6 +58,7 @@ const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const CODEX_REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 const CODEX_PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const CODEX_WEBSOCKET_CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
+const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_RETRIES: u32 = 0;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -267,9 +268,6 @@ impl OpenAiCodexResponsesProvider {
             .as_deref()
             .filter(|text_verbosity| !text_verbosity.is_empty())
         {
-            if !matches!(text_verbosity, "low" | "medium" | "high") {
-                bail!("unsupported OpenAI Codex text verbosity {text_verbosity:?}");
-            }
             request_body["text"]["verbosity"] = json!(text_verbosity);
         }
         if let Some(prompt_cache_key) = prompt_cache_key.as_deref() {
@@ -2652,15 +2650,20 @@ fn codex_input(
 ) -> Result<Vec<Value>> {
     let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
     let mut input = Vec::new();
-    for (message_index, message) in messages.iter().enumerate() {
-        input.extend(codex_input_message(
+    let mut message_index = 0;
+    for message in messages {
+        let message_items = codex_input_message(
             message_index,
             message,
             grammar_tool_input_properties,
             &grammar_call_ids,
             model,
             supports_images,
-        )?);
+        )?;
+        if !message_items.is_empty() {
+            input.extend(message_items);
+            message_index += 1;
+        }
     }
     Ok(input)
 }
@@ -2700,13 +2703,20 @@ fn codex_input_message(
             if !text.is_empty() {
                 content.push(json!({"type": "input_text", "text": text}));
             }
-            content.extend(images.iter().map(|image| {
-                json!({
-                    "type": "input_image",
-                    "detail": "auto",
-                    "image_url": image.data_url()
-                })
-            }));
+            if supports_images {
+                content.extend(images.iter().map(|image| {
+                    json!({
+                        "type": "input_image",
+                        "detail": "auto",
+                        "image_url": image.data_url()
+                    })
+                }));
+            } else if !images.is_empty() && text != NON_VISION_USER_IMAGE_PLACEHOLDER {
+                content.push(json!({
+                    "type": "input_text",
+                    "text": NON_VISION_USER_IMAGE_PLACEHOLDER
+                }));
+            }
             if !content.is_empty() {
                 input.push(json!({"role": "user", "content": content}));
             }
