@@ -1658,6 +1658,16 @@ fn apply_generation_options(
         request_body["temperature"] = json!(temperature);
     }
 
+    if model_supports_reasoning
+        && options.reasoning.is_none()
+        && thinking_level_map
+            .and_then(|mapping| mapping.get("off"))
+            .is_none_or(|off| off.is_some())
+    {
+        request_body["thinking"] = json!({"type": "disabled"});
+        return Ok(());
+    }
+
     let Some(reasoning) = options.reasoning.filter(|_| model_supports_reasoning) else {
         return Ok(());
     };
