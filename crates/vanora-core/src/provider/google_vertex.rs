@@ -34,10 +34,11 @@ use crate::{
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, append_google_text_content,
-    check_google_response, check_google_stream_error, google_assistant_parts,
-    google_params_to_rest_body, google_tool_schema, response_metadata, send_google_request,
-    supports_google_strict_tool_sampling,
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, append_google_function_response_part,
+    append_google_text_content, check_google_response, check_google_stream_error,
+    google_assistant_parts, google_params_to_rest_body, google_tool_result_content,
+    google_tool_schema, response_metadata, send_google_request,
+    supports_google_strict_tool_sampling, supports_multimodal_function_response,
 };
 use super::request::apply_on_payload_hook;
 
@@ -1164,44 +1165,54 @@ fn google_contents(
                 id,
                 content,
                 is_error,
-                ..
+                replay,
             } => {
-                let name = tool_names.get(id).with_context(|| {
-                    format!("Google function response {id:?} has no matching function call")
-                })?;
-                let wire_id = normalized_ids.get(id).unwrap_or(id);
-                let mut response = json!({
-                    "name": name,
-                    "response": if *is_error {
-                        json!({"error": google_vertex_tool_result_text(content)})
-                    } else {
-                        json!({"output": google_vertex_tool_result_text(content)})
-                    },
-                });
+                let name = replay
+                    .as_ref()
+                    .map(|replay| replay.tool_name.as_str())
+                    .or_else(|| tool_names.get(id).map(String::as_str))
+                    .with_context(|| {
+                        format!("Google function response {id:?} has no matching function call")
+                    })?;
+                let (text_result, image_parts) =
+                    google_tool_result_content(replay.as_ref(), content, supports_images);
+                let has_text = !text_result.trim().is_empty();
+                let has_images = !image_parts.is_empty();
+                let response_value = if has_text {
+                    text_result
+                } else if has_images {
+                    "(see attached image)".to_owned()
+                } else {
+                    String::new()
+                };
+                let response = if *is_error {
+                    json!({"error": response_value})
+                } else {
+                    json!({"output": response_value})
+                };
+                let multimodal_function_response = supports_multimodal_function_response(model);
+                let mut function_response = json!({"name": name, "response": response});
+                if has_images && multimodal_function_response {
+                    function_response["parts"] = json!(image_parts);
+                }
                 if include_tool_ids {
-                    response["id"] = json!(wire_id);
+                    let wire_id = normalized_ids
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.clone());
+                    function_response["id"] = json!(wire_id);
                 }
                 if pending_tool_calls.iter().any(|(call_id, _)| call_id == id) {
                     tool_results.insert(id.clone(), ());
                 }
-                let function_response = json!({"functionResponse": response});
-
-                if let Some(last) = contents.last_mut().filter(|last| {
-                    last.get("role").and_then(Value::as_str) == Some("user")
-                        && last
-                            .get("parts")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| {
-                                parts
-                                    .iter()
-                                    .any(|part| part.get("functionResponse").is_some())
-                            })
-                }) {
-                    if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
-                        parts.push(function_response);
-                    }
-                } else {
-                    contents.push(json!({"role": "user", "parts": [function_response]}));
+                append_google_function_response_part(
+                    &mut contents,
+                    json!({"functionResponse": function_response}),
+                );
+                if has_images && !multimodal_function_response {
+                    let mut parts = vec![json!({"text": "Tool result image:"})];
+                    parts.extend(image_parts);
+                    contents.push(json!({"role": "user", "parts": parts}));
                 }
             }
         }
@@ -1214,14 +1225,6 @@ fn google_contents(
         &normalized_ids,
     );
     Ok(contents)
-}
-
-fn google_vertex_tool_result_text(content: &str) -> &str {
-    if content.trim().is_empty() {
-        ""
-    } else {
-        content
-    }
 }
 
 fn append_missing_vertex_tool_results(
@@ -1258,27 +1261,10 @@ fn append_vertex_function_response(
         let wire_id = normalized_ids
             .get(id)
             .cloned()
-            .unwrap_or_else(|| normalize_tool_call_id(id));
+            .unwrap_or_else(|| id.to_owned());
         response["id"] = json!(wire_id);
     }
-    let function_response = json!({"functionResponse": response});
-    if let Some(last) = contents.last_mut().filter(|last| {
-        last.get("role").and_then(Value::as_str) == Some("user")
-            && last
-                .get("parts")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| {
-                    parts
-                        .iter()
-                        .any(|part| part.get("functionResponse").is_some())
-                })
-    }) {
-        if let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
-            parts.push(function_response);
-        }
-    } else {
-        contents.push(json!({"role": "user", "parts": [function_response]}));
-    }
+    append_google_function_response_part(contents, json!({"functionResponse": response}));
 }
 
 fn requires_tool_call_id(model: &str) -> bool {

@@ -22,8 +22,9 @@ use crate::{
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, UserAgentMode,
     model::{
-        Completion, Message, PiAssistantContent, PiAssistantMessage, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessage, PiInputContent, PiTextContent,
+        PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
+        normalize_tool_call_arguments,
     },
     model_catalog::find_model,
 };
@@ -381,6 +382,62 @@ pub(super) fn append_google_text_content(
             text_signature: thought_signature,
         })),
     }
+}
+
+/// Convert structured Pi tool output into Google's function response text and image parts.
+/// Unsupported model images become the same visible placeholder Pi inserts before conversion.
+pub(super) fn google_tool_result_content(
+    replay: Option<&PiToolResultMessage>,
+    fallback_text: &str,
+    supports_images: bool,
+) -> (String, Vec<Value>) {
+    let Some(replay) = replay else {
+        return (fallback_text.to_owned(), Vec::new());
+    };
+
+    const OMITTED_IMAGE: &str = "(tool image omitted: model does not support images)";
+    let mut text_parts = Vec::new();
+    let mut image_parts = Vec::new();
+    let mut last_was_omitted_image = false;
+    for block in &replay.content {
+        match block {
+            PiInputContent::Text(block) => {
+                text_parts.push(block.text.as_str());
+                last_was_omitted_image = false;
+            }
+            PiInputContent::Image(image) if supports_images => {
+                image_parts.push(json!({
+                    "inlineData": {
+                        "mimeType": image.mime_type,
+                        "data": image.data,
+                    }
+                }));
+                last_was_omitted_image = false;
+            }
+            PiInputContent::Image(_) if !last_was_omitted_image => {
+                text_parts.push(OMITTED_IMAGE);
+                last_was_omitted_image = true;
+            }
+            PiInputContent::Image(_) => {}
+        }
+    }
+    (text_parts.join("\n"), image_parts)
+}
+
+/// Match Pi's Google SDK behavior for multimodal function response parts.
+pub(super) fn supports_multimodal_function_response(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    let Some(version) = model_id
+        .strip_prefix("gemini-live-")
+        .or_else(|| model_id.strip_prefix("gemini-"))
+    else {
+        return true;
+    };
+    let major = version
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    major.parse::<u32>().map_or(true, |major| major >= 3)
 }
 
 fn validate_google_finish_reason(reason: &str) -> Result<()> {
@@ -1737,32 +1794,53 @@ fn google_contents(
                 id,
                 content,
                 is_error,
-                ..
+                replay,
             } => {
-                let name = tool_names.get(id).with_context(|| {
-                    format!("Google function response {id:?} has no matching function call")
-                })?;
+                let name = replay
+                    .as_ref()
+                    .map(|replay| replay.tool_name.as_str())
+                    .or_else(|| tool_names.get(id).map(String::as_str))
+                    .with_context(|| {
+                        format!("Google function response {id:?} has no matching function call")
+                    })?;
                 if pending_tool_calls.iter().any(|(call_id, _)| call_id == id) {
                     tool_results.insert(id.clone(), ());
                 }
-                let response_text = if content.trim().is_empty() {
-                    ""
+                let (text_result, image_parts) =
+                    google_tool_result_content(replay.as_ref(), content, supports_images);
+                let has_text = !text_result.trim().is_empty();
+                let has_images = !image_parts.is_empty();
+                let response_value = if has_text {
+                    text_result
+                } else if has_images {
+                    "(see attached image)".to_owned()
                 } else {
-                    content.as_str()
+                    String::new()
                 };
                 let response = if *is_error {
-                    json!({"error": response_text})
+                    json!({"error": response_value})
                 } else {
-                    json!({"output": response_text})
+                    json!({"output": response_value})
                 };
-                append_function_response(
-                    &mut contents,
-                    name,
-                    id,
-                    response,
-                    include_tool_ids,
-                    &normalized_ids,
-                );
+                let multimodal_function_response = supports_multimodal_function_response(model);
+                let mut function_response = json!({"name": name, "response": response});
+                if has_images && multimodal_function_response {
+                    function_response["parts"] = json!(image_parts);
+                }
+                let mut function_response_part = json!({"functionResponse": function_response});
+                if include_tool_ids {
+                    let wire_id = normalized_ids
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.clone());
+                    function_response_part["functionResponse"]["id"] = json!(wire_id);
+                }
+                append_google_function_response_part(&mut contents, function_response_part);
+                if has_images && !multimodal_function_response {
+                    let mut parts = vec![json!({"text": "Tool result image:"})];
+                    parts.extend(image_parts);
+                    contents.push(json!({"role": "user", "parts": parts}));
+                }
             }
         }
     }
@@ -1972,11 +2050,18 @@ fn append_function_response(
         let wire_id = normalized_ids
             .get(id)
             .cloned()
-            .unwrap_or_else(|| normalize_tool_call_id(id));
+            .unwrap_or_else(|| id.to_owned());
         response["id"] = json!(wire_id);
     }
     let function_response = json!({"functionResponse": response});
 
+    append_google_function_response_part(contents, function_response);
+}
+
+pub(super) fn append_google_function_response_part(
+    contents: &mut Vec<Value>,
+    function_response: Value,
+) {
     // Google requires function responses from the same tool turn to be sent
     // together as parts of a single user Content.
     if let Some(last) = contents.last_mut().filter(|last| {
