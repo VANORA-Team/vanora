@@ -341,14 +341,16 @@ impl GoogleVertexProvider {
             {
                 for part in parts {
                     // The core completion record currently has no reasoning
-                    // block or thought-signature field to preserve.
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
-                        if !fragment.is_empty() {
-                            text.push_str(fragment);
-                            on_text(fragment)?;
+                    // block or thought-signature field to preserve. Pi still
+                    // processes functionCall independently when a part is
+                    // marked as thought, so only skip its text payload here.
+                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    if !is_thought {
+                        if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                            if !fragment.is_empty() {
+                                text.push_str(fragment);
+                                on_text(fragment)?;
+                            }
                         }
                     }
 
