@@ -61,7 +61,26 @@ permissions. The default `ask` mode requests approval; `read-only` blocks them.
 
 ## Tool exposure
 
-The server-level `exposure` field controls how MCP tool schemas reach the model:
+The server-level `exposure` field sets the default for how MCP tool schemas
+reach the model. `toolExposure` can override it for individual tools, keyed by
+the exact tool name returned by that MCP server:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "github-mcp-server",
+      "exposure": "codemode",
+      "toolExposure": {
+        "search_code": "direct",
+        "delete_branch": "hidden"
+      }
+    }
+  }
+}
+```
+
+Each `toolExposure` value uses the same modes as `exposure`:
 
 - `codemode` (default): tools are callable inside CodeMode scripts through
   `searchTools()`, `describeTool()`, and `tools.<name>()`; their schemas are
@@ -72,15 +91,22 @@ The server-level `exposure` field controls how MCP tool schemas reach the model:
 - `direct`: tools are declared to the model on every request.
 - `hidden`: tools are not made available to the model or CodeMode.
 
+Each tool uses its `toolExposure` override when present, otherwise it inherits
+the server's `exposure`; if that field is omitted, the default is `codemode`.
+Hidden tools are omitted from model definitions, CodeMode discovery, and call
+routing. Tools with effective `deferred` exposure enable `tool_search`; tools
+with effective `direct` exposure are included in each model request. Tools
+with effective `codemode` or `deferred` exposure are searchable by the
+corresponding discovery path.
+
 CodeMode and tool search use the same BM25 search over tool names,
 descriptions, and JSON Schema property names/descriptions. Tool search is
-automatically offered when at least one connected server uses `deferred`.
-Loaded tool names are persisted in the `tool_search` result details so resume,
-fork, and compaction retain the loadout on the active branch. A tool loaded
-during a response cannot be called in that same tool-call batch; it is
-available starting with the next model request. Exposure currently applies to
-the whole server; per-tool overrides and exposure changes without editing
-`mcp.json` are not implemented.
+automatically offered when at least one connected tool has effective
+`deferred` exposure. Loaded tool names are persisted in the `tool_search`
+result details so resume, fork, and compaction retain the loadout on the active
+branch. A tool loaded during a response cannot be called in that same
+tool-call batch; it is available starting with the next model request.
+Exposure changes are made by editing `mcp.json` and restarting the session.
 
 Current boundaries:
 

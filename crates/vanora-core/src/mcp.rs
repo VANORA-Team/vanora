@@ -43,8 +43,7 @@ pub struct McpConfig {
 
 /// How an MCP tool is made available to the model.
 ///
-/// This matches Pi's server-wide MCP exposure modes. Per-tool exposure
-/// overrides are intentionally not part of this first implementation.
+/// This matches Pi's server-wide and per-tool MCP exposure modes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpToolExposure {
@@ -70,6 +69,9 @@ pub struct McpServerConfig {
     /// sent to the model on every request.
     #[serde(default)]
     pub exposure: Option<McpToolExposure>,
+    /// Exposure overrides keyed by the exact tool name returned by the server.
+    #[serde(default)]
+    pub tool_exposure: BTreeMap<String, McpToolExposure>,
     #[serde(rename = "type", default)]
     pub transport_type: Option<String>,
     #[serde(default)]
@@ -223,7 +225,7 @@ impl McpClientManager {
                 }
             };
             let client_index = clients.len();
-            let exposure = config.exposure.unwrap_or_default();
+            let server_exposure = config.exposure.unwrap_or_default();
 
             let malformed_tool = tools.iter().find_map(|tool| {
                 if !tool.is_object() {
@@ -250,10 +252,15 @@ impl McpClientManager {
 
             for tool in tools {
                 let server_tool_name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-                let exposed_name = unique_tool_name(server_name, server_tool_name, &mut used_names);
+                let exposure = config
+                    .tool_exposure
+                    .get(server_tool_name)
+                    .copied()
+                    .unwrap_or(server_exposure);
                 if exposure == McpToolExposure::Hidden {
                     continue;
                 }
+                let exposed_name = unique_tool_name(server_name, server_tool_name, &mut used_names);
                 let description = tool
                     .get("description")
                     .and_then(Value::as_str)
