@@ -407,6 +407,15 @@ pub async fn generate_images(
                 );
                 return result;
             }
+            Err(ImageRequestError::ResponseBody { status, error }) => {
+                let message = if status.is_success() {
+                    error.to_string()
+                } else {
+                    format!("{} {error}", status.as_u16())
+                };
+                fail_or_abort(&mut result, options, message);
+                return result;
+            }
             Err(ImageRequestError::RetryDelay(error)) => {
                 fail_or_abort(&mut result, options, error);
                 return result;
@@ -414,12 +423,28 @@ pub async fn generate_images(
         };
 
     let status = response.status;
+    let response_headers = response.headers;
     let response_body = response.body;
     if !status.is_success() {
         fail_or_abort(
             &mut result,
             options,
             format_http_error(status, &response_body),
+        );
+        return result;
+    }
+
+    if !is_json_content_type(response_headers.get("content-type")) {
+        if let Err(error) =
+            call_response_hook(options, model, status.as_u16(), &response_headers).await
+        {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
+        fail_or_abort(
+            &mut result,
+            options,
+            "OpenRouter Images response is not JSON",
         );
         return result;
     }
@@ -441,15 +466,19 @@ pub async fn generate_images(
         }
     };
 
-    if let Some(on_response) = &options.on_response {
-        let info = ImagesResponseInfo {
-            status: status.as_u16(),
-            headers: response.headers,
-        };
-        if let Err(error) = on_response(info, model.clone()).await {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
+    if let Err(error) = call_response_hook(options, model, status.as_u16(), &response_headers).await
+    {
+        fail_or_abort(&mut result, options, error);
+        return result;
+    }
+
+    if response.is_null() {
+        fail_or_abort(
+            &mut result,
+            options,
+            "Cannot read properties of null (reading 'id')",
+        );
+        return result;
     }
 
     result.response_id = response
@@ -463,12 +492,56 @@ pub async fn generate_images(
         result.usage = Some(parse_usage(usage, &model.cost));
     }
 
-    if let Some(choice) = response
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-    {
-        let message = choice.get("message").unwrap_or(&Value::Null);
+    let Some(raw_choices) = response.get("choices") else {
+        fail_or_abort(
+            &mut result,
+            options,
+            "Cannot read properties of undefined (reading '0')",
+        );
+        return result;
+    };
+    if raw_choices.is_null() {
+        fail_or_abort(
+            &mut result,
+            options,
+            "Cannot read properties of null (reading '0')",
+        );
+        return result;
+    }
+    let Some(choices) = raw_choices.as_array() else {
+        fail_or_abort(
+            &mut result,
+            options,
+            "OpenRouter Images response choices is not an array",
+        );
+        return result;
+    };
+
+    if let Some(choice) = choices.first() {
+        if choice.is_null() {
+            fail_or_abort(
+                &mut result,
+                options,
+                "Cannot read properties of null (reading 'message')",
+            );
+            return result;
+        }
+        let Some(message) = choice.get("message") else {
+            fail_or_abort(
+                &mut result,
+                options,
+                "Cannot read properties of undefined (reading 'content')",
+            );
+            return result;
+        };
+        if message.is_null() {
+            fail_or_abort(
+                &mut result,
+                options,
+                "Cannot read properties of null (reading 'content')",
+            );
+            return result;
+        }
         if let Some(text) = message.get("content").and_then(Value::as_str)
             && !text.is_empty()
         {
@@ -478,6 +551,14 @@ pub async fn generate_images(
         }
         if let Some(images) = message.get("images").and_then(Value::as_array) {
             for image in images {
+                if image.is_null() {
+                    fail_or_abort(
+                        &mut result,
+                        options,
+                        "Cannot read properties of null (reading 'image_url')",
+                    );
+                    return result;
+                }
                 let image_url = image
                     .get("image_url")
                     .and_then(|value| value.as_str().or_else(|| value.get("url")?.as_str()));
@@ -602,6 +683,36 @@ fn fail_or_abort(
     }
 }
 
+async fn call_response_hook(
+    options: &ImagesOptions,
+    model: &ImagesModel,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if let Some(on_response) = &options.on_response {
+        on_response(
+            ImagesResponseInfo {
+                status,
+                headers: headers.clone(),
+            },
+            model.clone(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn is_json_content_type(content_type: Option<&String>) -> bool {
+    let Some(media_type) = content_type
+        .and_then(|content_type| content_type.split(';').next())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let media_type = media_type.to_ascii_lowercase();
+    media_type.contains("application/json") || media_type.ends_with("+json")
+}
+
 struct ImageHttpResponse {
     status: reqwest::StatusCode,
     headers: BTreeMap<String, String>,
@@ -611,6 +722,10 @@ struct ImageHttpResponse {
 enum ImageRequestError {
     Aborted,
     Request(reqwest::Error),
+    ResponseBody {
+        status: reqwest::StatusCode,
+        error: reqwest::Error,
+    },
     RetryDelay(String),
 }
 
@@ -655,18 +770,29 @@ async fn send_with_retry(
 
         let status = response.status();
         let response_headers = response.headers().clone();
-        let body_text =
-            match read_response_cancellable(response, options.cancellation.as_ref()).await {
-                Ok(body) => body,
-                Err(ImageRequestError::Request(error))
-                    if retry_index < max_retries && !error.is_builder() =>
-                {
-                    pause_before_retry(retry_index, None, options).await?;
-                    retry_index += 1;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+        let body_text = match read_response_cancellable(response, options.cancellation.as_ref())
+            .await
+        {
+            Ok(body) => body,
+            Err(ImageRequestError::Request(error))
+                if retry_index < max_retries
+                    && !status.is_success()
+                    && is_retryable_status(status, &response_headers)
+                    && !error.is_builder() =>
+            {
+                let provider_error = format!("{} {error}", status.as_u16());
+                let retry_after =
+                    retry_after_delay(&response_headers, options.max_retry_delay, &provider_error)
+                        .map_err(ImageRequestError::RetryDelay)?;
+                pause_before_retry(retry_index, retry_after, options).await?;
+                retry_index += 1;
+                continue;
+            }
+            Err(ImageRequestError::Request(error)) => {
+                return Err(ImageRequestError::ResponseBody { status, error });
+            }
+            Err(error) => return Err(error),
+        };
 
         if !status.is_success()
             && retry_index < max_retries
@@ -1136,6 +1262,10 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
 }
 
 fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    let status = status.as_u16();
+    // Fetch's UTF-8 body decoder strips a leading BOM before the OpenAI SDK's
+    // JSON.parse. Keep the same behavior for non-success responses.
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let parsed = serde_json::from_str::<Value>(body).ok();
     let error = parsed.as_ref().and_then(|value| value.get("error"));
     if let Some(error) = error.filter(|error| is_javascript_truthy(error)) {
@@ -1166,8 +1296,16 @@ fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
         return sdk_message;
     }
 
-    // With no parsed error object, the OpenAI SDK's APIError message is its
-    // status plus the standard no-body marker, which Pi preserves verbatim.
+    // The OpenAI SDK uses the raw body as its message when JSON parsing fails
+    // or the parsed JSON value is falsey (for example `null` or `0`).
+    if parsed
+        .as_ref()
+        .is_none_or(|parsed| !is_javascript_truthy(parsed))
+        && !body.is_empty()
+    {
+        return format!("{status} {body}");
+    }
+
     format!("{status} status code (no body)")
 }
 
@@ -1182,15 +1320,30 @@ fn is_javascript_truthy(value: &Value) -> bool {
 }
 
 fn truncate_error_body(body: &str) -> String {
-    const MAX_ERROR_BODY_CHARS: usize = 4000;
-    match body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
-        Some((end, _)) => format!(
-            "{}... [truncated {} chars]",
-            &body[..end],
-            body[end..].chars().count()
-        ),
-        None => body.to_owned(),
+    const MAX_ERROR_BODY_UTF16_UNITS: usize = 4000;
+    let total_units = body.encode_utf16().count();
+    if total_units <= MAX_ERROR_BODY_UTF16_UNITS {
+        return body.to_owned();
     }
+
+    // JavaScript string length and Pi's truncation limit count UTF-16 code
+    // units. Rust strings cannot end halfway through a surrogate pair, so
+    // truncate at the nearest preceding Unicode scalar boundary.
+    let mut used_units = 0;
+    let mut end = 0;
+    for (index, character) in body.char_indices() {
+        let next_units = character.len_utf16();
+        if used_units + next_units > MAX_ERROR_BODY_UTF16_UNITS {
+            break;
+        }
+        used_units += next_units;
+        end = index + character.len_utf8();
+    }
+    format!(
+        "{}... [truncated {} chars]",
+        &body[..end],
+        total_units - used_units
+    )
 }
 
 fn timestamp_millis() -> u64 {
