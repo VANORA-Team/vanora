@@ -37,7 +37,10 @@ use crate::{
     BedrockThinkingDisplay, CacheRetention, ClientIdentity, ConstrainedSampling, OnResponseHook,
     ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage, StrictSampling,
     ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
-    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, parse_tool_call_arguments,
+    },
     model_catalog::{ModelRecord, find_model},
 };
 
@@ -307,7 +310,12 @@ impl BedrockProvider {
         }
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
-        let mut stop_reason: Option<StopReason> = None;
+        let mut tool_call_content_indices = BTreeMap::<i32, usize>::new();
+        let mut content = Vec::<PiAssistantContent>::new();
+        let mut open_blocks = BTreeMap::<i32, BedrockOpenBlock>::new();
+        let mut stop_reason = None;
+        let mut raw_stop_reason = None;
+        let mut error_message = None;
         let mut usage = None;
 
         let call_context = bedrock_call_context(&self.model);
@@ -353,9 +361,27 @@ impl BedrockProvider {
                             {
                                 bail!("Bedrock reopened tool-use content block {index}");
                             }
+                            let content_index = content.len();
+                            let id = normalize_tool_call_id(tool_use.tool_use_id());
+                            let name = tool_use.name().to_owned();
+                            content.push(PiAssistantContent::ToolCall(PiToolCall {
+                                id,
+                                name,
+                                arguments: serde_json::Map::new(),
+                                thought_signature: None,
+                                namespace: None,
+                                arguments_error: None,
+                            }));
+                            tool_call_content_indices.insert(index, content_index);
+                            open_blocks.insert(
+                                index,
+                                BedrockOpenBlock {
+                                    content_index,
+                                    kind: BedrockOpenBlockKind::Tool,
+                                },
+                            );
                         }
                         // Pi's Bedrock adapter ignores non-tool content-block starts.
-                        // The shared Completion type has no image/reasoning block slot.
                         Some(
                             ContentBlockStart::Image(_)
                             | ContentBlockStart::ToolResult(_)
@@ -369,6 +395,27 @@ impl BedrockProvider {
                     let index = event.content_block_index();
                     match event.delta() {
                         Some(ContentBlockDelta::Text(fragment)) => {
+                            if !open_blocks.contains_key(&index) {
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::Text(PiTextContent {
+                                    text: String::new(),
+                                    text_signature: None,
+                                }));
+                                open_blocks.insert(
+                                    index,
+                                    BedrockOpenBlock {
+                                        content_index,
+                                        kind: BedrockOpenBlockKind::Text,
+                                    },
+                                );
+                            }
+                            if let Some(open) = open_blocks.get(&index)
+                                && matches!(&open.kind, BedrockOpenBlockKind::Text)
+                                && let Some(PiAssistantContent::Text(block)) =
+                                    content.get_mut(open.content_index)
+                            {
+                                block.text.push_str(fragment);
+                            }
                             text.push_str(fragment);
                             on_text(fragment)?;
                         }
@@ -377,12 +424,61 @@ impl BedrockProvider {
                                 partial.arguments.push_str(delta.input());
                             }
                         }
-                        // Pi ignores image and unknown deltas. Keep the same behavior;
-                        // reasoning remains an explicit error because dropping it can
-                        // invalidate Bedrock's signed multi-turn thinking replay.
-                        Some(ContentBlockDelta::ReasoningContent(_)) => bail!(
-                            "Bedrock thinking blocks are unsupported by the shared message format"
-                        ),
+                        // Pi retains text, signatures, and opaque encrypted reasoning bytes.
+                        Some(ContentBlockDelta::ReasoningContent(reasoning)) => {
+                            if !open_blocks.contains_key(&index) {
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::Thinking(PiThinkingContent {
+                                    thinking: String::new(),
+                                    thinking_signature: Some(String::new()),
+                                    redacted: None,
+                                }));
+                                open_blocks.insert(
+                                    index,
+                                    BedrockOpenBlock {
+                                        content_index,
+                                        kind: BedrockOpenBlockKind::Thinking {
+                                            redacted_content: Vec::new(),
+                                        },
+                                    },
+                                );
+                            }
+                            let reasoning_text = reasoning.as_text().ok().map(str::to_owned);
+                            let signature = reasoning.as_signature().ok().map(str::to_owned);
+                            let redacted_content = reasoning
+                                .as_redacted_content()
+                                .ok()
+                                .map(|bytes| bytes.as_ref().to_vec());
+                            if let Some(open) = open_blocks.get_mut(&index)
+                                && let BedrockOpenBlockKind::Thinking {
+                                    redacted_content: redacted_chunks,
+                                } = &mut open.kind
+                                && let Some(PiAssistantContent::Thinking(block)) =
+                                    content.get_mut(open.content_index)
+                            {
+                                if let Some(reasoning_text) = reasoning_text {
+                                    block.thinking.push_str(&reasoning_text);
+                                }
+                                if let Some(signature) = signature
+                                    && block.redacted != Some(true)
+                                {
+                                    block
+                                        .thinking_signature
+                                        .get_or_insert_with(String::new)
+                                        .push_str(&signature);
+                                }
+                                if let Some(redacted_content) = redacted_content
+                                    && !redacted_content.is_empty()
+                                {
+                                    if block.redacted != Some(true) {
+                                        block.redacted = Some(true);
+                                        block.thinking_signature = Some(String::new());
+                                        block.thinking.push_str("[Reasoning redacted]");
+                                    }
+                                    redacted_chunks.extend(redacted_content);
+                                }
+                            }
+                        }
                         Some(ContentBlockDelta::Image(_) | ContentBlockDelta::Unknown) => {}
                         // Pi's optional delta checks treat an empty delta event
                         // as a no-op, so keep consuming the stream.
@@ -391,7 +487,11 @@ impl BedrockProvider {
                     }
                 }
                 ConverseStreamOutput::MessageStop(event) => {
-                    stop_reason = Some(event.stop_reason().clone());
+                    let raw_reason = event.stop_reason().as_str();
+                    raw_stop_reason = Some(raw_reason.to_owned());
+                    let (mapped_reason, mapped_error) = map_stop_reason(Some(event.stop_reason()))?;
+                    stop_reason = Some(mapped_reason.to_owned());
+                    error_message = mapped_error;
                 }
                 ConverseStreamOutput::Metadata(event) => {
                     if let Some(raw_usage) = event.usage() {
@@ -439,27 +539,53 @@ impl BedrockProvider {
                         });
                     }
                 }
-                ConverseStreamOutput::ContentBlockStop(_) => {}
+                ConverseStreamOutput::ContentBlockStop(event) => {
+                    if let Some(mut open) = open_blocks.remove(&event.content_block_index()) {
+                        flush_bedrock_redacted_content(&mut open, &mut content);
+                    }
+                }
                 // The TypeScript adapter only handles the event variants above and
                 // silently skips unknown future variants.
                 _ => {}
             }
         }
 
-        let normalized_stop_reason = map_stop_reason(stop_reason.as_ref())?;
+        let normalized_stop_reason =
+            stop_reason.context("Bedrock stream ended without a stop reason")?;
+        for open in open_blocks.values_mut() {
+            flush_bedrock_redacted_content(open, &mut content);
+        }
         let tool_calls = tool_calls
-            .into_values()
-            .map(PartialToolCall::finish)
+            .into_iter()
+            .map(|(block_index, partial)| {
+                let tool_call = partial.finish()?;
+                let content_index = tool_call_content_indices
+                    .get(&block_index)
+                    .copied()
+                    .context("Bedrock tool content index is missing")?;
+                let PiAssistantContent::ToolCall(content_call) = content
+                    .get_mut(content_index)
+                    .context("Bedrock tool content index is invalid")?
+                else {
+                    bail!("Bedrock tool content index does not refer to a tool call");
+                };
+                content_call.arguments = tool_call.input.as_object().cloned().unwrap_or_default();
+                content_call.arguments_error = tool_call.arguments_error.clone();
+                Ok(tool_call)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Completion {
             text,
             tool_calls,
             usage,
             cost_multiplier: None,
-            stop_reason: Some(normalized_stop_reason.to_owned()),
+            stop_reason: Some(normalized_stop_reason),
             // Pi uses Bedrock's request ID only in failure diagnostics; the
             // ConverseStream response does not expose a model response ID.
             response_id: None,
+            content,
+            raw_stop_reason,
+            error_message,
             ..Completion::default()
         })
     }
@@ -1913,13 +2039,37 @@ fn normalize_tool_call_id(id: &str) -> String {
         .collect()
 }
 
-fn map_stop_reason(reason: Option<&StopReason>) -> Result<&'static str> {
+fn map_stop_reason(reason: Option<&StopReason>) -> Result<(&'static str, Option<String>)> {
     match reason.map(StopReason::as_str) {
-        Some("end_turn" | "stop_sequence") => Ok("stop"),
-        Some("max_tokens" | "model_context_window_exceeded") => Ok("length"),
-        Some("tool_use") => Ok("toolUse"),
-        Some(other) => bail!("Provider stopped with: {other}"),
+        Some("end_turn" | "stop_sequence") => Ok(("stop", None)),
+        Some("max_tokens" | "model_context_window_exceeded") => Ok(("length", None)),
+        Some("tool_use") => Ok(("toolUse", None)),
+        Some(other) => Ok(("error", Some(format!("Provider stopped with: {other}")))),
         None => bail!("Bedrock stream ended without a stop reason"),
+    }
+}
+
+struct BedrockOpenBlock {
+    content_index: usize,
+    kind: BedrockOpenBlockKind,
+}
+
+enum BedrockOpenBlockKind {
+    Text,
+    Thinking { redacted_content: Vec<u8> },
+    Tool,
+}
+
+fn flush_bedrock_redacted_content(open: &mut BedrockOpenBlock, content: &mut [PiAssistantContent]) {
+    let BedrockOpenBlockKind::Thinking { redacted_content } = &mut open.kind else {
+        return;
+    };
+    if redacted_content.is_empty() {
+        return;
+    }
+    if let Some(PiAssistantContent::Thinking(block)) = content.get_mut(open.content_index) {
+        block.thinking_signature = Some(STANDARD.encode(redacted_content.as_slice()));
+        redacted_content.clear();
     }
 }
 

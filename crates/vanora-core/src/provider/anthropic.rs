@@ -22,7 +22,10 @@ use crate::{
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets, ThinkingLevel, ToolChoice,
     UserAgentMode, make_strict_json_schema,
-    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, parse_tool_call_arguments,
+    },
 };
 
 use super::strict_tool_limits::{
@@ -1011,8 +1014,12 @@ impl AnthropicProvider {
         let mut usage: Option<ProviderUsage> = None;
         let mut stop_reason = None;
         let mut stop_error_message = None;
+        let mut raw_stop_reason = None;
         let mut response_id = None;
+        let mut response_model = None;
         let mut response_model_matches = true;
+        let mut content = Vec::<PiAssistantContent>::new();
+        let mut tool_content_indices = Vec::<usize>::new();
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
@@ -1042,8 +1049,13 @@ impl AnthropicProvider {
                     usage = Some(ProviderUsage::default());
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
-                        if let Some(response_model) = message.get("model").and_then(Value::as_str) {
-                            response_model_matches = response_model == self.model.as_str();
+                        if let Some(response_model_value) =
+                            message.get("model").and_then(Value::as_str)
+                        {
+                            response_model_matches = response_model_value == self.model.as_str();
+                            if !response_model_matches {
+                                response_model = Some(response_model_value.to_owned());
+                            }
                         }
                         if let Some(raw_usage) = message.get("usage") {
                             update_usage(&mut usage, raw_usage, is_openrouter);
@@ -1059,6 +1071,7 @@ impl AnthropicProvider {
                         .and_then(|delta| delta.get("stop_reason"))
                         .and_then(Value::as_str)
                     {
+                        raw_stop_reason = Some(raw_reason.to_owned());
                         let details = payload
                             .get("delta")
                             .and_then(|delta| delta.get("stop_details"));
@@ -1099,11 +1112,30 @@ impl AnthropicProvider {
                                     },
                                     arguments: String::new(),
                                 });
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::ToolCall(PiToolCall {
+                                    id: id.to_owned(),
+                                    name: calls[call_index].name.clone(),
+                                    arguments: serde_json::Map::new(),
+                                    thought_signature: None,
+                                    namespace: None,
+                                    arguments_error: None,
+                                }));
+                                tool_content_indices.push(content_index);
                                 open_blocks.insert(index, OpenBlock::Tool(call_index));
                                 saw_output_content = true;
                             }
                             Some("text") => {
-                                open_blocks.insert(index, OpenBlock::Text);
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::Text(PiTextContent {
+                                    text: block
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    text_signature: None,
+                                }));
+                                open_blocks.insert(index, OpenBlock::Text(content_index));
                                 saw_output_content = true;
                                 if let Some(initial_text) =
                                     block.get("text").and_then(Value::as_str)
@@ -1113,11 +1145,37 @@ impl AnthropicProvider {
                                     on_text(initial_text)?;
                                 }
                             }
-                            Some("thinking") | Some("redacted_thinking") => {
-                                // Pi retains these blocks, but Completion currently has no
-                                // representation for them. Track presence for fallback and
-                                // index-aware delta handling.
-                                open_blocks.insert(index, OpenBlock::Other);
+                            Some("thinking") => {
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::Thinking(PiThinkingContent {
+                                    thinking: block
+                                        .get("thinking")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    thinking_signature: Some(
+                                        block
+                                            .get("signature")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    ),
+                                    redacted: None,
+                                }));
+                                open_blocks.insert(index, OpenBlock::Thinking(content_index));
+                                saw_output_content = true;
+                            }
+                            Some("redacted_thinking") => {
+                                let content_index = content.len();
+                                content.push(PiAssistantContent::Thinking(PiThinkingContent {
+                                    thinking: "[Reasoning redacted]".to_owned(),
+                                    thinking_signature: block
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    redacted: Some(true),
+                                }));
+                                open_blocks.insert(index, OpenBlock::Thinking(content_index));
                                 saw_output_content = true;
                             }
                             _ => {}
@@ -1135,11 +1193,43 @@ impl AnthropicProvider {
                         .context("Anthropic content block delta is missing data")?;
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta")
-                            if matches!(open_blocks.get(&index), Some(OpenBlock::Text)) =>
+                            if matches!(open_blocks.get(&index), Some(OpenBlock::Text(_))) =>
                         {
-                            if let Some(content) = delta.get("text").and_then(Value::as_str) {
-                                text.push_str(content);
-                                on_text(content)?;
+                            if let Some(text_delta) = delta.get("text").and_then(Value::as_str) {
+                                text.push_str(text_delta);
+                                if let Some(OpenBlock::Text(content_index)) =
+                                    open_blocks.get(&index)
+                                    && let Some(PiAssistantContent::Text(block)) =
+                                        content.get_mut(*content_index)
+                                {
+                                    block.text.push_str(text_delta);
+                                }
+                                on_text(text_delta)?;
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(OpenBlock::Thinking(content_index)) =
+                                open_blocks.get(&index)
+                                && let Some(thinking) = delta
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                && let Some(PiAssistantContent::Thinking(block)) =
+                                    content.get_mut(*content_index)
+                            {
+                                block.thinking.push_str(thinking);
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(OpenBlock::Thinking(content_index)) =
+                                open_blocks.get(&index)
+                                && let Some(signature) = delta
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                && let Some(PiAssistantContent::Thinking(block)) =
+                                    content.get_mut(*content_index)
+                            {
+                                let current = block.thinking_signature.get_or_insert_with(String::new);
+                                current.push_str(signature);
                             }
                         }
                         Some("input_json_delta") => {
@@ -1177,13 +1267,26 @@ impl AnthropicProvider {
             bail!("Anthropic stream ended before message_stop");
         }
         let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
-        if let Some(error_message) = stop_error_message {
-            bail!("{error_message}");
-        }
         let should_record_thread = response_model_matches && stop_reason != "error";
         let tool_calls = calls
             .into_iter()
-            .map(PartialToolCall::finish)
+            .enumerate()
+            .map(|(call_index, partial)| {
+                let tool_call = partial.finish()?;
+                let content_index = tool_content_indices
+                    .get(call_index)
+                    .copied()
+                    .context("Anthropic tool content index is missing")?;
+                let PiAssistantContent::ToolCall(content_call) = content
+                    .get_mut(content_index)
+                    .context("Anthropic tool content index is invalid")?
+                else {
+                    bail!("Anthropic tool content index does not refer to a tool call");
+                };
+                content_call.arguments = tool_call.input.as_object().cloned().unwrap_or_default();
+                content_call.arguments_error = tool_call.arguments_error.clone();
+                Ok(tool_call)
+            })
             .collect::<Result<Vec<_>>>()?;
         if let Some(usage) = &mut usage {
             update_total_tokens(usage);
@@ -1195,6 +1298,10 @@ impl AnthropicProvider {
             cost_multiplier: None,
             stop_reason: Some(stop_reason),
             response_id,
+            content,
+            response_model,
+            raw_stop_reason,
+            error_message: stop_error_message,
             ..Completion::default()
         };
         if should_record_thread
@@ -2473,7 +2580,10 @@ fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<(String, Opt
             "error".to_owned(),
             Some("Provider stopped with: sensitive".to_owned()),
         )),
-        other => bail!("Unhandled Anthropic stop reason: {other}"),
+        other => Ok((
+            "error".to_owned(),
+            Some(format!("Unhandled stop reason: {other}")),
+        )),
     }
 }
 
@@ -2641,9 +2751,9 @@ where
 }
 
 enum OpenBlock {
-    Text,
+    Text(usize),
+    Thinking(usize),
     Tool(usize),
-    Other,
 }
 
 struct PartialToolCall {
