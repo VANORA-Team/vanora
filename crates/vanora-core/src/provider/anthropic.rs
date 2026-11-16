@@ -917,8 +917,6 @@ impl AnthropicProvider {
                         .context("Anthropic thread fallback lost its request")?;
                     let session_id = prepared.session_id.clone();
                     request_body = prepared.full_body.clone();
-                    set_anthropic_thread_state(&session_id, AnthropicThreadState::Off);
-                    prepared_thread = None;
                     response = send_anthropic_body(
                         &self.client,
                         &endpoint,
@@ -929,6 +927,8 @@ impl AnthropicProvider {
                         federation.as_ref(),
                     )
                     .await?;
+                    set_anthropic_thread_state(&session_id, AnthropicThreadState::Off);
+                    prepared_thread = None;
                 }
                 None => bail!("provider returned HTTP {status}: {error_body}"),
             }
