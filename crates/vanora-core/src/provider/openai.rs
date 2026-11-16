@@ -1830,25 +1830,85 @@ fn format_responses_http_error(provider: &str, status: u16, body: &str) -> Strin
     } else {
         provider
     };
-    let body = body.trim();
-    let body = if body.is_empty() {
-        format!("{status} status code (no body)")
-    } else {
-        let char_count = body.encode_utf16().count();
-        if char_count > 4_000 {
-            // Pi's truncateErrorText slices JavaScript UTF-16 code units. Decode
-            // a split surrogate pair lossily because Rust strings cannot retain one.
-            let utf16 = body.encode_utf16().collect::<Vec<_>>();
-            format!(
-                "{}... [truncated {} chars]",
-                String::from_utf16_lossy(&utf16[..4_000]),
-                char_count - 4_000
-            )
-        } else {
-            body.to_owned()
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let fallback_message = parsed
+        .as_ref()
+        .filter(|value| !openai_js_truthy(value))
+        .map(|_| body)
+        .or_else(|| parsed.is_none().then_some(body))
+        .filter(|message| !message.is_empty());
+    let sdk_error = parsed.as_ref().and_then(|value| match value {
+        Value::Object(object) if object.get("error").is_none_or(Value::is_null) => {
+            Some(value.clone())
         }
+        Value::Object(object) => object.get("error").cloned(),
+        Value::Array(_) => Some(value.clone()),
+        _ => None,
+    });
+
+    // OpenAI's SDK extracts the nested `error` field, then chooses either its
+    // message or its JSON representation. Pi's normalizeProviderError later
+    // uses that same parsed object as the displayed body.
+    let sdk_message = sdk_error
+        .as_ref()
+        .and_then(|error| match error {
+            Value::Object(object) => object
+                .get("message")
+                .filter(|message| openai_js_truthy(message))
+                .map(|message| match message {
+                    Value::String(message) => message.clone(),
+                    message => message.to_string(),
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            sdk_error
+                .as_ref()
+                .filter(|error| openai_js_truthy(error))
+                .map(Value::to_string)
+        })
+        .or_else(|| fallback_message.map(str::to_owned));
+    let sdk_message = match sdk_message {
+        Some(message) if !message.is_empty() => format!("{status} {message}"),
+        _ => format!("{status} status code (no body)"),
     };
-    format!("{provider_name} API error ({status}): {body}")
+
+    let extracted_body = sdk_error
+        .as_ref()
+        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
+        .map(Value::to_string)
+        .map(|body| truncate_responses_error_body(&body));
+    let detail = match extracted_body.as_deref() {
+        Some(extracted_body) if !sdk_message.contains(extracted_body) => extracted_body,
+        _ => &sdk_message,
+    };
+    format!("{provider_name} API error ({status}): {detail}")
+}
+
+fn openai_js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_none_or(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn truncate_responses_error_body(body: &str) -> String {
+    let body = body.trim();
+    let utf16 = body.encode_utf16().collect::<Vec<_>>();
+    if utf16.len() > 4_000 {
+        // Pi truncates JavaScript UTF-16 code units; Rust strings cannot retain
+        // a split surrogate pair, so decode that boundary lossily.
+        format!(
+            "{}... [truncated {} chars]",
+            String::from_utf16_lossy(&utf16[..4_000]),
+            utf16.len() - 4_000
+        )
+    } else {
+        body.to_owned()
+    }
 }
 
 fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error {
