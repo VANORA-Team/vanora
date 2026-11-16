@@ -970,42 +970,13 @@ fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
         bail!("image file is empty");
     }
 
-    let format = image::guess_format(&bytes).context("unrecognized image file format")?;
-    let mime_type = match format {
-        ImageFormat::Bmp => "image/bmp",
-        ImageFormat::Gif => "image/gif",
-        ImageFormat::Jpeg => "image/jpeg",
-        ImageFormat::Png => "image/png",
-        ImageFormat::WebP => "image/webp",
-        _ => bail!("supported formats are BMP, GIF, JPEG, PNG, and WebP"),
-    };
-    let mut decoder = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
-    decoder.limits(limits);
-    decoder
-        .decode()
-        .context("decode image within resource limits")?;
-
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_IMAGE_BASE64_BYTES {
-        bail!("base64 image payload exceeds the 8 MiB attachment limit");
-    }
+    let image = ImageContent::from_image_bytes(&bytes).context("prepare image for the model")?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .map(sanitize_single_line)
         .unwrap_or_else(|| "image".to_owned());
-    Ok((
-        ImageContent {
-            kind: "image".to_owned(),
-            data: encoded,
-            mime_type: mime_type.to_owned(),
-        },
-        name,
-    ))
+    Ok((image, name))
 }
 
 fn unquote_image_path(path: &str) -> &str {
