@@ -35,6 +35,7 @@ use super::google_genai::{
     check_google_stream_error, google_params_to_rest_body, google_tool_schema, response_metadata,
     send_google_request, supports_google_strict_tool_sampling,
 };
+use super::request::apply_on_payload_hook;
 
 const API_VERSION: &str = "v1";
 const VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
@@ -211,9 +212,7 @@ impl GoogleVertexProvider {
             api: "google-vertex".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut payload, &call_context).await?;
-        }
+        apply_on_payload_hook(options.on_payload.as_ref(), &mut payload, &call_context).await?;
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Vertex AI")?;
 
         let endpoint = self.stream_endpoint(

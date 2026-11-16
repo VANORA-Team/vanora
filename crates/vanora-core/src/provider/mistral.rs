@@ -23,6 +23,7 @@ use crate::{
 };
 
 use super::ToolChoice;
+use super::request::apply_on_payload_hook;
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
@@ -212,9 +213,7 @@ impl MistralProvider {
             api: "mistral-conversations".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut request, &call_context).await?;
-        }
+        apply_on_payload_hook(options.on_payload.as_ref(), &mut request, &call_context).await?;
 
         let endpoint = mistral_endpoint(&self.base_url)?;
         let (headers, wire_headers) = mistral_request_headers(

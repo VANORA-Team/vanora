@@ -25,6 +25,7 @@ use crate::{
     model_catalog::find_model,
 };
 
+use super::request::apply_on_payload_hook;
 use super::{GoogleThinkingLevel, ThinkingBudgets, ThinkingLevel, ToolChoice};
 
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -137,9 +138,7 @@ impl GoogleGenAiProvider {
             api: "google-generative-ai".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut payload, &call_context).await?;
-        }
+        apply_on_payload_hook(options.on_payload.as_ref(), &mut payload, &call_context).await?;
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Generative AI")?;
         let endpoint = stream_endpoint(&self.base_url, &request_model)?;
         let response = send_google_request(
