@@ -224,7 +224,10 @@ impl PiMessagesProvider {
             let code = error
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str);
-            let code_suffix = code.map(|code| format!(" ({code})")).unwrap_or_default();
+            let code_suffix = code
+                .filter(|code| !code.is_empty())
+                .map(|code| format!(" ({code})"))
+                .unwrap_or_default();
             bail!(
                 "{} {reason}: {message}{code_suffix}",
                 response_metadata.status
