@@ -2164,7 +2164,46 @@ fn clear_websocket_session(state: &mut CodexWebSocketState) {
 
 fn next_codex_session_id() -> String {
     let serial = NEXT_CODEX_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    format!("vanora-{}-{serial}", std::process::id())
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(0x0000_ffff_ffff_ffff) as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(timestamp.to_be_bytes());
+    hasher.update(std::process::id().to_be_bytes());
+    hasher.update(serial.to_be_bytes());
+    let entropy = hasher.finalize();
+
+    // Codex models require UUIDv7 request IDs for sessionless WebSockets.
+    // Use the current Unix millisecond timestamp and process-local unique input
+    // for the remaining UUIDv7 random bits without adding another dependency.
+    let mut bytes = [0; 16];
+    bytes[..6].copy_from_slice(&timestamp.to_be_bytes()[2..]);
+    bytes[6] = 0x70 | (entropy[0] & 0x0f);
+    bytes[7] = entropy[1];
+    bytes[8] = 0x80 | (entropy[2] & 0x3f);
+    bytes[9..].copy_from_slice(&entropy[3..10]);
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
 }
 
 fn schedule_websocket_expiry(state: std::sync::Weak<Mutex<CodexWebSocketState>>) {
