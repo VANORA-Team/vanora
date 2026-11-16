@@ -129,6 +129,20 @@ pub async fn resolve_provider_auth(
         }
     }
 
+    // Anthropic resolves workload identity federation after its bearer/API-key
+    // environment sources. The native adapter exchanges this configuration for
+    // an access token; discovery must still treat a complete WIF setup as auth.
+    if provider.id() == "anthropic"
+        && let Some(federation_env) = anthropic_federation_env()
+    {
+        request_options.env = Some(federation_env);
+        return Ok(ResolvedProviderAuth {
+            api_key: String::new(),
+            request_options,
+            configured: true,
+        });
+    }
+
     if allow_generic_api_key
         && let Some(api_key) = env::var("VANORA_API_KEY")
             .ok()
@@ -146,6 +160,24 @@ pub async fn resolve_provider_auth(
         api_key: String::new(),
         request_options,
     })
+}
+
+fn anthropic_federation_env() -> Option<ProviderEnv> {
+    let mut federation = ProviderEnv::new();
+    for name in [
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    ] {
+        let value = env::var(name).ok().filter(|value| !value.is_empty())?;
+        federation.insert(name.to_owned(), value);
+    }
+    for name in ["ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"] {
+        if let Some(value) = env::var(name).ok().filter(|value| !value.is_empty()) {
+            federation.insert(name.to_owned(), value);
+        }
+    }
+    Some(federation)
 }
 
 /// Resolve the active credential token for a provider from Pi's `auth.json`.
