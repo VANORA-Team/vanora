@@ -24,9 +24,9 @@ use crossterm::{
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 use vanora_core::{
-    AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, PermissionMode,
-    ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId, SessionStore,
-    TodoState, TodoStatus, all_providers,
+    AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, ModelConfig,
+    PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId,
+    SessionStore, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -160,7 +160,7 @@ struct SessionSettings {
 impl SessionSettings {
     fn run_config(&self) -> RunConfig {
         RunConfig {
-            provider: self.provider,
+            provider: self.provider.clone(),
             api: self.api,
             model: self.model.clone(),
             api_key: self.api_key.clone(),
@@ -210,7 +210,7 @@ impl SessionMode {
                 id,
                 settings.create_session()?,
                 settings.clone(),
-                *provider,
+                provider.clone(),
                 *api,
                 model.clone(),
                 event_tx,
@@ -1000,9 +1000,16 @@ async fn main() -> Result<()> {
             .provider
             .clone()
             .or_else(|| env::var("VANORA_PROVIDER").ok());
+        let model_config = ModelConfig::load_default()?;
         let requested_provider = provider_name
             .as_deref()
-            .map(|provider| provider.parse::<ProviderKind>())
+            .map(|provider| {
+                model_config.provider_kind(provider)?.with_context(|| {
+                    format!(
+                        "unknown Vanora provider {provider:?}; define it in ~/.vanora/models.json"
+                    )
+                })
+            })
             .transpose()?;
         if requested_provider.is_none()
             && (args.model.is_some()
@@ -1018,21 +1025,23 @@ async fn main() -> Result<()> {
         let (provider, model, auth) = if let Some(model) = args.model.as_ref() {
             let provider = requested_provider
                 .context("select a provider with --provider or VANORA_PROVIDER")?;
-            validate_provider_api(provider, args.api)?;
+            validate_provider_api(&provider, args.api)?;
             let auth = vanora_core::resolve_provider_auth(
-                provider,
+                provider.clone(),
                 args.api_key.clone(),
                 args.base_url.as_deref(),
                 true,
             )
             .await?;
+            let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
             (provider, model.clone(), auth)
         } else {
-            let candidates = vanora_core::configured_chat_models(
-                requested_provider,
+            let candidates = vanora_core::configured_chat_models_with_config(
+                requested_provider.clone(),
                 args.api,
                 args.api_key.clone(),
                 args.base_url.as_deref(),
+                Some(&model_config),
             )
             .await?;
             let (selected_provider, selected_model) =
@@ -1046,13 +1055,19 @@ async fn main() -> Result<()> {
                         "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
                     }
                 })?;
+            let auth = vanora_core::apply_configured_model_auth(
+                &selected_provider.provider,
+                &selected_model.id,
+                selected_provider.auth.clone(),
+            )
+            .await?;
             if args.api.is_some() {
-                validate_provider_api(selected_provider.provider, args.api)?;
+                validate_provider_api(&selected_provider.provider, args.api)?;
             }
             (
-                selected_provider.provider,
+                selected_provider.provider.clone(),
                 selected_model.id.clone(),
-                selected_provider.auth.clone(),
+                auth,
             )
         };
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
@@ -1061,7 +1076,7 @@ async fn main() -> Result<()> {
         let request_options = auth.request_options;
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
-            provider,
+            provider: provider.clone(),
             api: args.api,
             model: model.clone(),
             api_key,
@@ -1123,12 +1138,7 @@ async fn main() -> Result<()> {
         let display_api = args
             .api
             .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
-            .or_else(|| {
-                all_providers()
-                    .iter()
-                    .find(|spec| spec.id == provider.id())
-                    .and_then(|spec| spec.chat_apis.first().copied())
-            });
+            .or_else(|| provider.chat_apis().first().copied());
         let (session, resumed_transcript) = match args.resume {
             Some(id) => (
                 AgentSession::resume(settings.run_config(), store.clone(), id)?,
@@ -1140,7 +1150,7 @@ async fn main() -> Result<()> {
             1,
             session,
             settings.clone(),
-            provider,
+            provider.clone(),
             display_api,
             model.clone(),
             event_tx.clone(),
@@ -3450,41 +3460,22 @@ fn restore_session_model_selection(
     Ok(())
 }
 
-fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {
-    let spec = all_providers()
-        .iter()
-        .find(|spec| spec.id == provider.id())
-        .with_context(|| {
-            format!(
-                "provider {} is missing from the provider catalog",
-                provider.id()
-            )
-        })?;
-    if spec.chat_apis.is_empty() {
+fn validate_provider_api(provider: &ProviderKind, api: Option<ProviderApi>) -> Result<()> {
+    let apis = provider.chat_apis();
+    if apis.is_empty() {
         bail!("provider {} does not expose a chat API", provider.id());
     }
     if let Some(api) = api {
-        if !spec.chat_apis.contains(&api) {
+        if !apis.contains(&api) {
             bail!(
                 "provider {} does not use {api}; choose from {}",
                 provider.id(),
-                spec.chat_apis
-                    .iter()
+                apis.iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             );
         }
-    } else if spec.chat_apis.len() > 1 {
-        bail!(
-            "provider {} exposes multiple native chat APIs; select one with --api: {}",
-            provider.id(),
-            spec.chat_apis
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
     }
     Ok(())
 }

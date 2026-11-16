@@ -95,6 +95,103 @@ pub async fn resolve_provider_auth(
     gateway: Option<&str>,
     allow_generic_api_key: bool,
 ) -> Result<ResolvedProviderAuth> {
+    let configured = provider.configured_runtime().cloned();
+    let gateway = gateway.or_else(|| {
+        configured
+            .as_ref()
+            .and_then(|config| config.base_url.as_deref())
+    });
+    if let Some(api_key) = explicit_api_key {
+        let resolved = resolve_provider_auth_without_model_config(
+            provider.clone(),
+            Some(api_key),
+            gateway,
+            allow_generic_api_key,
+        )
+        .await?;
+        return apply_model_config_auth(provider.id(), configured.as_ref(), resolved).await;
+    }
+
+    if let Some(config) = configured.as_ref()
+        && let Some(raw_api_key) = config.api_key.as_deref()
+    {
+        if let Some(auth) = resolve_pi_stored_credential_auth(provider.id(), gateway).await? {
+            if auth.api_key.as_deref().is_none_or(str::is_empty)
+                && auth.base_url.is_none()
+                && auth.env.is_empty()
+                && auth.headers.is_empty()
+            {
+                return Ok(ResolvedProviderAuth::default());
+            }
+            return apply_model_config_auth(
+                provider.id(),
+                configured.as_ref(),
+                resolved_auth_from_pi_credential(auth),
+            )
+            .await;
+        }
+        let Some(api_key) = resolve_config_value(raw_api_key, None, None).await? else {
+            return Ok(ResolvedProviderAuth::default());
+        };
+        if api_key.is_empty() {
+            return Ok(ResolvedProviderAuth::default());
+        }
+        let resolved = resolve_model_config_api_key(&provider, api_key).await?;
+        return apply_model_config_auth(provider.id(), configured.as_ref(), resolved).await;
+    }
+
+    let resolved = resolve_provider_auth_without_model_config(
+        provider.clone(),
+        None,
+        gateway,
+        allow_generic_api_key,
+    )
+    .await?;
+    apply_model_config_auth(provider.id(), configured.as_ref(), resolved).await
+}
+
+/// Resolve the request headers contributed by one `models.json` model.
+///
+/// Pi resolves configured model headers alongside model auth and merges them
+/// after provider-level auth headers. Keep this separate from provider auth
+/// discovery because each model may define different headers.
+pub async fn apply_configured_model_auth(
+    provider: &ProviderKind,
+    model_id: &str,
+    mut resolved: ResolvedProviderAuth,
+) -> Result<ResolvedProviderAuth> {
+    let Some(model) = provider
+        .configured_runtime()
+        .and_then(|runtime| runtime.models.iter().find(|model| model.id == model_id))
+    else {
+        return Ok(resolved);
+    };
+    let mut headers = resolved.request_options.headers.take().unwrap_or_default();
+    for (name, raw_value) in &model.headers {
+        let value = resolve_config_value(raw_value, None, resolved.request_options.env.as_ref())
+            .await?
+            .with_context(|| {
+                format!(
+                    "header {name:?} for model {}/{} references an unset environment variable",
+                    provider.id(),
+                    model_id
+                )
+            })?;
+        remove_case_insensitive_header(&mut headers, name);
+        headers.insert(name.clone(), Some(value));
+    }
+    if !headers.is_empty() {
+        resolved.request_options.headers = Some(headers);
+    }
+    Ok(resolved)
+}
+
+async fn resolve_provider_auth_without_model_config(
+    provider: ProviderKind,
+    explicit_api_key: Option<String>,
+    gateway: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<ResolvedProviderAuth> {
     if let Some(api_key) = explicit_api_key
         && provider_supports_credential_type(provider.id(), "api_key")?
     {
@@ -225,6 +322,66 @@ pub async fn resolve_provider_auth(
     })
 }
 
+async fn resolve_model_config_api_key(
+    provider: &ProviderKind,
+    api_key: String,
+) -> Result<ResolvedProviderAuth> {
+    if matches!(
+        provider.id(),
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway"
+    ) {
+        let credential = Map::from_iter([
+            ("type".to_owned(), Value::String("api_key".to_owned())),
+            ("key".to_owned(), Value::String(api_key)),
+        ]);
+        return Ok(resolve_cloudflare_auth(provider.id(), &credential, false)
+            .await?
+            .map(resolved_auth_from_pi_credential)
+            .unwrap_or_default());
+    }
+    Ok(ResolvedProviderAuth {
+        api_key,
+        configured: true,
+        ..ResolvedProviderAuth::default()
+    })
+}
+
+async fn apply_model_config_auth(
+    provider_id: &str,
+    config: Option<&super::ConfiguredProviderRuntime>,
+    mut resolved: ResolvedProviderAuth,
+) -> Result<ResolvedProviderAuth> {
+    let Some(config) = config else {
+        return Ok(resolved);
+    };
+    let mut headers = resolved.request_options.headers.take().unwrap_or_default();
+    for (name, raw_value) in &config.headers {
+        let value = resolve_config_value(raw_value, None, resolved.request_options.env.as_ref())
+            .await?
+            .with_context(|| format!("header {name:?} for provider {provider_id:?} references an unset environment variable"))?;
+        remove_case_insensitive_header(&mut headers, name);
+        headers.insert(name.clone(), Some(value));
+    }
+    if config.auth_header {
+        if resolved.api_key.is_empty() {
+            bail!("provider {provider_id:?}: authHeader requires a resolved API key");
+        }
+        remove_case_insensitive_header(&mut headers, "authorization");
+        headers.insert(
+            "Authorization".to_owned(),
+            Some(format!("Bearer {}", resolved.api_key)),
+        );
+    }
+    if !headers.is_empty() {
+        resolved.request_options.headers = Some(headers);
+    }
+    Ok(resolved)
+}
+
+fn remove_case_insensitive_header(headers: &mut ProviderHeaders, name: &str) {
+    headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+}
+
 fn resolved_auth_from_pi_credential(auth: PiCredentialAuth) -> ResolvedProviderAuth {
     let mut request_options = ProviderRequestOptions::default();
     if !auth.env.is_empty() {
@@ -239,6 +396,31 @@ fn resolved_auth_from_pi_credential(auth: PiCredentialAuth) -> ResolvedProviderA
         request_options,
         configured: true,
     }
+}
+
+async fn resolve_pi_stored_credential_auth(
+    provider_id: &str,
+    gateway: Option<&str>,
+) -> Result<Option<PiCredentialAuth>> {
+    let path = pi_auth_path()?;
+    let Some(data) = read_auth_data(&path)? else {
+        return Ok(None);
+    };
+    let credentials = data
+        .as_object()
+        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+    if !credentials.contains_key(provider_id) {
+        return Ok(None);
+    }
+    Ok(Some(
+        match resolve_pi_credential_auth_resolution(provider_id, gateway).await? {
+            PiCredentialAuthResolution::Resolved(auth) => auth,
+            PiCredentialAuthResolution::Unconfigured
+            | PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
+                PiCredentialAuth::default()
+            }
+        },
+    ))
 }
 
 fn anthropic_federation_env() -> Option<ProviderEnv> {

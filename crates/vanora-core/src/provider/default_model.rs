@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 
+use crate::ModelConfig;
 use crate::model_catalog::{ModelRecord, chat_models, select_initial_chat_model};
 
 use super::{
@@ -26,28 +27,72 @@ pub async fn configured_chat_models(
     explicit_api_key: Option<String>,
     base_url: Option<&str>,
 ) -> Result<Vec<ConfiguredProviderModels>> {
+    configured_chat_models_with_config(
+        provider_filter,
+        api_filter,
+        explicit_api_key,
+        base_url,
+        None,
+    )
+    .await
+}
+
+/// Discover authenticated built-in and `models.json` chat models in Pi order.
+pub async fn configured_chat_models_with_config(
+    provider_filter: Option<ProviderKind>,
+    api_filter: Option<ProviderApi>,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    model_config: Option<&ModelConfig>,
+) -> Result<Vec<ConfiguredProviderModels>> {
     let mut available = Vec::new();
-    for spec in all_providers() {
-        if spec.chat_apis.is_empty()
-            || provider_filter.is_some_and(|provider| provider.id() != spec.id)
-            || api_filter.is_some_and(|api| !spec.chat_apis.contains(&api))
-        {
+    let mut providers = Vec::new();
+    let has_provider_filter = provider_filter.is_some();
+    if let Some(provider) = provider_filter.clone() {
+        providers.push(provider);
+    } else {
+        for spec in all_providers() {
+            if let Some(provider) = model_config
+                .map(|config| config.provider_kind(spec.id))
+                .transpose()?
+                .flatten()
+            {
+                providers.push(provider);
+            } else {
+                providers.push(spec.id.parse::<ProviderKind>()?);
+            }
+        }
+        if let Some(config) = model_config {
+            for id in config.provider_ids() {
+                if crate::provider::provider_spec(id).is_none()
+                    && let Some(provider) = config.provider_kind(id)?
+                {
+                    providers.push(provider);
+                }
+            }
+        }
+    }
+    for provider in providers {
+        let provider_apis = provider.chat_apis();
+        if provider_apis.is_empty() || api_filter.is_some_and(|api| !provider_apis.contains(&api)) {
             continue;
         }
-
-        let provider = spec.id.parse::<ProviderKind>()?;
-        let allow_generic_api_key = provider_filter.is_some();
-        let key = if provider_filter.is_some() {
+        let allow_generic_api_key = has_provider_filter;
+        let key = if has_provider_filter {
             explicit_api_key.clone()
         } else {
             None
         };
-        let auth = resolve_provider_auth(provider, key, base_url, allow_generic_api_key).await?;
+        let auth =
+            resolve_provider_auth(provider.clone(), key, base_url, allow_generic_api_key).await?;
         if !auth.configured {
             continue;
         }
 
-        let mut models = chat_models(provider.id());
+        let mut models = provider
+            .configured_runtime()
+            .map(|runtime| runtime.models.clone())
+            .unwrap_or_else(|| chat_models(provider.id()));
         if let Some(api) = api_filter {
             models.retain(|model| model.api == api.as_str());
         }

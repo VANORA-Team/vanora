@@ -20,7 +20,7 @@ use vanora_core::model_catalog::{
 };
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
-    InteractionResponse, PermissionDecision, PermissionMode, ProviderApi, ProviderKind, RunConfig,
+    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi, RunConfig,
     SessionId, SessionStore, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
     radius_gateway_models, radius_models_store_entry,
 };
@@ -312,13 +312,18 @@ fn restore_session_model_selection(
 }
 
 async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
+    let model_config = ModelConfig::load_default()?;
     let provider_name = args
         .provider
         .clone()
         .or_else(|| env::var("VANORA_PROVIDER").ok());
     let requested_provider = provider_name
         .as_deref()
-        .map(|provider| provider.parse::<ProviderKind>())
+        .map(|provider| {
+            model_config.provider_kind(provider)?.with_context(|| {
+                format!("unknown Vanora provider {provider:?}; define it in ~/.vanora/models.json")
+            })
+        })
         .transpose()?;
     if requested_provider.is_none()
         && (args.model.is_some()
@@ -336,19 +341,21 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         let provider =
             requested_provider.context("select a provider with --provider or VANORA_PROVIDER")?;
         let auth = vanora_core::resolve_provider_auth(
-            provider,
+            provider.clone(),
             args.api_key.clone(),
             args.base_url.as_deref(),
             true,
         )
         .await?;
+        let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
         (provider, model.clone(), auth)
     } else {
-        let candidates = vanora_core::configured_chat_models(
-            requested_provider,
+        let candidates = vanora_core::configured_chat_models_with_config(
+            requested_provider.clone(),
             args.api,
             args.api_key.clone(),
             args.base_url.as_deref(),
+            Some(&model_config),
         )
         .await?;
         let (selected_provider, selected_model) =
@@ -362,21 +369,25 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
                     "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
                 }
             })?;
-        (
-            selected_provider.provider,
-            selected_model.id.clone(),
+        let auth = vanora_core::apply_configured_model_auth(
+            &selected_provider.provider,
+            &selected_model.id,
             selected_provider.auth.clone(),
         )
+        .await?;
+        (selected_provider.provider, selected_model.id.clone(), auth)
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
     let request_options = auth.request_options;
-    refresh_runtime_model_catalog(
-        provider.id(),
-        (!api_key.is_empty()).then_some(api_key.as_str()),
-        base_url.as_deref(),
-    )
-    .await;
+    if provider.is_builtin() {
+        refresh_runtime_model_catalog(
+            provider.id(),
+            (!api_key.is_empty()).then_some(api_key.as_str()),
+            base_url.as_deref(),
+        )
+        .await;
+    }
     let google_cloud_project = args
         .google_cloud_project
         .clone()

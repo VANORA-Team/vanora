@@ -17,10 +17,11 @@ mod radius_config;
 pub mod request;
 mod strict_tool_limits;
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response, header::HeaderMap};
+use serde_json::Value;
 
 use crate::{
     ProviderUsage, ProviderUsageCost,
@@ -44,15 +45,17 @@ use crate::{
     },
 };
 
+pub(crate) use catalog::ConfiguredProviderRuntime;
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub(crate) use credentials::resolve_pi_credential_token_with_env;
 pub use credentials::{
-    PiCredentialAuth, ResolvedProviderAuth, load_legacy_radius_gateway_config,
-    resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
-    resolve_pi_credential_token_for_gateway, resolve_provider_auth,
+    PiCredentialAuth, ResolvedProviderAuth, apply_configured_model_auth,
+    load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,
+    resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
 };
 pub use default_model::{
-    ConfiguredProviderModels, configured_chat_models, select_configured_chat_model,
+    ConfiguredProviderModels, configured_chat_models, configured_chat_models_with_config,
+    select_configured_chat_model,
 };
 pub use radius_config::{
     RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config, radius_gateway_models,
@@ -74,21 +77,87 @@ pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()
 }
 
+pub(crate) fn provider_spec(id: &str) -> Option<&'static ProviderSpec> {
+    get_provider(id)
+}
+
 /// A built-in provider selected from the Pi provider registry.
-#[derive(Clone, Copy, Debug)]
-pub struct ProviderKind(&'static ProviderSpec);
+#[derive(Clone, Debug)]
+pub struct ProviderKind {
+    spec: Option<&'static ProviderSpec>,
+    configured: Option<std::sync::Arc<ConfiguredProviderRuntime>>,
+}
 
 impl ProviderKind {
-    pub fn id(self) -> &'static str {
-        self.0.id
+    pub fn id(&self) -> &str {
+        self.configured
+            .as_ref()
+            .map(|config| config.id.as_str())
+            .or_else(|| self.spec.map(|spec| spec.id))
+            .expect("provider kind has a built-in or configured identity")
     }
 
-    pub fn name(self) -> &'static str {
-        self.0.name
+    pub fn name(&self) -> &str {
+        self.configured
+            .as_ref()
+            .and_then(|config| config.name.as_deref())
+            .or_else(|| self.spec.map(|spec| spec.name))
+            .unwrap_or_else(|| self.id())
     }
 
-    pub fn api_key_env(self) -> &'static [&'static str] {
-        self.0.api_key_env
+    pub fn api_key_env(&self) -> &'static [&'static str] {
+        self.spec.map_or(&[], |spec| spec.api_key_env)
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    pub fn chat_apis(&self) -> Vec<ChatApi> {
+        let mut apis = self
+            .spec
+            .map(|spec| spec.chat_apis.to_vec())
+            .unwrap_or_default();
+        if let Some(config) = &self.configured {
+            if let Some(api) = config.api {
+                if !apis.contains(&api) {
+                    apis.push(api);
+                }
+            }
+            for model in &config.models {
+                if let Ok(api) = ChatApi::from_str(&model.api)
+                    && !apis.contains(&api)
+                {
+                    apis.push(api);
+                }
+            }
+        }
+        apis
+    }
+
+    fn supports_chat_api(&self, api: ChatApi) -> bool {
+        self.chat_apis().contains(&api)
+    }
+
+    fn base_url(&self) -> Option<&str> {
+        self.configured
+            .as_ref()
+            .and_then(|config| config.base_url.as_deref())
+            .or_else(|| self.spec.and_then(|spec| spec.base_url))
+    }
+
+    pub(crate) fn configured_runtime(&self) -> Option<&ConfiguredProviderRuntime> {
+        self.configured.as_deref()
+    }
+
+    pub(crate) fn with_runtime(
+        spec: Option<&'static ProviderSpec>,
+        runtime: ConfiguredProviderRuntime,
+    ) -> Self {
+        Self {
+            spec,
+            configured: Some(runtime.shared()),
+        }
     }
 }
 
@@ -98,7 +167,10 @@ impl FromStr for ProviderKind {
     fn from_str(value: &str) -> Result<Self> {
         let id = value.to_ascii_lowercase();
         get_provider(&id)
-            .map(Self)
+            .map(|spec| Self {
+                spec: Some(spec),
+                configured: None,
+            })
             .ok_or_else(|| anyhow::anyhow!("unknown Vanora provider {value:?}"))
     }
 }
@@ -106,6 +178,10 @@ impl FromStr for ProviderKind {
 pub(crate) struct ProviderClient {
     adapter: ProviderAdapter,
     model_cost: Option<ModelCost>,
+    model_reasoning: bool,
+    model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    model_sampling_params: Option<SamplingParams>,
+    model_sampling_params_by_thinking_level: Option<BTreeMap<String, SamplingParams>>,
     provider_id: String,
     api: ChatApi,
     model: String,
@@ -124,6 +200,15 @@ enum ProviderAdapter {
     PiMessages(PiMessagesProvider),
 }
 
+fn sampling_params_from_value(value: Option<&Value>) -> Option<SamplingParams> {
+    value.and_then(Value::as_object).map(|params| {
+        params
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    })
+}
+
 impl ProviderClient {
     pub(crate) fn new(
         kind: ProviderKind,
@@ -134,7 +219,16 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let model_record = find_model(kind.id(), model);
+        let model_record = kind
+            .configured_runtime()
+            .and_then(|runtime| {
+                runtime
+                    .models
+                    .iter()
+                    .find(|record| record.id == model)
+                    .cloned()
+            })
+            .or_else(|| find_model(kind.id(), model));
         let model_api = model_record
             .as_ref()
             .map(|record| {
@@ -143,10 +237,10 @@ impl ProviderClient {
             })
             .transpose()?;
         let api = match requested_api.or(model_api) {
-            Some(api) if kind.0.chat_apis.contains(&api) => api,
+            Some(api) if kind.supports_chat_api(api) => api,
             Some(api) => bail!("provider {} does not use chat API {api}", kind.id()),
-            None if kind.0.chat_apis.len() == 1 => kind.0.chat_apis[0],
-            None if kind.0.chat_apis.is_empty() => {
+            None if kind.chat_apis().len() == 1 => kind.chat_apis()[0],
+            None if kind.chat_apis().is_empty() => {
                 bail!("provider {} does not expose a chat API", kind.id())
             }
             None => bail!(
@@ -190,7 +284,7 @@ impl ProviderClient {
             .and_then(|record| record.base_url.clone());
         let default_url = model_base_url
             .clone()
-            .or_else(|| kind.0.base_url.map(str::to_owned))
+            .or_else(|| kind.base_url().map(str::to_owned))
             .or_else(|| default_base_url(api).map(str::to_owned));
         let base_url = match api {
             ChatApi::AzureOpenAiResponses => {
@@ -200,6 +294,30 @@ impl ProviderClient {
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
         let model_cost = model_record.as_ref().map(|record| record.cost.clone());
+        let model_reasoning = model_record
+            .as_ref()
+            .is_some_and(|record| record.capabilities.reasoning);
+        let model_thinking_level_map = model_record
+            .as_ref()
+            .and_then(|record| record.thinking_level_map.clone());
+        let model_sampling_params = model_record
+            .as_ref()
+            .and_then(|record| sampling_params_from_value(record.extra.get("samplingParams")));
+        let model_sampling_params_by_thinking_level = model_record.as_ref().and_then(|record| {
+            record
+                .extra
+                .get("samplingParamsByThinkingLevel")
+                .and_then(Value::as_object)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|(level, value)| {
+                            sampling_params_from_value(Some(value))
+                                .map(|params| (level.clone(), params))
+                        })
+                        .collect()
+                })
+        });
         let provider: ProviderAdapter = match api {
             ChatApi::OpenAiResponses => {
                 let compat = model_record
@@ -381,10 +499,67 @@ impl ProviderClient {
         Ok(Self {
             adapter: provider,
             model_cost,
+            model_reasoning,
+            model_thinking_level_map,
+            model_sampling_params,
+            model_sampling_params_by_thinking_level,
             provider_id: kind.id().to_owned(),
             api,
             model: model.to_owned(),
         })
+    }
+
+    fn effective_sampling_thinking_level(&self, requested: Option<ThinkingLevel>) -> &'static str {
+        const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let requested = match requested {
+            None => "off",
+            Some(ThinkingLevel::Minimal) => "minimal",
+            Some(ThinkingLevel::Low) => "low",
+            Some(ThinkingLevel::Medium) => "medium",
+            Some(ThinkingLevel::High) => "high",
+            Some(ThinkingLevel::Xhigh) => "xhigh",
+            Some(ThinkingLevel::Max) => "max",
+        };
+        let available = LEVELS
+            .into_iter()
+            .filter(|level| {
+                if !self.model_reasoning && *level != "off" {
+                    return false;
+                }
+                let mapped = self
+                    .model_thinking_level_map
+                    .as_ref()
+                    .and_then(|mapping| mapping.get(*level));
+                if mapped.is_some_and(Option::is_none) {
+                    return false;
+                }
+                if matches!(*level, "xhigh" | "max") {
+                    return mapped.is_some_and(Option::is_some);
+                }
+                true
+            })
+            .collect::<Vec<_>>();
+        let Some(requested_index) = LEVELS.iter().position(|level| *level == requested) else {
+            return "off";
+        };
+        available
+            .iter()
+            .copied()
+            .find(|level| {
+                LEVELS
+                    .iter()
+                    .position(|candidate| candidate == level)
+                    .is_some_and(|index| index >= requested_index)
+            })
+            .or_else(|| {
+                available.iter().copied().rev().find(|level| {
+                    LEVELS
+                        .iter()
+                        .position(|candidate| candidate == level)
+                        .is_some_and(|index| index < requested_index)
+                })
+            })
+            .unwrap_or("off")
     }
 
     /// Identity of the request model used to decide which provider-specific
@@ -404,6 +579,29 @@ impl ProviderClient {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let mut effective_options = options.clone();
+        if matches!(
+            self.api,
+            ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses | ChatApi::AzureOpenAiResponses
+        ) && (self.model_sampling_params.is_some()
+            || self.model_sampling_params_by_thinking_level.is_some())
+        {
+            let mut sampling_params = self.model_sampling_params.clone().unwrap_or_default();
+            let thinking_level = self.effective_sampling_thinking_level(options.reasoning);
+            if let Some(level_params) = self
+                .model_sampling_params_by_thinking_level
+                .as_ref()
+                .and_then(|levels| levels.get(thinking_level))
+            {
+                sampling_params.extend(level_params.clone());
+            }
+            if let Some(request_params) = &options.sampling_params {
+                sampling_params.extend(request_params.clone());
+            }
+            effective_options.sampling_params =
+                (!sampling_params.is_empty()).then_some(sampling_params);
+        }
+        let options = &effective_options;
         let supported_options: &[&str] = match &self.adapter {
             ProviderAdapter::OpenAiResponses(_) => &[
                 "api_key",

@@ -1,8 +1,10 @@
 //! Native provider catalog mirrored from Pi's built-in provider registry.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Result, bail};
+
+use crate::model_catalog::ModelRecord;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatApi {
@@ -77,6 +79,29 @@ pub struct ProviderSpec {
     pub api_key_env: &'static [&'static str],
     pub classifier_apis: &'static [&'static str],
     pub image_apis: &'static [&'static str],
+}
+
+/// Per-process provider configuration synthesized from Pi's `models.json`.
+///
+/// The provider registry remains static for built-ins. This owned overlay lets
+/// model configuration add arbitrary provider IDs and model-specific APIs
+/// without changing the adapter registry.
+#[derive(Clone, Debug)]
+pub(crate) struct ConfiguredProviderRuntime {
+    pub id: String,
+    pub name: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub api: Option<ChatApi>,
+    pub headers: BTreeMap<String, String>,
+    pub auth_header: bool,
+    pub models: Vec<ModelRecord>,
+}
+
+impl ConfiguredProviderRuntime {
+    pub fn shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
 }
 
 const C: &[ChatApi] = &[ChatApi::OpenAiCompletions];

@@ -12,6 +12,7 @@ pub mod images;
 pub mod interaction;
 mod model;
 pub mod model_catalog;
+mod model_config;
 mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
@@ -55,6 +56,7 @@ pub use model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_image_models,
     static_models,
 };
+pub use model_config::ModelConfig;
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     ConfiguredProviderModels, DeferredFetchOptions, DeferredOptions, DeferredWindow,
@@ -66,7 +68,8 @@ pub use provider::{
     ProviderResponseBody, ProviderSpec, ProviderTransport, ProviderTransportError,
     RadiusGatewayConfig, RadiusGatewayModel, ResolvedProviderAuth, SamplingParams, SecretString,
     SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
-    ToolChoice, UserAgentMode, all_providers, configured_chat_models, fetch_radius_gateway_config,
+    ToolChoice, UserAgentMode, all_providers, apply_configured_model_auth, configured_chat_models,
+    configured_chat_models_with_config, fetch_radius_gateway_config,
     load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
     resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
@@ -607,7 +610,7 @@ pub(crate) struct SubagentConfig {
 impl SubagentConfig {
     fn from_run_config(config: &RunConfig) -> Self {
         Self {
-            provider: config.provider,
+            provider: config.provider.clone(),
             api: config.api,
             model: config.model.clone(),
             api_key: config.api_key.clone(),
@@ -625,7 +628,7 @@ impl SubagentConfig {
         model_override: Option<&str>,
     ) -> Result<provider::ProviderClient> {
         provider::ProviderClient::new(
-            self.provider,
+            self.provider.clone(),
             self.api,
             model_override.unwrap_or(&self.model),
             self.api_key.clone(),
