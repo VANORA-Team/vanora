@@ -28,6 +28,18 @@ use crate::{
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
 
+fn is_chatgpt_sign_in(
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    api_key_was_supplied: bool,
+) -> bool {
+    provider == "openai"
+        && base_url == "https://api.openai.com/v1"
+        && api_key_was_supplied
+        && !api_key.starts_with("sk-")
+}
+
 pub(crate) struct OpenAiProvider {
     pub client: Client,
     pub provider: String,
@@ -74,10 +86,12 @@ impl OpenAiProvider {
             .as_ref()
             .map(crate::provider::SecretString::expose_secret)
             .unwrap_or(&self.api_key);
-        let is_chatgpt_sign_in = self.provider == "openai"
-            && self.base_url == "https://api.openai.com/v1"
-            && !api_key.is_empty()
-            && !api_key.starts_with("sk-");
+        let is_chatgpt_sign_in = is_chatgpt_sign_in(
+            &self.provider,
+            &self.base_url,
+            api_key,
+            options.api_key.is_some() || !self.api_key.is_empty(),
+        );
         if options
             .temperature
             .is_some_and(|temperature| !temperature.is_finite())
