@@ -74,7 +74,10 @@ to `/v2/durable/tasks/{task_id}/signals`. Read the settled task and its Durable
 entry at `/v2/durable/tasks/{task_id}` and
 `/v2/durable/conversations/1/entries`. Repeating a delivery while the task is
 live is reported as `duplicate`; a delivery after the task closes is reported
-as `closed`, and an unknown task returns HTTP `404`.
+as `closed`, and an unknown task returns HTTP `404`. The server validates the
+signal name and key against the task's typed input, even before the task has
+started sleeping, so an early delivery is retained only for the key that task
+declared. A mismatched signal or key returns HTTP `400` (`invalid`).
 
 This initial vertical slice proves server ownership, typed task dispatch,
 SQLite persistence, signal wakeup, and restart recovery without pretending the

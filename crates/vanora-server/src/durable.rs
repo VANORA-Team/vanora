@@ -86,6 +86,21 @@ impl DurableManager {
         version: u32,
         value: Value,
     ) -> Result<SignalDelivery> {
+        let Some(task) = self.harness.store().task(id)? else {
+            return Ok(SignalDelivery::NotFound);
+        };
+        if task.kind != WAIT_FOR_SIGNAL_TASK_KIND {
+            return Ok(SignalDelivery::Invalid);
+        }
+        let Ok(expected) = WaitForSignalInput::parse(&task.input) else {
+            return Ok(SignalDelivery::Invalid);
+        };
+        if expected.signal != signal || expected.key != key {
+            return Ok(SignalDelivery::Invalid);
+        }
+
+        // Match against persisted input rather than only the current Sleeping
+        // state, so a signal may arrive before the first task invocation.
         self.harness.deliver_signal(id, signal, key, version, value)
     }
 
