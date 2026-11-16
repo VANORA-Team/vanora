@@ -1,0 +1,229 @@
+{
+  "source": "https://pi.dev/api/models/revisions/sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1?types=chat%2Cimage%2Cclassifier",
+  "revision": "sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1",
+  "sha256": "4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1",
+  "lastModified": "Tue, 10 Nov 2026 11:19:23 GMT",
+  "retrievedOn": "2026-11-16",
+  "payloadBytes": 977010,
+  "providerCount": 43,
+  "totalModelCount": 1773,
+  "modelCounts": {
+    "chat": 1643,
+    "image": 66,
+    "classifier": 64
+  },
+  "apiCounts": {
+    "chat": {
+      "anthropic-messages": 416,
+      "azure-openai-responses": 44,
+      "bedrock-converse-stream": 202,
+      "google-generative-ai": 32,
+      "google-vertex": 13,
+      "mistral-conversations": 34,
+      "openai-codex-responses": 8,
+      "openai-completions": 728,
+      "openai-responses": 131,
+      "pi-messages": 35
+    },
+    "image": {
+      "openrouter-images": 66
+    },
+    "classifier": {
+      "cloudflare-workers-ai-system-one": 5,
+      "openai-decisions": 1,
+      "typesafe-system-one": 58
+    }
+  },
+  "providerModelCounts": {
+    "amazon-bedrock": {
+      "chat": 202
+    },
+    "ant-ling": {
+      "chat": 3
+    },
+    "anthropic": {
+      "chat": 18
+    },
+    "azure": {
+      "chat": 45
+    },
+    "baseten": {
+      "chat": 15
+    },
+    "cerebras": {
+      "chat": 2
+    },
+    "cloudflare-ai-gateway": {
+      "chat": 59
+    },
+    "cloudflare-workers-ai": {
+      "chat": 19,
+      "classifier": 5
+    },
+    "deepseek": {
+      "chat": 2
+    },
+    "fireworks": {
+      "chat": 27
+    },
+    "github-copilot": {
+      "chat": 27,
+      "classifier": 1
+    },
+    "google": {
+      "chat": 23
+    },
+    "google-vertex": {
+      "chat": 13
+    },
+    "groq": {
+      "chat": 7
+    },
+    "huggingface": {
+      "chat": 78
+    },
+    "kimi-coding": {
+      "chat": 6
+    },
+    "meta": {
+      "chat": 7
+    },
+    "minimax": {
+      "chat": 4
+    },
+    "minimax-cn": {
+      "chat": 4
+    },
+    "mistral": {
+      "chat": 34
+    },
+    "moonshotai": {
+      "chat": 6
+    },
+    "moonshotai-cn": {
+      "chat": 6
+    },
+    "nvidia": {
+      "chat": 20
+    },
+    "openai": {
+      "chat": 44,
+      "classifier": 1
+    },
+    "openai-codex": {
+      "chat": 8
+    },
+    "opencode": {
+      "chat": 85,
+      "classifier": 2
+    },
+    "opencode-go": {
+      "chat": 32
+    },
+    "openrouter": {
+      "chat": 403,
+      "image": 66,
+      "classifier": 36
+    },
+    "qwen-token-plan": {
+      "chat": 21
+    },
+    "qwen-token-plan-cn": {
+      "chat": 21
+    },
+    "qwen-token-plan-individual": {
+      "chat": 10
+    },
+    "qwen-token-plan-individual-cn": {
+      "chat": 10
+    },
+    "radius": {
+      "chat": 35
+    },
+    "together": {
+      "chat": 16
+    },
+    "typesafe": {
+      "classifier": 1
+    },
+    "vercel-ai-gateway": {
+      "chat": 307,
+      "classifier": 18
+    },
+    "xai": {
+      "chat": 4
+    },
+    "xiaomi": {
+      "chat": 3
+    },
+    "xiaomi-token-plan-ams": {
+      "chat": 2
+    },
+    "xiaomi-token-plan-cn": {
+      "chat": 2
+    },
+    "xiaomi-token-plan-sgp": {
+      "chat": 2
+    },
+    "zai": {
+      "chat": 7
+    },
+    "zai-coding-cn": {
+      "chat": 4
+    }
+  },
+  "fieldMapping": {
+    "chat": {
+      "provider": "provider",
+      "id": "id",
+      "name": "name",
+      "api": "api",
+      "baseUrl": "baseUrl",
+      "contextWindow": "contextWindow",
+      "maxTokens": "maxOutputTokens",
+      "input": "capabilities.inputModalities",
+      "reasoning": "capabilities.reasoning",
+      "cost": "cost",
+      "thinkingLevelMap": "thinkingLevelMap",
+      "promptCache": "promptCache",
+      "inputLimits": "inputLimits",
+      "headers": "headers",
+      "compat": "compat",
+      "type": "discarded by normalized Rust model; retained in original Pi entry",
+      "outputModalities": "defaults to [\"text\"] because Pi omits it for all chat entries",
+      "sourceOnlyFieldsRetainedByOriginalPiEntry": [
+        "enabled",
+        "free",
+        "lab",
+        "providers"
+      ]
+    },
+    "image": {
+      "provider/id/name/api/baseUrl/input/output/cost": "mapped to ImagesModel",
+      "type": "discarded by normalized Rust model; retained in original Pi entry",
+      "sourceOnlyFieldsPreservedByOriginalPiEntry": [
+        "inputLimits"
+      ]
+    },
+    "classifier": {
+      "provider/id/name/api/baseUrl/input/contextWindow/cost/headers/compat": "mapped to ClassifierModel",
+      "type": "discarded by normalized Rust model; retained in original Pi entry"
+    }
+  },
+  "sourceOnlyFieldOccurrences": {
+    "chat": {
+      "type": 1643,
+      "enabled": 35,
+      "free": 1,
+      "lab": 35,
+      "providers": 35
+    },
+    "image": {
+      "type": 66,
+      "inputLimits": 65
+    },
+    "classifier": {
+      "type": 64
+    }
+  }
+}

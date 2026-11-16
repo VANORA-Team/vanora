@@ -1,14 +1,17 @@
-//! Static and dynamically discovered chat model metadata following Pi's catalog sources.
+//! Static and dynamically discovered model metadata following Pi's pinned catalog.
 //!
-//! Static entries contain only models declared in checked-in Pi sources. Runtime
-//! discovery lives in [`discovery`] and follows Pi's provider catalog endpoint;
-//! the individual build-time feeds are not guessed or synthesized here.
+//! The bundled catalog is the exact revision pinned by Pi's Nix build. Runtime
+//! discovery lives in [`discovery`] and overlays newer entries from pi.dev.
 
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 use crate::classifier::ClassifierModel;
 use crate::images::ImagesModel;
+
+const STATIC_CATALOG_JSON: &str = include_str!(
+    "model_catalog/pi-catalog-sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1.json"
+);
 
 mod discovery;
 mod openrouter;
@@ -117,13 +120,57 @@ pub struct ModelImageResizeOptions {
     pub jpeg_quality: Option<u8>,
 }
 
-/// All statically known chat models in Pi's checked-in provider catalog sources.
+impl ModelRecord {
+    /// Return this unchanged bundled model's original Pi catalog entry.
+    ///
+    /// The returned JSON preserves Pi-only fields that `ModelRecord` does not
+    /// represent, and can be serialized with `serde_json` without losing them.
+    /// Modified or dynamically discovered models have no original static entry.
+    pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
+        let catalog = static_catalog();
+        catalog
+            .models
+            .iter()
+            .any(|model| model == self)
+            .then(|| raw_catalog_entry(catalog, &self.provider, &self.id, "chat"))?
+    }
+}
+
+impl ImagesModel {
+    /// Return this unchanged bundled image model's original Pi catalog entry.
+    ///
+    /// The returned JSON preserves Pi-only fields such as `inputLimits`, which
+    /// are not represented by `ImagesModel` itself.
+    pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
+        let catalog = static_catalog();
+        catalog
+            .images
+            .iter()
+            .any(|model| model == self)
+            .then(|| raw_catalog_entry(catalog, &self.provider, &self.id, "image"))?
+    }
+}
+
+impl ClassifierModel {
+    /// Return this unchanged bundled classifier's original Pi catalog entry.
+    pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
+        let catalog = static_catalog();
+        catalog
+            .classifiers
+            .iter()
+            .any(|model| model == self)
+            .then(|| raw_catalog_entry(catalog, &self.provider, &self.id, "classifier"))?
+    }
+}
+
+/// All chat models in the Pi catalog revision pinned by its Nix build.
 ///
 /// Provider and model identifiers are unique as a pair. Entries returned here are
-/// independent of live model-listing services and can be serialized as JSON.
+/// independent of live model-listing services. Use
+/// [`ModelRecord::original_pi_catalog_entry`] to serialize the original Pi entry
+/// with fields outside this normalized Rust type intact.
 pub fn static_models() -> &'static [ModelRecord] {
-    static MODELS: OnceLock<Vec<ModelRecord>> = OnceLock::new();
-    MODELS.get_or_init(build_static_models)
+    &static_catalog().models
 }
 
 /// Find a statically declared model by its exact provider and model id.
@@ -158,8 +205,7 @@ pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>)
 /// Publish one provider's already freshness-filtered remote image catalog.
 ///
 /// Replacing the provider entry is atomic. Entries from another provider are
-/// ignored, and lookup falls back to no model because this crate currently has
-/// no bundled image model catalog.
+/// ignored; missing remote entries fall back to the bundled Pi catalog.
 pub fn replace_dynamic_provider_image_models(provider: &str, models: Vec<ImagesModel>) {
     let mut by_id = BTreeMap::new();
     for model in models
@@ -175,21 +221,27 @@ pub fn replace_dynamic_provider_image_models(provider: &str, models: Vec<ImagesM
     snapshots.insert(provider.to_owned(), by_id.into_values().collect());
 }
 
-/// Find a dynamically discovered image model by its exact provider and ID.
+/// Find an image model by exact provider and ID, preferring a dynamic entry.
 pub fn find_image_model(provider: &str, id: &str) -> Option<ImagesModel> {
-    dynamic_provider_image_snapshots()
+    let dynamic = dynamic_provider_image_snapshots()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(provider)
         .and_then(|models| models.iter().find(|model| model.id == id))
-        .cloned()
+        .cloned();
+    dynamic.or_else(|| {
+        static_catalog()
+            .images
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .cloned()
+    })
 }
 
 /// Publish one provider's already freshness-filtered remote classifier catalog.
 ///
 /// Replacing the provider entry is atomic. Entries from another provider are
-/// ignored, and lookup falls back to no model because this crate currently has
-/// no bundled classifier model catalog.
+/// ignored; missing remote entries fall back to the bundled Pi catalog.
 pub fn replace_dynamic_provider_classifier_models(provider: &str, models: Vec<ClassifierModel>) {
     let mut by_id = BTreeMap::new();
     for model in models
@@ -205,14 +257,21 @@ pub fn replace_dynamic_provider_classifier_models(provider: &str, models: Vec<Cl
     snapshots.insert(provider.to_owned(), by_id.into_values().collect());
 }
 
-/// Find a dynamically discovered classifier model by its exact provider and ID.
+/// Find a classifier model by exact provider and ID, preferring a dynamic entry.
 pub fn find_classifier_model(provider: &str, id: &str) -> Option<ClassifierModel> {
-    dynamic_provider_classifier_snapshots()
+    let dynamic = dynamic_provider_classifier_snapshots()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(provider)
         .and_then(|models| models.iter().find(|model| model.id == id))
-        .cloned()
+        .cloned();
+    dynamic.or_else(|| {
+        static_catalog()
+            .classifiers
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .cloned()
+    })
 }
 
 /// Find a runtime model record, preferring a newer published remote overlay
@@ -243,523 +302,152 @@ fn dynamic_provider_classifier_snapshots() -> &'static RwLock<BTreeMap<String, V
     SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
-fn build_static_models() -> Vec<ModelRecord> {
-    let mut models = Vec::with_capacity(20);
-
-    // Pi `catalog/providers/ant-ling.ts`.
-    for (id, name, reasoning, input, output) in [
-        ("Ling-2.6-flash", "Ling 2.6 Flash", false, 0.01, 0.02),
-        ("Ling-2.6-1T", "Ling 2.6 1T", false, 0.06, 0.25),
-        ("Ring-2.6-1T", "Ring 2.6 1T", true, 0.06, 0.25),
-    ] {
-        let mut model = chat_model(
-            "ant-ling",
-            id,
-            name,
-            "openai-completions",
-            Some("https://api.ant-ling.com/v1"),
-            reasoning,
-            &["text"],
-            262_144,
-            65_536,
-            known_cost(input, output, 0.0, 0.0),
-        );
-        model.compat = Some(serde_json::json!({
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "supportsReasoningEffort": false,
-            "maxTokensField": "max_tokens",
-            "supportsLongCacheRetention": false,
-            "supportsStrictMode": true,
-            "thinkingFormat": "ant-ling"
-        }));
-        if reasoning {
-            model.thinking_level_map = Some(thinking_map(&[
-                ("off", None),
-                ("minimal", None),
-                ("low", None),
-                ("medium", None),
-                ("high", Some("high")),
-                ("xhigh", Some("xhigh")),
-            ]));
-        }
-        models.push(model);
-    }
-
-    // Pi `catalog/providers/anthropic.ts`: the checked-in explicit addition;
-    // the rest of Anthropic's catalog is supplied by models.dev at generation time.
-    let mut fable = chat_model(
-        "anthropic",
-        "claude-fable-5-2",
-        "Claude Fable 5.2",
-        "anthropic-messages",
-        Some("https://api.anthropic.com"),
-        true,
-        &["text", "image"],
-        1_000_000,
-        128_000,
-        known_cost(8.0, 40.0, 0.2, 10.0),
-    );
-    fable.prompt_cache = Some(PromptCacheLifetimes {
-        short_seconds: Some(300),
-        long_seconds: Some(3_600),
-    });
-    fable.input_limits = Some(ModelInputLimits {
-        max_request_bytes: Some(32 * 1024 * 1024),
-        images: Some(ModelImageInputLimits {
-            max_per_message: None,
-            max_per_request: Some(600),
-            resize: None,
-        }),
-    });
-    fable.thinking_level_map = Some(thinking_map(&[
-        ("off", None),
-        ("xhigh", Some("xhigh")),
-        ("max", Some("max")),
-    ]));
-    fable.compat = Some(serde_json::json!({
-        "forceAdaptiveThinking": true,
-        "supportsMidConvoEffort": true,
-        "supportsMidConvoSystemMessages": true,
-        "supportsMidConvoToolChanges": true,
-        "supportsStrictTools": true
-    }));
-    // Anthropic's allowedFallbackModels is filled by finalizeAll using the
-    // prices of fallback rows from the dynamic models.dev catalog.
-    models.push(fable);
-
-    // Pi `catalog/providers/deepseek.ts`.
-    let mut deepseek_flash = chat_model(
-        "deepseek",
-        "deepseek-flash",
-        "DeepSeek V4.1 Flash",
-        "openai-completions",
-        Some("https://api.deepseek.com"),
-        true,
-        &["text", "image"],
-        1_000_000,
-        384_000,
-        known_cost(0.3, 1.2, 0.006, 0.0),
-    );
-    deepseek_flash.thinking_level_map = Some(thinking_map(&[
-        ("minimal", None),
-        ("low", Some("low")),
-        ("medium", None),
-        ("high", Some("high")),
-        ("max", Some("max")),
-    ]));
-    deepseek_flash.compat = Some(serde_json::json!({
-        "supportsStore": false,
-        "supportsDeveloperRole": false,
-        "maxTokensField": "max_tokens",
-        "supportsStrictMode": true,
-        "requiresReasoningContentOnAssistantMessages": true,
-        "thinkingFormat": "deepseek"
-    }));
-    models.push(deepseek_flash);
-
-    let mut deepseek_pro = chat_model(
-        "deepseek",
-        "deepseek-v4-pro",
-        "DeepSeek V4 Pro",
-        "openai-completions",
-        Some("https://api.deepseek.com"),
-        true,
-        &["text"],
-        1_000_000,
-        384_000,
-        known_cost(1.32, 3.96, 0.044, 0.0),
-    );
-    deepseek_pro.thinking_level_map = Some(thinking_map(&[
-        ("minimal", None),
-        ("low", None),
-        ("medium", None),
-        ("high", Some("high")),
-        ("max", Some("max")),
-    ]));
-    deepseek_pro.compat = Some(serde_json::json!({
-        "supportsStore": false,
-        "supportsDeveloperRole": false,
-        "maxTokensField": "max_tokens",
-        "supportsStrictMode": true,
-        "requiresReasoningContentOnAssistantMessages": true,
-        "thinkingFormat": "deepseek",
-        "supportsMidConvoSystemMessages": true
-    }));
-    models.push(deepseek_pro.clone());
-
-    // Pi `catalog/providers/azure.ts` derives these from static source records.
-    // Other OpenAI-derived Azure rows depend on models.dev and are not included.
-    let mut azure_gpt5_chat_latest = chat_model(
-        "azure",
-        "gpt-5-chat-latest",
-        "GPT-5 Chat Latest",
-        "azure-openai-responses",
-        None,
-        false,
-        &["text", "image"],
-        128_000,
-        16_384,
-        known_cost(1.25, 10.0, 0.125, 0.0),
-    );
-    azure_gpt5_chat_latest.thinking_level_map = Some(thinking_map(&[("off", None)]));
-    azure_gpt5_chat_latest.compat = Some(serde_json::json!({
-        "supportsOpenAIGrammarTools": true
-    }));
-    models.push(azure_gpt5_chat_latest);
-
-    // Azure also resells DeepSeek V4 Pro at its own rates.
-    let mut azure_deepseek = deepseek_pro;
-    azure_deepseek.provider = "azure".to_owned();
-    azure_deepseek.base_url = None;
-    azure_deepseek.cost = known_cost(1.925, 3.828, 0.165, 0.0);
-    azure_deepseek.thinking_level_map = Some(thinking_map(&[
-        ("minimal", None),
-        ("low", Some("low")),
-        ("medium", Some("medium")),
-        ("high", Some("high")),
-        ("xhigh", None),
-        ("max", None),
-    ]));
-    azure_deepseek.compat = Some(serde_json::json!({
-        "requiresReasoningContentOnAssistantMessages": true,
-        "thinkingFormat": "openai",
-        "supportsDeveloperRole": false,
-        "supportsMidConvoSystemMessages": true,
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": true
-    }));
-    models.push(azure_deepseek);
-
-    // Pi `catalog/providers/github-copilot.ts`: explicit addition missing from
-    // models.dev. Its fixed Copilot headers are part of the baseline record.
-    let mut copilot_luna = chat_model(
-        "github-copilot",
-        "gpt-6-luna",
-        "GPT-6 Luna",
-        "openai-responses",
-        Some("https://api.individual.githubcopilot.com"),
-        true,
-        &["text", "image"],
-        1_000_000,
-        128_000,
-        openai_standard_cost("gpt-6-luna"),
-    );
-    copilot_luna.headers = BTreeMap::from([
-        (
-            "User-Agent".to_owned(),
-            "GitHubCopilotChat/0.35.0".to_owned(),
-        ),
-        ("Editor-Version".to_owned(), "vscode/1.107.0".to_owned()),
-        (
-            "Editor-Plugin-Version".to_owned(),
-            "copilot-chat/0.35.0".to_owned(),
-        ),
-        (
-            "Copilot-Integration-Id".to_owned(),
-            "vscode-chat".to_owned(),
-        ),
-    ]);
-    copilot_luna.thinking_level_map = Some(thinking_map(&[
-        ("off", Some("none")),
-        ("minimal", None),
-        ("low", Some("low")),
-        ("medium", Some("medium")),
-        ("high", Some("high")),
-        ("xhigh", Some("xhigh")),
-        ("max", Some("max")),
-    ]));
-    copilot_luna.compat = Some(serde_json::json!({
-        "supportsMidConvoSystemMessages": true,
-        "supportsAdditionalTools": true,
-        "supportsOpenAIGrammarTools": true
-    }));
-    models.push(copilot_luna);
-
-    // Pi `catalog/providers/mistral.ts`: explicit addition; remaining Mistral
-    // models come from models.dev.
-    let mut mistral_medium = chat_model(
-        "mistral",
-        "mistral-medium-3.5",
-        "Mistral Medium 3.5",
-        "mistral-conversations",
-        Some("https://api.mistral.ai"),
-        true,
-        &["text", "image"],
-        262_144,
-        262_144,
-        known_cost(1.5, 7.5, 0.0, 0.0),
-    );
-    mistral_medium.thinking_level_map = Some(thinking_map(&[
-        ("off", Some("none")),
-        ("minimal", None),
-        ("low", None),
-        ("medium", None),
-        ("high", Some("high")),
-        ("xhigh", None),
-        ("max", None),
-    ]));
-    models.push(mistral_medium);
-
-    // Pi `catalog/providers/openai.ts`: explicit addition; other OpenAI models
-    // depend on the models.dev catalog snapshot.
-    let mut gpt5_chat_latest = chat_model(
-        "openai",
-        "gpt-5-chat-latest",
-        "GPT-5 Chat Latest",
-        "openai-responses",
-        Some("https://api.openai.com/v1"),
-        false,
-        &["text", "image"],
-        128_000,
-        16_384,
-        known_cost(1.25, 10.0, 0.125, 0.0),
-    );
-    gpt5_chat_latest.thinking_level_map = Some(thinking_map(&[("off", None)]));
-    gpt5_chat_latest.input_limits = Some(ModelInputLimits {
-        max_request_bytes: Some(512 * 1024 * 1024),
-        images: Some(ModelImageInputLimits {
-            max_per_message: None,
-            max_per_request: Some(1_500),
-            resize: None,
-        }),
-    });
-    gpt5_chat_latest.compat = Some(serde_json::json!({
-        "supportsStrictMode": true,
-        "supportsOpenAIGrammarTools": true
-    }));
-    models.push(gpt5_chat_latest);
-
-    // Pi `catalog/providers/openai-codex.ts` and
-    // `catalog/families/openai.ts`. Each Codex catalog model is explicit.
-    for (id, name, context_window) in [
-        ("gpt-6.1-sol", "GPT-6.1 Sol", 500_000),
-        ("gpt-6.1-terra", "GPT-6.1 Terra", 500_000),
-        ("gpt-6-astra", "GPT-6 Astra", 272_000),
-        ("gpt-6-sol", "GPT-6 Sol", 272_000),
-        ("gpt-6-luna", "GPT-6 Luna", 272_000),
-        ("gpt-5.6-luna", "GPT-5.6 Luna", 272_000),
-        ("gpt-5.6-sol", "GPT-5.6 Sol", 272_000),
-        ("gpt-5.6-terra", "GPT-5.6 Terra", 272_000),
-    ] {
-        let mut model = chat_model(
-            "openai-codex",
-            id,
-            name,
-            "openai-codex-responses",
-            Some("https://chatgpt.com/backend-api"),
-            true,
-            &["text", "image"],
-            context_window,
-            128_000,
-            openai_standard_cost(id),
-        );
-        model.thinking_level_map = Some(codex_thinking_map(id));
-        model.compat = Some(serde_json::json!({
-            "supportsMidConvoSystemMessages": true,
-            "supportsToolSearch": true,
-            "supportsAdditionalTools": true,
-            "supportsOpenAIGrammarTools": true
-        }));
-        models.push(model);
-    }
-
-    // Pi `catalog/providers/openrouter.ts`: aliases are static, while regular
-    // OpenRouter model metadata is fetched from the live API.
-    let mut auto = chat_model(
-        "openrouter",
-        "auto",
-        "Auto",
-        "openai-completions",
-        Some("https://openrouter.ai/api/v1"),
-        true,
-        &["text", "image"],
-        2_000_000,
-        30_000,
-        known_cost(0.0, 0.0, 0.0, 0.0),
-    );
-    auto.compat = Some(serde_json::json!({
-        "supportsDeveloperRole": false,
-        "thinkingFormat": "openrouter",
-        "supportsStrictMode": true,
-        "sendSessionAffinityHeaders": true
-    }));
-    models.push(auto);
-    let mut fusion = chat_model(
-        "openrouter",
-        "openrouter/fusion",
-        "OpenRouter: Fusion",
-        "openai-completions",
-        Some("https://openrouter.ai/api/v1"),
-        true,
-        &["text"],
-        1_000_000,
-        30_000,
-        known_cost(0.0, 0.0, 0.0, 0.0),
-    );
-    fusion.compat = Some(serde_json::json!({
-        "supportsDeveloperRole": false,
-        "thinkingFormat": "openrouter",
-        "supportsStrictMode": true,
-        "sendSessionAffinityHeaders": true
-    }));
-    models.push(fusion);
-
-    // Pi applies the shared resize profile to every image-capable chat model.
-    for model in &mut models {
-        apply_default_image_resize(model);
-    }
-
-    models.sort_by(|left, right| (&left.provider, &left.id).cmp(&(&right.provider, &right.id)));
-    debug_assert_eq!(models.len(), 21);
-    debug_assert!(models.iter().enumerate().all(|(index, model)| {
-        models[..index]
-            .iter()
-            .all(|prior| prior.provider != model.provider || prior.id != model.id)
-    }));
-    models
+struct StaticModelCatalog {
+    models: Vec<ModelRecord>,
+    images: Vec<ImagesModel>,
+    classifiers: Vec<ClassifierModel>,
+    raw_provider_models: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
-fn chat_model(
+fn raw_catalog_entry(
+    catalog: &'static StaticModelCatalog,
     provider: &str,
     id: &str,
-    name: &str,
-    api: &str,
-    base_url: Option<&str>,
-    reasoning: bool,
-    input_modalities: &[&str],
+    model_type: &str,
+) -> Option<&'static serde_json::Value> {
+    catalog
+        .raw_provider_models
+        .get(provider)?
+        .iter()
+        .find(|entry| {
+            entry.get("id").and_then(serde_json::Value::as_str) == Some(id)
+                && entry
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("chat")
+                    == model_type
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiStaticChatModel {
+    provider: String,
+    id: String,
+    name: String,
+    api: String,
+    #[serde(default)]
+    base_url: Option<String>,
     context_window: u64,
+    #[serde(rename = "maxTokens")]
     max_output_tokens: u64,
+    #[serde(default)]
+    input: Vec<String>,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default)]
     cost: ModelCost,
-) -> ModelRecord {
-    ModelRecord {
-        provider: provider.to_owned(),
-        id: id.to_owned(),
-        name: name.to_owned(),
-        api: api.to_owned(),
-        base_url: base_url.map(str::to_owned),
-        context_window,
-        max_output_tokens,
-        capabilities: ModelCapabilities {
-            input_modalities: input_modalities
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-            output_modalities: vec!["text".to_owned()],
-            reasoning,
-            tools: None,
-            structured_output: None,
-        },
-        cost,
-        thinking_level_map: None,
-        prompt_cache: None,
-        input_limits: None,
-        headers: BTreeMap::new(),
-        compat: None,
-    }
+    #[serde(default)]
+    thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    #[serde(default)]
+    prompt_cache: Option<PromptCacheLifetimes>,
+    #[serde(default)]
+    input_limits: Option<ModelInputLimits>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    compat: Option<serde_json::Value>,
 }
 
-fn known_cost(input: f64, output: f64, cache_read: f64, cache_write: f64) -> ModelCost {
-    ModelCost {
-        input: Some(input),
-        output: Some(output),
-        cache_read: Some(cache_read),
-        cache_write: Some(cache_write),
-        tiers: Vec::new(),
-    }
+fn static_catalog() -> &'static StaticModelCatalog {
+    static CATALOG: OnceLock<StaticModelCatalog> = OnceLock::new();
+    CATALOG.get_or_init(build_static_catalog)
 }
 
-fn unknown_cost() -> ModelCost {
-    ModelCost::default()
-}
-
-fn openai_standard_cost(id: &str) -> ModelCost {
-    let (input, output, cache_read, cache_write) = match id {
-        "gpt-5.6-luna" => (0.2, 1.2, 0.02, 0.25),
-        "gpt-5.6-sol" => (4.0, 20.0, 0.4, 5.0),
-        "gpt-5.6-terra" => (2.0, 12.0, 0.2, 2.5),
-        "gpt-6-astra" => (10.0, 50.0, 1.0, 12.5),
-        "gpt-6-luna" => (0.1, 0.5, 0.01, 0.125),
-        "gpt-6-sol" => (2.0, 10.0, 0.2, 2.5),
-        "gpt-6.1-sol" => (2.0, 10.0, 0.1, 2.5),
-        "gpt-6.1-terra" => (1.0, 5.0, 0.05, 1.25),
-        _ => return unknown_cost(),
+fn build_static_catalog() -> StaticModelCatalog {
+    let providers =
+        serde_json::from_str::<BTreeMap<String, Vec<serde_json::Value>>>(STATIC_CATALOG_JSON)
+            .expect("bundled Pi model catalog JSON must be valid");
+    let mut catalog = StaticModelCatalog {
+        models: Vec::new(),
+        images: Vec::new(),
+        classifiers: Vec::new(),
+        raw_provider_models: providers,
     };
-    ModelCost {
-        input: Some(input),
-        output: Some(output),
-        cache_read: Some(cache_read),
-        cache_write: Some(cache_write),
-        tiers: vec![ModelCostTier {
-            input_tokens_above: 272_000,
-            input: Some(input * 2.0),
-            output: Some(output * 1.5),
-            cache_read: Some(cache_read * 2.0),
-            cache_write: Some(cache_write * 2.0),
-        }],
-    }
-}
 
-fn codex_thinking_map(id: &str) -> BTreeMap<String, Option<String>> {
-    match id {
-        "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => {
-            thinking_map(&[
-                (
-                    "off",
-                    if id == "gpt-6.1-sol" || id == "gpt-6-astra" {
-                        None
-                    } else {
-                        Some("none")
-                    },
-                ),
-                ("minimal", Some("low")),
-                ("low", Some("low")),
-                ("medium", Some("medium")),
-                ("high", Some("high")),
-                ("xhigh", Some("xhigh")),
-                ("max", Some("max")),
-            ])
+    for (provider, entries) in &catalog.raw_provider_models {
+        for entry in entries {
+            match entry.get("type").and_then(serde_json::Value::as_str) {
+                Some("image") => {
+                    let model = serde_json::from_value::<ImagesModel>(entry.clone())
+                        .unwrap_or_else(|error| {
+                            panic!("invalid bundled image model for {provider}: {error}")
+                        });
+                    assert_eq!(
+                        model.provider, provider,
+                        "Pi image catalog provider mismatch"
+                    );
+                    catalog.images.push(model);
+                }
+                Some("classifier") => {
+                    let model = serde_json::from_value::<ClassifierModel>(entry.clone())
+                        .unwrap_or_else(|error| {
+                            panic!("invalid bundled classifier model for {provider}: {error}")
+                        });
+                    assert_eq!(
+                        model.provider, provider,
+                        "Pi classifier catalog provider mismatch"
+                    );
+                    catalog.classifiers.push(model);
+                }
+                None | Some("chat") => {
+                    let model = serde_json::from_value::<PiStaticChatModel>(entry.clone())
+                        .unwrap_or_else(|error| {
+                            panic!("invalid bundled chat model for {provider}: {error}")
+                        });
+                    assert_eq!(
+                        model.provider, provider,
+                        "Pi chat catalog provider mismatch"
+                    );
+                    catalog.models.push(ModelRecord {
+                        provider: model.provider,
+                        id: model.id,
+                        name: model.name,
+                        api: model.api,
+                        base_url: model.base_url,
+                        context_window: model.context_window,
+                        max_output_tokens: model.max_output_tokens,
+                        capabilities: ModelCapabilities {
+                            input_modalities: model.input,
+                            // Pi's chat catalog omits output; chat models return text.
+                            output_modalities: vec!["text".to_owned()],
+                            reasoning: model.reasoning,
+                            tools: None,
+                            structured_output: None,
+                        },
+                        cost: model.cost,
+                        thinking_level_map: model.thinking_level_map,
+                        prompt_cache: model.prompt_cache,
+                        input_limits: model.input_limits,
+                        headers: model.headers,
+                        compat: model.compat,
+                    });
+                }
+                Some(model_type) => {
+                    panic!("unsupported model type in bundled Pi catalog: {model_type}")
+                }
+            }
         }
-        _ => thinking_map(&[
-            ("minimal", Some("low")),
-            ("xhigh", Some("xhigh")),
-            ("max", Some("max")),
-        ]),
-    }
-}
-
-fn apply_default_image_resize(model: &mut ModelRecord) {
-    if !model
-        .capabilities
-        .input_modalities
-        .iter()
-        .any(|modality| modality == "image")
-    {
-        return;
     }
 
-    let limits = model.input_limits.get_or_insert(ModelInputLimits {
-        max_request_bytes: None,
-        images: None,
-    });
-    let images = limits.images.get_or_insert(ModelImageInputLimits {
-        max_per_message: None,
-        max_per_request: None,
-        resize: None,
-    });
-    if images.resize.is_none() {
-        images.resize = Some(ModelImageResizeOptions {
-            max_width: Some(2_000),
-            max_height: Some(2_000),
-            max_bytes: Some(4_718_592),
-            jpeg_quality: Some(80),
-        });
-    }
-}
-
-fn thinking_map(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
-    entries
-        .iter()
-        .map(|(level, value)| ((*level).to_owned(), value.map(str::to_owned)))
-        .collect()
+    catalog
+        .models
+        .sort_by(|left, right| (&left.provider, &left.id).cmp(&(&right.provider, &right.id)));
+    catalog
+        .images
+        .sort_by(|left, right| (&left.provider, &left.id).cmp(&(&right.provider, &right.id)));
+    catalog
+        .classifiers
+        .sort_by(|left, right| (&left.provider, &left.id).cmp(&(&right.provider, &right.id)));
+    catalog
 }
