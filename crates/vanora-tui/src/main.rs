@@ -26,9 +26,9 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
-    AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, ModelConfig,
-    PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, ProviderUsage, RunConfig,
-    SessionId, SessionStore, ThinkingLevel, TodoState, TodoStatus,
+    AgentEvent, AgentSession, AssistantStreamEvent, CancellationToken, GoalState, GoalStatus,
+    ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, ProviderUsage,
+    RunConfig, SessionId, SessionStore, ThinkingLevel, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -404,6 +404,12 @@ struct PromptSnapshot {
     cursor: usize,
 }
 
+struct StreamingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -420,6 +426,7 @@ struct App {
     transcript: String,
     status: String,
     last_response_usage: Option<String>,
+    streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     state: RunState,
     goal_state: GoalState,
     todo_state: TodoState,
@@ -584,6 +591,7 @@ impl App {
                 "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close"
                     .to_owned(),
             last_response_usage: None,
+            streaming_tool_calls: BTreeMap::new(),
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
@@ -684,6 +692,7 @@ impl App {
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
+                self.streaming_tool_calls.clear();
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
                 } else {
@@ -707,7 +716,14 @@ impl App {
                 self.transcript.push_str(&sanitize_terminal_text(&text));
                 self.follow_output();
             }
-            AgentEvent::ToolCallStart { name, input, .. } => {
+            AgentEvent::AssistantStream { event } => {
+                self.handle_assistant_stream_event(event);
+            }
+            AgentEvent::ToolCallStart {
+                id, name, input, ..
+            } => {
+                self.streaming_tool_calls
+                    .retain(|_, pending| pending.id != id);
                 let input = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
                 self.transcript.push_str(&format!(
                     "\n[tool call] {} {}\n",
@@ -718,12 +734,15 @@ impl App {
                 self.follow_output();
             }
             AgentEvent::ToolCallEnd {
+                id,
                 name,
                 content,
                 is_error,
                 duration_ms,
                 ..
             } => {
+                self.streaming_tool_calls
+                    .retain(|_, pending| pending.id != id);
                 let label = if is_error {
                     "tool error"
                 } else {
@@ -752,6 +771,7 @@ impl App {
                 error_message,
                 ..
             } => {
+                self.streaming_tool_calls.clear();
                 self.last_response_usage = usage.as_ref().and_then(response_usage_summary);
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
@@ -779,6 +799,7 @@ impl App {
                 }
             }
             AgentEvent::AgentError { message } => {
+                self.streaming_tool_calls.clear();
                 self.transcript.push_str(&format!(
                     "\n[agent error] {}\n",
                     sanitize_terminal_text(&message)
@@ -787,6 +808,7 @@ impl App {
                 self.follow_output();
             }
             AgentEvent::AgentEnd => {
+                self.streaming_tool_calls.clear();
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
@@ -795,6 +817,7 @@ impl App {
                 }
             }
             AgentEvent::AgentCancelled => {
+                self.streaming_tool_calls.clear();
                 self.transcript.push_str("\n[interrupted]\n");
                 self.status = "Interrupted · finishing current turn…".to_owned();
                 self.follow_output();
@@ -803,6 +826,53 @@ impl App {
             // richer structured lifecycle, usage, and reasoning events.
             _ => {}
         }
+    }
+
+    fn handle_assistant_stream_event(&mut self, event: AssistantStreamEvent) {
+        match event {
+            AssistantStreamEvent::Start => self.streaming_tool_calls.clear(),
+            AssistantStreamEvent::ToolCallStart {
+                content_index,
+                id,
+                name,
+                arguments,
+            } => {
+                self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
+                self.streaming_tool_calls.insert(
+                    content_index,
+                    StreamingToolCall {
+                        id,
+                        name,
+                        arguments,
+                    },
+                );
+            }
+            AssistantStreamEvent::ToolCallDelta {
+                content_index,
+                delta,
+            } => {
+                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
+                    call.arguments.push_str(&delta);
+                }
+            }
+            AssistantStreamEvent::ToolCallEnd {
+                content_index,
+                id,
+                name,
+                arguments,
+                ..
+            } => {
+                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
+                    call.id = id;
+                    call.name = name;
+                    call.arguments =
+                        serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+                }
+            }
+            AssistantStreamEvent::Error { .. } => self.streaming_tool_calls.clear(),
+            _ => {}
+        }
+        self.follow_output();
     }
 
     fn handle_worker_event(&mut self, event: UiEvent) {
@@ -4255,6 +4325,20 @@ fn format_token_count(count: u64) -> String {
     }
 }
 
+fn streaming_arguments_preview(arguments: &str) -> String {
+    const MAX_PREVIEW_GRAPHEMES: usize = 2_000;
+    let mut graphemes = arguments.graphemes(true);
+    let preview = graphemes
+        .by_ref()
+        .take(MAX_PREVIEW_GRAPHEMES)
+        .collect::<String>();
+    if graphemes.next().is_some() {
+        format!("{preview}… [preview truncated]")
+    } else {
+        preview
+    }
+}
+
 fn render_progress_panel(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(goal) = app.goal_state.current() {
@@ -4476,6 +4560,16 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         .as_ref()
         .map(render_access_panel)
         .unwrap_or_else(|| app.transcript.clone());
+    if app.access_panel.is_none() {
+        for call in app.streaming_tool_calls.values() {
+            let arguments = streaming_arguments_preview(&call.arguments);
+            display_text.push_str(&format!(
+                "\n[preparing tool] {} {}\n",
+                sanitize_terminal_text(&call.name),
+                sanitize_terminal_text(&arguments)
+            ));
+        }
+    }
     if app.access_panel.is_none()
         && let Some(request) = app.current_interaction()
     {
