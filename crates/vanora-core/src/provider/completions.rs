@@ -1604,15 +1604,18 @@ fn apply_completions_reasoning_options(
             .and_then(Option::as_deref)
             .or(Some(level))
     });
-    let thinking_budget = reasoning_level.and_then(|level| {
-        let requested_budget = thinking_budget_for_level(level, options.thinking_budgets.as_ref());
-        let ceiling = request_body
-            .get("max_tokens")
-            .or_else(|| request_body.get("max_completion_tokens"))
-            .and_then(Value::as_u64)
-            .or(model_max_output_tokens)?;
-        Some(requested_budget.min(ceiling.saturating_sub(1024).min(u64::from(u32::MAX)) as u32))
-    });
+    let thinking_budget = reasoning_level
+        .and_then(|level| {
+            let requested_budget =
+                thinking_budget_for_level(level, options.thinking_budgets.as_ref());
+            let ceiling = request_body
+                .get("max_tokens")
+                .or_else(|| request_body.get("max_completion_tokens"))
+                .and_then(Value::as_u64)
+                .or(model_max_output_tokens)?;
+            Some(requested_budget.min(ceiling.saturating_sub(1024).min(u64::from(u32::MAX)) as u32))
+        })
+        .filter(|budget| *budget > 0);
 
     if supports_reasoning {
         match thinking_format {
