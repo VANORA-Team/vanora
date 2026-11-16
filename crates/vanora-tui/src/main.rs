@@ -277,6 +277,7 @@ enum UiEvent {
         goal: GoalState,
         todos: TodoState,
     },
+    SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
     PromptFinished {
@@ -741,6 +742,7 @@ struct App {
     transcript: Transcript,
     status: String,
     last_response_usage: Option<String>,
+    session_usage: Option<String>,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
     streaming_text_content: Option<StreamingTextContent>,
@@ -912,6 +914,7 @@ impl App {
             transcript,
             status: "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
+            session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
@@ -1009,11 +1012,8 @@ impl App {
         self.prompt_vertical_column = None;
     }
 
-    fn completed_status(&self) -> String {
-        match &self.last_response_usage {
-            Some(usage) => format!("Completed · {usage} · enter another prompt"),
-            None => "Completed · enter another prompt".to_owned(),
-        }
+    fn completed_status() -> String {
+        "Completed · enter another prompt".to_owned()
     }
 
     #[allow(unreachable_patterns)]
@@ -1125,10 +1125,6 @@ impl App {
                     } else {
                         format!("Turn {turn} complete · {tool_calls} tool call(s)")
                     };
-                    if let Some(usage) = &self.last_response_usage {
-                        status.push_str(" · ");
-                        status.push_str(usage);
-                    }
                     self.status = status;
                 }
             }
@@ -1409,6 +1405,9 @@ impl App {
                 self.goal_state = goal;
                 self.todo_state = todos;
             }
+            UiEvent::SessionStats(stats) => {
+                self.session_usage = stats.as_ref().map(session_usage_summary);
+            }
             UiEvent::Interaction(request) => {
                 if self.is_view_only() && request.remote_id().is_some() {
                     self.status =
@@ -1469,7 +1468,7 @@ impl App {
                     Some(_) => {
                         "Request failed · session restarted; enter another prompt".to_owned()
                     }
-                    None => self.completed_status(),
+                    None => Self::completed_status(),
                 };
             }
             UiEvent::Interrupted => {
@@ -1589,7 +1588,7 @@ impl App {
                 self.prompt.clear();
                 self.cursor = 0;
                 self.state = RunState::Editing;
-                self.status = self.completed_status();
+                self.status = Self::completed_status();
             }
             UiEvent::RemotePromptRecovered => {
                 self.pending_remote_prompt = None;
@@ -3414,6 +3413,23 @@ fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<String>) 
     while prompt_rx.try_recv().is_ok() {}
 }
 
+async fn request_remote_session_stats(
+    tab_id: usize,
+    writer: &mut RemoteSessionWriter,
+    next_command_id: &mut u64,
+    latest_stats_id: &mut Option<String>,
+) -> Result<()> {
+    let id = format!("t{tab_id}-stats-{}", *next_command_id);
+    *next_command_id += 1;
+    *latest_stats_id = Some(id.clone());
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetSessionStats {
+            id: Some(id),
+        }))
+        .await?;
+    Ok(())
+}
+
 async fn run_remote_session_connection(
     tab_id: usize,
     mut writer: RemoteSessionWriter,
@@ -3444,6 +3460,7 @@ async fn run_remote_session_connection(
     let mut resync_history_id: Option<String> = None;
     let mut resync_state_id: Option<String> = None;
     let mut resync_in_progress = false;
+    let mut latest_stats_id: Option<String> = None;
     if *abort_pending {
         if pending_abort_id.is_none() {
             *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
@@ -3470,6 +3487,8 @@ async fn run_remote_session_connection(
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some(initial_state_id),
         }))
+        .await?;
+    request_remote_session_stats(tab_id, &mut writer, next_command_id, &mut latest_stats_id)
         .await?;
     let mut history_loaded = false;
 
@@ -3610,6 +3629,13 @@ async fn run_remote_session_connection(
                                 id: Some(state_id.clone()),
                             }))
                             .await?;
+                        request_remote_session_stats(
+                            tab_id,
+                            &mut writer,
+                            next_command_id,
+                            &mut latest_stats_id,
+                        )
+                        .await?;
                         resync_history_id = Some(history_id);
                         resync_state_id = Some(state_id);
                         resync_in_progress = true;
@@ -3686,6 +3712,13 @@ async fn run_remote_session_connection(
                         event_tx
                             .send((tab_id, history_event))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        request_remote_session_stats(
+                            tab_id,
+                            &mut writer,
+                            next_command_id,
+                            &mut latest_stats_id,
+                        )
+                        .await?;
                         history_loaded = true;
                         *history_loaded_once = true;
                         if is_recovery_history
@@ -3764,6 +3797,21 @@ async fn run_remote_session_connection(
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "get_session_stats" =>
+                    {
+                        if response.id.as_deref() == latest_stats_id.as_deref()
+                            && response.success
+                            && let Some(data) = response.data
+                            && let Ok(stats) = serde_json::from_value::<
+                                vanora_core::SessionStatsSnapshot,
+                            >(data)
+                        {
+                            event_tx
+                                .send((tab_id, UiEvent::SessionStats(Some(stats))))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
                     record => {
                         let refresh_state = matches!(
                             &record,
@@ -3779,6 +3827,13 @@ async fn run_remote_session_connection(
                                     id: Some(state_id),
                                 }))
                                 .await?;
+                            request_remote_session_stats(
+                                tab_id,
+                                &mut writer,
+                                next_command_id,
+                                &mut latest_stats_id,
+                            )
+                            .await?;
                         }
                         match record {
                             RpcOutputRecord::Response(response)
@@ -3823,6 +3878,13 @@ async fn run_remote_session_connection(
                                         id: Some(state_id),
                                     }))
                                     .await?;
+                                request_remote_session_stats(
+                                    tab_id,
+                                    &mut writer,
+                                    next_command_id,
+                                    &mut latest_stats_id,
+                                )
+                                .await?;
                             }
                             record => {
                                 if matches!(
@@ -4485,6 +4547,13 @@ fn send_agent_state(
                 todos: session.todo_state().clone(),
             },
         ))
+        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    let stats = session
+        .session_read_handle()
+        .and_then(|reader| reader.load().ok())
+        .map(|snapshot| snapshot.stats);
+    event_tx
+        .send((tab_id, UiEvent::SessionStats(stats)))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
 }
 
@@ -5058,6 +5127,24 @@ fn response_usage_summary(usage: &ProviderUsage) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+fn session_usage_summary(stats: &vanora_core::SessionStatsSnapshot) -> String {
+    let mut parts = vec![
+        format!("↑{}", format_token_count(stats.tokens.input)),
+        format!("↓{}", format_token_count(stats.tokens.output)),
+    ];
+    if stats.tokens.cache_read > 0 {
+        parts.push(format!("R{}", format_token_count(stats.tokens.cache_read)));
+    }
+    if stats.tokens.cache_write > 0 {
+        parts.push(format!("W{}", format_token_count(stats.tokens.cache_write)));
+    }
+    parts.push(format!("Σ{}", format_token_count(stats.tokens.total)));
+    if stats.cost.is_finite() && stats.cost > 0.0 {
+        parts.push(format!("${:.3}", stats.cost));
+    }
+    parts.join(" ")
+}
+
 fn format_token_count(count: u64) -> String {
     if count < 1_000 {
         count.to_string()
@@ -5424,7 +5511,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     } else {
         " · Ctrl+T latest tool · F4 browse tools"
     };
-    let app_status = if let Some(panel) = &app.access_panel {
+    let mut app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
         format!(
@@ -5439,6 +5526,18 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     } else {
         format!("{}{editor_hint}{tool_detail_hint}", app.status)
     };
+    if app.access_panel.is_none() {
+        let mut usage_status = Vec::new();
+        if let Some(usage) = &app.session_usage {
+            usage_status.push(format!("Session total tokens {usage}"));
+        }
+        if let Some(usage) = &app.last_response_usage {
+            usage_status.push(format!("Last response tokens {usage}"));
+        }
+        if !usage_status.is_empty() {
+            app_status = format!("{} · {app_status}", usage_status.join(" · "));
+        }
+    }
     let status = if pending_other_tabs.is_empty() {
         format!(" {}", app_status)
     } else {
