@@ -32,6 +32,9 @@ use crate::{
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
 const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
+const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
+const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
+    "(tool image omitted: model does not support images)";
 
 fn is_chatgpt_sign_in(
     provider: &str,
@@ -103,12 +106,6 @@ impl OpenAiProvider {
             api_key,
             options.api_key.is_some() || !self.api_key.is_empty(),
         );
-        if options
-            .temperature
-            .is_some_and(|temperature| !temperature.is_finite())
-        {
-            bail!("OpenAI Responses temperature must be a finite number");
-        }
         let supports_openai_grammar_tools = self
             .compat
             .as_ref()
@@ -153,7 +150,8 @@ impl OpenAiProvider {
             };
             input.push(json!({"role": instruction_role, "content": system}));
         }
-        for (message_index, message) in replay_messages.iter().enumerate() {
+        let mut message_index = 0;
+        for message in &replay_messages {
             match message {
                 Message::User(content) => {
                     input.push(json!({
@@ -166,13 +164,22 @@ impl OpenAiProvider {
                     if !text.is_empty() {
                         content.push(json!({"type": "input_text", "text": text}));
                     }
-                    content.extend(images.iter().map(|image| {
-                        json!({
-                            "type": "input_image",
-                            "detail": "auto",
-                            "image_url": image.data_url(),
-                        })
-                    }));
+                    if supports_images {
+                        content.extend(images.iter().map(|image| {
+                            json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": image.data_url(),
+                            })
+                        }));
+                    } else if !images.is_empty() && text != NON_VISION_USER_IMAGE_PLACEHOLDER {
+                        // Pi's transform-messages.ts replaces each contiguous image run with one
+                        // text block for models that do not accept image input.
+                        content.push(json!({
+                            "type": "input_text",
+                            "text": NON_VISION_USER_IMAGE_PLACEHOLDER
+                        }));
+                    }
                     if content.is_empty() {
                         continue;
                     }
@@ -194,8 +201,12 @@ impl OpenAiProvider {
                         &self.model,
                         &grammar_tool_input_properties,
                     )?;
-                    if !assistant_items.is_empty()
-                        && configuration_update_effort.is_some()
+                    // convertResponsesMessages skips empty assistant projections before
+                    // incrementing its fallback message ID index.
+                    if assistant_items.is_empty() {
+                        continue;
+                    }
+                    if configuration_update_effort.is_some()
                         && let Some(previous_effort) = replay.as_ref().and_then(|replay| {
                             (replay.provider == self.provider
                                 && replay.api == "openai-responses"
@@ -232,6 +243,7 @@ impl OpenAiProvider {
                     }));
                 }
             }
+            message_index += 1;
         }
         if let Some(effort) = configuration_update_effort.as_deref() {
             input.push(json!({
@@ -594,7 +606,10 @@ impl OpenAiProvider {
                                 .and_then(Value::as_str)
                                 .or(options.service_tier.as_deref()),
                         );
-                        if let Some(raw_usage) = response.get("usage") {
+                        if let Some(raw_usage) = response
+                            .get("usage")
+                            .filter(|usage| openai_js_truthy(usage))
+                        {
                             usage = openai_responses_usage(raw_usage);
                         }
                         let status = response.get("status").and_then(Value::as_str);
@@ -603,7 +618,9 @@ impl OpenAiProvider {
                             .and_then(|details| details.get("reason"))
                             .and_then(Value::as_str);
                         raw_stop_reason = raw_responses_stop_reason(status, incomplete_reason);
-                        stop_reason = Some(match status {
+                        let incomplete_reason =
+                            incomplete_reason.filter(|reason| !reason.is_empty());
+                        stop_reason = Some(match status.filter(|status| !status.is_empty()) {
                             None | Some("completed") => "stop".to_owned(),
                             Some("incomplete")
                                 if incomplete_reason == Some("max_output_tokens") =>
@@ -1631,6 +1648,31 @@ pub(super) fn response_tool_result_output(
     replay: Option<&PiToolResultMessage>,
     supports_images: bool,
 ) -> Value {
+    if !supports_images && let Some(message) = replay {
+        let mut text_blocks = Vec::new();
+        let mut previous_was_placeholder = false;
+        for block in &message.content {
+            match block {
+                PiInputContent::Image(_) => {
+                    if !previous_was_placeholder {
+                        text_blocks.push(NON_VISION_TOOL_IMAGE_PLACEHOLDER);
+                    }
+                    previous_was_placeholder = true;
+                }
+                PiInputContent::Text(text) => {
+                    text_blocks.push(text.text.as_str());
+                    previous_was_placeholder = text.text == NON_VISION_TOOL_IMAGE_PLACEHOLDER;
+                }
+            }
+        }
+        let text = text_blocks.join("\n");
+        return Value::String(if !text.trim().is_empty() {
+            text
+        } else {
+            "(no tool output)".to_owned()
+        });
+    }
+
     let text = replay.map_or_else(
         || legacy_content.to_owned(),
         |message| {
@@ -1775,7 +1817,9 @@ fn response_text_input_item(
     };
     let mut id = parsed_signature
         .as_ref()
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id)
+        .filter(|id| !id.is_empty())
+        .cloned()
         .unwrap_or(fallback_id);
     if id.encode_utf16().count() > 64 {
         id = format!("msg_{}", responses_short_hash(&id));
@@ -1801,7 +1845,7 @@ fn parse_response_text_signature(signature: Option<&str>) -> Option<(String, Opt
     let signature = signature.filter(|signature| !signature.is_empty())?;
     if signature.starts_with('{')
         && let Ok(value) = serde_json::from_str::<Value>(signature)
-        && value.get("v").and_then(Value::as_u64) == Some(1)
+        && value.get("v").and_then(Value::as_f64) == Some(1.0)
         && let Some(id) = value.get("id").and_then(Value::as_str)
     {
         let phase = value
@@ -1973,17 +2017,32 @@ pub(super) fn backfill_response_reasoning_signatures(
     let Some(output) = response.get("output").and_then(Value::as_array) else {
         return;
     };
-    for (index, item) in output.iter().enumerate() {
+    for item in output {
         if item.get("type").and_then(Value::as_str) != Some("reasoning") {
             continue;
         }
+        let Some(item_id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
         let Some(encrypted_content) = item
             .get("encrypted_content")
-            .filter(|value| !value.is_null())
+            .filter(|value| openai_js_truthy(value))
         else {
             continue;
         };
-        let Some(PiAssistantContent::Thinking(block)) = content.get_mut(&index) else {
+        // Pi indexes streamed reasoning blocks by item.id, rather than assuming
+        // output_index is the terminal response.output array position.
+        let matching_index = content.iter().find_map(|(index, entry)| {
+            let PiAssistantContent::Thinking(block) = entry else {
+                return None;
+            };
+            let signature = block.thinking_signature.as_deref()?;
+            let stored_item = serde_json::from_str::<Value>(signature).ok()?;
+            (stored_item.get("id").and_then(Value::as_str) == Some(item_id)).then_some(*index)
+        });
+        let Some(PiAssistantContent::Thinking(block)) =
+            matching_index.and_then(|index| content.get_mut(&index))
+        else {
             continue;
         };
         let Some(signature) = block.thinking_signature.as_deref() else {
@@ -1997,7 +2056,7 @@ pub(super) fn backfill_response_reasoning_signatures(
         };
         if stored_object
             .get("encrypted_content")
-            .is_some_and(|value| !value.is_null())
+            .is_some_and(openai_js_truthy)
         {
             continue;
         }
@@ -2022,8 +2081,11 @@ pub(super) fn raw_responses_stop_reason(
     status: Option<&str>,
     incomplete_reason: Option<&str>,
 ) -> Option<String> {
-    match (status, incomplete_reason) {
-        (Some(status), Some(reason)) => Some(format!("{status}.{reason}")),
+    match (
+        status,
+        incomplete_reason.filter(|reason| !reason.is_empty()),
+    ) {
+        (status, Some(reason)) => Some(format!("{}.{reason}", status.unwrap_or("undefined"))),
         (Some(status), None) => Some(status.to_owned()),
         (None, _) => None,
     }
@@ -2153,11 +2215,6 @@ fn apply_responses_options(
             .reasoning_summary
             .as_deref()
             .filter(|summary| !summary.is_empty());
-        if let Some(summary) = reasoning_summary {
-            if !matches!(summary, "auto" | "concise" | "detailed") {
-                bail!("unsupported OpenAI Responses reasoning summary {summary:?}");
-            }
-        }
         let requested_reasoning = options
             .reasoning
             .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
@@ -2725,7 +2782,10 @@ fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
 }
 
 fn response_error(response: &Value) -> String {
-    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+    if let Some(error) = response
+        .get("error")
+        .filter(|error| openai_js_truthy(error))
+    {
         let object = error.as_object();
         let code = object
             .and_then(|error| error.get("code"))
