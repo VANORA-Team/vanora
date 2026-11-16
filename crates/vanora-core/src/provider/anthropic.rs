@@ -321,7 +321,6 @@ async fn send_anthropic_body(
     let timeout = Duration::from_millis(timeout_ms);
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retry_index = 0;
-    let mut federation_401_retry_used = false;
     loop {
         if options
             .signal
@@ -409,15 +408,11 @@ async fn send_anthropic_body(
         };
 
         match attempt {
-            Ok(response)
-                if response.status() == 401
-                    && federation_cache_key.is_some()
-                    && !federation_401_retry_used =>
-            {
-                federation_401_retry_used = true;
+            Ok(response) if response.status() == 401 && federation_cache_key.is_some() => {
                 if let Some(key) = federation_cache_key.as_deref() {
                     super::credentials::invalidate_anthropic_federation_token(key).await;
                 }
+                return Ok(response);
             }
             Ok(response) if response.is_retryable() && retry_index < max_retries => {
                 let delay = anthropic_retry_delay(&response, retry_index, options)?;
