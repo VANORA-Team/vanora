@@ -330,6 +330,12 @@ async fn send_anthropic_body(
 
         let mut attempt_headers = request_headers.clone();
         let mut federation_cache_key = None;
+        // Request headers are already merged, but an explicit null
+        // Authorization has been removed from that map. Consult the original
+        // options as well so it cannot be reintroduced by federation.
+        let federation = federation.filter(|_| {
+            !has_explicit_authorization_header(request_headers, options.headers.as_ref())
+        });
         if let Some(federation) = federation {
             let identity_headers =
                 anthropic_identity_headers(&federation.base_url, options.identity.as_ref())?;
@@ -1744,6 +1750,21 @@ fn has_auth_header(headers: Option<&crate::ProviderHeaders>) -> bool {
                     .any(|expected| name.eq_ignore_ascii_case(expected))
         })
     })
+}
+
+fn has_explicit_authorization_header(
+    request_headers: &HeaderMap,
+    options_headers: Option<&crate::ProviderHeaders>,
+) -> bool {
+    // `request_headers` covers model-level and concrete per-request values;
+    // raw options also records `Authorization: null`, which is absent after
+    // header merging but still means the caller explicitly removed it.
+    request_headers.contains_key(reqwest::header::AUTHORIZATION)
+        || options_headers.is_some_and(|headers| {
+            headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("authorization"))
+        })
 }
 
 enum AnthropicResponse {
