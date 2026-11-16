@@ -461,10 +461,14 @@ async fn build_client(
     provider: &BedrockProvider,
     options: &ProviderRequestOptions,
 ) -> Result<Client> {
-    let configured_profile = nonempty(options.profile.as_deref())
+    let selected_profile = nonempty(options.profile.as_deref())
         .or_else(|| explicit_provider_env_value(options, "AWS_PROFILE"))
-        .or_else(|| nonempty(provider.profile.as_deref()))
-        .or_else(|| read_env("AWS_PROFILE"));
+        .or_else(|| nonempty(provider.profile.as_deref()));
+    // Pi lets an explicitly selected/scoped profile win over ambient keys, but
+    // when AWS_PROFILE comes only from the process environment, explicit
+    // AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY still take precedence. Preserve
+    // the distinction instead of treating every profile source as explicit.
+    let configured_profile = selected_profile.clone().or_else(|| read_env("AWS_PROFILE"));
     let (endpoint, region) =
         resolve_endpoint_and_region(provider, configured_profile.is_some(), options);
 
@@ -491,7 +495,7 @@ async fn build_client(
             "AWS_BEDROCK_SKIP_AUTH",
         );
         config = config.credentials_provider(SharedCredentialsProvider::new(credentials));
-    } else if let Some(profile) = configured_profile {
+    } else if let Some(profile) = selected_profile {
         // AWS SDK's default Rust chain checks environment credentials before
         // the profile provider. Pi's explicit profile selection takes priority
         // over ambient AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY values.
