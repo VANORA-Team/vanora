@@ -12,6 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::future::try_join_all;
 use indexmap::IndexMap;
 use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde::Serialize;
@@ -357,19 +358,124 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
 }
 
 fn parse_finite_float(value: &str) -> Option<f64> {
-    value
+    // Pi uses JavaScript's Number.parseFloat, which accepts a numeric prefix
+    // (for example, "1.5ms") instead of requiring the whole header to parse.
+    let value = value
+        .trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    let bytes = value.as_bytes();
+    let mut end = 0;
+    if bytes
+        .first()
+        .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+    {
+        end += 1;
+    }
+
+    let integer_start = end;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    let integer_digits = end - integer_start;
+    let mut fraction_digits = 0;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        let fraction_start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        fraction_digits = end - fraction_start;
+    }
+    if integer_digits + fraction_digits == 0 {
+        return None;
+    }
+
+    let mantissa_end = end;
+    if bytes
+        .get(end)
+        .is_some_and(|byte| matches!(*byte, b'e' | b'E'))
+    {
+        let mut exponent_end = end + 1;
+        if bytes
+            .get(exponent_end)
+            .is_some_and(|byte| matches!(*byte, b'+' | b'-'))
+        {
+            exponent_end += 1;
+        }
+        let exponent_start = exponent_end;
+        while bytes.get(exponent_end).is_some_and(u8::is_ascii_digit) {
+            exponent_end += 1;
+        }
+        if exponent_end > exponent_start {
+            end = exponent_end;
+        } else {
+            end = mantissa_end;
+        }
+    }
+
+    value[..end]
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
 }
 
-/// Parse the IMF-fixdate form used by HTTP Retry-After headers without adding
-/// a runtime date/time dependency.
+/// Parse the HTTP-date forms accepted by Pi's `Date.parse` without adding a
+/// runtime date/time dependency.
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
+    parse_imf_fixdate_delay(value)
+        .or_else(|| parse_rfc850_date_delay(value))
+        .or_else(|| parse_asctime_date_delay(value))
+}
+
+fn parse_imf_fixdate_delay(value: &str) -> Option<Duration> {
     let mut parts = value.split_ascii_whitespace();
     let _weekday = parts.next()?;
     let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
+    let month = parse_month(parts.next()?)?;
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    http_date_delay(year, month, day, time)
+}
+
+fn parse_rfc850_date_delay(value: &str) -> Option<Duration> {
+    let (_, date_time) = value.split_once(',')?;
+    let mut parts = date_time.split_ascii_whitespace();
+    let mut date = parts.next()?.split('-');
+    let day = date.next()?.parse::<i64>().ok()?;
+    let month = parse_month(date.next()?)?;
+    let short_year = date.next()?.parse::<i64>().ok()?;
+    if date.next().is_some() || !(0..=99).contains(&short_year) {
+        return None;
+    }
+    let year = if short_year >= 50 {
+        1900 + short_year
+    } else {
+        2000 + short_year
+    };
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    http_date_delay(year, month, day, time)
+}
+
+fn parse_asctime_date_delay(value: &str) -> Option<Duration> {
+    let mut parts = value.split_ascii_whitespace();
+    let _weekday = parts.next()?;
+    let month = parse_month(parts.next()?)?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let time = parts.next()?;
+    let year = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    http_date_delay(year, month, day, time)
+}
+
+fn parse_month(month: &str) -> Option<i64> {
+    Some(match month {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -383,17 +489,19 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
         "Nov" => 11,
         "Dec" => 12,
         _ => return None,
-    };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
+    })
+}
+
+fn http_date_delay(year: i64, month: i64, day: i64, time: &str) -> Option<Duration> {
     let mut clock = time.split(':');
     let hour = clock.next()?.parse::<i64>().ok()?;
     let minute = clock.next()?.parse::<i64>().ok()?;
     let second = clock.next()?.parse::<i64>().ok()?;
-    if clock.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    if clock.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
     {
         return None;
     }
@@ -699,17 +807,23 @@ async fn resolve_label_token(
 }
 
 async fn label_tokens(request: &RequestContext<'_>, labels: &[String]) -> Result<Vec<f64>, String> {
-    let mut tokens = Vec::with_capacity(labels.len());
-    for label in labels {
+    // Pi resolves every label concurrently. This matters for larger choice
+    // sets, where serial tokenization would turn dozens of independent server
+    // requests into a latency multiplier.
+    let resolved = try_join_all(labels.iter().map(|label| async move {
         let cell = label_token_cell((
             request.root.clone(),
             request.model.id.clone(),
             label.clone(),
         ));
-        let token = cell
-            .get_or_try_init(|| async { resolve_label_token(request, label).await })
+        cell.get_or_try_init(|| async { resolve_label_token(request, label).await })
             .await
-            .copied()?;
+            .copied()
+    }))
+    .await?;
+
+    let mut tokens = Vec::with_capacity(labels.len());
+    for (label, token) in labels.iter().zip(resolved) {
         let Some(token) = token else {
             return Err(format!(
                 "Label \"{label}\" is not a single token for {}",
@@ -788,13 +902,19 @@ async fn next_token_logprobs(
         .filter_map(|entry| {
             let id = entry.get("id")?.as_f64()?;
             let logprob = entry.get("logprob")?.as_f64()?;
-            (id.is_finite() && logprob.is_finite()).then_some((id.to_bits(), logprob))
+            (id.is_finite() && logprob.is_finite()).then_some((js_number_key(id), logprob))
         })
         .collect();
     Ok(tokens
         .iter()
-        .map(|token| by_token.get(&token.to_bits()).copied())
+        .map(|token| by_token.get(&js_number_key(*token)).copied())
         .collect())
+}
+
+/// JavaScript Map uses SameValueZero for numeric keys, where `-0` and `0` are
+/// the same key. Rust's float bit patterns distinguish them.
+fn js_number_key(number: f64) -> u64 {
+    if number == 0.0 { 0 } else { number.to_bits() }
 }
 
 async fn classify_question(
