@@ -31,6 +31,7 @@ use crate::{
 
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
+const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
 
 fn is_chatgpt_sign_in(
     provider: &str,
@@ -116,6 +117,12 @@ impl OpenAiProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let configuration_update_effort = responses_configuration_update_effort(
+            self.compat.as_ref(),
+            self.thinking_level_map.as_ref(),
+            options,
+            is_chatgpt_sign_in,
+        );
         let replay_messages = prepare_responses_messages(messages);
         let supports_images = crate::model_catalog::find_model(&self.provider, &self.model)
             .is_some_and(|record| {
@@ -176,16 +183,34 @@ impl OpenAiProvider {
                     tool_calls,
                     replay,
                     ..
-                } => input.extend(response_assistant_input_items(
-                    message_index,
-                    text,
-                    tool_calls,
-                    replay.as_ref(),
-                    &self.provider,
-                    "openai-responses",
-                    &self.model,
-                    &grammar_tool_input_properties,
-                )?),
+                } => {
+                    let assistant_items = response_assistant_input_items(
+                        message_index,
+                        text,
+                        tool_calls,
+                        replay.as_ref(),
+                        &self.provider,
+                        "openai-responses",
+                        &self.model,
+                        &grammar_tool_input_properties,
+                    )?;
+                    if !assistant_items.is_empty()
+                        && configuration_update_effort.is_some()
+                        && let Some(previous_effort) = replay.as_ref().and_then(|replay| {
+                            (replay.provider == self.provider
+                                && replay.api == "openai-responses"
+                                && replay.model == self.model)
+                                .then_some(replay.provider_thinking_level.as_deref())
+                                .flatten()
+                        })
+                    {
+                        input.push(json!({
+                            "type": "configuration_update",
+                            "reasoning": {"effort": previous_effort}
+                        }));
+                    }
+                    input.extend(assistant_items);
+                }
                 Message::ToolResult {
                     id,
                     content,
@@ -207,6 +232,12 @@ impl OpenAiProvider {
                     }));
                 }
             }
+        }
+        if let Some(effort) = configuration_update_effort.as_deref() {
+            input.push(json!({
+                "type": "configuration_update",
+                "reasoning": {"effort": effort}
+            }));
         }
 
         let supports_strict_mode = self
@@ -278,6 +309,7 @@ impl OpenAiProvider {
             self.compat.as_ref(),
             options,
             is_chatgpt_sign_in,
+            configuration_update_effort.as_deref(),
         )?;
 
         let endpoint = format!("{}/responses", self.base_url);
@@ -715,6 +747,7 @@ impl OpenAiProvider {
             error_message,
             // The public Responses adapter does not consume an explicit end_turn field.
             end_turn: None,
+            provider_thinking_level: configuration_update_effort,
             ..Completion::default()
         })
     }
@@ -2075,6 +2108,7 @@ fn apply_responses_options(
     compat: Option<&Value>,
     options: &ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
+    configuration_update_effort: Option<&str>,
 ) -> Result<()> {
     if let Some(service_tier) = options.service_tier.as_deref() {
         request_body["service_tier"] = json!(service_tier);
@@ -2127,8 +2161,12 @@ fn apply_responses_options(
         let requested_reasoning = options
             .reasoning
             .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
-        let effort = requested_reasoning
-            .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map));
+        let effort = if configuration_update_effort.is_some() {
+            Some(CONFIGURATION_UPDATE_REQUEST_EFFORT.to_owned())
+        } else {
+            requested_reasoning
+                .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map))
+        };
         if let Some(effort) = effort {
             request_body["reasoning"] = json!({
                 "effort": effort,
@@ -2161,6 +2199,30 @@ fn apply_responses_options(
         }
     }
     Ok(())
+}
+
+fn responses_configuration_update_effort(
+    compat: Option<&Value>,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    options: &ProviderRequestOptions,
+    is_chatgpt_sign_in: bool,
+) -> Option<String> {
+    if is_chatgpt_sign_in
+        || compat
+            .and_then(|compat| compat.get("supportsMidConvoEffort"))
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return None;
+    }
+    options.reasoning.map(|requested| {
+        let key = responses_thinking_level_key(requested);
+        thinking_level_map
+            .and_then(|map| map.get(key))
+            .and_then(Option::as_deref)
+            .unwrap_or(key)
+            .to_owned()
+    })
 }
 
 fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
