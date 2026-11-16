@@ -502,8 +502,22 @@ pub(super) async fn send_google_request(
                 .map(GoogleResponse::Reqwest)
         };
         match sent {
-            Ok(response) if is_retryable_response(&response) && retries < max_retries => {
-                let delay = retry_delay(&response, retries, options.max_retry_delay_ms)?;
+            Ok(response)
+                if retries < max_retries
+                    && if provider_label == "Google Generative AI" {
+                        is_retryable_by_status(&response)
+                    } else {
+                        is_retryable_response(&response)
+                    } =>
+            {
+                // Pi's GenAI SDK errors omit response headers. Its retry wrapper
+                // adds `headers: undefined`, so x-should-retry and Retry-After
+                // are unavailable to the shared retry policy.
+                let delay = if provider_label == "Google Generative AI" {
+                    default_retry_delay(retries)
+                } else {
+                    retry_delay(&response, retries, options.max_retry_delay_ms)?
+                };
                 retries += 1;
                 drop(response);
                 sleep_before_retry(delay, options.signal.as_ref(), provider_label).await?;
@@ -632,11 +646,13 @@ fn is_retryable_response(response: &GoogleResponse) -> bool {
     match response.header("x-should-retry").as_deref() {
         Some("true") => true,
         Some("false") => false,
-        _ => {
-            let status = response.status();
-            matches!(status, 408 | 409 | 429) || status >= 500
-        }
+        _ => is_retryable_by_status(response),
     }
+}
+
+fn is_retryable_by_status(response: &GoogleResponse) -> bool {
+    let status = response.status();
+    matches!(status, 408 | 409 | 429) || status >= 500
 }
 
 fn retry_delay(
