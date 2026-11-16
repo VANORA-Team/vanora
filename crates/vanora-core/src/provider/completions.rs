@@ -79,7 +79,7 @@ impl OpenAiCompletionsProvider {
         } else {
             self.model.clone()
         };
-        let transcript_messages = transform_transcript(messages, &self.provider);
+        let transcript_messages = transform_transcript(messages, &self.provider, &self.model);
         let supports_grammar_tools = self
             .compat
             .as_ref()
@@ -196,38 +196,154 @@ impl OpenAiCompletionsProvider {
                     last_was_tool_result = false;
                 }
                 Message::Assistant {
-                    text, tool_calls, ..
+                    text,
+                    tool_calls,
+                    replay,
+                    ..
                 } => {
+                    let blocks = replay_assistant_content(
+                        text,
+                        tool_calls,
+                        replay.as_ref(),
+                        &self.provider,
+                        "openai-completions",
+                        &self.model,
+                    );
+                    let assistant_text_parts = blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            PiAssistantContent::Text(text)
+                                if !text.text.trim_matches(is_ecmascript_whitespace).is_empty() =>
+                            {
+                                Some(text.text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let assistant_text = assistant_text_parts.concat();
+                    let thinking_blocks = blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            PiAssistantContent::Thinking(thinking) => Some(thinking),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let replay_tool_calls = blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            PiAssistantContent::ToolCall(call) => Some(call),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+
                     // Chat Completions accepts null assistant content when the
                     // message consists only of tool calls. Pi filters blank
                     // assistant text and drops records with neither text nor calls.
-                    if text.trim().is_empty() && tool_calls.is_empty() {
+                    if assistant_text.is_empty() && replay_tool_calls.is_empty() {
                         continue;
                     }
                     let mut assistant = json!({
                         "role": "assistant",
-                        "content": if text.trim().is_empty() {
+                        "content": if assistant_text.is_empty() {
                             if requires_non_null_assistant_content || requires_assistant_after_tool_result { json!("") } else { Value::Null }
                         } else {
-                            json!(text)
+                            json!(assistant_text)
                         }
                     });
-                    if supports_reasoning && requires_reasoning_content_on_assistant_messages {
-                        assistant["reasoning_content"] = json!("");
+
+                    let signed_reasoning_details = thinking_blocks.iter().find_map(|block| {
+                        parse_openai_reasoning_details(block.thinking_signature.as_deref())
+                    });
+                    let legacy_reasoning_details = replay_tool_calls
+                        .iter()
+                        .filter_map(|call| {
+                            parse_legacy_encrypted_reasoning_detail(
+                                call.thought_signature.as_deref(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let preserved_reasoning_details = signed_reasoning_details.or_else(|| {
+                        (!legacy_reasoning_details.is_empty()).then_some(legacy_reasoning_details)
+                    });
+                    let nonempty_thinking_blocks = thinking_blocks
+                        .iter()
+                        .filter(|block| {
+                            !block
+                                .thinking
+                                .trim_matches(is_ecmascript_whitespace)
+                                .is_empty()
+                        })
+                        .collect::<Vec<_>>();
+                    if !nonempty_thinking_blocks.is_empty() {
+                        if self
+                            .compat
+                            .as_ref()
+                            .and_then(|compat| compat.get("requiresThinkingAsText"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            let thinking_text = nonempty_thinking_blocks
+                                .iter()
+                                .map(|block| block.thinking.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            let mut thinking_as_text = vec![json!({
+                                "type": "text",
+                                "text": thinking_text
+                            })];
+                            thinking_as_text.extend(
+                                assistant_text_parts
+                                    .iter()
+                                    .map(|text| json!({"type": "text", "text": text})),
+                            );
+                            assistant["content"] = Value::Array(thinking_as_text);
+                        } else if preserved_reasoning_details.is_none() {
+                            if let Some(signature) = nonempty_thinking_blocks
+                                .first()
+                                .and_then(|block| block.thinking_signature.as_deref())
+                            {
+                                let signature =
+                                    if self.provider == "opencode-go" && signature == "reasoning" {
+                                        "reasoning_content"
+                                    } else {
+                                        signature
+                                    };
+                                if matches!(
+                                    signature,
+                                    "reasoning" | "reasoning_content" | "reasoning_text"
+                                ) {
+                                    assistant[signature] = json!(
+                                        nonempty_thinking_blocks
+                                            .iter()
+                                            .map(|block| block.thinking.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    );
+                                }
+                            }
+                        }
                     }
-                    if !tool_calls.is_empty() {
+                    if let Some(reasoning_details) = preserved_reasoning_details {
+                        assistant["reasoning_details"] = Value::Array(reasoning_details);
+                    }
+                    if supports_reasoning && requires_reasoning_content_on_assistant_messages {
+                        if assistant.get("reasoning_content").is_none() {
+                            assistant["reasoning_content"] = json!("");
+                        }
+                    }
+                    if !replay_tool_calls.is_empty() {
                         if requires_tool_result_name {
-                            for call in tool_calls {
+                            for call in &replay_tool_calls {
                                 tool_names_by_id.insert(call.id.clone(), call.name.clone());
                             }
                         }
                         assistant["tool_calls"] = Value::Array(
-                            tool_calls
+                            replay_tool_calls
                                 .iter()
                                 .map(|call| {
                                     if let Some(grammar) = grammar_tools.get(&call.name) {
                                         let input = call
-                                            .input
+                                            .arguments
                                             .get(grammar.input_property.as_str())
                                             .and_then(Value::as_str)
                                             .with_context(|| {
@@ -250,7 +366,7 @@ impl OpenAiCompletionsProvider {
                                             "type": "function",
                                             "function": {
                                                 "name": call.name,
-                                                "arguments": call.input.to_string()
+                                                "arguments": Value::Object(call.arguments.clone()).to_string()
                                             }
                                         }))
                                     }
@@ -2255,19 +2371,181 @@ fn format_user_agent(identity: Option<&ClientIdentity>) -> String {
     }
 }
 
+/// Match the whitespace set used by JavaScript `String.trim` in pi-ai.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+fn replay_assistant_content(
+    text: &str,
+    tool_calls: &[ToolCall],
+    replay: Option<&crate::model::PiAssistantMessage>,
+    provider: &str,
+    api: &str,
+    model: &str,
+) -> Vec<PiAssistantContent> {
+    let Some(replay) = replay.filter(|replay| !replay.content.is_empty()) else {
+        let mut content = Vec::with_capacity(tool_calls.len() + usize::from(!text.is_empty()));
+        if !text.is_empty() {
+            content.push(PiAssistantContent::Text(PiTextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            }));
+        }
+        content.extend(tool_calls.iter().map(|call| {
+            PiAssistantContent::ToolCall(PiToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.input.as_object().cloned().unwrap_or_default(),
+                thought_signature: None,
+                namespace: None,
+                arguments_error: call.arguments_error.clone(),
+            })
+        }));
+        return content;
+    };
+
+    let same_source = replay.provider == provider && replay.api == api && replay.model == model;
+    replay
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            PiAssistantContent::Thinking(thinking) => {
+                if !same_source
+                    || (thinking.redacted != Some(true)
+                        && thinking.thinking_signature.is_none()
+                        && thinking
+                            .thinking
+                            .trim_matches(is_ecmascript_whitespace)
+                            .is_empty())
+                {
+                    None
+                } else {
+                    Some(PiAssistantContent::Thinking(thinking.clone()))
+                }
+            }
+            PiAssistantContent::Text(text) => {
+                let mut text = text.clone();
+                if !same_source {
+                    text.text_signature = None;
+                }
+                Some(PiAssistantContent::Text(text))
+            }
+            PiAssistantContent::ToolCall(call) => {
+                let mut call = call.clone();
+                if !same_source {
+                    call.thought_signature = None;
+                }
+                Some(PiAssistantContent::ToolCall(call))
+            }
+        })
+        .collect()
+}
+
+fn assistant_turn_is_incomplete(
+    stop_reason: Option<&str>,
+    replay: Option<&crate::model::PiAssistantMessage>,
+) -> bool {
+    matches!(stop_reason, Some("error" | "aborted"))
+        || replay.is_some_and(|replay| {
+            matches!(
+                replay.stop_reason,
+                crate::model::PiStopReason::Error | crate::model::PiStopReason::Aborted
+            )
+        })
+}
+
+fn parse_openai_reasoning_details(signature: Option<&str>) -> Option<Vec<Value>> {
+    let details = serde_json::from_str::<Value>(signature?).ok()?;
+    let details = details.as_array()?;
+    if details.is_empty() || !details.iter().all(is_openai_reasoning_detail) {
+        return None;
+    }
+    Some(details.clone())
+}
+
+fn parse_legacy_encrypted_reasoning_detail(signature: Option<&str>) -> Option<Value> {
+    let detail = serde_json::from_str::<Value>(signature?).ok()?;
+    (is_openai_reasoning_detail(&detail)
+        && detail.get("type").and_then(Value::as_str) == Some("reasoning.encrypted")
+        && detail
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && detail
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|data| !data.is_empty()))
+    .then_some(detail)
+}
+
+fn is_openai_reasoning_detail(detail: &Value) -> bool {
+    let Some(object) = detail.as_object() else {
+        return false;
+    };
+    if object
+        .get("id")
+        .is_some_and(|id| !id.is_null() && !id.is_string())
+        || object
+            .get("format")
+            .is_some_and(|format| !format.is_string())
+        || object.get("index").is_some_and(|index| !index.is_number())
+    {
+        return false;
+    }
+    match object.get("type").and_then(Value::as_str) {
+        Some("reasoning.summary") => object.get("summary").is_some_and(Value::is_string),
+        Some("reasoning.encrypted") => object.get("data").is_some_and(Value::is_string),
+        Some("reasoning.text") => object.get("text").is_some_and(Value::is_string),
+        _ => false,
+    }
+}
+
 /// Apply Pi's transcript repair rules that fit the current text-only message contract.
-fn transform_transcript(messages: &[Message], provider: &str) -> Vec<Message> {
+fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Vec<Message> {
     // Pi normalizes Responses API tool-call IDs before replaying them through
     // Chat Completions. The matching tool-result ID must use the same mapping.
     let mut normalized_messages = messages.to_vec();
     let mut normalized_tool_call_ids = HashMap::<String, String>::new();
     for message in &mut normalized_messages {
-        if let Message::Assistant { tool_calls, .. } = message {
+        if let Message::Assistant {
+            tool_calls, replay, ..
+        } = message
+        {
             for call in tool_calls {
                 let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
                 if normalized_id != call.id {
                     normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
                     call.id = normalized_id;
+                }
+            }
+            if let Some(replay) = replay {
+                for block in &mut replay.content {
+                    if let PiAssistantContent::ToolCall(call) = block {
+                        let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
+                        if normalized_id != call.id {
+                            normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
+                            call.id = normalized_id;
+                        }
+                    }
                 }
             }
         }
@@ -2291,6 +2569,8 @@ fn transform_transcript(messages: &[Message], provider: &str) -> Vec<Message> {
             Message::Assistant {
                 tool_calls,
                 stop_reason,
+                replay,
+                text,
                 ..
             } => {
                 close_pending_tool_calls(
@@ -2298,11 +2578,26 @@ fn transform_transcript(messages: &[Message], provider: &str) -> Vec<Message> {
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
-                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
                     continue;
                 }
-                if !tool_calls.is_empty() {
-                    pending_tool_calls = tool_calls.iter().map(|call| call.id.clone()).collect();
+                let calls = replay_assistant_content(
+                    text,
+                    tool_calls,
+                    replay.as_ref(),
+                    provider,
+                    "openai-completions",
+                    model,
+                );
+                let call_ids = calls
+                    .iter()
+                    .filter_map(|block| match block {
+                        PiAssistantContent::ToolCall(call) => Some(call.id.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if !call_ids.is_empty() {
+                    pending_tool_calls = call_ids;
                     existing_tool_result_ids.clear();
                 }
                 result.push(message.clone());

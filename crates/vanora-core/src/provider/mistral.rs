@@ -83,9 +83,9 @@ impl MistralProvider {
             .max_tokens
             .map(u64::from)
             .or_else(|| model_record.as_ref().map(|model| model.max_output_tokens));
-        let context_tokens =
-            request_max_tokens.map(|_| estimate_mistral_context_tokens(messages, system));
-        let messages = transform_mistral_transcript(messages);
+        let context_tokens = request_max_tokens
+            .map(|_| estimate_mistral_context_tokens(messages, system, &self.model));
+        let messages = transform_mistral_transcript(messages, &self.model);
         let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
         let mut tool_names = HashMap::<String, String>::new();
@@ -129,13 +129,48 @@ impl MistralProvider {
                     }
                 }
                 Message::Assistant {
-                    text, tool_calls, ..
+                    text,
+                    tool_calls,
+                    replay,
+                    ..
                 } => {
                     let mut content_parts = Vec::new();
-                    if !text.trim_matches(is_ecmascript_whitespace).is_empty() {
-                        content_parts.push(json!({"type": "text", "text": text}));
+                    let blocks = replay_mistral_assistant_content(
+                        text,
+                        tool_calls,
+                        replay.as_ref(),
+                        &self.model,
+                    );
+                    let mut replay_tool_calls = Vec::new();
+                    for block in blocks {
+                        match block {
+                            PiAssistantContent::Text(text)
+                                if !text.text.trim_matches(is_ecmascript_whitespace).is_empty() =>
+                            {
+                                content_parts.push(json!({
+                                    "type": "text",
+                                    "text": text.text
+                                }));
+                            }
+                            PiAssistantContent::Thinking(thinking)
+                                if !thinking
+                                    .thinking
+                                    .trim_matches(is_ecmascript_whitespace)
+                                    .is_empty() =>
+                            {
+                                content_parts.push(json!({
+                                    "type": "thinking",
+                                    "thinking": [{
+                                        "type": "text",
+                                        "text": thinking.thinking
+                                    }]
+                                }));
+                            }
+                            PiAssistantContent::ToolCall(call) => replay_tool_calls.push(call),
+                            PiAssistantContent::Text(_) | PiAssistantContent::Thinking(_) => {}
+                        }
                     }
-                    if content_parts.is_empty() && tool_calls.is_empty() {
+                    if content_parts.is_empty() && replay_tool_calls.is_empty() {
                         continue;
                     }
 
@@ -143,9 +178,9 @@ impl MistralProvider {
                     if !content_parts.is_empty() {
                         assistant["content"] = Value::Array(content_parts);
                     }
-                    if !tool_calls.is_empty() {
+                    if !replay_tool_calls.is_empty() {
                         assistant["toolCalls"] = Value::Array(
-                            tool_calls
+                            replay_tool_calls
                                 .iter()
                                 .map(|call| {
                                     tool_names.insert(call.id.clone(), call.name.clone());
@@ -155,7 +190,7 @@ impl MistralProvider {
                                         "index": 0,
                                         "function": {
                                             "name": call.name,
-                                            "arguments": mistral_tool_arguments(&call.input)
+                                            "arguments": mistral_tool_arguments(&Value::Object(call.arguments.clone()))
                                         }
                                     })
                                 })
@@ -1012,9 +1047,84 @@ fn is_ecmascript_whitespace(character: char) -> bool {
     )
 }
 
-/// Apply the transcript repair rules from pi-ai's `transformMessages` that fit
-/// the current text-only message contract.
-fn transform_mistral_transcript(messages: &[Message]) -> Vec<Message> {
+fn replay_mistral_assistant_content(
+    text: &str,
+    tool_calls: &[ToolCall],
+    replay: Option<&crate::model::PiAssistantMessage>,
+    model: &str,
+) -> Vec<PiAssistantContent> {
+    let Some(replay) = replay.filter(|replay| !replay.content.is_empty()) else {
+        let mut content = Vec::with_capacity(tool_calls.len() + usize::from(!text.is_empty()));
+        if !text.is_empty() {
+            content.push(PiAssistantContent::Text(PiTextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            }));
+        }
+        content.extend(tool_calls.iter().map(|call| {
+            PiAssistantContent::ToolCall(PiToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.input.as_object().cloned().unwrap_or_default(),
+                thought_signature: None,
+                namespace: None,
+                arguments_error: call.arguments_error.clone(),
+            })
+        }));
+        return content;
+    };
+
+    let same_source = replay.provider == "mistral"
+        && replay.api == "mistral-conversations"
+        && replay.model == model;
+    replay
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            PiAssistantContent::Thinking(thinking) => {
+                if !same_source
+                    || (thinking.redacted != Some(true)
+                        && thinking.thinking_signature.is_none()
+                        && thinking.thinking.trim().is_empty())
+                {
+                    None
+                } else {
+                    Some(PiAssistantContent::Thinking(thinking.clone()))
+                }
+            }
+            PiAssistantContent::Text(text) => {
+                let mut text = text.clone();
+                if !same_source {
+                    text.text_signature = None;
+                }
+                Some(PiAssistantContent::Text(text))
+            }
+            PiAssistantContent::ToolCall(call) => {
+                let mut call = call.clone();
+                if !same_source {
+                    call.thought_signature = None;
+                }
+                Some(PiAssistantContent::ToolCall(call))
+            }
+        })
+        .collect()
+}
+
+fn assistant_turn_is_incomplete(
+    stop_reason: Option<&str>,
+    replay: Option<&crate::model::PiAssistantMessage>,
+) -> bool {
+    matches!(stop_reason, Some("error" | "aborted"))
+        || replay.is_some_and(|replay| {
+            matches!(
+                replay.stop_reason,
+                crate::model::PiStopReason::Error | crate::model::PiStopReason::Aborted
+            )
+        })
+}
+
+/// Apply the transcript repair rules from pi-ai's `transformMessages`.
+fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Message> {
     let mut result = Vec::with_capacity(messages.len());
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
@@ -1024,6 +1134,8 @@ fn transform_mistral_transcript(messages: &[Message]) -> Vec<Message> {
             Message::Assistant {
                 tool_calls,
                 stop_reason,
+                replay,
+                text,
                 ..
             } => {
                 close_mistral_tool_calls(
@@ -1031,13 +1143,21 @@ fn transform_mistral_transcript(messages: &[Message]) -> Vec<Message> {
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
-                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
                     continue;
                 }
-                if !tool_calls.is_empty() {
-                    pending_tool_calls = tool_calls
+                let calls =
+                    replay_mistral_assistant_content(text, tool_calls, replay.as_ref(), model)
+                        .into_iter()
+                        .filter_map(|block| match block {
+                            PiAssistantContent::ToolCall(call) => Some((call.id, call.name)),
+                            PiAssistantContent::Text(_) | PiAssistantContent::Thinking(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                if !calls.is_empty() {
+                    pending_tool_calls = calls
                         .iter()
-                        .map(|call| (call.id.clone(), call.name.clone()))
+                        .map(|(id, name)| (id.clone(), name.clone()))
                         .collect();
                     existing_tool_result_ids.clear();
                 }
@@ -1154,7 +1274,7 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     })
 }
 
-fn estimate_mistral_context_tokens(messages: &[Message], system: &str) -> u64 {
+fn estimate_mistral_context_tokens(messages: &[Message], system: &str, model: &str) -> u64 {
     let last_usage = messages
         .iter()
         .enumerate()
@@ -1163,8 +1283,9 @@ fn estimate_mistral_context_tokens(messages: &[Message], system: &str) -> u64 {
             Message::Assistant {
                 usage: Some(usage),
                 stop_reason,
+                replay,
                 ..
-            } if !matches!(stop_reason.as_deref(), Some("error" | "aborted")) => {
+            } if !assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) => {
                 let tokens = if usage.total_tokens > 0 {
                     usage.total_tokens
                 } else {
@@ -1181,36 +1302,47 @@ fn estimate_mistral_context_tokens(messages: &[Message], system: &str) -> u64 {
 
     if let Some((index, tokens)) = last_usage {
         return messages[index + 1..].iter().fold(tokens, |total, message| {
-            total.saturating_add(estimate_mistral_message_tokens(message))
+            total.saturating_add(estimate_mistral_message_tokens(message, model))
         });
     }
 
     messages
         .iter()
         .fold(estimate_mistral_text_tokens(system), |total, message| {
-            total.saturating_add(estimate_mistral_message_tokens(message))
+            total.saturating_add(estimate_mistral_message_tokens(message, model))
         })
 }
 
-fn estimate_mistral_message_tokens(message: &Message) -> u64 {
+fn estimate_mistral_message_tokens(message: &Message, model: &str) -> u64 {
     let chars = match message {
         Message::User(content) => ecmascript_string_length(content),
         Message::UserWithImages { text, images } => ecmascript_string_length(text)
             .saturating_add((images.len() as u64).saturating_mul(MISTRAL_ESTIMATED_IMAGE_CHARS)),
         Message::Assistant {
-            text, tool_calls, ..
-        } => tool_calls
+            text,
+            tool_calls,
+            replay,
+            ..
+        } => replay_mistral_assistant_content(text, tool_calls, replay.as_ref(), model)
             .iter()
-            .fold(ecmascript_string_length(text), |total, call| {
-                total
-                    .saturating_add(ecmascript_string_length(&call.name))
-                    .saturating_add(ecmascript_string_length(&mistral_tool_arguments(
-                        &call.input,
-                    )))
+            .fold(0_u64, |total, block| {
+                total.saturating_add(match block {
+                    PiAssistantContent::Text(text) => ecmascript_string_length(&text.text),
+                    PiAssistantContent::Thinking(thinking) => {
+                        ecmascript_string_length(&thinking.thinking)
+                    }
+                    PiAssistantContent::ToolCall(call) => total_mistral_tool_call_chars(call),
+                })
             }),
         Message::ToolResult { content, .. } => ecmascript_string_length(content),
     };
     estimate_mistral_text_tokens_from_chars(chars)
+}
+
+fn total_mistral_tool_call_chars(call: &PiToolCall) -> u64 {
+    ecmascript_string_length(&call.name).saturating_add(ecmascript_string_length(
+        &mistral_tool_arguments(&Value::Object(call.arguments.clone())),
+    ))
 }
 
 fn estimate_mistral_text_tokens(text: &str) -> u64 {
