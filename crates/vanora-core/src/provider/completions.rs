@@ -2445,8 +2445,7 @@ struct GrammarToolInputBuffer {
 }
 
 struct StreamedToolCall {
-    index: Option<u64>,
-    order: usize,
+    index: Option<f64>,
     id: String,
     ids: Vec<String>,
     name: String,
@@ -2461,6 +2460,17 @@ enum CompletionBlockOrder {
 }
 
 fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> bool {
+    let Some(object) = detail.as_object() else {
+        return false;
+    };
+    if object
+        .get("id")
+        .is_some_and(|value| !value.is_null() && !value.is_string())
+        || object.get("format").is_some_and(|value| !value.is_string())
+        || object.get("index").is_some_and(|value| !value.is_number())
+    {
+        return false;
+    }
     let Some(kind) = detail.get("type").and_then(Value::as_str) else {
         return false;
     };
@@ -2471,6 +2481,13 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> b
         _ => return false,
     };
     if detail.get(value_key).and_then(Value::as_str).is_none() {
+        return false;
+    }
+    if kind == "reasoning.text"
+        && object
+            .get("signature")
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
         return false;
     }
 
@@ -2488,21 +2505,34 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> b
             previous.insert(value_key.to_owned(), Value::String(merged));
         }
         if let Some(next) = detail.as_object() {
-            for key in ["signature", "id", "format", "index"] {
+            for key in ["id", "format", "index"] {
                 let should_fill = match previous.get(key) {
                     None | Some(Value::Null) => true,
-                    Some(Value::String(value)) if key == "signature" && value.is_empty() => true,
+                    Some(Value::String(value)) if key == "format" && value.is_empty() => true,
                     _ => false,
                 };
                 if should_fill {
-                    if let Some(value) = next.get(key) {
-                        let has_value = match key {
-                            "signature" => value.as_str().is_some_and(|value| !value.is_empty()),
-                            _ => !value.is_null(),
-                        };
-                        if has_value {
+                    match next.get(key) {
+                        Some(value) if key == "id" || !value.is_null() => {
                             previous.insert(key.to_owned(), value.clone());
                         }
+                        Some(_) | None => {
+                            previous.remove(key);
+                        }
+                    }
+                }
+            }
+            if kind == "reasoning.text" {
+                let should_fill_signature = match previous.get("signature") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(value)) => value.is_empty(),
+                    _ => false,
+                };
+                if should_fill_signature {
+                    if let Some(signature) = next.get("signature") {
+                        previous.insert("signature".to_owned(), signature.clone());
+                    } else {
+                        previous.remove("signature");
                     }
                 }
             }
@@ -2522,7 +2552,7 @@ fn merge_tool_delta(
     delta
         .as_object()
         .context("OpenAI Chat Completions tool call delta is not an object")?;
-    let index = delta.get("index").and_then(Value::as_u64);
+    let index = delta.get("index").and_then(Value::as_f64);
     let id = delta
         .get("id")
         .and_then(Value::as_str)
@@ -2554,20 +2584,14 @@ fn merge_tool_delta(
             .iter()
             .rposition(|call| call.ids.iter().any(|candidate| candidate == id))
     });
-    let position = by_index
-        .or(by_id)
-        .or_else(|| (index.is_none() && id.is_none() && calls.len() == 1).then_some(0));
+    let position = by_index.or(by_id);
     let position = match position {
         Some(position) => position,
-        None if index.is_none() && id.is_none() => {
-            bail!("OpenAI Chat Completions tool call delta is missing its index and id")
-        }
         None => {
-            let order = calls.len();
+            let position = calls.len();
             let name = name.unwrap_or_default();
             calls.push(StreamedToolCall {
                 index,
-                order,
                 id: String::new(),
                 ids: Vec::new(),
                 name: name.to_owned(),
@@ -2588,7 +2612,7 @@ fn merge_tool_delta(
                     StreamedToolInput::Function
                 },
             });
-            order
+            position
         }
     };
 
@@ -2601,7 +2625,11 @@ fn merge_tool_delta(
     }
 
     let call = &mut calls[position];
-    if let Some(index) = index {
+    // Pi records the first index associated with a call. Later deltas may
+    // locate the same block by id but do not replace that index mapping.
+    if call.index.is_none()
+        && let Some(index) = index
+    {
         call.index = Some(index);
     }
     if let Some(id) = id {
@@ -2712,20 +2740,8 @@ fn close_grammar_tool_input(
 }
 
 fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
-    if call.id.is_empty() {
-        bail!(
-            "OpenAI Chat Completions tool call {} is missing its id",
-            call.order
-        );
-    }
     if let StreamedToolInput::Custom { property, buffer } = &mut call.input {
         close_grammar_tool_input(&mut call.arguments, property, buffer)?;
-    }
-    if call.name.is_empty() {
-        bail!(
-            "OpenAI Chat Completions tool call {} is missing its function name",
-            call.order
-        );
     }
     let arguments = if call.arguments.is_empty() {
         "{}"
