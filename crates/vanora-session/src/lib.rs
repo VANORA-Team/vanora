@@ -4,6 +4,7 @@
 //! below `~/.vanora/sessions/`. This crate intentionally does not inspect or
 //! import any legacy Pi data.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -178,13 +179,25 @@ impl SessionSnapshot {
     }
 
     /// Return the root-to-entry path. `end` may be an internal node, which is
-    /// useful as a fork point as well as a branch leaf.
+    /// useful as a fork point as well as a branch leaf. The ID index keeps the
+    /// traversal linear in the number of persisted entries rather than
+    /// rescanning the full vector for each ancestor.
     pub fn branch_to(&self, end: EntryId) -> Result<Vec<&SessionEntry>, SessionError> {
+        let entries_by_id = self.entries.iter().fold(
+            HashMap::with_capacity(self.entries.len()),
+            |mut entries_by_id, entry| {
+                entries_by_id.entry(entry.id).or_insert(entry);
+                entries_by_id
+            },
+        );
         let mut path = Vec::new();
         let mut cursor = Some(end);
 
         while let Some(id) = cursor {
-            let entry = self.entry(id).ok_or(SessionError::EntryNotFound(id))?;
+            let entry = entries_by_id
+                .get(&id)
+                .copied()
+                .ok_or(SessionError::EntryNotFound(id))?;
             path.push(entry);
             cursor = entry.parent_id;
         }
