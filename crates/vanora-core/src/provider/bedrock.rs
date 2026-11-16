@@ -1768,7 +1768,13 @@ fn bedrock_thinking_display(display: BedrockThinkingDisplay) -> &'static str {
 
 fn resolve_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
     options.cache_retention.unwrap_or_else(|| {
-        if provider_env_value(options, "VANORA_CACHE_RETENTION").as_deref() == Some("long") {
+        let vanora_retention = provider_env_value(options, "VANORA_CACHE_RETENTION");
+        let pi_retention = provider_env_value(options, "PI_CACHE_RETENTION");
+        if vanora_retention.as_deref() == Some("none") {
+            CacheRetention::None
+        } else if vanora_retention.as_deref() == Some("long")
+            || pi_retention.as_deref() == Some("long")
+        {
             CacheRetention::Long
         } else {
             CacheRetention::Short
