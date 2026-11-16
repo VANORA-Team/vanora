@@ -734,149 +734,164 @@ impl OpenAiCompletionsProvider {
         let mut usage = Some(ProviderUsage::default());
         let mut response_id = None;
         let mut event_stream = CompletionsSseReader::new(response);
-        while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
-            if event == "[DONE]" {
-                // The pinned OpenAI SDK ends iteration at the completion
-                // sentinel and ignores any frames the server sends afterward.
-                break;
-            }
+        let mut text_sink_error = false;
+        let stream_result: Result<()> = async {
+            while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
+                if event == "[DONE]" {
+                    // The pinned OpenAI SDK ends iteration at the completion
+                    // sentinel and ignores any frames the server sends afterward.
+                    break;
+                }
 
-            let payload: Value = serde_json::from_str(&event)
-                .context("parse OpenAI Chat Completions stream chunk")?;
-            if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                hook(&payload, &call_context).await?;
-            }
-            if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
-                bail!("{}", provider_error_message(error));
-            }
-            let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
-            if let Some(reported_usage) = payload
-                .get("usage")
-                .and_then(|usage| parse_chat_usage(usage, is_openrouter))
-            {
-                usage = Some(reported_usage);
-            }
-            if response_id.is_none() {
-                response_id = payload
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-            }
-            if response_model.is_none() {
-                response_model = payload
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|reported_model| {
-                        !reported_model.is_empty() && *reported_model != self.model
-                    })
-                    .map(str::to_owned);
-            }
-
-            let Some(choice) = payload
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-            else {
-                continue;
-            };
-
-            if let Some(reason) = choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-            {
-                finish_reason = Some(reason.to_owned());
-            }
-            if !has_top_level_usage
-                && let Some(reported_usage) = choice
+                let payload: Value = serde_json::from_str(&event)
+                    .context("parse OpenAI Chat Completions stream chunk")?;
+                if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                    hook(&payload, &call_context).await?;
+                }
+                if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
+                    bail!("{}", provider_error_message(error));
+                }
+                let has_top_level_usage = payload.get("usage").is_some_and(is_truthy_json);
+                if let Some(reported_usage) = payload
                     .get("usage")
                     .and_then(|usage| parse_chat_usage(usage, is_openrouter))
-            {
-                // Some OpenAI-compatible providers put usage on each choice
-                // instead of the final top-level chunk.
-                usage = Some(reported_usage);
-            }
+                {
+                    usage = Some(reported_usage);
+                }
+                if response_id.is_none() {
+                    response_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+                if response_model.is_none() {
+                    response_model = payload
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|reported_model| {
+                            !reported_model.is_empty() && *reported_model != self.model
+                        })
+                        .map(str::to_owned);
+                }
 
-            let Some(delta) = choice.get("delta") else {
-                continue;
-            };
-
-            // Pi processes reasoning before text, so a combined delta produces
-            // the same ordered assistant blocks as its OpenAI adapter.
-            let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
-            for field in reasoning_fields {
-                let Some(fragment) = delta
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .filter(|fragment| !fragment.is_empty())
+                let Some(choice) = payload
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|choices| choices.first())
                 else {
                     continue;
                 };
-                if rich_thinking.is_none() {
-                    rich_thinking = Some(String::new());
-                    content_order.push(CompletionBlockOrder::Thinking);
-                    thinking_signature =
-                        Some(if self.provider == "opencode-go" && field == "reasoning" {
-                            "reasoning_content".to_owned()
-                        } else {
-                            field.to_owned()
-                        });
-                }
-                rich_thinking
-                    .as_mut()
-                    .expect("thinking block was initialized")
-                    .push_str(fragment);
-                break;
-            }
 
-            if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-                for detail in details {
-                    if append_openai_reasoning_detail(&mut reasoning_details, detail)
-                        && rich_thinking.is_none()
-                    {
+                if let Some(reason) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    finish_reason = Some(reason.to_owned());
+                }
+                if !has_top_level_usage
+                    && let Some(reported_usage) = choice
+                        .get("usage")
+                        .and_then(|usage| parse_chat_usage(usage, is_openrouter))
+                {
+                    // Some OpenAI-compatible providers put usage on each choice
+                    // instead of the final top-level chunk.
+                    usage = Some(reported_usage);
+                }
+
+                let Some(delta) = choice.get("delta") else {
+                    continue;
+                };
+
+                // Pi processes reasoning before text, so a combined delta produces
+                // the same ordered assistant blocks as its OpenAI adapter.
+                let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
+                for field in reasoning_fields {
+                    let Some(fragment) = delta
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|fragment| !fragment.is_empty())
+                    else {
+                        continue;
+                    };
+                    if rich_thinking.is_none() {
                         rich_thinking = Some(String::new());
                         content_order.push(CompletionBlockOrder::Thinking);
+                        thinking_signature =
+                            Some(if self.provider == "opencode-go" && field == "reasoning" {
+                                "reasoning_content".to_owned()
+                            } else {
+                                field.to_owned()
+                            });
                     }
+                    rich_thinking
+                        .as_mut()
+                        .expect("thinking block was initialized")
+                        .push_str(fragment);
+                    break;
                 }
-            }
 
-            if let Some(content) = delta.get("content") {
-                match content {
-                    Value::String(fragment) if !fragment.is_empty() => {
-                        text.push_str(fragment);
-                        if rich_text.is_none() {
-                            rich_text = Some(String::new());
-                            content_order.push(CompletionBlockOrder::Text);
+                if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                    for detail in details {
+                        if append_openai_reasoning_detail(&mut reasoning_details, detail)
+                            && rich_thinking.is_none()
+                        {
+                            rich_thinking = Some(String::new());
+                            content_order.push(CompletionBlockOrder::Thinking);
                         }
-                        rich_text
-                            .as_mut()
-                            .expect("text block was initialized")
-                            .push_str(fragment);
-                        on_text(fragment)?;
                     }
-                    Value::Null => {}
-                    Value::String(_) => {}
-                    other => bail!("unsupported OpenAI Chat Completions content delta: {other}"),
                 }
-            }
 
-            if let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
-                for tool_delta in tool_deltas {
-                    let previous_call_count = streamed_calls.len();
-                    merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
-                    if streamed_calls.len() > previous_call_count {
-                        content_order.push(CompletionBlockOrder::Tool(previous_call_count));
+                if let Some(content) = delta.get("content") {
+                    match content {
+                        Value::String(fragment) if !fragment.is_empty() => {
+                            text.push_str(fragment);
+                            if rich_text.is_none() {
+                                rich_text = Some(String::new());
+                                content_order.push(CompletionBlockOrder::Text);
+                            }
+                            rich_text
+                                .as_mut()
+                                .expect("text block was initialized")
+                                .push_str(fragment);
+                            if let Err(error) = on_text(fragment) {
+                                text_sink_error = true;
+                                return Err(error);
+                            }
+                        }
+                        Value::Null => {}
+                        Value::String(_) => {}
+                        other => {
+                            bail!("unsupported OpenAI Chat Completions content delta: {other}");
+                        }
+                    }
+                }
+
+                if let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tool_delta in tool_deltas {
+                        let previous_call_count = streamed_calls.len();
+                        merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
+                        if streamed_calls.len() > previous_call_count {
+                            content_order.push(CompletionBlockOrder::Tool(previous_call_count));
+                        }
                     }
                 }
             }
+            Ok(())
         }
-        if options
+        .await;
+        let mut error_message = match stream_result {
+            Ok(()) => None,
+            Err(error) if text_sink_error => return Err(error),
+            Err(error) => Some(format!("{error:#}")),
+        };
+        let aborted = options
             .signal
             .as_ref()
-            .is_some_and(crate::CancellationToken::is_cancelled)
-        {
-            bail!("OpenAI Chat Completions request was aborted");
+            .is_some_and(crate::CancellationToken::is_cancelled);
+        if aborted {
+            error_message = Some("OpenAI Chat Completions request was aborted".to_owned());
         }
 
         let supports_finish_reason = self
@@ -885,33 +900,69 @@ impl OpenAiCompletionsProvider {
             .and_then(|compat| compat.get("supportsFinishReason"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let reason = match finish_reason.as_deref() {
-            Some("stop" | "end") => "stop",
-            Some("length") => "length",
-            Some("tool_calls" | "function_call") => "toolUse",
-            Some("content_filter") => bail!("Provider finish_reason: content_filter"),
-            Some("network_error") => bail!("Provider finish_reason: network_error"),
-            Some(other) => bail!("Provider finish_reason: {other}"),
-            None if !supports_finish_reason => {
-                if streamed_calls.is_empty() {
-                    "stop"
-                } else {
-                    "toolUse"
+        let mut reason = if aborted {
+            "aborted"
+        } else if error_message.is_some() {
+            "error"
+        } else {
+            match finish_reason.as_deref() {
+                Some("stop" | "end") => "stop",
+                Some("length") => "length",
+                Some("tool_calls" | "function_call") => "toolUse",
+                Some("content_filter") => {
+                    error_message = Some("Provider finish_reason: content_filter".to_owned());
+                    "error"
+                }
+                Some("network_error") => {
+                    error_message = Some("Provider finish_reason: network_error".to_owned());
+                    "error"
+                }
+                Some(other) => {
+                    error_message = Some(format!("Provider finish_reason: {other}"));
+                    "error"
+                }
+                None if !supports_finish_reason => {
+                    if streamed_calls.is_empty() {
+                        "stop"
+                    } else {
+                        "toolUse"
+                    }
+                }
+                None => {
+                    error_message = Some("Stream ended without finish_reason".to_owned());
+                    "error"
                 }
             }
-            None => bail!("Stream ended without finish_reason"),
         };
 
         // Pi creates each content block when its first delta arrives and keeps
         // that order, even when deltas for calls are interleaved.
-        let tool_calls = streamed_calls
-            .into_iter()
-            .map(finish_tool_call)
-            .collect::<Result<Vec<_>>>()?;
+        let mut tool_calls = Vec::with_capacity(streamed_calls.len());
+        for call in streamed_calls {
+            let (tool_call, error) = finish_tool_call_partial(call);
+            if let Some(error) = error {
+                error_message.get_or_insert(error);
+                if !aborted {
+                    reason = "error";
+                }
+            }
+            tool_calls.push(tool_call);
+        }
         let thinking_signature = if reasoning_details.is_empty() {
             thinking_signature
         } else {
-            Some(serde_json::to_string(&reasoning_details)?)
+            match serde_json::to_string(&reasoning_details) {
+                Ok(signature) => Some(signature),
+                Err(error) => {
+                    error_message.get_or_insert_with(|| {
+                        format!("serialize OpenAI reasoning details: {error}")
+                    });
+                    if !aborted {
+                        reason = "error";
+                    }
+                    Some(String::new())
+                }
+            }
         };
         let mut content = Vec::with_capacity(content_order.len());
         for part in content_order {
@@ -930,9 +981,15 @@ impl OpenAiCompletionsProvider {
                     }));
                 }
                 CompletionBlockOrder::Tool(index) => {
-                    let call = tool_calls
-                        .get(index)
-                        .context("OpenAI Chat Completions tool content index is invalid")?;
+                    let Some(call) = tool_calls.get(index) else {
+                        error_message.get_or_insert_with(|| {
+                            "OpenAI Chat Completions tool content index is invalid".to_owned()
+                        });
+                        if !aborted {
+                            reason = "error";
+                        }
+                        continue;
+                    };
                     content.push(PiAssistantContent::ToolCall(PiToolCall {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -955,6 +1012,7 @@ impl OpenAiCompletionsProvider {
             content,
             response_model,
             raw_stop_reason: finish_reason,
+            error_message,
             ..Completion::default()
         })
     }
@@ -3116,9 +3174,18 @@ fn close_grammar_tool_input(
     Ok(())
 }
 
-fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
+fn finish_tool_call_partial(mut call: StreamedToolCall) -> (ToolCall, Option<String>) {
+    let call_index = call
+        .index
+        .map(|index| index.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let mut error_message = None;
     if let StreamedToolInput::Custom { property, buffer } = &mut call.input {
-        close_grammar_tool_input(&mut call.arguments, property, buffer)?;
+        if let Err(error) = close_grammar_tool_input(&mut call.arguments, property, buffer) {
+            error_message = Some(format!(
+                "finish OpenAI Chat Completions custom tool call {call_index}: {error:#}"
+            ));
+        }
     }
     let arguments = if call.arguments.is_empty() {
         "{}"
@@ -3130,17 +3197,21 @@ fn finish_tool_call(mut call: StreamedToolCall) -> Result<ToolCall> {
         && arguments_error.is_none()
         && input.get(property).and_then(Value::as_str) != Some(buffer.input.as_str())
     {
-        bail!(
-            "OpenAI Chat Completions custom tool call {} input changed during JSON reconstruction",
-            call.order
-        );
+        error_message.get_or_insert_with(|| {
+            format!(
+                "OpenAI Chat Completions custom tool call {call_index} input changed during JSON reconstruction"
+            )
+        });
     }
-    Ok(ToolCall {
-        id: call.id,
-        name: call.name,
-        input,
-        arguments_error,
-    })
+    (
+        ToolCall {
+            id: call.id,
+            name: call.name,
+            input,
+            arguments_error,
+        },
+        error_message,
+    )
 }
 
 async fn check_completions_response(
