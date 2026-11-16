@@ -6899,7 +6899,7 @@ fn terminal_escape_sequence_len(text: &str) -> Option<usize> {
 }
 
 fn terminal_hyperlink_target(href: &str) -> Option<&str> {
-    if href.chars().any(char::is_control) {
+    if href.len() > 4096 || href.chars().any(char::is_control) {
         return None;
     }
     let (scheme, target) = href.split_once(':')?;
@@ -6918,10 +6918,10 @@ fn terminal_hyperlink_target(href: &str) -> Option<&str> {
 }
 
 fn terminal_hyperlink_sequence_target(sequence: &str) -> Option<Option<&str>> {
-    let body = sequence
-        .strip_prefix("\x1b]8;")?
+    let body = sequence.strip_prefix("\x1b]8;")?;
+    let body = body
         .strip_suffix("\x1b\\")
-        .or_else(|| sequence.strip_suffix('\x07'))?;
+        .or_else(|| body.strip_suffix('\x07'))?;
     let (_, target) = body.split_once(';')?;
     if target.is_empty() {
         Some(None)
