@@ -1430,12 +1430,14 @@ impl AgentSession {
         }
         .await;
 
-        // Cancellation and errors retain queued input for the next prompt but
-        // always release waiters observing this run's idle state.
-        queue.finish();
+        // Cancellation and errors retain queued input for the next prompt.
+        // Deliver the terminal event before publishing idle so waiters cannot
+        // observe a settled queue while its final lifecycle event is pending.
         match result {
             Ok(aborted) => {
-                sink(AgentEvent::AgentSettled { aborted })?;
+                let settled = sink(AgentEvent::AgentSettled { aborted });
+                queue.finish();
+                settled?;
                 Ok(())
             }
             Err(error) => {
@@ -1445,6 +1447,7 @@ impl AgentSession {
                 let _ = sink(AgentEvent::AgentSettled {
                     aborted: cancellation.is_cancelled(),
                 });
+                queue.finish();
                 Err(error)
             }
         }
