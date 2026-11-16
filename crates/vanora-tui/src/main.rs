@@ -5,7 +5,7 @@
 //! conversation open until the user closes the screen.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     io::{self, IsTerminal, Write},
     path::PathBuf,
@@ -137,6 +137,7 @@ enum RunState {
     Running,
     AwaitingInteraction,
     Cancelling,
+    Uncertain,
     Unavailable,
 }
 
@@ -221,7 +222,13 @@ impl SessionMode {
                     None => client.create_session().await?,
                 };
                 let connection = client.connect_session(&session_id).await?;
-                Ok(Tab::new_remote(id, connection, access.clone(), event_tx))
+                Ok(Tab::new_remote(
+                    id,
+                    connection,
+                    client.clone(),
+                    access.clone(),
+                    event_tx,
+                ))
             }
         }
     }
@@ -252,6 +259,13 @@ enum UiEvent {
     RemoteTurnInterrupted,
     RemotePromptFailed(String),
     RemoteProtocolError(String),
+    RemoteReconnecting(String),
+    RemoteReconnected {
+        status: String,
+        active_prompt: bool,
+    },
+    RemoteHistoryReloaded(String),
+    RemoteAuthorizationFailed(String),
 }
 
 enum UiInteractionRequest {
@@ -268,6 +282,7 @@ struct RemoteInteractionReply {
 struct ActiveRemotePrompt {
     id: Option<String>,
     error: Option<String>,
+    acknowledged: bool,
     cancelled: bool,
     agent_started: bool,
     failure_reported: bool,
@@ -277,6 +292,7 @@ impl ActiveRemotePrompt {
     fn begin(&mut self, id: String) {
         self.id = Some(id);
         self.error = None;
+        self.acknowledged = false;
         self.cancelled = false;
         self.agent_started = false;
         self.failure_reported = false;
@@ -346,6 +362,8 @@ struct App {
     show_progress_details: bool,
     scroll_from_bottom: usize,
     pending_interactions: VecDeque<UiInteractionRequest>,
+    pending_remote_prompt: Option<String>,
+    remote_turn_uncertain: bool,
     interaction_input: String,
     interaction_cursor: usize,
     interaction_choice: usize,
@@ -427,6 +445,7 @@ impl Tab {
     fn new_remote(
         id: usize,
         connection: RemoteSessionConnection,
+        client: RemoteServerClient,
         access: RemoteAccess,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
@@ -448,6 +467,8 @@ impl Tab {
         let (writer, reader) = connection.into_parts();
         let worker = tokio::spawn(run_remote_session_worker(
             id,
+            session_id.clone(),
+            client,
             writer,
             reader,
             prompt_rx,
@@ -496,6 +517,8 @@ impl App {
             show_progress_details: false,
             scroll_from_bottom: 0,
             pending_interactions: VecDeque::new(),
+            pending_remote_prompt: None,
+            remote_turn_uncertain: false,
             interaction_input: String::new(),
             interaction_cursor: 0,
             interaction_choice: 0,
@@ -514,8 +537,16 @@ impl App {
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
-                self.state = RunState::Running;
-                self.status = "Starting agent…".to_owned();
+                self.state = if self.remote_turn_uncertain {
+                    RunState::Uncertain
+                } else {
+                    RunState::Running
+                };
+                self.status = if self.remote_turn_uncertain {
+                    "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else {
+                    "Starting agent…".to_owned()
+                };
             }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
@@ -620,6 +651,13 @@ impl App {
                             .to_owned();
                     return;
                 }
+                if request.remote_id().is_some_and(|id| {
+                    self.pending_interactions
+                        .iter()
+                        .any(|pending| pending.remote_id() == Some(id))
+                }) {
+                    return;
+                }
                 if matches!(
                     self.state,
                     RunState::Running | RunState::AwaitingInteraction
@@ -701,6 +739,41 @@ impl App {
                 }
                 self.follow_output();
             }
+            UiEvent::RemoteHistoryReloaded(history) => {
+                let session_header = self
+                    .transcript
+                    .find("\n\n")
+                    .map(|index| self.transcript[..index + 2].to_owned())
+                    .unwrap_or_default();
+                let mut refreshed = format!("{session_header}{history}");
+                if let Some(prompt) = self.pending_remote_prompt.as_deref() {
+                    let prompt_line = format!("> {}\n\n", sanitize_terminal_text(prompt));
+                    if !history.contains(&prompt_line) {
+                        refreshed.push_str(&prompt_line);
+                    }
+                }
+                self.transcript = refreshed;
+                if matches!(
+                    self.state,
+                    RunState::Running
+                        | RunState::AwaitingInteraction
+                        | RunState::Cancelling
+                        | RunState::Uncertain
+                ) {
+                    self.status = if self.remote_turn_uncertain {
+                        "Turn state uncertain · Ctrl+C to abort/recover · transient output may be missing"
+                            .to_owned()
+                    } else {
+                        "History refreshed · output produced during disconnection may be missing"
+                            .to_owned()
+                    };
+                } else if self.status.starts_with("Interrupted") {
+                    self.status = "Interrupted · session history refreshed".to_owned();
+                } else {
+                    self.status = "Session history refreshed".to_owned();
+                }
+                self.follow_output();
+            }
             UiEvent::RemoteHistoryFailed(message) => {
                 self.transcript.push_str(&format!(
                     "\n[remote history unavailable] {}\n",
@@ -714,11 +787,21 @@ impl App {
             }
             UiEvent::RemotePassEnded => {
                 // `agent_end` closes one pass, but queued work may start another.
-                self.state = RunState::Running;
-                self.status = "Pass ended · awaiting session settlement".to_owned();
+                self.state = if self.remote_turn_uncertain {
+                    RunState::Uncertain
+                } else {
+                    RunState::Running
+                };
+                self.status = if self.remote_turn_uncertain {
+                    "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else {
+                    "Pass ended · awaiting session settlement".to_owned()
+                };
             }
             UiEvent::RemotePromptSucceeded => {
                 self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
                 self.prompt.clear();
                 self.cursor = 0;
                 self.state = RunState::Editing;
@@ -726,11 +809,15 @@ impl App {
             }
             UiEvent::RemoteTurnInterrupted => {
                 self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
                 self.state = RunState::Editing;
                 self.status = "Interrupted · enter another prompt".to_owned();
             }
             UiEvent::RemotePromptFailed(message) => {
                 self.abandon_interactions();
+                self.pending_remote_prompt = None;
+                self.remote_turn_uncertain = false;
                 self.transcript.push_str(&format!(
                     "\n[remote command failed] {}\n",
                     sanitize_terminal_text(&message)
@@ -746,6 +833,42 @@ impl App {
                 ));
                 self.follow_output();
                 self.status = "Unsupported remote protocol item".to_owned();
+            }
+            UiEvent::RemoteReconnecting(message) => {
+                self.status = if self.remote_turn_uncertain && self.is_view_only() {
+                    "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
+                        .to_owned()
+                } else if self.remote_turn_uncertain {
+                    format!("{message} · Ctrl+C to abort/recover")
+                } else {
+                    message
+                };
+            }
+            UiEvent::RemoteReconnected {
+                status,
+                active_prompt,
+            } => {
+                self.pending_interactions.clear();
+                self.reset_interaction_input();
+                self.remote_turn_uncertain = active_prompt;
+                if active_prompt {
+                    self.state = RunState::Uncertain;
+                } else if self.state == RunState::AwaitingInteraction {
+                    self.state = RunState::Running;
+                }
+                self.status = if active_prompt && self.is_view_only() {
+                    "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
+                        .to_owned()
+                } else {
+                    status
+                };
+            }
+            UiEvent::RemoteAuthorizationFailed(message) => {
+                self.state = RunState::Unavailable;
+                self.status = format!(
+                    "Remote access rejected · refresh the grant/token, then close this tab · {}",
+                    sanitize_terminal_text(&message)
+                );
             }
         }
     }
@@ -789,8 +912,16 @@ impl App {
         }
         self.reset_interaction_input();
         if self.pending_interactions.is_empty() {
-            self.state = RunState::Running;
-            self.status = "Continuing agent…".to_owned();
+            self.state = if self.remote_turn_uncertain {
+                RunState::Uncertain
+            } else {
+                RunState::Running
+            };
+            self.status = if self.remote_turn_uncertain {
+                "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+            } else {
+                "Continuing agent…".to_owned()
+            };
         } else {
             self.update_interaction_status();
         }
@@ -819,8 +950,16 @@ impl App {
         self.pending_interactions.remove(index);
         if self.pending_interactions.is_empty() {
             if self.state == RunState::AwaitingInteraction {
-                self.state = RunState::Running;
-                self.status = "Continuing agent…".to_owned();
+                self.state = if self.remote_turn_uncertain {
+                    RunState::Uncertain
+                } else {
+                    RunState::Running
+                };
+                self.status = if self.remote_turn_uncertain {
+                    "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else {
+                    "Continuing agent…".to_owned()
+                };
             }
             self.reset_interaction_input();
         } else if index == 0 {
@@ -986,7 +1125,13 @@ async fn main() -> Result<()> {
             choose_remote_session(&client, &access, args.session.as_deref(), args.new_session)
                 .await?;
         let connection = client.connect_session(&session_id).await?;
-        let tab = Tab::new_remote(1, connection, access.clone(), event_tx.clone());
+        let tab = Tab::new_remote(
+            1,
+            connection,
+            client.clone(),
+            access.clone(),
+            event_tx.clone(),
+        );
         (SessionMode::Remote { client, access }, tab, None)
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
@@ -1234,6 +1379,10 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
                             } else if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
+                                if matches!(&mode, SessionMode::Remote { .. }) {
+                                    tabs[active_tab].app.pending_remote_prompt =
+                                        Some(prompt.clone());
+                                }
                                 tabs[active_tab].app.transcript.push_str(&format!(
                                     "> {}\n\n",
                                     sanitize_terminal_text(&prompt)
@@ -1903,29 +2052,259 @@ async fn forward_interactions(
 
 async fn run_remote_session_worker(
     tab_id: usize,
-    mut writer: RemoteSessionWriter,
-    mut reader: RemoteSessionReader,
+    session_id: String,
+    client: RemoteServerClient,
+    writer: RemoteSessionWriter,
+    reader: RemoteSessionReader,
     mut prompt_rx: mpsc::UnboundedReceiver<String>,
     mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
+    const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+    const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+    let mut connection = Some((writer, reader));
+    let mut next_command_id = 1_u64;
+    let mut active_prompt = ActiveRemotePrompt::default();
+    let mut interactions_open = true;
+    let mut history_loaded_once = false;
+    let mut abort_pending = false;
+    let mut pending_abort_id: Option<String> = None;
+    let mut cancel_event_reported = false;
+    let mut ignored_prompt_settlements = HashSet::new();
+    let mut reconnecting = false;
+    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
+
+    loop {
+        let (writer, reader) = if let Some(connection) = connection.take() {
+            connection
+        } else {
+            if reconnecting {
+                let status = remote_reconnect_status(
+                    &active_prompt,
+                    format!("retrying in {:.1}s", reconnect_delay.as_secs_f32()),
+                );
+                let _ = event_tx.send((tab_id, UiEvent::RemoteReconnecting(status)));
+                tokio::select! {
+                    _ = time::sleep(reconnect_delay) => {}
+                    command = cancel_rx.changed() => {
+                        let command = if command.is_ok() {
+                            *cancel_rx.borrow_and_update()
+                        } else {
+                            CancelCommand::Shutdown
+                        };
+                        match command {
+                            CancelCommand::Shutdown => return Ok(()),
+                            CancelCommand::User => {
+                                drain_queued_remote_prompts(&mut prompt_rx);
+                                if active_prompt.id.is_some() {
+                                    active_prompt.cancelled = true;
+                                }
+                                abort_pending = true;
+                                cancel_event_reported = false;
+                            }
+                            CancelCommand::Idle => {}
+                        }
+                    }
+                }
+            }
+
+            let connect = client.connect_session(&session_id);
+            tokio::pin!(connect);
+            let connection = loop {
+                tokio::select! {
+                    result = &mut connect => break result,
+                    command = cancel_rx.changed() => {
+                        let command = if command.is_ok() {
+                            *cancel_rx.borrow_and_update()
+                        } else {
+                            CancelCommand::Shutdown
+                        };
+                        match command {
+                            CancelCommand::Shutdown => return Ok(()),
+                            CancelCommand::User => {
+                                drain_queued_remote_prompts(&mut prompt_rx);
+                                if active_prompt.id.is_some() {
+                                    active_prompt.cancelled = true;
+                                }
+                                abort_pending = true;
+                                cancel_event_reported = false;
+                            }
+                            CancelCommand::Idle => {}
+                        }
+                    }
+                }
+            };
+            match connection {
+                Ok(connection) => {
+                    if reconnecting {
+                        let has_uncertain_prompt =
+                            active_prompt.id.is_some() && !active_prompt.failure_reported;
+                        let status = if has_uncertain_prompt {
+                            if active_prompt.acknowledged {
+                                "Turn state uncertain · active prompt was not resubmitted · Ctrl+C to abort/recover"
+                            } else {
+                                "Turn state uncertain · prompt delivery is unknown and it was not resubmitted · Ctrl+C to abort/recover"
+                            }
+                        } else {
+                            "Connection restored · refreshing session history…"
+                        };
+                        let _ = event_tx.send((
+                            tab_id,
+                            UiEvent::RemoteReconnected {
+                                status: status.to_owned(),
+                                active_prompt: has_uncertain_prompt,
+                            },
+                        ));
+                    }
+                    reconnect_delay = INITIAL_RECONNECT_DELAY;
+                    connection.into_parts()
+                }
+                Err(error) => {
+                    if is_remote_authentication_failure(&error) {
+                        let message = format!("{error:#}");
+                        let _ =
+                            event_tx.send((tab_id, UiEvent::RemoteAuthorizationFailed(message)));
+                        loop {
+                            let command = cancel_rx.changed().await;
+                            let command = if command.is_ok() {
+                                *cancel_rx.borrow_and_update()
+                            } else {
+                                CancelCommand::Shutdown
+                            };
+                            if command == CancelCommand::Shutdown {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    reconnecting = true;
+                    let status = remote_reconnect_status(
+                        &active_prompt,
+                        format!(
+                            "retrying in {:.1}s · {}",
+                            reconnect_delay.as_secs_f32(),
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        ),
+                    );
+                    let _ = event_tx.send((tab_id, UiEvent::RemoteReconnecting(status)));
+                    reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+                    continue;
+                }
+            }
+        };
+
+        match run_remote_session_connection(
+            tab_id,
+            writer,
+            reader,
+            &mut prompt_rx,
+            &mut interaction_rx,
+            &mut cancel_rx,
+            &event_tx,
+            &mut active_prompt,
+            &mut next_command_id,
+            &mut interactions_open,
+            &mut history_loaded_once,
+            &mut abort_pending,
+            &mut pending_abort_id,
+            &mut cancel_event_reported,
+            &mut ignored_prompt_settlements,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                reconnecting = true;
+                reconnect_delay = INITIAL_RECONNECT_DELAY;
+                abort_pending |= pending_abort_id.is_some();
+                let status = remote_reconnect_status(
+                    &active_prompt,
+                    format!(
+                        "retrying in {:.1}s · {}",
+                        reconnect_delay.as_secs_f32(),
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    ),
+                );
+                let _ = event_tx.send((tab_id, UiEvent::RemoteReconnecting(status)));
+            }
+        }
+    }
+}
+
+fn remote_reconnect_status(active_prompt: &ActiveRemotePrompt, retry: String) -> String {
+    if active_prompt.id.is_some() && !active_prompt.failure_reported {
+        let delivery = if active_prompt.acknowledged {
+            "active prompt will not be resubmitted"
+        } else {
+            "prompt delivery is uncertain; it will not be resubmitted"
+        };
+        format!("Connection lost · {delivery} · {retry}")
+    } else {
+        format!("Connection lost · reconnecting · {retry}")
+    }
+}
+
+fn is_remote_authentication_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+            .is_some_and(|error| match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    matches!(response.status().as_u16(), 401 | 403)
+                }
+                _ => false,
+            })
+    })
+}
+
+fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<String>) {
+    while prompt_rx.try_recv().is_ok() {}
+}
+
+async fn run_remote_session_connection(
+    tab_id: usize,
+    mut writer: RemoteSessionWriter,
+    mut reader: RemoteSessionReader,
+    prompt_rx: &mut mpsc::UnboundedReceiver<String>,
+    interaction_rx: &mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<CancelCommand>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    active_prompt: &mut ActiveRemotePrompt,
+    next_command_id: &mut u64,
+    interactions_open: &mut bool,
+    history_loaded_once: &mut bool,
+    abort_pending: &mut bool,
+    pending_abort_id: &mut Option<String>,
+    cancel_event_reported: &mut bool,
+    ignored_prompt_settlements: &mut HashSet<String>,
+) -> Result<()> {
     let history_id = format!("t{tab_id}-history");
+    if *abort_pending {
+        if pending_abort_id.is_none() {
+            *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
+            *next_command_id += 1;
+        }
+        let id = pending_abort_id
+            .clone()
+            .expect("abort ID is assigned before sending the command");
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::Abort { id: Some(id) }))
+            .await?;
+        *abort_pending = false;
+    }
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
             id: Some(history_id.clone()),
         }))
         .await?;
-    let mut next_command_id = 1_u64;
-    let initial_state_id = format!("t{tab_id}-{}", next_command_id);
-    next_command_id += 1;
+    let initial_state_id = format!("t{tab_id}-{}", *next_command_id);
+    *next_command_id += 1;
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some(initial_state_id),
         }))
         .await?;
-    let mut active_prompt = ActiveRemotePrompt::default();
-    let mut interactions_open = true;
     let mut history_loaded = false;
 
     loop {
@@ -1938,11 +2317,23 @@ async fn run_remote_session_worker(
                 };
                 match command {
                     CancelCommand::User => {
-                        let id = format!("t{tab_id}-{}", next_command_id);
-                        next_command_id += 1;
+                        drain_queued_remote_prompts(prompt_rx);
+                        if active_prompt.id.is_some() {
+                            active_prompt.cancelled = true;
+                        }
+                        *cancel_event_reported = false;
+                        *abort_pending = true;
+                        if pending_abort_id.is_none() {
+                            *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
+                            *next_command_id += 1;
+                        }
+                        let id = pending_abort_id
+                            .clone()
+                            .expect("abort ID is assigned before sending the command");
                         writer.send_record(RpcInputRecord::Command(RpcCommand::Abort {
                             id: Some(id),
                         })).await?;
+                        *abort_pending = false;
                     }
                     CancelCommand::Shutdown => {
                         let _ = writer.close().await;
@@ -1956,8 +2347,8 @@ async fn run_remote_session_worker(
                     let _ = writer.close().await;
                     return Ok(());
                 };
-                let id = format!("t{tab_id}-{}", next_command_id);
-                next_command_id += 1;
+                let id = format!("t{tab_id}-{}", *next_command_id);
+                *next_command_id += 1;
                 active_prompt.begin(id.clone());
                 writer.send_record(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some(id),
@@ -1966,7 +2357,7 @@ async fn run_remote_session_worker(
                     streaming_behavior: None,
                 })).await?;
             }
-            response = interaction_rx.recv(), if interactions_open => {
+            response = interaction_rx.recv(), if *interactions_open => {
                 match response {
                     Some(response) => writer.send_record(RpcInputRecord::InteractionResponse(
                         InteractionResponseMessage {
@@ -1975,7 +2366,7 @@ async fn run_remote_session_worker(
                             response: response.response,
                         },
                     )).await?,
-                    None => interactions_open = false,
+                    None => *interactions_open = false,
                 }
             }
             record = reader.receive_record() => {
@@ -2008,6 +2399,9 @@ async fn run_remote_session_worker(
                             ))
                         };
                         let history_event = match history {
+                            Ok(history) if *history_loaded_once => {
+                                UiEvent::RemoteHistoryReloaded(history)
+                            }
                             Ok(history) => UiEvent::RemoteHistoryLoaded(history),
                             Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
                         };
@@ -2015,6 +2409,7 @@ async fn run_remote_session_worker(
                             .send((tab_id, history_event))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         history_loaded = true;
+                        *history_loaded_once = true;
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
                         if response.success {
@@ -2056,20 +2451,88 @@ async fn run_remote_session_worker(
                                     == Some("session_settled")
                         );
                         if refresh_state {
-                            let state_id = format!("t{tab_id}-{}", next_command_id);
-                            next_command_id += 1;
+                            let state_id = format!("t{tab_id}-{}", *next_command_id);
+                            *next_command_id += 1;
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::GetState {
                                     id: Some(state_id),
                                 }))
                                 .await?;
                         }
-                        handle_remote_record(
-                            tab_id,
-                            record,
-                            &mut active_prompt,
-                            &event_tx,
-                        )?;
+                        match record {
+                            RpcOutputRecord::Response(response)
+                                if response.command == "abort"
+                                    && pending_abort_id.is_some()
+                                    && response.id.as_deref() == pending_abort_id.as_deref() =>
+                            {
+                                if response.success {
+                                    if let Some(prompt_id) = active_prompt.id.clone() {
+                                        ignored_prompt_settlements.insert(prompt_id);
+                                        active_prompt.clear();
+                                    }
+                                    if !*cancel_event_reported {
+                                        event_tx
+                                            .send((tab_id, UiEvent::RemoteTurnInterrupted))
+                                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                    }
+                                } else {
+                                    event_tx
+                                        .send((
+                                            tab_id,
+                                            UiEvent::RemoteProtocolError(format!(
+                                                "server could not abort the remote turn: {}",
+                                                response.error.unwrap_or_else(|| "unknown error".into())
+                                            )),
+                                        ))
+                                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                }
+                                *pending_abort_id = None;
+                                *abort_pending = false;
+                                *cancel_event_reported = false;
+                                let history_id = format!("t{tab_id}-history");
+                                writer
+                                    .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+                                        id: Some(history_id),
+                                    }))
+                                    .await?;
+                                let state_id = format!("t{tab_id}-{}", *next_command_id);
+                                *next_command_id += 1;
+                                writer
+                                    .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+                                        id: Some(state_id),
+                                    }))
+                                    .await?;
+                            }
+                            record => {
+                                if matches!(
+                                    &record,
+                                    RpcOutputRecord::Event(event)
+                                        if event.get("type").and_then(serde_json::Value::as_str)
+                                            == Some("session_settled")
+                                )
+                                    && pending_abort_id.is_some()
+                                    && active_prompt.id.as_deref().is_some_and(|active_id| {
+                                        matches!(
+                                            &record,
+                                            RpcOutputRecord::Event(event)
+                                                if event
+                                                    .get("promptId")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    == Some(active_id)
+                                        )
+                                    })
+                                {
+                                    *cancel_event_reported = true;
+                                }
+                                handle_remote_record(
+                                    tab_id,
+                                    record,
+                                    active_prompt,
+                                    event_tx,
+                                    ignored_prompt_settlements,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -2191,24 +2654,26 @@ fn handle_remote_record(
     record: RpcOutputRecord,
     active_prompt: &mut ActiveRemotePrompt,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ignored_prompt_settlements: &mut HashSet<String>,
 ) -> Result<()> {
     match record {
         RpcOutputRecord::Response(response) => {
-            if response.command == "prompt"
-                && response.id.as_ref() == active_prompt.id.as_ref()
-                && !response.success
-            {
-                let message = response.error.unwrap_or_else(|| {
-                    "server rejected the prompt without an error message".into()
-                });
-                active_prompt.error = Some(message.clone());
-                if !active_prompt.agent_started {
-                    // A rejected command may not produce a settled event. Report
-                    // the refusal now, but keep its id until settlement if one follows.
-                    active_prompt.failure_reported = true;
-                    event_tx
-                        .send((tab_id, UiEvent::RemotePromptFailed(message)))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            if response.command == "prompt" && response.id.as_ref() == active_prompt.id.as_ref() {
+                if response.success {
+                    active_prompt.acknowledged = true;
+                } else {
+                    let message = response.error.unwrap_or_else(|| {
+                        "server rejected the prompt without an error message".into()
+                    });
+                    active_prompt.error = Some(message.clone());
+                    if !active_prompt.agent_started {
+                        // A rejected command may not produce a settled event. Report
+                        // the refusal now, but keep its id until settlement if one follows.
+                        active_prompt.failure_reported = true;
+                        event_tx
+                            .send((tab_id, UiEvent::RemotePromptFailed(message)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
                 }
             } else if !response.success {
                 let message = format!(
@@ -2252,6 +2717,13 @@ fn handle_remote_record(
                 .unwrap_or("unknown")
                 .to_owned();
             if event_type == "session_settled" {
+                if event
+                    .get("promptId")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|prompt_id| ignored_prompt_settlements.remove(prompt_id))
+                {
+                    return Ok(());
+                }
                 let Some(prompt_id_value) = event.get("promptId") else {
                     event_tx
                         .send((
@@ -2659,7 +3131,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return match app.state {
                 RunState::Editing => Action::Quit,
-                RunState::Connecting | RunState::Unavailable => Action::CloseTab,
+                RunState::Connecting | RunState::Uncertain | RunState::Unavailable => {
+                    Action::CloseTab
+                }
                 _ => {
                     app.status = "View-only guest · cancellation is disabled".to_owned();
                     Action::None
@@ -2673,6 +3147,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             | (RunState::AwaitingInteraction, KeyCode::PageUp)
             | (RunState::Cancelling, KeyCode::PageUp)
             | (RunState::Connecting, KeyCode::PageUp)
+            | (RunState::Uncertain, KeyCode::PageUp)
             | (RunState::Unavailable, KeyCode::PageUp) => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
@@ -2682,12 +3157,16 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             | (RunState::AwaitingInteraction, KeyCode::PageDown)
             | (RunState::Cancelling, KeyCode::PageDown)
             | (RunState::Connecting, KeyCode::PageDown)
+            | (RunState::Uncertain, KeyCode::PageDown)
             | (RunState::Unavailable, KeyCode::PageDown) => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
                 Action::None
             }
             (
-                RunState::Running | RunState::AwaitingInteraction | RunState::Cancelling,
+                RunState::Running
+                | RunState::AwaitingInteraction
+                | RunState::Cancelling
+                | RunState::Uncertain,
                 KeyCode::Esc,
             ) => Action::CloseTab,
             (
@@ -2704,7 +3183,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
 
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match app.state {
-            RunState::Running | RunState::AwaitingInteraction => Action::Cancel,
+            RunState::Running | RunState::AwaitingInteraction | RunState::Uncertain => {
+                Action::Cancel
+            }
             RunState::Cancelling => Action::None,
             _ => Action::Quit,
         };
@@ -2767,6 +3248,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         },
         RunState::Running => match key.code {
             KeyCode::Esc => Action::Cancel,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        },
+        RunState::Uncertain => match key.code {
+            KeyCode::Esc => Action::CloseTab,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
