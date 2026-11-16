@@ -1009,6 +1009,43 @@ impl AgentSession {
         Ok(session)
     }
 
+    /// Replace this conversation with a new empty session while preserving its
+    /// provider, tool, and permission configuration. Persisted sessions are
+    /// created in the same store and retain an optional parent reference.
+    pub fn new_session(&mut self, parent_session: Option<&str>) -> Result<Option<SessionId>> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot create a new session while its agent is running");
+        }
+
+        let new_persistence = if let Some(persistence) = &self.persistence {
+            let (provider, api, model) = self.provider.history_identity();
+            let mut metadata = serde_json::json!({
+                "provider": provider,
+                "api": api,
+                "model": model,
+            });
+            if let Some(parent_session) = parent_session {
+                metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
+            }
+            let snapshot = persistence.store.create(SessionMetadata::new(metadata))?;
+            Some(Persistence {
+                store: persistence.store.clone(),
+                id: snapshot.id,
+            })
+        } else {
+            None
+        };
+
+        self.command_executor.reset_sessions();
+        self.queue.clear_queue();
+        self.messages.clear();
+        self.goal = GoalState::default();
+        self.todos = TodoState::default();
+        self.session_allowed_tools.clear();
+        self.persistence = new_persistence;
+        Ok(self.persistence.as_ref().map(|persistence| persistence.id))
+    }
+
     /// Fork this session into an independent persisted branch. The source
     /// session is unchanged and this agent continues from the new branch.
     pub fn fork_session(

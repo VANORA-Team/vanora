@@ -123,6 +123,11 @@ pub trait ToolCommandExecutor: Send + Sync {
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async { bail!("persistent command sessions are not supported by this executor") })
     }
+
+    /// End command processes owned by the current conversation before it is
+    /// replaced. Remote executors should override this to enforce the same
+    /// session boundary.
+    fn reset_sessions(&self) {}
 }
 
 /// Local shell executor used by the CLI and as the default for headless
@@ -134,6 +139,16 @@ pub struct LocalToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
+    fn reset_sessions(&self) {
+        let sessions = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *sessions)
+        };
+        for session in sessions.values() {
+            session.terminate_process_tree();
+        }
+    }
+
     fn execute<'a>(
         &'a self,
         request: ToolCommandRequest,

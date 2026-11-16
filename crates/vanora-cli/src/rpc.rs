@@ -40,6 +40,11 @@ enum InputRecord {
     Eof,
 }
 
+struct PendingNewSession {
+    id: Option<String>,
+    parent_session: Option<String>,
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -179,6 +184,27 @@ fn close_pending_interactions(pending: &PendingInteractions) {
     state.requests.clear();
 }
 
+fn respond_new_session(
+    agent: &mut AgentSession,
+    output: &Output,
+    id: Option<String>,
+    parent_session: Option<String>,
+) -> Result<()> {
+    match agent.new_session(parent_session.as_deref()) {
+        Ok(_) => write_response(
+            output,
+            RpcResponse::success(
+                id,
+                "new_session",
+                Some(serde_json::to_value(vanora_protocol::NewSessionResult {
+                    cancelled: false,
+                })?),
+            ),
+        ),
+        Err(error) => write_failure(output, id, "new_session", format!("{error:#}")),
+    }
+}
+
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
@@ -232,7 +258,16 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     .await;
                     close_pending_interactions(&pending);
                     agent.clear_interaction_client();
-                    if prompt_result? {
+                    let (eof, new_session) = prompt_result?;
+                    if let Some(new_session) = new_session {
+                        respond_new_session(
+                            agent,
+                            &output,
+                            new_session.id,
+                            new_session.parent_session,
+                        )?;
+                    }
+                    if eof {
                         break;
                     }
                     session_reader = agent.session_read_handle();
@@ -318,6 +353,9 @@ fn handle_idle_command(
                 ),
             )
         }
+        RpcCommand::NewSession { id, parent_session } => {
+            respond_new_session(agent, output, id, parent_session)
+        }
         RpcCommand::Fork { id, entry_id } => {
             let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
                 Ok(entry_id) => entry_id,
@@ -397,10 +435,11 @@ async fn run_prompt(
     pending: PendingInteractions,
     session_reader: Option<SessionReadHandle>,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
-) -> Result<bool> {
-    let (result, accepted, eof) = {
+) -> Result<(bool, Option<PendingNewSession>)> {
+    let (result, accepted, eof, new_session) = {
         let mut accepted = false;
         let mut eof = false;
+        let mut new_session = None;
         let prompt_id = id.clone();
         let mut sink = |event: AgentEvent| -> Result<()> {
             if !accepted && matches!(&event, AgentEvent::AgentStart) {
@@ -432,13 +471,20 @@ async fn run_prompt(
                                 handle_interaction_response(message, &pending);
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                                let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
                                 handle_running_command(
                                     command,
                                     &queue,
                                     &output,
                                     &pending,
                                     session_reader.as_ref(),
+                                    &mut new_session,
                                 )?;
+                                if is_new_session {
+                                    close_pending_interactions(&pending);
+                                    queue.abort();
+                                    input_closed = true;
+                                }
                             }
                             Some(InputRecord::ParseError(error)) => {
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
@@ -462,7 +508,7 @@ async fn run_prompt(
             }
         };
         drop(sink);
-        (result, accepted, eof)
+        (result, accepted, eof, new_session)
     };
 
     if !accepted {
@@ -474,7 +520,7 @@ async fn run_prompt(
             Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
         }
     }
-    Ok(eof)
+    Ok((eof, new_session))
 }
 
 fn handle_running_command(
@@ -483,6 +529,7 @@ fn handle_running_command(
     output: &Output,
     pending: &PendingInteractions,
     session_reader: Option<&SessionReadHandle>,
+    pending_new_session: &mut Option<PendingNewSession>,
 ) -> Result<()> {
     match command {
         RpcCommand::Prompt {
@@ -563,6 +610,10 @@ fn handle_running_command(
                     Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
                 ),
             )
+        }
+        RpcCommand::NewSession { id, parent_session } => {
+            *pending_new_session = Some(PendingNewSession { id, parent_session });
+            Ok(())
         }
         RpcCommand::Fork { id, .. } => {
             write_failure(output, id, "fork", "fork requires an idle agent session")
