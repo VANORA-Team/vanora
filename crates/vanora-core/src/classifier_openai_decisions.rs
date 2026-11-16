@@ -66,7 +66,7 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
                     {
                         let mut result = aborted_result(model);
                         result.timestamp = request_timestamp;
-                        result.error_message = Some("Request aborted".to_owned());
+                        result.error_message = Some(error);
                         return result;
                     }
                     result.stop_reason = ClassifierStopReason::Error;
@@ -105,13 +105,15 @@ async fn classify_request(
     });
     let api_key = resolve_api_key(model, options)
         .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
+    // Pi runs onPayload before constructing Fetch's request headers. Keep malformed headers
+    // from preventing the hook from observing the logical request.
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| error.message)?;
     let headers = request_headers(model, options, &api_key)?;
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
-    let payload = prepare_classifier_payload(model, options, payload)
-        .await
-        .map_err(|error| error.message)?;
 
     let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
