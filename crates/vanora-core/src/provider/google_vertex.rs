@@ -31,9 +31,9 @@ use crate::{
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_params_to_rest_body,
-    google_status_label, google_tool_schema, response_metadata, send_google_request,
-    supports_google_strict_tool_sampling,
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, check_google_stream_error,
+    google_params_to_rest_body, google_status_label, google_tool_schema, response_metadata,
+    send_google_request, supports_google_strict_tool_sampling,
 };
 
 const API_VERSION: &str = "v1";
@@ -303,29 +303,9 @@ impl GoogleVertexProvider {
             }
             let payload: Value =
                 serde_json::from_str(&event).context("parse Google Vertex AI stream event")?;
-            if let Some(error) = payload.get("error").filter(|error| error.is_object()) {
-                let code = error.get("code").and_then(Value::as_f64);
-                if code.is_some_and(|code| (400.0..600.0).contains(&code)) {
-                    let status = error.get("status").map_or_else(
-                        || "undefined".to_owned(),
-                        |status| match status {
-                            Value::String(status) => status.clone(),
-                            status => status.to_string(),
-                        },
-                    );
-                    // The Google SDK raises API errors before yielding a chunk,
-                    // so Pi's onProviderStreamEvent does not observe them.
-                    bail!("got status: {status}. {payload}");
-                }
-            }
+            check_google_stream_error(&payload)?;
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
-            }
-            if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-                bail!(
-                    "Google Vertex AI stream error: {}",
-                    google_vertex_error_message(error)
-                );
             }
             if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage) {
                 usage = Some(raw_usage);

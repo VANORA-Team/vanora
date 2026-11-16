@@ -172,21 +172,7 @@ impl GoogleGenAiProvider {
             }
             let payload: Value =
                 serde_json::from_str(&event).context("parse Google Generative AI stream event")?;
-            if let Some(error) = payload.get("error").filter(|error| error.is_object()) {
-                let code = error.get("code").and_then(Value::as_f64);
-                if code.is_some_and(|code| (400.0..600.0).contains(&code)) {
-                    let status = error.get("status").map_or_else(
-                        || "undefined".to_owned(),
-                        |status| match status {
-                            Value::String(status) => status.clone(),
-                            status => status.to_string(),
-                        },
-                    );
-                    // @google/genai raises this before yielding the SDK chunk,
-                    // so Pi's onProviderStreamEvent does not observe API errors.
-                    bail!("got status: {status}. {payload}");
-                }
-            }
+            check_google_stream_error(&payload)?;
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
             }
@@ -350,6 +336,28 @@ fn validate_google_finish_reason(reason: &str) -> Result<()> {
         | "NO_IMAGE" => Ok(()),
         other => bail!("Unhandled stop reason: {other}"),
     }
+}
+
+pub(super) fn check_google_stream_error(payload: &Value) -> Result<()> {
+    if let Some(error) = payload.get("error").filter(|error| error.is_object()) {
+        let code = error.get("code").and_then(Value::as_f64);
+        if code.is_some_and(|code| (400.0..600.0).contains(&code)) {
+            let status = error.get("status").map_or_else(
+                || "undefined".to_owned(),
+                |status| match status {
+                    Value::String(status) => status.clone(),
+                    Value::Null => "null".to_owned(),
+                    Value::Bool(value) => value.to_string(),
+                    Value::Number(value) => value.to_string(),
+                    Value::Array(_) | Value::Object(_) => "[object Object]".to_owned(),
+                },
+            );
+            // @google/genai 2.32.0 throws this before yielding a stream chunk,
+            // so Pi's onProviderStreamEvent does not observe API errors.
+            bail!("got status: {status}. {payload}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1101,6 +1109,11 @@ impl GoogleSseReader {
                 }
                 return Ok(None);
             };
+            // The pinned @google/genai SDK checks both each raw Fetch chunk
+            // and each parsed SSE data payload for API error objects.
+            if let Ok(payload) = serde_json::from_slice::<Value>(&chunk) {
+                check_google_stream_error(&payload)?;
+            }
             self.buffer.extend_from_slice(&chunk);
         }
     }
