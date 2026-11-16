@@ -1047,7 +1047,7 @@ impl AnthropicProvider {
         let mut saw_output_content = false;
         let is_openrouter = self.provider == "openrouter"
             || self.base_url.to_ascii_lowercase().contains("openrouter.ai");
-        stream_anthropic_sse(
+        let stream_result = stream_anthropic_sse(
             response,
             options.signal.as_ref(),
             options,
@@ -1284,12 +1284,32 @@ impl AnthropicProvider {
             Ok(())
             },
         )
-        .await?;
-        if saw_message_start && !saw_message_stop {
-            bail!("Anthropic stream ended before message_stop");
+        .await;
+        let mut stream_error = stream_result.err().map(|error| format!("{error:#}"));
+        if stream_error.is_none() && saw_message_start && !saw_message_stop {
+            stream_error = Some("Anthropic stream ended before message_stop".to_owned());
         }
-        let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
-        let should_record_thread = response_model_matches && stop_reason != "error";
+        if stream_error.is_none() && stop_reason.is_none() {
+            stream_error = Some("Anthropic stream ended without a stop reason".to_owned());
+        }
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            stop_reason = Some("aborted".to_owned());
+            if stream_error.is_none() {
+                stream_error = Some("Request was aborted".to_owned());
+            }
+        } else if stream_error.is_some() {
+            stop_reason = Some("error".to_owned());
+        }
+        if let Some(error) = stream_error {
+            stop_error_message = Some(error);
+        }
+        let stop_reason = stop_reason.unwrap_or_else(|| "error".to_owned());
+        let should_record_thread =
+            response_model_matches && !matches!(stop_reason.as_str(), "error" | "aborted");
         let tool_calls = calls
             .into_iter()
             .enumerate()

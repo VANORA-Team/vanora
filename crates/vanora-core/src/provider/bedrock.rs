@@ -327,24 +327,25 @@ impl BedrockProvider {
         let mut usage = None;
 
         let call_context = bedrock_call_context(&self.model);
-        loop {
-            let next_event = if let Some(signal) = options.signal.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = signal.cancelled() => bail!("Bedrock request was aborted"),
-                    result = response.stream.recv() => result,
+        let stream_result: Result<()> = async {
+            loop {
+                let next_event = if let Some(signal) = options.signal.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = signal.cancelled() => bail!("Bedrock request was aborted"),
+                        result = response.stream.recv() => result,
+                    }
+                } else {
+                    response.stream.recv().await
+                };
+                let Some(event) = next_event.map_err(|error| format_bedrock_error(&error))? else {
+                    break;
+                };
+                if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                    let payload = bedrock_stream_event_value(&event);
+                    hook(&payload, &call_context).await?;
                 }
-            } else {
-                response.stream.recv().await
-            };
-            let Some(event) = next_event.map_err(|error| format_bedrock_error(&error))? else {
-                break;
-            };
-            if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                let payload = bedrock_stream_event_value(&event);
-                hook(&payload, &call_context).await?;
-            }
-            match event {
+                match event {
                 ConverseStreamOutput::MessageStart(event) => {
                     if !matches!(event.role(), ConversationRole::Assistant) {
                         bail!(
@@ -555,11 +556,33 @@ impl BedrockProvider {
                 // The TypeScript adapter only handles the event variants above and
                 // silently skips unknown future variants.
                 _ => {}
+                }
             }
+            Ok(())
         }
-
-        let normalized_stop_reason =
-            stop_reason.context("Bedrock stream ended without a stop reason")?;
+        .await;
+        let mut stream_error = stream_result.err().map(|error| format!("{error:#}"));
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            stop_reason = Some("aborted".to_owned());
+            if stream_error.is_none() {
+                stream_error = Some("Request was aborted".to_owned());
+            }
+        } else if stream_error.is_some() {
+            stop_reason = Some("error".to_owned());
+        }
+        if stop_reason.is_none() {
+            stop_reason = Some("error".to_owned());
+            stream_error
+                .get_or_insert_with(|| "Bedrock stream ended without a stop reason".to_owned());
+        }
+        if let Some(error) = stream_error {
+            error_message = Some(error);
+        }
+        let normalized_stop_reason = stop_reason.unwrap_or_else(|| "error".to_owned());
         for open in open_blocks.values_mut() {
             flush_bedrock_redacted_content(open, &mut content);
         }
