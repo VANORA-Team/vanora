@@ -25,6 +25,7 @@ pub enum ClassifierApi {
     TypesafeSystemOne,
     CloudflareWorkersAiSystemOne,
     LlamaCppClassify,
+    #[serde(rename = "openai-decisions")]
     OpenAiDecisions,
 }
 
