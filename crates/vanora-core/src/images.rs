@@ -548,27 +548,42 @@ pub async fn generate_images(
                 .output
                 .push(ImagesOutputContent::Text { text: text.into() });
         }
-        if let Some(images) = message.get("images").and_then(Value::as_array) {
-            for image in images {
-                if image.is_null() {
-                    fail_or_abort(
-                        &mut result,
-                        options,
-                        "Cannot read properties of null (reading 'image_url')",
-                    );
-                    return result;
+        match message.get("images") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(images)) => {
+                for image in images {
+                    if image.is_null() {
+                        fail_or_abort(
+                            &mut result,
+                            options,
+                            "Cannot read properties of null (reading 'image_url')",
+                        );
+                        return result;
+                    }
+                    let image_url = image
+                        .get("image_url")
+                        .and_then(|value| value.as_str().or_else(|| value.get("url")?.as_str()));
+                    if let Some(image_url) = image_url
+                        && let Some((mime_type, data)) = parse_base64_data_url(image_url)
+                    {
+                        result.output.push(ImagesOutputContent::Image {
+                            mime_type: mime_type.to_owned(),
+                            data: data.to_owned(),
+                        });
+                    }
                 }
-                let image_url = image
-                    .get("image_url")
-                    .and_then(|value| value.as_str().or_else(|| value.get("url")?.as_str()));
-                if let Some(image_url) = image_url
-                    && let Some((mime_type, data)) = parse_base64_data_url(image_url)
-                {
-                    result.output.push(ImagesOutputContent::Image {
-                        mime_type: mime_type.to_owned(),
-                        data: data.to_owned(),
-                    });
-                }
+            }
+            // JavaScript strings are iterable in the upstream adapter; their
+            // characters simply have no `image_url` property, so they add no
+            // output. Other JSON primitives and objects are not iterable.
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                fail_or_abort(
+                    &mut result,
+                    options,
+                    "choice.message.images is not iterable",
+                );
+                return result;
             }
         }
     }
@@ -599,36 +614,51 @@ pub async fn generate_images_with_pi_credentials(
         return result;
     }
 
-    // Resolve only providers that advertise this image API, matching Pi's
-    // provider lookup before it resolves authentication.
-    let provider = crate::all_providers().iter().find(|provider| {
-        provider.id == model.provider && provider.image_apis.contains(&model.api.as_str())
-    });
-    let Some(provider) = provider else {
+    // Pi first resolves the owning provider and checks that it has an image
+    // handler. The concrete API implementation is selected after auth.
+    let Some(provider) = crate::all_providers()
+        .iter()
+        .find(|provider| provider.id == model.provider)
+    else {
+        let mut result = AssistantImages::new(model);
+        result.fail(format!("Unknown provider: {}", model.provider));
+        return result;
+    };
+    if provider.image_apis.is_empty() {
         let mut result = AssistantImages::new(model);
         result.fail(format!(
             "Provider {} does not support image generation",
             model.provider
         ));
         return result;
-    };
+    }
 
     // Models.generateImages validates the provider implementation before it
     // applies explicit or stored credentials. Keep that check even when the
-    // caller supplied an API key; only the low-level generate_images entry
-    // point dispatches directly by API identifier.
-    if options.api_key.is_some() {
+    // caller supplied an API key. API-specific dispatch happens only after
+    // auth, matching createProvider's per-API image implementation lookup.
+    if options
+        .api_key
+        .as_deref()
+        .is_some_and(|api_key| !api_key.is_empty())
+    {
+        if !provider.image_apis.contains(&model.api.as_str()) {
+            let mut result = AssistantImages::new(model);
+            result.fail(format!(
+                "Provider {} has no image generation implementation for {:?}",
+                model.provider, model.api
+            ));
+            return result;
+        }
         return generate_images(model, context, options).await;
     }
 
-    let api_key = match crate::provider::resolve_pi_credential_token_with_env(
-        &model.provider,
-        options.env.as_ref(),
-    )
-    .await
-    {
-        Ok(Some(api_key)) if !api_key.is_empty() => Some(api_key),
-        Ok(_) => provider.api_key_env.iter().find_map(|name| {
+    // `apiKey: ""` is still an explicit override in Pi. It bypasses stored
+    // credentials, checks provider env auth, and then remains the request key
+    // (so a configured provider returns the adapter's missing-key error).
+    let explicit_empty_api_key = options.api_key.as_deref() == Some("");
+    let api_key = if explicit_empty_api_key {
+        provider.api_key_env.iter().find_map(|name| {
             options
                 .env
                 .as_ref()
@@ -636,22 +666,40 @@ pub async fn generate_images_with_pi_credentials(
                 .filter(|value| !value.is_empty())
                 .cloned()
                 .or_else(|| env::var(name).ok().filter(|value| !value.is_empty()))
-        }),
-        Err(error) => {
-            let mut result = AssistantImages::new(model);
-            if options
-                .cancellation
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                result.abort();
-            } else {
-                result.fail(format!(
-                    "resolve Pi credentials for provider {}: {error:#}",
-                    model.provider
-                ));
+        })
+    } else {
+        match crate::provider::resolve_pi_credential_token_with_env(
+            &model.provider,
+            options.env.as_ref(),
+        )
+        .await
+        {
+            Ok(Some(api_key)) if !api_key.is_empty() => Some(api_key),
+            Ok(_) => provider.api_key_env.iter().find_map(|name| {
+                options
+                    .env
+                    .as_ref()
+                    .and_then(|env| env.get(*name))
+                    .filter(|value| !value.is_empty())
+                    .cloned()
+                    .or_else(|| env::var(name).ok().filter(|value| !value.is_empty()))
+            }),
+            Err(error) => {
+                let mut result = AssistantImages::new(model);
+                if options
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    result.abort();
+                } else {
+                    result.fail(format!(
+                        "resolve Pi credentials for provider {}: {error:#}",
+                        model.provider
+                    ));
+                }
+                return result;
             }
-            return result;
         }
     };
 
@@ -661,8 +709,21 @@ pub async fn generate_images_with_pi_credentials(
         return result;
     };
 
+    if !provider.image_apis.contains(&model.api.as_str()) {
+        let mut result = AssistantImages::new(model);
+        result.fail(format!(
+            "Provider {} has no image generation implementation for {:?}",
+            model.provider, model.api
+        ));
+        return result;
+    }
+
     let mut resolved_options = options.clone();
-    resolved_options.api_key = Some(api_key);
+    resolved_options.api_key = if explicit_empty_api_key {
+        Some(String::new())
+    } else {
+        Some(api_key)
+    };
     generate_images(model, context, &resolved_options).await
 }
 
