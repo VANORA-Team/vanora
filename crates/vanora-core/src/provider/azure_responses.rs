@@ -842,8 +842,29 @@ async fn send_azure_responses_request(
         };
 
         match attempt {
-            Ok(response) if response.is_retryable() && retry_index < max_retries => {
-                let delay = azure_retry_delay(&response, retry_index, options)?;
+            Ok(mut response) if response.is_retryable() && retry_index < max_retries => {
+                // The OpenAI SDK reads the failed response body before it throws
+                // its APIError to Pi's retryProviderRequest helper. Consume it
+                // here as well, and retain the same SDK message for retry-delay
+                // cap errors.
+                let status = response.status();
+                let provider_error_message =
+                    match response.read_all_body(options.signal.as_ref()).await {
+                        Ok(body) => azure_openai_sdk_error_message(status, &body),
+                        Err(_)
+                            if options
+                                .signal
+                                .as_ref()
+                                .is_some_and(crate::CancellationToken::is_cancelled) =>
+                        {
+                            bail!("Request aborted")
+                        }
+                        Err(error) => {
+                            azure_openai_sdk_error_message(status, &error.root_cause().to_string())
+                        }
+                    };
+                let delay =
+                    azure_retry_delay(&response, retry_index, options, &provider_error_message)?;
                 retry_index += 1;
                 drop(response);
                 sleep_azure_retry(delay, options.signal.as_ref()).await?;
@@ -864,6 +885,7 @@ fn azure_retry_delay(
     response: &AzureResponsesResponse,
     retry_index: u32,
     options: &ProviderRequestOptions,
+    provider_error_message: &str,
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
@@ -892,9 +914,10 @@ fn azure_retry_delay(
                 requested_seconds.to_string()
             };
             bail!(
-                "Server requested {}s retry delay (max: {}s).",
+                "Server requested {}s retry delay (max: {}s). {}",
                 requested_seconds,
-                max_delay_ms.div_ceil(1000)
+                max_delay_ms.div_ceil(1000),
+                provider_error_message
             );
         }
         return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
@@ -1018,22 +1041,93 @@ fn parse_azure_retry_month(value: &str) -> Option<i64> {
 }
 
 fn format_azure_responses_http_error(status: u16, body: &str) -> String {
-    let body = body.trim_matches(is_azure_js_trim_character);
-    let body = if body.is_empty() {
-        format!("{status} status code (no body)")
-    } else {
-        let utf16 = body.encode_utf16().collect::<Vec<_>>();
-        if utf16.len() > 4_000 {
-            format!(
-                "{}... [truncated {} chars]",
-                String::from_utf16_lossy(&utf16[..4_000]),
-                utf16.len() - 4_000
-            )
-        } else {
-            body.to_owned()
-        }
+    let (sdk_message, sdk_error) = azure_openai_sdk_error_details(status, body);
+    let extracted_body = sdk_error
+        .as_ref()
+        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
+        .map(Value::to_string)
+        .map(truncate_azure_error_body);
+    let detail = match extracted_body.as_deref() {
+        Some(extracted_body) if !sdk_message.contains(extracted_body) => extracted_body,
+        _ => &sdk_message,
     };
-    format!("Azure OpenAI API error ({status}): {body}")
+    format!("Azure OpenAI API error ({status}): {detail}")
+}
+
+/// Reproduce the pinned OpenAI SDK's APIError message used by Pi's retry helper
+/// when a provider-requested delay exceeds the configured cap. The SDK reads
+/// response.text(), attempts JSON.parse, and builds APIError.message from the
+/// nested `error` field before `retryProviderRequest` adds that message to its
+/// cap error.
+fn azure_openai_sdk_error_message(status: u16, body: &str) -> String {
+    azure_openai_sdk_error_details(status, body).0
+}
+
+fn azure_openai_sdk_error_details(status: u16, body: &str) -> (String, Option<Value>) {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let fallback_message = parsed
+        .as_ref()
+        .filter(|value| !azure_js_truthy(value))
+        .map(|_| body)
+        .or_else(|| parsed.is_none().then_some(body))
+        .filter(|message| !message.is_empty());
+    let sdk_error = parsed.as_ref().and_then(|value| match value {
+        Value::Object(object) if object.get("error").is_none_or(Value::is_null) => {
+            Some(value.clone())
+        }
+        Value::Object(object) => object.get("error").cloned(),
+        Value::Array(_) => Some(value.clone()),
+        _ => None,
+    });
+
+    let sdk_message = sdk_error
+        .as_ref()
+        .and_then(|error| match error {
+            Value::Object(object) => object
+                .get("message")
+                .filter(|message| azure_js_truthy(message))
+                .map(|message| match message {
+                    Value::String(message) => message.clone(),
+                    message => message.to_string(),
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            sdk_error
+                .as_ref()
+                .filter(|error| azure_js_truthy(error))
+                .map(Value::to_string)
+        })
+        .or_else(|| fallback_message.map(str::to_owned));
+    let sdk_message = match sdk_message.filter(|message| !message.is_empty()) {
+        Some(message) => format!("{status} {message}"),
+        None => format!("{status} status code (no body)"),
+    };
+    (sdk_message, sdk_error)
+}
+
+fn azure_js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_none_or(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn truncate_azure_error_body(body: &str) -> String {
+    let body = body.trim_matches(is_azure_js_trim_character);
+    let utf16 = body.encode_utf16().collect::<Vec<_>>();
+    if utf16.len() > 4_000 {
+        format!(
+            "{}... [truncated {} chars]",
+            String::from_utf16_lossy(&utf16[..4_000]),
+            utf16.len() - 4_000
+        )
+    } else {
+        body.to_owned()
+    }
 }
 
 fn is_azure_js_trim_character(character: char) -> bool {
