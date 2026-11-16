@@ -16,7 +16,10 @@ use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, parse_tool_call_arguments,
+    },
 };
 
 /// Native adapter for providers that implement OpenAI Chat Completions.
@@ -523,6 +526,12 @@ impl OpenAiCompletionsProvider {
         let mut text = String::new();
         let mut streamed_calls = Vec::<StreamedToolCall>::new();
         let mut finish_reason: Option<String> = None;
+        let mut response_model = None;
+        let mut content_order = Vec::<CompletionBlockOrder>::new();
+        let mut rich_text: Option<String> = None;
+        let mut rich_thinking: Option<String> = None;
+        let mut thinking_signature = None;
+        let mut reasoning_details = Vec::<Value>::new();
         // Pi starts every assistant message with a zeroed usage record and
         // replaces it only when the provider emits usage data.
         let mut usage = Some(ProviderUsage::default());
@@ -557,6 +566,15 @@ impl OpenAiCompletionsProvider {
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
             }
+            if response_model.is_none() {
+                response_model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|reported_model| {
+                        !reported_model.is_empty() && *reported_model != self.model
+                    })
+                    .map(str::to_owned);
+            }
 
             let Some(choice) = payload
                 .get("choices")
@@ -586,10 +604,58 @@ impl OpenAiCompletionsProvider {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
+
+            // Pi processes reasoning before text, so a combined delta produces
+            // the same ordered assistant blocks as its OpenAI adapter.
+            let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
+            for field in reasoning_fields {
+                let Some(fragment) = delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .filter(|fragment| !fragment.is_empty())
+                else {
+                    continue;
+                };
+                if rich_thinking.is_none() {
+                    rich_thinking = Some(String::new());
+                    content_order.push(CompletionBlockOrder::Thinking);
+                    thinking_signature =
+                        Some(if self.provider == "opencode-go" && field == "reasoning" {
+                            "reasoning_content".to_owned()
+                        } else {
+                            field.to_owned()
+                        });
+                }
+                rich_thinking
+                    .as_mut()
+                    .expect("thinking block was initialized")
+                    .push_str(fragment);
+                break;
+            }
+
+            if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                for detail in details {
+                    if append_openai_reasoning_detail(&mut reasoning_details, detail)
+                        && rich_thinking.is_none()
+                    {
+                        rich_thinking = Some(String::new());
+                        content_order.push(CompletionBlockOrder::Thinking);
+                    }
+                }
+            }
+
             if let Some(content) = delta.get("content") {
                 match content {
                     Value::String(fragment) if !fragment.is_empty() => {
                         text.push_str(fragment);
+                        if rich_text.is_none() {
+                            rich_text = Some(String::new());
+                            content_order.push(CompletionBlockOrder::Text);
+                        }
+                        rich_text
+                            .as_mut()
+                            .expect("text block was initialized")
+                            .push_str(fragment);
                         on_text(fragment)?;
                     }
                     Value::Null => {}
@@ -600,7 +666,11 @@ impl OpenAiCompletionsProvider {
 
             if let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tool_delta in tool_deltas {
+                    let previous_call_count = streamed_calls.len();
                     merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
+                    if streamed_calls.len() > previous_call_count {
+                        content_order.push(CompletionBlockOrder::Tool(previous_call_count));
+                    }
                 }
             }
         }
@@ -641,6 +711,42 @@ impl OpenAiCompletionsProvider {
             .into_iter()
             .map(finish_tool_call)
             .collect::<Result<Vec<_>>>()?;
+        let thinking_signature = if reasoning_details.is_empty() {
+            thinking_signature
+        } else {
+            Some(serde_json::to_string(&reasoning_details)?)
+        };
+        let mut content = Vec::with_capacity(content_order.len());
+        for part in content_order {
+            match part {
+                CompletionBlockOrder::Thinking => {
+                    content.push(PiAssistantContent::Thinking(PiThinkingContent {
+                        thinking: rich_thinking.take().unwrap_or_default(),
+                        thinking_signature: thinking_signature.clone(),
+                        redacted: None,
+                    }));
+                }
+                CompletionBlockOrder::Text => {
+                    content.push(PiAssistantContent::Text(PiTextContent {
+                        text: rich_text.take().unwrap_or_default(),
+                        text_signature: None,
+                    }));
+                }
+                CompletionBlockOrder::Tool(index) => {
+                    let call = tool_calls
+                        .get(index)
+                        .context("OpenAI Chat Completions tool content index is invalid")?;
+                    content.push(PiAssistantContent::ToolCall(PiToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.input.as_object().cloned().unwrap_or_default(),
+                        thought_signature: None,
+                        namespace: None,
+                        arguments_error: call.arguments_error.clone(),
+                    }));
+                }
+            }
+        }
 
         Ok(Completion {
             text,
@@ -649,6 +755,9 @@ impl OpenAiCompletionsProvider {
             cost_multiplier: None,
             stop_reason: Some(reason.to_owned()),
             response_id,
+            content,
+            response_model,
+            raw_stop_reason: finish_reason,
             ..Completion::default()
         })
     }
@@ -2343,6 +2452,66 @@ struct StreamedToolCall {
     name: String,
     arguments: String,
     input: StreamedToolInput,
+}
+
+enum CompletionBlockOrder {
+    Thinking,
+    Text,
+    Tool(usize),
+}
+
+fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> bool {
+    let Some(kind) = detail.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    let value_key = match kind {
+        "reasoning.text" => "text",
+        "reasoning.summary" => "summary",
+        "reasoning.encrypted" => "data",
+        _ => return false,
+    };
+    if detail.get(value_key).and_then(Value::as_str).is_none() {
+        return false;
+    }
+
+    if kind != "reasoning.encrypted"
+        && let Some(Value::Object(previous)) = details.last_mut()
+        && previous.get("type").and_then(Value::as_str) == Some(kind)
+    {
+        if let (Some(previous_text), Some(next_text)) = (
+            previous.get(value_key).and_then(Value::as_str),
+            detail.get(value_key).and_then(Value::as_str),
+        ) {
+            let mut merged = String::with_capacity(previous_text.len() + next_text.len());
+            merged.push_str(previous_text);
+            merged.push_str(next_text);
+            previous.insert(value_key.to_owned(), Value::String(merged));
+        }
+        if let Some(next) = detail.as_object() {
+            for key in ["signature", "id", "format", "index"] {
+                let should_fill = match previous.get(key) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(value)) if key == "signature" && value.is_empty() => true,
+                    _ => false,
+                };
+                if should_fill {
+                    if let Some(value) = next.get(key) {
+                        let has_value = match key {
+                            "signature" => value.as_str().is_some_and(|value| !value.is_empty()),
+                            _ => !value.is_null(),
+                        };
+                        if has_value {
+                            previous.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    details.push(detail.clone());
+    true
 }
 
 fn merge_tool_delta(
