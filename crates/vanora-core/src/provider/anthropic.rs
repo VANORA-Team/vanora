@@ -488,8 +488,12 @@ async fn send_anthropic_body(
                 }
                 return Ok(response);
             }
-            Ok(response) if response.is_retryable() && retry_index < max_retries => {
-                let delay = anthropic_retry_delay(&response, retry_index, options)?;
+            Ok(mut response) if response.is_retryable() && retry_index < max_retries => {
+                let status = response.status();
+                let error_body = response.read_all_body(options.signal.as_ref()).await?;
+                let provider_error = anthropic_http_error_message(status, &error_body);
+                let delay =
+                    anthropic_retry_delay(&response, retry_index, options, &provider_error)?;
                 retry_index += 1;
                 sleep_anthropic_retry(delay, options.signal.as_ref()).await?;
             }
@@ -2060,6 +2064,7 @@ fn anthropic_retry_delay(
     response: &AnthropicResponse,
     retry_index: u32,
     options: &ProviderRequestOptions,
+    provider_error_message: &str,
 ) -> Result<Duration> {
     let requested_ms = response
         .header("retry-after-ms")
@@ -2080,10 +2085,9 @@ fn anthropic_retry_delay(
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
         if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
             bail!(
-                "server requested {}s retry delay (max: {}s). Anthropic request returned HTTP {}",
+                "Server requested {}s retry delay (max: {}s). {provider_error_message}",
                 (requested_ms / 1000.0).ceil() as u64,
-                max_delay_ms.div_ceil(1000),
-                response.status()
+                max_delay_ms.div_ceil(1000)
             );
         }
         return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
@@ -2093,7 +2097,7 @@ fn anthropic_retry_delay(
 
 /// Match JavaScript `Number.parseFloat` for the numeric prefix accepted by Pi's retry helper.
 fn parse_anthropic_float_prefix(value: &str) -> Option<f64> {
-    let value = value.trim_start();
+    let value = value.trim_start_matches(is_ecmascript_whitespace);
     if value.starts_with("Infinity") || value.starts_with("+Infinity") {
         return Some(f64::INFINITY);
     }
@@ -2161,6 +2165,29 @@ fn parse_anthropic_float_prefix(value: &str) -> Option<f64> {
     numeric.parse().ok()
 }
 
+/// Match JavaScript trimming for the whitespace accepted by provider retry headers.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
 fn anthropic_backoff_delay(retry_index: u32) -> Duration {
     let base_ms = (500.0 * 2_f64.powi(retry_index.min(4) as i32)).min(8_000.0);
     let clock_nanos = SystemTime::now()
@@ -2174,7 +2201,7 @@ fn anthropic_backoff_delay(retry_index: u32) -> Duration {
 fn parse_anthropic_retry_date_ms(value: &str) -> Option<f64> {
     // Pi delegates this to Date.parse, which also accepts the obsolete RFC 850
     // and ANSI C asctime forms in addition to IMF-fixdate.
-    let value = value.trim();
+    let value = value.trim_matches(is_ecmascript_whitespace);
     let (day, month, time, year) = if let Some((_, fields)) = value.split_once(", ") {
         let fields = fields.split_ascii_whitespace().collect::<Vec<_>>();
         if fields.first().is_some_and(|date| date.contains('-')) {
