@@ -37,10 +37,9 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
         context: &'a ClassifierContext,
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
+        let request_timestamp = now_ms();
         Box::pin(async move {
-            let request_timestamp = now_ms();
-            let mut result = empty_result(model);
-            result.timestamp = request_timestamp;
+            let mut result = empty_result(model, request_timestamp);
             match classify_request(model, context, options).await {
                 Ok(body) => {
                     if let Some(object) = body.as_object() {
@@ -186,7 +185,7 @@ async fn classify_request(
     }
 }
 
-fn empty_result(model: &ClassifierModel) -> ClassifierResult {
+fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
     ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
@@ -195,7 +194,7 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
-        timestamp: now_ms(),
+        timestamp,
     }
 }
 

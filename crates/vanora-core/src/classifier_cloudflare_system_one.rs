@@ -14,7 +14,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
     ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
-    aborted_result, identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
+    identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -36,8 +36,9 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
         context: &'a ClassifierContext,
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
+        let timestamp = now_ms();
         Box::pin(async move {
-            let mut result = empty_result(model);
+            let mut result = empty_result(model, timestamp);
             match classify_request(model, context, options).await {
                 Ok((answers, usage)) => {
                     result.answers = answers;
@@ -49,7 +50,7 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
                         .as_ref()
                         .is_some_and(ClassifierSignal::is_aborted)
                     {
-                        return aborted_result(model);
+                        return aborted_result_at(model, timestamp);
                     }
                     result.stop_reason = ClassifierStopReason::Error;
                     result.error_message = Some(error.message);
@@ -187,7 +188,7 @@ async fn classify_request(
     Ok((answers, usage))
 }
 
-fn empty_result(model: &ClassifierModel) -> ClassifierResult {
+fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
     ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
@@ -196,8 +197,14 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
-        timestamp: now_ms(),
+        timestamp,
     }
+}
+
+fn aborted_result_at(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
+    let mut result = empty_result(model, timestamp);
+    result.stop_reason = ClassifierStopReason::Aborted;
+    result
 }
 
 fn now_ms() -> u64 {

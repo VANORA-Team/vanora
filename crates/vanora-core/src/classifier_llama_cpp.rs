@@ -53,12 +53,9 @@ impl ClassifierProvider for LlamaCppClassifier {
         context: &'a ClassifierContext,
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
+        let timestamp = now_ms();
         Box::pin(async move {
-            // Pi creates the result before making the first request. Keep that
-            // timestamp even when the caller aborts midway through a request.
-            let timestamp = now_ms();
-            let mut result = empty_result(model);
-            result.timestamp = timestamp;
+            let mut result = empty_result(model, timestamp);
             match classify_request(model, context, options).await {
                 Ok(answers) => result.answers = answers,
                 Err(message) => {
@@ -139,7 +136,7 @@ async fn classify_request(
     Ok(answers)
 }
 
-fn empty_result(model: &ClassifierModel) -> ClassifierResult {
+fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
     ClassifierResult {
         api: model.api,
         provider: model.provider.clone(),
@@ -148,7 +145,7 @@ fn empty_result(model: &ClassifierModel) -> ClassifierResult {
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
-        timestamp: now_ms(),
+        timestamp,
     }
 }
 
