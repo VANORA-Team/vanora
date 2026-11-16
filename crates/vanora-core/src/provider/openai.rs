@@ -622,6 +622,14 @@ enum OpenAiResponsesResponse {
     },
 }
 
+enum ResponsesRetryDelay {
+    Wait(Duration),
+    ExceedsLimit {
+        requested_ms: f64,
+        max_delay_ms: u64,
+    },
+}
+
 impl OpenAiResponsesResponse {
     fn status(&self) -> u16 {
         match self {
@@ -825,9 +833,25 @@ async fn send_responses_request(
             };
 
         match attempt {
-            Ok(response) => {
+            Ok(mut response) => {
                 if is_retryable_responses_response(&response) && retry_index < max_retries {
-                    let delay = responses_retry_delay(&response, retry_index, options)?;
+                    let delay = responses_retry_delay(&response, retry_index, options);
+                    let delay = match delay {
+                        ResponsesRetryDelay::Wait(delay) => delay,
+                        ResponsesRetryDelay::ExceedsLimit {
+                            requested_ms,
+                            max_delay_ms,
+                        } => {
+                            let status = response.status();
+                            let body = response.read_all_body(options.signal.as_ref()).await?;
+                            let (provider_error, _) = responses_sdk_error_details(status, &body);
+                            bail!(
+                                "Server requested {}s retry delay (max: {}s). {provider_error}",
+                                (requested_ms / 1000.0).ceil() as u64,
+                                max_delay_ms.div_ceil(1000)
+                            );
+                        }
+                    };
                     retry_index += 1;
                     sleep_responses_retry(delay, options.signal.as_ref()).await?;
                     continue;
@@ -857,7 +881,7 @@ fn responses_retry_delay(
     response: &OpenAiResponsesResponse,
     retry_index: u32,
     options: &ProviderRequestOptions,
-) -> Result<Duration> {
+) -> ResponsesRetryDelay {
     let requested_ms = response
         .header("retry-after-ms")
         .and_then(parse_responses_float_prefix)
@@ -875,15 +899,16 @@ fn responses_retry_delay(
             .max_retry_delay_ms
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
         if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
-            bail!(
-                "Server requested {}s retry delay (max: {}s).",
-                (requested_ms / 1000.0).ceil() as u64,
-                max_delay_ms.div_ceil(1000)
-            );
+            return ResponsesRetryDelay::ExceedsLimit {
+                requested_ms,
+                max_delay_ms,
+            };
         }
-        return Ok(Duration::from_millis(requested_ms.max(0.0).ceil() as u64));
+        return ResponsesRetryDelay::Wait(Duration::from_millis(
+            requested_ms.max(0.0).ceil() as u64
+        ));
     }
-    Ok(responses_backoff_delay(retry_index))
+    ResponsesRetryDelay::Wait(responses_backoff_delay(retry_index))
 }
 
 fn parse_responses_float_prefix(value: &str) -> Option<f64> {
@@ -1844,6 +1869,24 @@ fn format_responses_http_error(provider: &str, status: u16, body: &str) -> Strin
     } else {
         provider
     };
+    let (sdk_message, sdk_error) = responses_sdk_error_details(status, body);
+
+    // OpenAI's SDK extracts the nested `error` field, then chooses either its
+    // message or its JSON representation. Pi's normalizeProviderError later
+    // uses that same parsed object as the displayed body.
+    let extracted_body = sdk_error
+        .as_ref()
+        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
+        .map(Value::to_string)
+        .map(|body| truncate_responses_error_body(&body));
+    let detail = match extracted_body.as_deref() {
+        Some(extracted_body) if !sdk_message.contains(extracted_body) => extracted_body,
+        _ => &sdk_message,
+    };
+    format!("{provider_name} API error ({status}): {detail}")
+}
+
+fn responses_sdk_error_details(status: u16, body: &str) -> (String, Option<Value>) {
     let parsed = serde_json::from_str::<Value>(body).ok();
     let fallback_message = parsed
         .as_ref()
@@ -1886,17 +1929,7 @@ fn format_responses_http_error(provider: &str, status: u16, body: &str) -> Strin
         Some(message) if !message.is_empty() => format!("{status} {message}"),
         _ => format!("{status} status code (no body)"),
     };
-
-    let extracted_body = sdk_error
-        .as_ref()
-        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
-        .map(Value::to_string)
-        .map(|body| truncate_responses_error_body(&body));
-    let detail = match extracted_body.as_deref() {
-        Some(extracted_body) if !sdk_message.contains(extracted_body) => extracted_body,
-        _ => &sdk_message,
-    };
-    format!("{provider_name} API error ({status}): {detail}")
+    (sdk_message, sdk_error)
 }
 
 fn openai_js_truthy(value: &Value) -> bool {
