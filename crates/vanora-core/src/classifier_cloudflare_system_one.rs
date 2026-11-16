@@ -50,7 +50,10 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
                         .as_ref()
                         .is_some_and(ClassifierSignal::is_aborted)
                     {
-                        return aborted_result_at(model, timestamp);
+                        let mut aborted = aborted_result_at(model, timestamp);
+                        aborted.error_message = Some(error.message);
+                        aborted.usage = error.usage;
+                        return aborted;
                     }
                     result.stop_reason = ClassifierStopReason::Error;
                     result.error_message = Some(error.message);
@@ -103,13 +106,14 @@ async fn classify_request(
         .ok_or_else(|| {
             ClassifierError::new(format!("No API key for provider: {}", model.provider))
         })?;
+    // Pi invokes onPayload before Fetch validates the request headers.
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| ClassifierError::new(error.message))?;
     let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
     let client = Client::builder()
         .build()
         .map_err(|error| ClassifierError::new(format!("build {LABEL} HTTP client: {error}")))?;
-    let payload = prepare_classifier_payload(model, options, payload)
-        .await
-        .map_err(|error| ClassifierError::new(error.message))?;
 
     let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
