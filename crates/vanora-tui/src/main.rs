@@ -6017,7 +6017,14 @@ fn append_transcript_segment(
 
 #[derive(Default)]
 struct MarkdownLayout {
-    fence: Option<(char, usize)>,
+    fence: Option<MarkdownFenceLayout>,
+}
+
+struct MarkdownFenceLayout {
+    character: char,
+    minimum_length: usize,
+    language: String,
+    in_block_comment: bool,
 }
 
 fn append_markdown_layout(output: &mut String, text: &str, layout: &mut MarkdownLayout) {
@@ -6037,14 +6044,20 @@ fn append_markdown_line(
     has_newline: bool,
     layout: &mut MarkdownLayout,
 ) {
-    if let Some((fence_char, fence_len)) = layout.fence {
-        if is_closing_fence(line, fence_char, fence_len) {
-            output.push_str("└─");
-            layout.fence = None;
-        } else {
-            output.push_str("│ ");
-            output.push_str(line);
-        }
+    if layout
+        .fence
+        .as_ref()
+        .is_some_and(|fence| is_closing_fence(line, fence.character, fence.minimum_length))
+    {
+        output.push_str("└─");
+        layout.fence = None;
+    } else if let Some(fence) = layout.fence.as_mut() {
+        output.push_str("│ ");
+        output.push_str(&highlight_code_line(
+            line,
+            &fence.language,
+            &mut fence.in_block_comment,
+        ));
     } else if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
         if language.is_empty() {
             output.push_str("┌─ code");
@@ -6052,7 +6065,16 @@ fn append_markdown_line(
             output.push_str("┌─ ");
             output.push_str(language);
         }
-        layout.fence = Some((fence_char, fence_len));
+        layout.fence = Some(MarkdownFenceLayout {
+            character: fence_char,
+            minimum_length: fence_len,
+            language: language
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            in_block_comment: false,
+        });
     } else {
         output.push_str(&render_markdown_block_line(line));
     }
@@ -6068,6 +6090,271 @@ fn close_markdown_layout(output: &mut String, layout: &MarkdownLayout) {
         }
         output.push_str("└─");
     }
+}
+
+fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) -> String {
+    let supported = matches!(
+        language,
+        "rust"
+            | "rs"
+            | "javascript"
+            | "js"
+            | "jsx"
+            | "typescript"
+            | "ts"
+            | "tsx"
+            | "python"
+            | "py"
+            | "json"
+            | "jsonc"
+            | "bash"
+            | "sh"
+            | "shell"
+            | "zsh"
+            | "go"
+            | "toml"
+            | "yaml"
+            | "yml"
+    );
+    if !supported {
+        return line.to_owned();
+    }
+
+    let hash_comments = matches!(
+        language,
+        "python" | "py" | "bash" | "sh" | "shell" | "zsh" | "toml" | "yaml" | "yml"
+    );
+    let slash_comments = matches!(
+        language,
+        "rust" | "rs" | "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" | "jsonc" | "go"
+    );
+    let mut output = String::with_capacity(line.len() + 32);
+    let mut cursor = 0;
+
+    while cursor < line.len() {
+        let rest = &line[cursor..];
+        if *in_block_comment {
+            if let Some(end) = rest.find("*/") {
+                let token_end = cursor + end + 2;
+                append_code_color(&mut output, &line[cursor..token_end], 244);
+                cursor = token_end;
+                *in_block_comment = false;
+            } else {
+                append_code_color(&mut output, rest, 244);
+                break;
+            }
+            continue;
+        }
+
+        if (slash_comments && rest.starts_with("//")) || (hash_comments && rest.starts_with('#')) {
+            append_code_color(&mut output, rest, 244);
+            break;
+        }
+
+        if slash_comments && rest.starts_with("/*") {
+            if let Some(end) = rest[2..].find("*/") {
+                let token_end = cursor + 2 + end + 2;
+                append_code_color(&mut output, &line[cursor..token_end], 244);
+                cursor = token_end;
+            } else {
+                append_code_color(&mut output, rest, 244);
+                *in_block_comment = true;
+                break;
+            }
+            continue;
+        }
+
+        let character = rest
+            .chars()
+            .next()
+            .expect("cursor points to a non-empty code suffix");
+        if matches!(character, '\'' | '"' | '`') {
+            let end = code_string_end(line, cursor, character);
+            append_code_color(&mut output, &line[cursor..end], 114);
+            cursor = end;
+            continue;
+        }
+        if character.is_ascii_digit() {
+            let end = cursor
+                + rest
+                    .char_indices()
+                    .take_while(|(_, character)| {
+                        character.is_ascii_alphanumeric() || matches!(*character, '_' | '.')
+                    })
+                    .map(|(_, character)| character.len_utf8())
+                    .sum::<usize>();
+            append_code_color(&mut output, &line[cursor..end], 81);
+            cursor = end;
+            continue;
+        }
+        if character == '_' || character.is_alphabetic() {
+            let end = cursor
+                + rest
+                    .char_indices()
+                    .take_while(|(_, character)| *character == '_' || character.is_alphanumeric())
+                    .map(|(_, character)| character.len_utf8())
+                    .sum::<usize>();
+            let token = &line[cursor..end];
+            let color = if code_literal(language, token) {
+                Some(179)
+            } else if code_keyword(language, token) {
+                Some(176)
+            } else if token.chars().next().is_some_and(char::is_uppercase) {
+                Some(75)
+            } else {
+                None
+            };
+            if let Some(color) = color {
+                append_code_color(&mut output, token, color);
+            } else {
+                output.push_str(token);
+            }
+            cursor = end;
+            continue;
+        }
+
+        output.push(character);
+        cursor += character.len_utf8();
+    }
+
+    output
+}
+
+fn code_string_end(line: &str, start: usize, delimiter: char) -> usize {
+    let mut escaped = false;
+    for (offset, character) in line[start + delimiter.len_utf8()..].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == delimiter {
+            return start + delimiter.len_utf8() + offset + character.len_utf8();
+        }
+    }
+    line.len()
+}
+
+fn code_keyword(language: &str, token: &str) -> bool {
+    let words: &[&str] = match language {
+        "rust" | "rs" => &[
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+            "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+            "type", "unsafe", "use", "where", "while",
+        ],
+        "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" => &[
+            "async",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "export",
+            "extends",
+            "finally",
+            "for",
+            "from",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "let",
+            "new",
+            "of",
+            "return",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "yield",
+        ],
+        "python" | "py" => &[
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+            "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+            "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+            "while", "with", "yield",
+        ],
+        "json" | "jsonc" => &[],
+        "bash" | "sh" | "shell" | "zsh" => &[
+            "case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in",
+            "select", "then", "until", "while",
+        ],
+        "go" => &[
+            "break",
+            "case",
+            "chan",
+            "const",
+            "continue",
+            "default",
+            "defer",
+            "else",
+            "fallthrough",
+            "for",
+            "func",
+            "go",
+            "goto",
+            "if",
+            "import",
+            "interface",
+            "map",
+            "package",
+            "range",
+            "return",
+            "select",
+            "struct",
+            "switch",
+            "type",
+            "var",
+        ],
+        "toml" | "yaml" | "yml" => &[],
+        _ => &[],
+    };
+    words.contains(&token)
+}
+
+fn code_literal(language: &str, token: &str) -> bool {
+    match language {
+        "rust" | "rs" => matches!(token, "true" | "false"),
+        "go" => matches!(token, "true" | "false" | "nil"),
+        "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" => {
+            matches!(token, "true" | "false" | "null" | "undefined")
+        }
+        "python" | "py" => matches!(token, "True" | "False" | "None"),
+        "json" | "jsonc" => matches!(token, "true" | "false" | "null"),
+        "toml" => matches!(token, "true" | "false"),
+        "yaml" | "yml" => matches!(
+            token,
+            "true" | "false" | "True" | "False" | "TRUE" | "FALSE" | "null" | "Null" | "NULL"
+        ),
+        _ => false,
+    }
+}
+
+fn append_code_color(output: &mut String, token: &str, color: u8) {
+    let sequence = match color {
+        244 => "\x1b[38;5;244m",
+        114 => "\x1b[38;5;114m",
+        81 => "\x1b[38;5;81m",
+        179 => "\x1b[38;5;179m",
+        176 => "\x1b[38;5;176m",
+        75 => "\x1b[38;5;75m",
+        _ => return output.push_str(token),
+    };
+    output.push_str(sequence);
+    output.push_str(token);
+    output.push_str("\x1b[0m");
 }
 
 fn parse_markdown_fence(line: &str) -> Option<(char, usize, &str)> {
