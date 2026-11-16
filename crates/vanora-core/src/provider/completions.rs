@@ -95,12 +95,25 @@ impl OpenAiCompletionsProvider {
             .and_then(|compat| compat.get("requiresNonNullAssistantContent"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let requires_reasoning_content_on_assistant_messages = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("requiresReasoningContentOnAssistantMessages"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requires_tool_result_name = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("requiresToolResultName"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut transcript = Vec::with_capacity(transcript_messages.len() + 1);
         if !system.is_empty() {
             transcript.push(json!({"role": instruction_role, "content": system}));
         }
 
         let mut last_was_tool_result = false;
+        let mut tool_names_by_id = HashMap::<String, String>::new();
         for message in &transcript_messages {
             match message {
                 Message::User(content) => {
@@ -165,7 +178,15 @@ impl OpenAiCompletionsProvider {
                             json!(text)
                         }
                     });
+                    if supports_reasoning && requires_reasoning_content_on_assistant_messages {
+                        assistant["reasoning_content"] = json!("");
+                    }
                     if !tool_calls.is_empty() {
+                        if requires_tool_result_name {
+                            for call in tool_calls {
+                                tool_names_by_id.insert(call.id.clone(), call.name.clone());
+                            }
+                        }
                         assistant["tool_calls"] = Value::Array(
                             tool_calls
                                 .iter()
@@ -207,7 +228,7 @@ impl OpenAiCompletionsProvider {
                     last_was_tool_result = false;
                 }
                 Message::ToolResult { id, content, .. } => {
-                    transcript.push(json!({
+                    let mut tool_result = json!({
                         "role": "tool",
                         "tool_call_id": id,
                         "content": if content.trim().is_empty() {
@@ -215,7 +236,11 @@ impl OpenAiCompletionsProvider {
                         } else {
                             content.as_str()
                         }
-                    }));
+                    });
+                    if requires_tool_result_name && let Some(name) = tool_names_by_id.get(id) {
+                        tool_result["name"] = json!(name);
+                    }
+                    transcript.push(tool_result);
                     last_was_tool_result = true;
                 }
             }
