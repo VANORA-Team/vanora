@@ -29,6 +29,7 @@ mod rpc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum RunMode {
+    Json,
     Rpc,
 }
 
@@ -143,6 +144,7 @@ async fn run_cli() -> Result<()> {
 async fn run_agent(mut args: Args) -> Result<()> {
     let _print_mode = args.print;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
+    let json_mode = args.mode == Some(RunMode::Json);
     if rpc_mode && !args.prompt.is_empty() {
         bail!("--mode rpc reads commands from stdin and does not accept an initial prompt");
     }
@@ -178,7 +180,26 @@ async fn run_agent(mut args: Args) -> Result<()> {
     }
     let mut wrote_text = false;
     let mut stdout = io::stdout();
+    if json_mode {
+        let tool_dir = args
+            .runtime
+            .tool_dir
+            .canonicalize()
+            .context("canonicalize tool directory for session header")?;
+        write_json_line(
+            &mut stdout,
+            &serde_json::json!({
+                "type": "session",
+                "version": 1,
+                "sessionId": agent.session_id().map(|id| id.to_string()),
+                "toolDir": tool_dir.to_string_lossy().into_owned(),
+            }),
+        )?;
+    }
     let mut sink = |event: AgentEvent| -> Result<()> {
+        if json_mode {
+            return write_json_line(&mut stdout, &event);
+        }
         match event {
             AgentEvent::TextDelta { text } => {
                 stdout
@@ -226,6 +247,15 @@ async fn run_agent(mut args: Args) -> Result<()> {
         }
     }
     result
+}
+
+fn write_json_line(output: &mut impl Write, value: &impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *output, value).context("serialize JSON event")?;
+    output
+        .write_all(b"\n")
+        .context("write JSON event delimiter")?;
+    output.flush().context("flush JSON event")?;
+    Ok(())
 }
 
 async fn run_server(mut args: ServeArgs) -> Result<()> {
