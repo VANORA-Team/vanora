@@ -488,7 +488,32 @@ impl GoogleVertexProvider {
                 .push("models")
                 .push(&method);
         }
-        url.query_pairs_mut().append_pair("alt", "sse");
+        // @google/genai sets `alt=sse` with URLSearchParams.set(), replacing
+        // the first existing value and dropping duplicate `alt` parameters.
+        let query_pairs = url
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        let mut updated_pairs = Vec::with_capacity(query_pairs.len() + 1);
+        let mut replaced_alt = false;
+        for (name, value) in query_pairs {
+            if name == "alt" {
+                if !replaced_alt {
+                    updated_pairs.push((name, "sse".to_owned()));
+                    replaced_alt = true;
+                }
+            } else {
+                updated_pairs.push((name, value));
+            }
+        }
+        if !replaced_alt {
+            updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
+        }
+        let mut query = url.query_pairs_mut();
+        query.clear();
+        for (name, value) in updated_pairs {
+            query.append_pair(&name, &value);
+        }
         Ok(url)
     }
 
@@ -1195,8 +1220,7 @@ fn google_vertex_error_message(error: &Value) -> String {
 
 fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
     // Pi materializes a usage record whenever usageMetadata is present and
-    // defaults each absent counter to zero. The shared Google helper instead
-    // requires promptTokenCount and infers a missing total, which differs here.
+    // defaults each absent counter, including totalTokenCount, to zero.
     let object = value.as_object()?;
     let reported_input_tokens = object
         .get("promptTokenCount")
@@ -1225,11 +1249,7 @@ fn google_vertex_usage(value: &Value) -> Option<crate::ProviderUsage> {
         total_tokens: object
             .get("totalTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                reported_input_tokens
-                    .saturating_add(candidates_tokens)
-                    .saturating_add(thought_tokens)
-            }),
+            .unwrap_or_default(),
     })
 }
 
@@ -1538,15 +1558,19 @@ fn requires_tool_call_id(model: &str) -> bool {
 }
 
 fn normalize_tool_call_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
+    // Pi's regex and subsequent slice operate on UTF-16 code units. Replacing
+    // each unit before truncating keeps IDs consistent for non-BMP characters.
+    id.encode_utf16()
         .take(64)
+        .map(|unit| {
+            if unit <= 0x7f {
+                let character = unit as u8 as char;
+                if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                    return character;
+                }
+            }
+            '_'
+        })
         .collect()
 }
 
@@ -1556,12 +1580,7 @@ fn fresh_tool_call_id(name: &str) -> String {
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     let sequence = TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    format!(
-        "{}_{}_{}",
-        normalize_tool_call_id(name),
-        timestamp,
-        sequence
-    )
+    format!("{name}_{timestamp}_{sequence}")
 }
 
 const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
