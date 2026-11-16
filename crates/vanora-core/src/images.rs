@@ -962,8 +962,11 @@ fn images_identity_headers(
 
 fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
     let value = url.strip_prefix("data:")?;
-    let (metadata, data) = value.split_once(',')?;
-    let (mime_type, encoding) = metadata.split_once(';')?;
+    let (mime_type, metadata) = value.split_once(';')?;
+    if mime_type.is_empty() {
+        return None;
+    }
+    let data = metadata.strip_prefix("base64,")?;
     // JavaScript's `/^data:([^;]+);base64,(.+)$/` permits a final line
     // terminator because `$` may match immediately before it. The captured
     // base64 data excludes that terminator.
@@ -971,9 +974,7 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
         .into_iter()
         .find_map(|suffix| data.strip_suffix(suffix))
         .unwrap_or(data);
-    if mime_type.is_empty()
-        || encoding != "base64"
-        || data.is_empty()
+    if data.is_empty()
         || data
             .chars()
             .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
