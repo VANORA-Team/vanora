@@ -606,6 +606,7 @@ impl OpenAiProvider {
             cost_multiplier,
             stop_reason,
             response_id,
+            ..Completion::default()
         })
     }
 }

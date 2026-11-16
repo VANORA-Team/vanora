@@ -557,6 +557,7 @@ impl AzureOpenAiResponsesProvider {
             cost_multiplier: None,
             stop_reason,
             response_id,
+            ..Completion::default()
         })
     }
 }

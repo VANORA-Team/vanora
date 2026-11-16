@@ -1195,6 +1195,7 @@ impl AnthropicProvider {
             cost_multiplier: None,
             stop_reason: Some(stop_reason),
             response_id,
+            ..Completion::default()
         };
         if should_record_thread
             && options.disable_continuation != Some(true)

@@ -649,6 +649,7 @@ impl OpenAiCompletionsProvider {
             cost_multiplier: None,
             stop_reason: Some(reason.to_owned()),
             response_id,
+            ..Completion::default()
         })
     }
 }

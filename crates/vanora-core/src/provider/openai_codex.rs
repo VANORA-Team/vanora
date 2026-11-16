@@ -2095,6 +2095,7 @@ impl CodexStreamAccumulator {
             cost_multiplier: self.cost_multiplier,
             stop_reason: self.stop_reason,
             response_id: self.response_id,
+            ..Completion::default()
         })
     }
 }

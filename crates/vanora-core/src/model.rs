@@ -516,7 +516,14 @@ pub(crate) struct ToolSpec {
     pub constrained_sampling: Option<crate::ConstrainedSampling>,
 }
 
-#[derive(Debug, Default)]
+/// Complete provider output in both Pi's ordered assistant-content form and
+/// the older text/tool-call projections consumed by the current agent loop.
+///
+/// The legacy fields remain serialized under their original snake_case names.
+/// New fields default when reading older records, and empty optional rich
+/// output is omitted so legacy-only serialized values keep their prior shape.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(crate) struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
@@ -525,4 +532,21 @@ pub(crate) struct Completion {
     pub cost_multiplier: Option<f64>,
     pub stop_reason: Option<String>,
     pub response_id: Option<String>,
+    /// Ordered Pi assistant blocks, preserving text, reasoning, signatures,
+    /// and tool calls as returned by the provider.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<PiAssistantContent>,
+    /// Model identifier reported by the provider, which can differ from the
+    /// requested catalog model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
+    /// Provider's unnormalized finish/stop reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_stop_reason: Option<String>,
+    /// Provider response error detail represented in Pi assistant messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    /// Whether the provider explicitly marked the response as ending the turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_turn: Option<bool>,
 }

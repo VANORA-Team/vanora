@@ -435,6 +435,7 @@ impl GoogleVertexProvider {
             cost_multiplier: None,
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
+            ..Completion::default()
         })
     }
 
