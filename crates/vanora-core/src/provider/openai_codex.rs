@@ -2451,7 +2451,9 @@ fn codex_input_message(
                     "image_url": image.data_url()
                 })
             }));
-            input.push(json!({"role": "user", "content": content}));
+            if !content.is_empty() {
+                input.push(json!({"role": "user", "content": content}));
+            }
         }
         Message::Assistant {
             text, tool_calls, ..
