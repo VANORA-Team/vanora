@@ -70,6 +70,10 @@ pub(crate) enum Message {
         stop_reason: Option<String>,
         #[serde(default)]
         response_id: Option<String>,
+        /// Canonical provider-replay record. The legacy text and tool-call
+        /// fields above remain projections used by the current agent loop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<PiAssistantMessage>,
     },
     ToolResult {
         id: String,
@@ -281,7 +285,7 @@ pub(crate) enum PiStopReason {
     Deferred,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsage {
     pub input: u64,
@@ -296,7 +300,7 @@ pub(crate) struct PiUsage {
     pub cost: PiUsageCost,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsageCost {
     pub input: f64,
@@ -555,4 +559,155 @@ pub(crate) struct Completion {
     /// Diagnostics attached to the provider response, such as gateway rewrites.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<PiAssistantMessageDiagnostic>,
+}
+
+impl Completion {
+    /// Build Pi's assistant replay record while retaining the legacy
+    /// projections used by the agent loop and tools.
+    pub(crate) fn to_pi_assistant_message(
+        &self,
+        provider: &str,
+        api: &str,
+        model: &str,
+        thinking_level: Option<String>,
+        fallback_text: &str,
+        timestamp: u64,
+        duration_ms: Option<u64>,
+    ) -> PiAssistantMessage {
+        let text = if self.text.is_empty() {
+            fallback_text
+        } else {
+            &self.text
+        };
+        let mut content = self.content.clone();
+        if content.is_empty() {
+            if !text.is_empty() {
+                content.push(PiAssistantContent::Text(PiTextContent {
+                    text: text.to_owned(),
+                    text_signature: None,
+                }));
+            }
+            content.extend(self.tool_calls.iter().map(pi_tool_call_content));
+        } else {
+            if !text.is_empty()
+                && !content.iter().any(|block| {
+                    matches!(block, PiAssistantContent::Text(text) if !text.text.is_empty())
+                })
+            {
+                content.push(PiAssistantContent::Text(PiTextContent {
+                    text: text.to_owned(),
+                    text_signature: None,
+                }));
+            }
+            // Some adapters still expose a legacy tool-call projection while
+            // only returning the rich text/thinking blocks. Keep every call in
+            // the replay record without disturbing the order already supplied
+            // by adapters that emit rich tool-call blocks themselves.
+            for call in &self.tool_calls {
+                let present = content.iter().any(|block| {
+                    matches!(block, PiAssistantContent::ToolCall(existing) if existing.id == call.id)
+                });
+                if !present {
+                    content.push(pi_tool_call_content(call));
+                }
+            }
+        }
+
+        let usage = self.usage.as_ref();
+        let cost = usage.and_then(|usage| usage.cost.as_ref());
+        PiAssistantMessage {
+            content,
+            api: api.to_owned(),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            response_model: self.response_model.clone(),
+            response_id: self.response_id.clone(),
+            provider_thinking_level: self.provider_thinking_level.clone(),
+            thinking_level,
+            usage: PiUsage {
+                input: usage.map_or(0, |usage| usage.input_tokens),
+                output: usage.map_or(0, |usage| usage.output_tokens),
+                cache_read: usage.map_or(0, |usage| usage.cache_read_tokens),
+                cache_write: usage.map_or(0, |usage| usage.cache_write_tokens),
+                cache_write_1h: usage.and_then(|usage| usage.cache_write_1h_tokens),
+                reasoning: usage.and_then(|usage| usage.reasoning_tokens),
+                total_tokens: usage.map_or(0, |usage| {
+                    if usage.total_tokens > 0 {
+                        usage.total_tokens
+                    } else {
+                        usage
+                            .input_tokens
+                            .saturating_add(usage.output_tokens)
+                            .saturating_add(usage.cache_read_tokens)
+                            .saturating_add(usage.cache_write_tokens)
+                    }
+                }),
+                cost: PiUsageCost {
+                    input: cost.map_or(0.0, |cost| cost.input),
+                    output: cost.map_or(0.0, |cost| cost.output),
+                    cache_read: cost.map_or(0.0, |cost| cost.cache_read),
+                    cache_write: cost.map_or(0.0, |cost| cost.cache_write),
+                    total: cost.map_or(0.0, |cost| cost.total),
+                    total_from_provider: cost.and_then(|cost| cost.total_from_provider),
+                },
+            },
+            stop_reason: match self.stop_reason.as_deref() {
+                Some("stop") => PiStopReason::Stop,
+                Some("length") => PiStopReason::Length,
+                Some("toolUse") => PiStopReason::ToolUse,
+                Some("error") => PiStopReason::Error,
+                Some("aborted") => PiStopReason::Aborted,
+                Some("deferred") => PiStopReason::Deferred,
+                _ => PiStopReason::Pending,
+            },
+            error_message: self.error_message.clone(),
+            diagnostics: self.diagnostics.clone(),
+            deferred: None,
+            raw_stop_reason: self.raw_stop_reason.clone(),
+            end_turn: self.end_turn,
+            timestamp,
+            duration_ms,
+        }
+    }
+}
+
+impl PiAssistantMessage {
+    /// Visible text projection used by the current agent loop and frontends.
+    pub(crate) fn text_projection(&self) -> String {
+        let mut text = String::new();
+        for block in &self.content {
+            if let PiAssistantContent::Text(block) = block {
+                text.push_str(&block.text);
+            }
+        }
+        text
+    }
+
+    /// Tool-call projection used by the current executor. The rich ordered
+    /// content remains the source of truth for provider replay.
+    pub(crate) fn tool_call_projection(&self) -> Vec<ToolCall> {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                PiAssistantContent::ToolCall(call) => Some(ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: Value::Object(call.arguments.clone()),
+                    arguments_error: call.arguments_error.clone(),
+                }),
+                PiAssistantContent::Text(_) | PiAssistantContent::Thinking(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn pi_tool_call_content(call: &ToolCall) -> PiAssistantContent {
+    PiAssistantContent::ToolCall(PiToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.input.as_object().cloned().unwrap_or_default(),
+        thought_signature: None,
+        namespace: None,
+        arguments_error: call.arguments_error.clone(),
+    })
 }

@@ -2286,6 +2286,7 @@ fn assistant_response_items(
         usage: completion.usage.clone(),
         stop_reason: completion.stop_reason.clone(),
         response_id: completion.response_id.clone(),
+        replay: None,
     };
     codex_input_message(
         message_index,

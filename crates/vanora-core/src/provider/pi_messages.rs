@@ -851,6 +851,7 @@ fn pi_context(
                 usage,
                 stop_reason,
                 response_id,
+                ..
             } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {

@@ -1,7 +1,11 @@
 //! Headless agent loop shared by every frontend.
 
 use std::path::Path;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::Result;
 
@@ -185,6 +189,7 @@ where
                     text: text.to_owned(),
                 })
             };
+            let request_started = Instant::now();
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
@@ -194,10 +199,10 @@ where
                     &tool_specs,
                     request_options,
                     &mut on_text,
-                ) => Some(result?),
+                ) => Some((result?, request_started.elapsed())),
             }
         };
-        let Some(completion) = completion else {
+        let Some((completion, duration)) = completion else {
             return finish_cancelled(messages, streamed_text, persist, sink).map(|()| true);
         };
 
@@ -212,18 +217,34 @@ where
             return finish_cancelled(messages, text, persist, sink).map(|()| true);
         }
 
-        let call_count = completion.tool_calls.len();
         let usage = completion.usage.clone();
         let stop_reason = completion.stop_reason.clone();
         let response_id = completion.response_id.clone();
+        let (provider_id, api, model_id) = provider.history_identity();
+        let thinking_level = request_options
+            .reasoning
+            .map(|level| format!("{level:?}").to_ascii_lowercase());
+        let replay = completion.to_pi_assistant_message(
+            provider_id,
+            api,
+            model_id,
+            thinking_level,
+            &streamed_text,
+            unix_timestamp_ms(),
+            Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
+        );
+        let text = replay.text_projection();
+        let tool_calls = replay.tool_call_projection();
+        let call_count = tool_calls.len();
         append_message(
             messages,
             Message::Assistant {
-                text: completion.text,
-                tool_calls: completion.tool_calls.clone(),
+                text,
+                tool_calls: tool_calls.clone(),
                 usage: usage.clone(),
                 stop_reason: stop_reason.clone(),
                 response_id: response_id.clone(),
+                replay: Some(replay),
             },
             persist,
         )?;
@@ -257,16 +278,9 @@ where
             return Ok(false);
         }
 
-        for (index, call) in completion.tool_calls.iter().enumerate() {
+        for (index, call) in tool_calls.iter().enumerate() {
             if cancellation.is_cancelled() {
-                finish_cancelled_tool_batch(
-                    messages,
-                    &completion.tool_calls,
-                    index,
-                    false,
-                    persist,
-                    sink,
-                )?;
+                finish_cancelled_tool_batch(messages, &tool_calls, index, false, persist, sink)?;
                 return Ok(true);
             }
 
@@ -365,14 +379,7 @@ where
                 ) => Some(result),
             };
             let Some(mut result) = result else {
-                finish_cancelled_tool_batch(
-                    messages,
-                    &completion.tool_calls,
-                    index,
-                    true,
-                    persist,
-                    sink,
-                )?;
+                finish_cancelled_tool_batch(messages, &tool_calls, index, true, persist, sink)?;
                 return Ok(true);
             };
 
@@ -443,10 +450,19 @@ where
             usage: None,
             stop_reason: Some("aborted".to_owned()),
             response_id: None,
+            replay: None,
         },
         persist,
     )?;
     sink(AgentEvent::AgentCancelled)
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn finish_cancelled_tool_batch<F>(

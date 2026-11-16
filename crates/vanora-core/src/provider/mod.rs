@@ -106,6 +106,9 @@ impl FromStr for ProviderKind {
 pub(crate) struct ProviderClient {
     adapter: ProviderAdapter,
     model_cost: Option<ModelCost>,
+    provider_id: String,
+    api: ChatApi,
+    model: String,
 }
 
 enum ProviderAdapter {
@@ -378,7 +381,16 @@ impl ProviderClient {
         Ok(Self {
             adapter: provider,
             model_cost,
+            provider_id: kind.id().to_owned(),
+            api,
+            model: model.to_owned(),
         })
+    }
+
+    /// Identity of the request model used to decide which provider-specific
+    /// signatures and replay metadata can be sent back on a later turn.
+    pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
+        (&self.provider_id, self.api.as_str(), &self.model)
     }
 
     pub(crate) async fn complete<F>(
