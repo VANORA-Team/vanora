@@ -868,6 +868,23 @@ impl AnthropicProvider {
         for (name, value) in &self.model_headers {
             request_headers.insert(name.clone(), value.clone());
         }
+        // Pi wraps all OpenCode provider API adapters with this per-session
+        // routing header. A caller-supplied key suppresses the default, even
+        // when its value is null; concrete caller headers are merged below.
+        let has_opencode_session_override = options.headers.as_ref().is_some_and(|overrides| {
+            overrides
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+        });
+        if matches!(self.provider.as_str(), "opencode" | "opencode-go")
+            && !has_opencode_session_override
+            && let Some(session_id) = options
+                .session_id
+                .as_deref()
+                .filter(|session_id| !session_id.is_empty())
+        {
+            insert_anthropic_header(&mut request_headers, "x-opencode-session", session_id)?;
+        }
         if is_copilot {
             let initiator = if messages.last().is_some_and(|message| {
                 !matches!(message, Message::User(_) | Message::UserWithImages { .. })
