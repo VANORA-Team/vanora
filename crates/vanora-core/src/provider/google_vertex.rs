@@ -306,115 +306,145 @@ impl GoogleVertexProvider {
         let mut response_id = None;
         let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
-        while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
-            if event == "[DONE]" {
-                continue;
-            }
-            let payload: Value =
-                serde_json::from_str(&event).context("parse Google Vertex AI stream event")?;
-            check_google_stream_error(&payload)?;
-            if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                hook(&payload, &call_context).await?;
-            }
-            if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage) {
-                usage = Some(raw_usage);
-            }
-            if response_id.is_none() {
-                response_id = payload
-                    .get("responseId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-            }
-            if response_model.is_none() {
-                response_model = payload
-                    .get("modelVersion")
-                    .and_then(Value::as_str)
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_owned);
-            }
-
-            let Some(candidate) = payload
-                .get("candidates")
-                .and_then(Value::as_array)
-                .and_then(|candidates| candidates.first())
-            else {
-                continue;
-            };
-
-            if let Some(parts) = candidate
-                .get("content")
-                .and_then(|content| content.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                    let thought_signature = part
-                        .get("thoughtSignature")
+        let mut text_callback_error = None;
+        let stream_result: Result<()> = async {
+            while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
+                if event == "[DONE]" {
+                    continue;
+                }
+                let payload: Value =
+                    serde_json::from_str(&event).context("parse Google Vertex AI stream event")?;
+                check_google_stream_error(&payload)?;
+                if let Some(hook) = options.on_provider_stream_event.as_ref() {
+                    hook(&payload, &call_context).await?;
+                }
+                if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage)
+                {
+                    usage = Some(raw_usage);
+                }
+                if response_id.is_none() {
+                    response_id = payload
+                        .get("responseId")
                         .and_then(Value::as_str)
-                        .filter(|signature| !signature.is_empty())
+                        .filter(|id| !id.is_empty())
                         .map(str::to_owned);
-                    if let Some(fragment) = part.get("text").and_then(Value::as_str) {
-                        append_google_text_content(
-                            &mut content,
-                            is_thought,
-                            fragment,
-                            thought_signature.clone(),
-                        );
-                        if !is_thought && !fragment.is_empty() {
-                            text.push_str(fragment);
-                            on_text(fragment)?;
+                }
+                if response_model.is_none() {
+                    response_model = payload
+                        .get("modelVersion")
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned);
+                }
+
+                let Some(candidate) = payload
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .and_then(|candidates| candidates.first())
+                else {
+                    continue;
+                };
+
+                if let Some(parts) = candidate
+                    .get("content")
+                    .and_then(|content| content.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                        let thought_signature = part
+                            .get("thoughtSignature")
+                            .and_then(Value::as_str)
+                            .filter(|signature| !signature.is_empty())
+                            .map(str::to_owned);
+                        if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                            append_google_text_content(
+                                &mut content,
+                                is_thought,
+                                fragment,
+                                thought_signature.clone(),
+                            );
+                            if !is_thought && !fragment.is_empty() {
+                                text.push_str(fragment);
+                                if let Err(error) = on_text(fragment) {
+                                    text_callback_error = Some(error);
+                                    bail!("Google Vertex AI text callback failed");
+                                }
+                            }
+                        }
+
+                        if let Some(function_call) = part
+                            .get("functionCall")
+                            .filter(|function_call| !function_call.is_null())
+                        {
+                            let name = function_call
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let provided_id = function_call.get("id").and_then(Value::as_str);
+                            let id = match provided_id {
+                                Some(id) if !id.is_empty() && !seen_ids.contains_key(id) => {
+                                    id.to_owned()
+                                }
+                                _ => fresh_tool_call_id(name),
+                            };
+                            seen_ids.insert(id.clone(), ());
+                            let value = function_call
+                                .get("args")
+                                .filter(|args| !args.is_null())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            let (input, arguments_error) = normalize_tool_call_arguments(value);
+                            let arguments = input.as_object().cloned().unwrap_or_default();
+                            content.push(PiAssistantContent::ToolCall(PiToolCall {
+                                id: id.clone(),
+                                name: name.to_owned(),
+                                arguments,
+                                thought_signature,
+                                namespace: None,
+                                arguments_error: arguments_error.clone(),
+                            }));
+                            calls.push(ToolCall {
+                                id,
+                                name: name.to_owned(),
+                                input,
+                                arguments_error,
+                            });
                         }
                     }
+                }
 
-                    if let Some(function_call) = part
-                        .get("functionCall")
-                        .filter(|function_call| !function_call.is_null())
-                    {
-                        let name = function_call
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let provided_id = function_call.get("id").and_then(Value::as_str);
-                        let id = match provided_id {
-                            Some(id) if !id.is_empty() && !seen_ids.contains_key(id) => {
-                                id.to_owned()
-                            }
-                            _ => fresh_tool_call_id(name),
-                        };
-                        seen_ids.insert(id.clone(), ());
-                        let value = function_call
-                            .get("args")
-                            .filter(|args| !args.is_null())
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        let (input, arguments_error) = normalize_tool_call_arguments(value);
-                        let arguments = input.as_object().cloned().unwrap_or_default();
-                        content.push(PiAssistantContent::ToolCall(PiToolCall {
-                            id: id.clone(),
-                            name: name.to_owned(),
-                            arguments,
-                            thought_signature,
-                            namespace: None,
-                            arguments_error: arguments_error.clone(),
-                        }));
-                        calls.push(ToolCall {
-                            id,
-                            name: name.to_owned(),
-                            input,
-                            arguments_error,
-                        });
-                    }
+                if let Some(reason) = candidate
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    finish_reason = Some(reason.to_owned());
                 }
             }
+            Ok(())
+        }
+        .await;
 
-            if let Some(reason) = candidate
-                .get("finishReason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-            {
-                finish_reason = Some(reason.to_owned());
-            }
+        if let Some(error) = text_callback_error {
+            return Err(error);
+        }
+        if let Err(error) = stream_result {
+            let aborted = options
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled());
+            return Ok(google_vertex_stream_error_completion(
+                text,
+                calls,
+                usage,
+                response_id,
+                content,
+                response_model,
+                finish_reason,
+                error,
+                aborted,
+            ));
         }
 
         // The reader can already be marked finished after a terminal event or
@@ -426,12 +456,32 @@ impl GoogleVertexProvider {
             .as_ref()
             .is_some_and(|signal| signal.is_cancelled())
         {
-            bail!("Google Vertex request was aborted");
+            return Ok(google_vertex_stream_error_completion(
+                text,
+                calls,
+                usage,
+                response_id,
+                content,
+                response_model,
+                finish_reason,
+                anyhow::anyhow!("Request was aborted"),
+                true,
+            ));
         }
 
-        let reason = finish_reason
-            .as_deref()
-            .context("Google Vertex AI stream ended without a finish reason")?;
+        let Some(reason) = finish_reason.as_deref() else {
+            return Ok(google_vertex_stream_error_completion(
+                text,
+                calls,
+                usage,
+                response_id,
+                content,
+                response_model,
+                finish_reason,
+                anyhow::anyhow!("Google Vertex AI stream ended without a finish reason"),
+                false,
+            ));
+        };
         let (stop_reason, error_message) = match reason {
             "STOP" if calls.is_empty() => ("stop", None),
             "STOP" => ("toolUse", None),
@@ -455,7 +505,19 @@ impl GoogleVertexProvider {
             | "UNEXPECTED_TOOL_CALL"
             | "TOO_MANY_TOOL_CALLS"
             | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
-            other => bail!("Unhandled stop reason: {other}"),
+            other => {
+                return Ok(google_vertex_stream_error_completion(
+                    text,
+                    calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    finish_reason.clone(),
+                    anyhow::anyhow!("Unhandled stop reason: {other}"),
+                    false,
+                ));
+            }
         };
 
         Ok(Completion {
@@ -569,6 +631,32 @@ impl GoogleVertexProvider {
         let credentials = build_vertex_adc(explicit_path.as_deref())?;
         let mut cache = self.adc.lock().await;
         Ok(cache.entry(explicit_path).or_insert(credentials).clone())
+    }
+}
+
+fn google_vertex_stream_error_completion(
+    text: String,
+    tool_calls: Vec<ToolCall>,
+    usage: Option<crate::ProviderUsage>,
+    response_id: Option<String>,
+    content: Vec<PiAssistantContent>,
+    response_model: Option<String>,
+    raw_stop_reason: Option<String>,
+    error: anyhow::Error,
+    aborted: bool,
+) -> Completion {
+    Completion {
+        text,
+        tool_calls,
+        usage,
+        cost_multiplier: None,
+        stop_reason: Some(if aborted { "aborted" } else { "error" }.to_owned()),
+        response_id,
+        content,
+        response_model,
+        raw_stop_reason,
+        error_message: Some(error.to_string()),
+        end_turn: None,
     }
 }
 
