@@ -152,10 +152,20 @@ impl BedrockProvider {
         let cache_prompt = cache_retention != CacheRetention::None
             && supports_prompt_caching(&self.model, model_record.as_ref(), options);
         let long_cache_ttl = cache_retention == CacheRetention::Long;
-        let inference_config =
-            inference_configuration(&self.model, model_record.as_ref(), options)?;
-        let additional_model_request_fields =
-            additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
+        let thinking_adjustment =
+            adjust_claude_thinking_budget(&self.model, model_record.as_ref(), options);
+        let inference_config = inference_configuration(
+            &self.model,
+            model_record.as_ref(),
+            options,
+            thinking_adjustment.as_ref(),
+        )?;
+        let additional_model_request_fields = additional_model_request_fields(
+            &self.model,
+            model_record.as_ref(),
+            options,
+            thinking_adjustment.as_ref(),
+        )?;
         let request_metadata = bedrock_request_metadata(options);
         let is_claude_model = is_anthropic_claude_model(&self.model, model_record.as_ref());
         let request_messages = bedrock_messages(
@@ -1980,16 +1990,26 @@ fn inference_configuration(
     model_id: &str,
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
+    thinking_adjustment: Option<&ClaudeThinkingAdjustment>,
 ) -> Result<InferenceConfiguration> {
-    let max_tokens = options
-        .max_tokens
-        .map(|value| i32::try_from(value).context("Bedrock max_tokens exceeds the SDK's i32 limit"))
-        .transpose()?
-        .or_else(|| {
-            model
-                .filter(|_| is_anthropic_claude_model(model_id, model))
-                .and_then(|record| i32::try_from(record.max_output_tokens).ok())
-        });
+    let max_tokens = if let Some(adjustment) = thinking_adjustment {
+        Some(
+            i32::try_from(adjustment.max_tokens)
+                .context("Bedrock max_tokens exceeds the SDK's i32 limit")?,
+        )
+    } else {
+        options
+            .max_tokens
+            .map(|value| {
+                i32::try_from(value).context("Bedrock max_tokens exceeds the SDK's i32 limit")
+            })
+            .transpose()?
+            .or_else(|| {
+                model
+                    .filter(|_| is_anthropic_claude_model(model_id, model))
+                    .and_then(|record| i32::try_from(record.max_output_tokens).ok())
+            })
+    };
     let temperature = options
         .temperature
         .map(|value| {
@@ -2014,6 +2034,7 @@ fn additional_model_request_fields(
     model_id: &str,
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
+    thinking_adjustment: Option<&ClaudeThinkingAdjustment>,
 ) -> Result<Option<Document>> {
     let Some(reasoning) = options.reasoning else {
         return Ok(None);
@@ -2064,7 +2085,9 @@ fn additional_model_request_fields(
                 ThinkingLevel::Xhigh | ThinkingLevel::Max => ThinkingLevel::High,
                 level => level,
             };
-            let budget = thinking_budget(level, options);
+            let budget = thinking_adjustment
+                .map(|adjustment| adjustment.budget_tokens)
+                .unwrap_or_else(|| thinking_budget(level, options));
             let mut result = json!({
                 "thinking": {
                     "type": "enabled",
@@ -2106,6 +2129,51 @@ fn thinking_budget(level: ThinkingLevel, options: &ProviderRequestOptions) -> u3
         ThinkingLevel::Low => 2_048,
         ThinkingLevel::Medium => 8_192,
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16_384,
+    })
+}
+
+struct ClaudeThinkingAdjustment {
+    max_tokens: u64,
+    budget_tokens: u32,
+}
+
+/// Pi's simple Bedrock path expands an explicit output ceiling to make room for
+/// Claude's thinking budget, bounded by the model's maximum. If the model cap
+/// itself is no larger than the budget, reserve at least 1,024 answer tokens.
+fn adjust_claude_thinking_budget(
+    model_id: &str,
+    model: Option<&ModelRecord>,
+    options: &ProviderRequestOptions,
+) -> Option<ClaudeThinkingAdjustment> {
+    let reasoning = options.reasoning?;
+    let model = model.filter(|model| is_anthropic_claude_model(model_id, Some(model)))?;
+    let model_name = model.name.as_str();
+    if supports_adaptive_thinking(model_id, model_name) {
+        return None;
+    }
+
+    let model_max_tokens = model.max_output_tokens.max(1);
+    let thinking_budget = thinking_budget(reasoning, options);
+    let base_max_tokens = options
+        .max_tokens
+        .map(u64::from)
+        .unwrap_or(model_max_tokens);
+    let max_tokens = if options.max_tokens.is_some() {
+        base_max_tokens
+            .saturating_add(u64::from(thinking_budget))
+            .min(model_max_tokens)
+    } else {
+        model_max_tokens
+    };
+    let budget_tokens = if max_tokens <= u64::from(thinking_budget) {
+        thinking_budget.min(max_tokens.saturating_sub(1024).min(u64::from(u32::MAX)) as u32)
+    } else {
+        thinking_budget
+    };
+
+    Some(ClaudeThinkingAdjustment {
+        max_tokens,
+        budget_tokens,
     })
 }
 
