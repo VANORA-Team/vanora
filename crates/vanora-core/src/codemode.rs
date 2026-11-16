@@ -509,18 +509,25 @@ pub(crate) async fn execute(
         "Script failed\n"
     });
 
-    if let Some(items) = response.get("output").and_then(Value::as_array) {
-        if !items.is_empty() {
-            output.push_str("Output:\n");
-            for item in items {
-                if let Some(text) = item.as_str() {
-                    output.push_str(text);
-                    output.push('\n');
-                }
+    let items = response.get("output").and_then(Value::as_array);
+    let console_output = response
+        .get("consoleOutput")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty());
+    let has_return_value = response.get("value").is_some();
+    if items.is_some_and(|items| !items.is_empty()) || has_return_value || console_output.is_some()
+    {
+        output.push_str("Output:\n");
+    }
+    if let Some(items) = items {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                output.push_str(text);
+                output.push('\n');
             }
         }
     }
-    if response.get("value").is_some() {
+    if has_return_value {
         let value = &response["value"];
         let rendered = match value {
             Value::String(text) => text.clone(),
@@ -529,6 +536,16 @@ pub(crate) async fn execute(
         output.push_str("Return value:\n");
         output.push_str(&rendered);
         output.push('\n');
+    }
+    if let Some(lines) = console_output {
+        output.push_str("<console_output>\n");
+        for line in lines {
+            if let Some(line) = line.as_str() {
+                output.push_str(line);
+                output.push('\n');
+            }
+        }
+        output.push_str("</console_output>\n");
     }
     if !succeeded {
         let message = response
@@ -803,6 +820,7 @@ async function describeNamespace(name) {{
     return __discover("describeNamespace", [name]);
 }}
 const __output = [];
+const __consoleOutput = [];
 let __outputSize = 0;
 let __fatalOutputError;
 const __MAX_OUTPUT_CHARS = 16 * 1024;
@@ -822,11 +840,20 @@ function __render(value) {{
 function __emit(value) {{
     const rendered = __render(value);
     __outputSize += rendered.length;
-    if (__outputSize > __MAX_OUTPUT_CHARS || __output.length >= 128) {{
+    if (__outputSize > __MAX_OUTPUT_CHARS || __output.length + __consoleOutput.length >= 128) {{
         __fatalOutputError = "script output exceeded the 16 Ki character or 128 item limit";
         throw new RangeError(__fatalOutputError);
     }}
     __output.push(rendered);
+}}
+function __emitConsole(values) {{
+    const rendered = values.map(__render).join(" ");
+    __outputSize += rendered.length;
+    if (__outputSize > __MAX_OUTPUT_CHARS || __output.length + __consoleOutput.length >= 128) {{
+        __fatalOutputError = "script output exceeded the 16 Ki character or 128 item limit";
+        throw new RangeError(__fatalOutputError);
+    }}
+    __consoleOutput.push(rendered);
 }}
 const text = value => __emit(value);
 function image(value) {{
@@ -849,7 +876,7 @@ function image(value) {{
     __imageOutputSize += value.data.length;
 }}
 const console = Object.freeze(Object.fromEntries(
-    ["log", "info", "warn", "error", "debug"].map(level => [level, (...values) => __emit("[console] " + values.map(__render).join(" "))])
+    ["log", "info", "warn", "error", "debug"].map(level => [level, (...values) => __emitConsole(values)])
 ));
 const tools = Object.create(null);
 const ALL_TOOLS = [];
@@ -878,13 +905,13 @@ try {{
     __value = await __run(tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, text, image, console, store, load, exit);
 }} catch (error) {{
     if (error !== __exit) {{
-        return __jsonStringify({{ ok: false, output: __output, error: __render(error) }});
+        return __jsonStringify({{ ok: false, output: __output, consoleOutput: __consoleOutput, error: __render(error) }});
     }}
 }}
-if (__fatalOutputError) return __jsonStringify({{ ok: false, output: __output, error: __fatalOutputError }});
+if (__fatalOutputError) return __jsonStringify({{ ok: false, output: __output, consoleOutput: __consoleOutput, error: __fatalOutputError }});
 const __storeSet = Object.create(null);
 for (const [key, serialized] of __storeWrites) __storeSet[key] = __jsonParse(serialized);
-return __jsonStringify({{ ok: true, output: __output, imageOutput: __imageOutput, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
+return __jsonStringify({{ ok: true, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
 }})()"#,
         max_store_value_chars = MAX_STORE_VALUE_CHARS,
         max_store_total_chars = MAX_STORE_TOTAL_CHARS,

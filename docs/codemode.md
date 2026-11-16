@@ -14,10 +14,11 @@ return { bytes: source.length };
 
 `ALL_TOOLS` lists callable tools and their descriptions. Tool names that are
 not JavaScript identifiers are available with underscores, and the original
-name remains available with bracket syntax. `text(value)` and `console.log()`
-through `console.debug()` add visible output; `return value` adds a final value,
-and `exit()` ends a script successfully. Nested tool errors reject their
-promises, so JavaScript `try`/`catch` and `Promise.allSettled()` can handle them.
+name remains available with bracket syntax. `text(value)` adds visible output;
+`console.log()` through `console.debug()` are collected after text/return output
+in a `<console_output>` block. `return value` adds a final value, and `exit()`
+ends a script successfully. Nested tool errors reject their promises, so
+JavaScript `try`/`catch` and `Promise.allSettled()` can handle them.
 
 `store(key, value)` and `load(key)` keep JSON-compatible values between
 successful CodeMode calls in the same conversation. Keys must be strings;
