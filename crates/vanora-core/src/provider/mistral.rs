@@ -98,22 +98,17 @@ impl MistralProvider {
                 }
                 Message::UserWithImages { text, images } => {
                     if !supports_images {
-                        let mut content = Vec::with_capacity(
-                            usize::from(!text.is_empty()) + usize::from(!images.is_empty()),
-                        );
+                        let mut content = Vec::with_capacity(usize::from(!text.is_empty()));
                         if !text.is_empty() {
                             content.push(json!({"type": "text", "text": text}));
                         }
-                        if !images.is_empty() {
-                            // Pi replaces unsupported image blocks before converting the
-                            // remaining multimodal content into Mistral text chunks.
-                            content.push(json!({
-                                "type": "text",
-                                "text": "(image omitted: model does not support images)"
-                            }));
-                        }
                         if !content.is_empty() {
                             chat_messages.push(json!({"role": "user", "content": content}));
+                        } else if !images.is_empty() {
+                            chat_messages.push(json!({
+                                "role": "user",
+                                "content": "(image omitted: model does not support images)"
+                            }));
                         }
                         continue;
                     }
