@@ -27,7 +27,7 @@ use unicode_width::UnicodeWidthChar;
 use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, ModelConfig,
     PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId,
-    SessionStore, TodoState, TodoStatus,
+    SessionStore, ThinkingLevel, TodoState, TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -75,6 +75,10 @@ struct Args {
     #[arg(long)]
     api: Option<ProviderApi>,
 
+    /// Provider reasoning effort. `off` clears provider-configured reasoning.
+    #[arg(long, value_enum)]
+    thinking: Option<ThinkingArg>,
+
     /// Provider credential. Falls back to the provider-specific environment variables.
     #[arg(long)]
     api_key: Option<String>,
@@ -119,6 +123,32 @@ enum PermissionModeArg {
     #[default]
     Ask,
     ReadOnly,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum ThinkingArg {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingArg {
+    fn apply(self, options: &mut ProviderRequestOptions) {
+        options.reasoning = match self {
+            Self::Off => None,
+            Self::Minimal => Some(ThinkingLevel::Minimal),
+            Self::Low => Some(ThinkingLevel::Low),
+            Self::Medium => Some(ThinkingLevel::Medium),
+            Self::High => Some(ThinkingLevel::High),
+            Self::Xhigh => Some(ThinkingLevel::Xhigh),
+            Self::Max => Some(ThinkingLevel::Max),
+        };
+    }
 }
 
 impl From<PermissionModeArg> for PermissionMode {
@@ -1177,6 +1207,7 @@ async fn main() -> Result<()> {
             || args.google_cloud_project.is_some()
             || args.google_cloud_location.is_some()
             || args.api.is_some()
+            || args.thinking.is_some()
             || args.api_key.is_some()
             || args.resume.is_some()
         {
@@ -1289,7 +1320,10 @@ async fn main() -> Result<()> {
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
         let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
-        let request_options = auth.request_options;
+        let mut request_options = auth.request_options;
+        if let Some(thinking) = args.thinking {
+            thinking.apply(&mut request_options);
+        }
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
             provider: provider.clone(),

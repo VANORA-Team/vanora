@@ -20,9 +20,10 @@ use vanora_core::model_catalog::{
 };
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
-    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi, RunConfig,
-    SessionId, SessionStore, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
-    radius_gateway_models, radius_models_store_entry,
+    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
+    ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    fetch_radius_gateway_config, load_legacy_radius_gateway_config, radius_gateway_models,
+    radius_models_store_entry,
 };
 
 mod rpc;
@@ -31,6 +32,32 @@ mod rpc;
 enum RunMode {
     Json,
     Rpc,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum ThinkingArg {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingArg {
+    fn apply(self, options: &mut ProviderRequestOptions) {
+        options.reasoning = match self {
+            Self::Off => None,
+            Self::Minimal => Some(ThinkingLevel::Minimal),
+            Self::Low => Some(ThinkingLevel::Low),
+            Self::Medium => Some(ThinkingLevel::Medium),
+            Self::High => Some(ThinkingLevel::High),
+            Self::Xhigh => Some(ThinkingLevel::Xhigh),
+            Self::Max => Some(ThinkingLevel::Max),
+        };
+    }
 }
 
 #[derive(Clone, Debug, ClapArgs)]
@@ -58,6 +85,10 @@ struct RuntimeArgs {
     /// Native chat API to use when a provider exposes more than one.
     #[arg(long)]
     api: Option<ProviderApi>,
+
+    /// Provider reasoning effort. `off` clears provider-configured reasoning.
+    #[arg(long, value_enum)]
+    thinking: Option<ThinkingArg>,
 
     /// Side-effect permission policy (allow, ask, or read-only).
     #[arg(long, default_value = "ask")]
@@ -411,7 +442,10 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
-    let request_options = auth.request_options;
+    let mut request_options = auth.request_options;
+    if let Some(thinking) = args.thinking {
+        thinking.apply(&mut request_options);
+    }
     if provider.is_builtin() {
         refresh_runtime_model_catalog(
             provider.id(),
