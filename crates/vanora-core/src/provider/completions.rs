@@ -2337,6 +2337,7 @@ struct StreamedToolCall {
     index: Option<u64>,
     order: usize,
     id: String,
+    ids: Vec<String>,
     name: String,
     arguments: String,
     input: StreamedToolInput,
@@ -2374,12 +2375,14 @@ fn merge_tool_delta(
         });
 
     let by_index = index.and_then(|index| calls.iter().position(|call| call.index == Some(index)));
-    let by_id = id.and_then(|id| calls.iter().position(|call| call.id == id));
-    if let (Some(by_index), Some(by_id)) = (by_index, by_id)
-        && by_index != by_id
-    {
-        bail!("OpenAI Chat Completions tool call index and id refer to different calls");
-    }
+    // Pi resolves the stream index first, then records the supplied id as an
+    // alias for that block. Providers can mutate ids mid-stream, and the id
+    // map can consequently be reassigned when an index points at another call.
+    let by_id = id.and_then(|id| {
+        calls
+            .iter()
+            .rposition(|call| call.ids.iter().any(|candidate| candidate == id))
+    });
     let position = by_index
         .or(by_id)
         .or_else(|| (index.is_none() && id.is_none() && calls.len() == 1).then_some(0));
@@ -2395,6 +2398,7 @@ fn merge_tool_delta(
                 index,
                 order,
                 id: String::new(),
+                ids: Vec::new(),
                 name: name.to_owned(),
                 arguments: String::new(),
                 input: if is_custom {
@@ -2417,15 +2421,25 @@ fn merge_tool_delta(
         }
     };
 
+    if let Some(id) = id {
+        for (call_index, call) in calls.iter_mut().enumerate() {
+            if call_index != position {
+                call.ids.retain(|candidate| candidate != id);
+            }
+        }
+    }
+
     let call = &mut calls[position];
     if let Some(index) = index {
         call.index = Some(index);
     }
     if let Some(id) = id {
-        if !call.id.is_empty() && call.id != id {
-            bail!("OpenAI Chat Completions tool call id changed during streaming");
+        if call.id.is_empty() {
+            call.id = id.to_owned();
         }
-        call.id = id.to_owned();
+        if !call.ids.iter().any(|candidate| candidate == id) {
+            call.ids.push(id.to_owned());
+        }
     }
     if call.name.is_empty()
         && let Some(name) = name
