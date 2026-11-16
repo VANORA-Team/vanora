@@ -538,6 +538,7 @@ impl ProviderClient {
                 "max_tokens",
                 "tool_choice",
                 "reasoning",
+                "reasoning_summary",
                 "sampling_params",
                 "session_id",
             ],
