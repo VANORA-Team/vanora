@@ -876,6 +876,12 @@ async fn send_responses_request(
 }
 
 fn is_retryable_responses_response(response: &OpenAiResponsesResponse) -> bool {
+    // Pi retries only when the OpenAI SDK throws an HTTP API error. A 2xx
+    // response is returned by `.withResponse()` and never reaches the retry
+    // wrapper's catch path, even if an intermediary adds this header.
+    if (200..300).contains(&response.status()) {
+        return false;
+    }
     match response.header("x-should-retry").as_deref() {
         Some("true") => true,
         Some("false") => false,
