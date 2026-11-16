@@ -48,8 +48,8 @@ use crate::{
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, StandardUserAgent,
     ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
-        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
+        ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
     },
 };
 
@@ -1853,6 +1853,7 @@ fn codex_thinking_level_key(level: ThinkingLevel) -> &'static str {
 #[derive(Default)]
 struct CodexStreamAccumulator {
     text_by_index: BTreeMap<usize, String>,
+    content_by_index: BTreeMap<usize, PiAssistantContent>,
     message_output_indexes: BTreeSet<usize>,
     text_delta_indexes: BTreeSet<usize>,
     text_callback_indexes: BTreeSet<usize>,
@@ -1866,6 +1867,9 @@ struct CodexStreamAccumulator {
     cost_multiplier: Option<f64>,
     stop_reason: Option<String>,
     response_id: Option<String>,
+    response_model: Option<String>,
+    raw_stop_reason: Option<String>,
+    end_turn: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1898,11 +1902,16 @@ impl CodexStreamAccumulator {
     {
         match payload.get("type").and_then(Value::as_str) {
             Some("response.created") => {
-                self.response_id = payload
-                    .get("response")
-                    .and_then(|response| response.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                if let Some(response) = payload.get("response") {
+                    self.response_id = response
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.response_model = response
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
             }
             Some("response.output_item.added") => {
                 if let Some(item) = payload.get("item") {
@@ -1916,10 +1925,45 @@ impl CodexStreamAccumulator {
                             )?;
                         }
                         Some("message") => {
-                            self.message_output_indexes.insert(output_index(&payload)?);
+                            let index = output_index(&payload)?;
+                            self.message_output_indexes.insert(index);
+                            self.content_by_index.entry(index).or_insert_with(|| {
+                                PiAssistantContent::Text(PiTextContent {
+                                    text: String::new(),
+                                    text_signature: None,
+                                })
+                            });
+                        }
+                        Some("reasoning") => {
+                            let index = output_index(&payload)?;
+                            self.content_by_index.entry(index).or_insert_with(|| {
+                                PiAssistantContent::Thinking(PiThinkingContent {
+                                    thinking: String::new(),
+                                    thinking_signature: None,
+                                    redacted: None,
+                                })
+                            });
                         }
                         _ => {}
                     }
+                }
+            }
+            Some("response.reasoning_summary_text.delta")
+            | Some("response.reasoning_text.delta") => {
+                let index = output_index(&payload)?;
+                if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
+                    payload.get("delta").and_then(Value::as_str),
+                    self.content_by_index.get_mut(&index),
+                ) {
+                    block.thinking.push_str(delta);
+                }
+            }
+            Some("response.reasoning_summary_part.done") => {
+                let index = output_index(&payload)?;
+                if let Some(PiAssistantContent::Thinking(block)) =
+                    self.content_by_index.get_mut(&index)
+                {
+                    block.thinking.push_str("\n\n");
                 }
             }
             Some("response.function_call_arguments.delta") => {
@@ -2000,6 +2044,11 @@ impl CodexStreamAccumulator {
                         }
                         self.text_by_index.entry(index).or_default().push_str(delta);
                         self.text_delta_indexes.insert(index);
+                        if let Some(PiAssistantContent::Text(block)) =
+                            self.content_by_index.get_mut(&index)
+                        {
+                            block.text.push_str(delta);
+                        }
                         on_text(delta)?;
                     }
                 }
@@ -2010,14 +2059,14 @@ impl CodexStreamAccumulator {
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call" | "custom_tool_call") => {
                             let partial = self.partial_calls.remove(&index);
-                            self.calls.insert(
-                                index,
-                                response_tool_call(
-                                    item,
-                                    partial.as_ref(),
-                                    &self.grammar_tool_input_properties,
-                                )?,
-                            );
+                            let call = response_tool_call(
+                                item,
+                                partial.as_ref(),
+                                &self.grammar_tool_input_properties,
+                            )?;
+                            self.content_by_index
+                                .insert(index, super::openai::response_tool_content(&call, item));
+                            self.calls.insert(index, call);
                         }
                         Some("message") => {
                             let final_text = response_message_text(item);
@@ -2027,7 +2076,23 @@ impl CodexStreamAccumulator {
                             {
                                 on_text(&final_text)?;
                             }
-                            self.text_by_index.insert(index, final_text);
+                            self.text_by_index.insert(index, final_text.clone());
+                            self.content_by_index.insert(
+                                index,
+                                super::openai::response_text_content(item, final_text),
+                            );
+                        }
+                        Some("reasoning") => {
+                            let fallback = match self.content_by_index.get(&index) {
+                                Some(PiAssistantContent::Thinking(block)) => {
+                                    block.thinking.as_str()
+                                }
+                                _ => "",
+                            };
+                            self.content_by_index.insert(
+                                index,
+                                super::openai::response_thinking_content(item, fallback)?,
+                            );
                         }
                         _ => {}
                     }
@@ -2052,6 +2117,14 @@ impl CodexStreamAccumulator {
                     .get("incomplete_details")
                     .and_then(|details| details.get("reason"))
                     .and_then(Value::as_str);
+                if let Some(model) = response.get("model").and_then(Value::as_str) {
+                    self.response_model = Some(model.to_owned());
+                }
+                self.raw_stop_reason = super::openai::raw_responses_stop_reason(
+                    normalized_codex_status(status),
+                    incomplete_reason,
+                );
+                self.end_turn = response.get("end_turn").and_then(Value::as_bool);
                 let mapped_reason = map_terminal_stop_reason(status, incomplete_reason)?;
                 self.stop_reason = Some(
                     if mapped_reason == "stop"
@@ -2065,6 +2138,10 @@ impl CodexStreamAccumulator {
                 if let Some(id) = response.get("id").and_then(Value::as_str) {
                     self.response_id = Some(id.to_owned());
                 }
+                super::openai::backfill_response_reasoning_signatures(
+                    &mut self.content_by_index,
+                    response,
+                );
                 self.saw_terminal_response = true;
             }
             _ => {}
@@ -2095,6 +2172,10 @@ impl CodexStreamAccumulator {
             cost_multiplier: self.cost_multiplier,
             stop_reason: self.stop_reason,
             response_id: self.response_id,
+            content: self.content_by_index.into_values().collect(),
+            response_model: self.response_model,
+            raw_stop_reason: self.raw_stop_reason,
+            end_turn: self.end_turn,
             ..Completion::default()
         })
     }

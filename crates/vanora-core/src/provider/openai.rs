@@ -23,8 +23,8 @@ use crate::{
     StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
     make_strict_json_schema,
     model::{
-        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
     },
 };
 
@@ -352,12 +352,15 @@ impl OpenAiProvider {
         let mut text_delta_indexes = BTreeSet::<usize>::new();
         let mut active_text_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
+        let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut response_model = None;
+        let mut raw_stop_reason = None;
         let mut cost_multiplier = None;
 
         let mut event_stream = OpenAiResponsesSseReader::new(response);
@@ -372,11 +375,16 @@ impl OpenAiProvider {
             }
             match payload.get("type").and_then(Value::as_str) {
                 Some("response.created") => {
-                    response_id = payload
-                        .get("response")
-                        .and_then(|response| response.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    if let Some(response) = payload.get("response") {
+                        response_id = response
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        response_model = response
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
                 }
                 Some("response.output_item.added") => {
                     let Some(item) = payload.get("item") else {
@@ -390,7 +398,41 @@ impl OpenAiProvider {
                         let partial = partial_calls.entry(index).or_default();
                         merge_partial_tool_call(partial, item, &grammar_tool_input_properties)?;
                     } else if item.get("type").and_then(Value::as_str) == Some("message") {
-                        active_text_indexes.insert(event_index(&payload)?);
+                        let index = event_index(&payload)?;
+                        active_text_indexes.insert(index);
+                        content_by_index.entry(index).or_insert_with(|| {
+                            PiAssistantContent::Text(PiTextContent {
+                                text: String::new(),
+                                text_signature: None,
+                            })
+                        });
+                    } else if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                        let index = event_index(&payload)?;
+                        content_by_index.entry(index).or_insert_with(|| {
+                            PiAssistantContent::Thinking(PiThinkingContent {
+                                thinking: String::new(),
+                                thinking_signature: None,
+                                redacted: None,
+                            })
+                        });
+                    }
+                }
+                Some("response.reasoning_summary_text.delta")
+                | Some("response.reasoning_text.delta") => {
+                    let index = event_index(&payload)?;
+                    if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
+                        payload.get("delta").and_then(Value::as_str),
+                        content_by_index.get_mut(&index),
+                    ) {
+                        block.thinking.push_str(delta);
+                    }
+                }
+                Some("response.reasoning_summary_part.done") => {
+                    let index = event_index(&payload)?;
+                    if let Some(PiAssistantContent::Thinking(block)) =
+                        content_by_index.get_mut(&index)
+                    {
+                        block.thinking.push_str("\n\n");
                     }
                 }
                 Some("response.output_text.delta") | Some("response.refusal.delta") => {
@@ -401,6 +443,11 @@ impl OpenAiProvider {
                     {
                         text_by_index.entry(index).or_default().push_str(delta);
                         text_delta_indexes.insert(index);
+                        if let Some(PiAssistantContent::Text(block)) =
+                            content_by_index.get_mut(&index)
+                        {
+                            block.text.push_str(delta);
+                        }
                         on_text(delta)?;
                     }
                 }
@@ -480,6 +527,7 @@ impl OpenAiProvider {
                                     partial.as_ref(),
                                     &grammar_tool_input_properties,
                                 )?;
+                                content_by_index.insert(index, response_tool_content(&call, item));
                                 calls.insert(index, call);
                             }
                             Some("message") => {
@@ -487,12 +535,24 @@ impl OpenAiProvider {
                                 let final_text = response_message_text(item);
                                 set_final_text(
                                     index,
-                                    final_text,
+                                    final_text.clone(),
                                     &mut text_by_index,
                                     &text_delta_indexes,
                                     &mut finalized_text_indexes,
                                     on_text,
                                 )?;
+                                content_by_index
+                                    .insert(index, response_text_content(item, final_text));
+                            }
+                            Some("reasoning") => {
+                                let fallback = match content_by_index.get(&index) {
+                                    Some(PiAssistantContent::Thinking(block)) => {
+                                        block.thinking.as_str()
+                                    }
+                                    _ => "",
+                                };
+                                content_by_index
+                                    .insert(index, response_thinking_content(item, fallback)?);
                             }
                             _ => {}
                         }
@@ -504,6 +564,9 @@ impl OpenAiProvider {
                         .context("OpenAI terminal event is missing its response")?;
                     if let Some(id) = response.get("id").and_then(Value::as_str) {
                         response_id = Some(id.to_owned());
+                    }
+                    if let Some(model) = response.get("model").and_then(Value::as_str) {
+                        response_model = Some(model.to_owned());
                     }
                     cost_multiplier = openai_service_tier_cost_multiplier(
                         &self.model,
@@ -520,6 +583,7 @@ impl OpenAiProvider {
                         .get("incomplete_details")
                         .and_then(|details| details.get("reason"))
                         .and_then(Value::as_str);
+                    raw_stop_reason = raw_responses_stop_reason(status, incomplete_reason);
                     stop_reason = Some(match status {
                         None | Some("completed") => "stop".to_owned(),
                         Some("incomplete") if incomplete_reason == Some("max_output_tokens") => {
@@ -548,6 +612,7 @@ impl OpenAiProvider {
                     {
                         stop_reason = Some("toolUse".to_owned());
                     }
+                    backfill_response_reasoning_signatures(&mut content_by_index, response);
                     terminal = true;
                 }
                 Some("error") => {
@@ -606,6 +671,11 @@ impl OpenAiProvider {
             cost_multiplier,
             stop_reason,
             response_id,
+            content: content_by_index.into_values().collect(),
+            response_model,
+            raw_stop_reason,
+            // The public Responses adapter does not consume an explicit end_turn field.
+            end_turn: None,
             ..Completion::default()
         })
     }
@@ -1428,9 +1498,9 @@ fn response_tool_call(
     })
 }
 
-fn response_message_text(item: &Value) -> String {
+pub(super) fn response_message_text(item: &Value) -> String {
     // Message exposes one text string, so output/refusal blocks are flattened;
-    // message phase, annotations, and text signatures cannot be retained here.
+    // annotations are outside Pi's current assistant content contract.
     item.get("content")
         .and_then(Value::as_array)
         .into_iter()
@@ -1441,6 +1511,126 @@ fn response_message_text(item: &Value) -> String {
             _ => None,
         })
         .collect()
+}
+
+pub(super) fn response_text_content(item: &Value, text: String) -> PiAssistantContent {
+    PiAssistantContent::Text(PiTextContent {
+        text,
+        text_signature: response_text_signature(item),
+    })
+}
+
+pub(super) fn response_text_signature(item: &Value) -> Option<String> {
+    let id = item.get("id").and_then(Value::as_str)?;
+    let mut signature = format!("{{\"v\":1,\"id\":{}", serde_json::to_string(id).ok()?);
+    if let Some(phase @ ("commentary" | "final_answer")) = item.get("phase").and_then(Value::as_str)
+    {
+        signature.push_str(&format!(
+            ",\"phase\":{}",
+            serde_json::to_string(phase).ok()?
+        ));
+    }
+    signature.push('}');
+    Some(signature)
+}
+
+pub(super) fn response_thinking_content(
+    item: &Value,
+    fallback: &str,
+) -> Result<PiAssistantContent> {
+    let summary = response_item_text_list(item, "summary");
+    let content = response_item_text_list(item, "content");
+    let thinking = if !summary.is_empty() {
+        summary
+    } else if !content.is_empty() {
+        content
+    } else {
+        fallback.to_owned()
+    };
+    Ok(PiAssistantContent::Thinking(PiThinkingContent {
+        thinking,
+        thinking_signature: Some(
+            serde_json::to_string(item).context("serialize OpenAI Responses reasoning item")?,
+        ),
+        redacted: item.get("redacted").and_then(Value::as_bool),
+    }))
+}
+
+pub(super) fn response_tool_content(call: &ToolCall, item: &Value) -> PiAssistantContent {
+    PiAssistantContent::ToolCall(PiToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.input.as_object().cloned().unwrap_or_default(),
+        thought_signature: None,
+        namespace: item
+            .get("namespace")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        arguments_error: call.arguments_error.clone(),
+    })
+}
+
+pub(super) fn backfill_response_reasoning_signatures(
+    content: &mut BTreeMap<usize, PiAssistantContent>,
+    response: &Value,
+) {
+    let Some(output) = response.get("output").and_then(Value::as_array) else {
+        return;
+    };
+    for (index, item) in output.iter().enumerate() {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            continue;
+        }
+        let Some(encrypted_content) = item
+            .get("encrypted_content")
+            .filter(|value| !value.is_null())
+        else {
+            continue;
+        };
+        let Some(PiAssistantContent::Thinking(block)) = content.get_mut(&index) else {
+            continue;
+        };
+        let Some(signature) = block.thinking_signature.as_deref() else {
+            continue;
+        };
+        let Ok(mut stored_item) = serde_json::from_str::<Value>(signature) else {
+            continue;
+        };
+        let Some(stored_object) = stored_item.as_object_mut() else {
+            continue;
+        };
+        if stored_object
+            .get("encrypted_content")
+            .is_some_and(|value| !value.is_null())
+        {
+            continue;
+        }
+        stored_object.insert("encrypted_content".to_owned(), encrypted_content.clone());
+        if let Ok(signature) = serde_json::to_string(&stored_item) {
+            block.thinking_signature = Some(signature);
+        }
+    }
+}
+
+fn response_item_text_list(item: &Value, key: &str) -> String {
+    item.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(super) fn raw_responses_stop_reason(
+    status: Option<&str>,
+    incomplete_reason: Option<&str>,
+) -> Option<String> {
+    match (status, incomplete_reason) {
+        (Some(status), Some(reason)) => Some(format!("{status}.{reason}")),
+        (Some(status), None) => Some(status.to_owned()),
+        (None, _) => None,
+    }
 }
 
 fn set_final_text<F>(

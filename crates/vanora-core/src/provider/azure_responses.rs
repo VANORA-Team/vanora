@@ -27,8 +27,8 @@ use crate::{
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
-        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
+        ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
     },
 };
 
@@ -299,12 +299,15 @@ impl AzureOpenAiResponsesProvider {
         let mut active_text_indexes = BTreeSet::<usize>::new();
         let mut text_delta_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
+        let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut response_model = None;
+        let mut raw_stop_reason = None;
         let stream_result = async {
             let mut event_stream = AzureResponsesSseReader::new(response);
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -318,17 +321,29 @@ impl AzureOpenAiResponsesProvider {
                 }
                 match payload.get("type").and_then(Value::as_str) {
                     Some("response.created") => {
-                        response_id = payload
-                            .get("response")
-                            .and_then(|response| response.get("id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                        if let Some(response) = payload.get("response") {
+                            response_id = response
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            response_model = response
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                        }
                     }
                     Some("response.output_item.added") => {
                         if let Some(item) = payload.get("item") {
                             let output_type = item.get("type").and_then(Value::as_str);
                             if output_type == Some("message") {
-                                active_text_indexes.insert(event_index(&payload)?);
+                                let index = event_index(&payload)?;
+                                active_text_indexes.insert(index);
+                                content_by_index.entry(index).or_insert_with(|| {
+                                    PiAssistantContent::Text(PiTextContent {
+                                        text: String::new(),
+                                        text_signature: None,
+                                    })
+                                });
                             } else if matches!(
                                 output_type,
                                 Some("function_call" | "custom_tool_call")
@@ -339,7 +354,34 @@ impl AzureOpenAiResponsesProvider {
                                     item,
                                     &grammar_tool_input_properties,
                                 )?;
+                            } else if output_type == Some("reasoning") {
+                                let index = event_index(&payload)?;
+                                content_by_index.entry(index).or_insert_with(|| {
+                                    PiAssistantContent::Thinking(PiThinkingContent {
+                                        thinking: String::new(),
+                                        thinking_signature: None,
+                                        redacted: None,
+                                    })
+                                });
                             }
+                        }
+                    }
+                    Some("response.reasoning_summary_text.delta")
+                    | Some("response.reasoning_text.delta") => {
+                        let index = event_index(&payload)?;
+                        if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
+                            payload.get("delta").and_then(Value::as_str),
+                            content_by_index.get_mut(&index),
+                        ) {
+                            block.thinking.push_str(delta);
+                        }
+                    }
+                    Some("response.reasoning_summary_part.done") => {
+                        let index = event_index(&payload)?;
+                        if let Some(PiAssistantContent::Thinking(block)) =
+                            content_by_index.get_mut(&index)
+                        {
+                            block.thinking.push_str("\n\n");
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
@@ -352,6 +394,11 @@ impl AzureOpenAiResponsesProvider {
                         {
                             text_by_index.entry(index).or_default().push_str(delta);
                             text_delta_indexes.insert(index);
+                            if let Some(PiAssistantContent::Text(block)) =
+                                content_by_index.get_mut(&index)
+                            {
+                                block.text.push_str(delta);
+                            }
                             on_text(delta)?;
                         }
                     }
@@ -431,25 +478,44 @@ impl AzureOpenAiResponsesProvider {
                             match item.get("type").and_then(Value::as_str) {
                                 Some("function_call" | "custom_tool_call") => {
                                     let partial = partial_calls.remove(&index);
-                                    calls.insert(
+                                    let call = response_tool_call(
+                                        item,
+                                        partial.as_ref(),
+                                        &grammar_tool_input_properties,
+                                    )?;
+                                    content_by_index.insert(
                                         index,
-                                        response_tool_call(
-                                            item,
-                                            partial.as_ref(),
-                                            &grammar_tool_input_properties,
-                                        )?,
+                                        super::openai::response_tool_content(&call, item),
                                     );
+                                    calls.insert(index, call);
                                 }
                                 Some("message") => {
                                     active_text_indexes.remove(&index);
+                                    let final_text = response_message_text(item);
                                     set_final_text(
                                         index,
-                                        response_message_text(item),
+                                        final_text.clone(),
                                         &mut text_by_index,
                                         &text_delta_indexes,
                                         &mut finalized_text_indexes,
                                         on_text,
                                     )?;
+                                    content_by_index.insert(
+                                        index,
+                                        super::openai::response_text_content(item, final_text),
+                                    );
+                                }
+                                Some("reasoning") => {
+                                    let fallback = match content_by_index.get(&index) {
+                                        Some(PiAssistantContent::Thinking(block)) => {
+                                            block.thinking.as_str()
+                                        }
+                                        _ => "",
+                                    };
+                                    content_by_index.insert(
+                                        index,
+                                        super::openai::response_thinking_content(item, fallback)?,
+                                    );
                                 }
                                 _ => {}
                             }
@@ -462,6 +528,9 @@ impl AzureOpenAiResponsesProvider {
                         if let Some(id) = response.get("id").and_then(Value::as_str) {
                             response_id = Some(id.to_owned());
                         }
+                        if let Some(model) = response.get("model").and_then(Value::as_str) {
+                            response_model = Some(model.to_owned());
+                        }
                         if let Some(raw_usage) = response.get("usage") {
                             usage = Some(azure_responses_usage(raw_usage));
                         }
@@ -470,6 +539,8 @@ impl AzureOpenAiResponsesProvider {
                             .get("incomplete_details")
                             .and_then(|details| details.get("reason"))
                             .and_then(Value::as_str);
+                        raw_stop_reason =
+                            super::openai::raw_responses_stop_reason(status, incomplete_reason);
                         stop_reason = Some(match status {
                             None | Some("completed") => "stop".to_owned(),
                             Some("incomplete")
@@ -496,6 +567,10 @@ impl AzureOpenAiResponsesProvider {
                         {
                             stop_reason = Some("toolUse".to_owned());
                         }
+                        super::openai::backfill_response_reasoning_signatures(
+                            &mut content_by_index,
+                            response,
+                        );
                         terminal = true;
                     }
                     Some("response.failed") => {
@@ -557,6 +632,12 @@ impl AzureOpenAiResponsesProvider {
             cost_multiplier: None,
             stop_reason,
             response_id,
+            content: content_by_index.into_values().collect(),
+            response_model,
+            raw_stop_reason,
+            // The Azure Responses wrapper shares the public Responses contract;
+            // Pi does not read an explicit end_turn field from this API.
+            end_turn: None,
             ..Completion::default()
         })
     }
