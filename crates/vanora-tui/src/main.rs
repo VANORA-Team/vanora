@@ -10,6 +10,10 @@ use std::{
     io::{self, IsTerminal, Write},
     ops::Deref,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,11 +26,15 @@ use crossterm::{
         KeyModifiers,
     },
     execute, queue,
-    style::Print,
+    style::{Print, ResetColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinHandle, time};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
@@ -2162,7 +2170,20 @@ impl App {
     }
 }
 
-struct TerminalSession;
+struct TerminalSession {
+    restore: TerminalRestoreHandle,
+}
+
+#[derive(Clone)]
+struct TerminalRestoreHandle(Arc<AtomicBool>);
+
+impl TerminalRestoreHandle {
+    fn restore(&self) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            restore_terminal();
+        }
+    }
+}
 
 impl TerminalSession {
     fn enter() -> Result<Self> {
@@ -2172,19 +2193,122 @@ impl TerminalSession {
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
         if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste) {
-            let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
-            let _ = terminal::disable_raw_mode();
+            restore_terminal();
             return Err(error).context("enter alternate screen");
         }
-        Ok(Self)
+        Ok(Self {
+            restore: TerminalRestoreHandle(Arc::new(AtomicBool::new(false))),
+        })
+    }
+
+    fn restore_handle(&self) -> TerminalRestoreHandle {
+        self.restore.clone()
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        self.restore.restore();
+    }
+}
+
+fn restore_terminal() {
+    let mut stdout = io::stdout();
+    // Restore each terminal mode independently so one failed escape write does
+    // not prevent the remaining best-effort cleanup actions.
+    let _ = execute!(stdout, DisableBracketedPaste);
+    let _ = execute!(stdout, ResetColor);
+    let _ = execute!(stdout, Show);
+    let _ = execute!(stdout, LeaveAlternateScreen);
+    let _ = stdout.flush();
+    let _ = terminal::disable_raw_mode();
+}
+
+struct TerminationSignal {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    quit: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    ctrl_logoff: tokio::signal::windows::CtrlLogoff,
+    #[cfg(windows)]
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+impl TerminationSignal {
+    fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                interrupt:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                        .context("listen for SIGINT")?,
+                terminate:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .context("listen for SIGTERM")?,
+                hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    .context("listen for SIGHUP")?,
+                quit: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())
+                    .context("listen for SIGQUIT")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                Ok(Self {
+                    ctrl_c: tokio::signal::windows::ctrl_c().context("listen for Ctrl+C")?,
+                    ctrl_break: tokio::signal::windows::ctrl_break()
+                        .context("listen for Ctrl+Break")?,
+                    ctrl_close: tokio::signal::windows::ctrl_close()
+                        .context("listen for console close")?,
+                    ctrl_logoff: tokio::signal::windows::ctrl_logoff()
+                        .context("listen for logoff")?,
+                    ctrl_shutdown: tokio::signal::windows::ctrl_shutdown()
+                        .context("listen for system shutdown")?,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Self {})
+            }
+        }
+    }
+
+    async fn wait(mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => Ok(()),
+                _ = self.terminate.recv() => Ok(()),
+                _ = self.hangup.recv() => Ok(()),
+                _ = self.quit.recv() => Ok(()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = self.ctrl_c.recv() => Ok(()),
+                _ = self.ctrl_break.recv() => Ok(()),
+                _ = self.ctrl_close.recv() => Ok(()),
+                _ = self.ctrl_logoff.recv() => Ok(()),
+                _ = self.ctrl_shutdown.recv() => Ok(()),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            tokio::signal::ctrl_c().await.context("listen for Ctrl+C")
+        }
     }
 }
 
@@ -2414,7 +2538,15 @@ async fn main() -> Result<()> {
             resumed_transcript,
         )
     };
-    let _terminal = TerminalSession::enter()?;
+    let termination_signal = TerminationSignal::new()?;
+    let terminal = TerminalSession::enter()?;
+    let (termination_tx, mut termination_rx) = oneshot::channel();
+    let restore_terminal = terminal.restore_handle();
+    let termination_listener = tokio::spawn(async move {
+        let result = termination_signal.wait().await;
+        restore_terminal.restore();
+        let _ = termination_tx.send(result);
+    });
     let mut tabs = vec![initial_tab];
     if let Some(transcript) = resumed_transcript {
         tabs[0]
@@ -2676,6 +2808,10 @@ async fn main() -> Result<()> {
         }
 
         tokio::select! {
+            signal = &mut termination_rx => {
+                signal.context("termination signal listener stopped")??;
+                break;
+            }
             _ = ticker.tick() => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
@@ -2687,6 +2823,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Restore the user's terminal before waiting for background workers to
+    // settle; graceful shutdown may take longer than a single event-loop tick.
+    termination_listener.abort();
+    drop(terminal);
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
