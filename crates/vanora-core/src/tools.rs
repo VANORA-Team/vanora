@@ -346,9 +346,12 @@ async fn authorize(
 fn is_side_effecting(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "bash" | "edit" | "write" | "spawn_subagent" => true,
-        "process" => matches!(
+        // Treat only output inspection as read-only. Fail closed for missing
+        // or future action variants so adding a process operation cannot
+        // accidentally bypass the permission guard.
+        "process" => !matches!(
             call.input.get("action").and_then(Value::as_str),
-            Some("start" | "write" | "terminate")
+            Some("read")
         ),
         "subagent" => call.input.get("action").and_then(Value::as_str) != Some("list"),
         _ => false,
