@@ -1153,6 +1153,56 @@ impl App {
         self.prompt_history_draft = None;
     }
 
+    fn prompt_line_bounds(&self) -> (usize, usize) {
+        let chars = self.prompt.chars().collect::<Vec<_>>();
+        let cursor = self.cursor.min(chars.len());
+        let start = chars[..cursor]
+            .iter()
+            .rposition(|ch| *ch == '\n')
+            .map_or(0, |index| index + 1);
+        let end = chars[cursor..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map_or(chars.len(), |offset| cursor + offset);
+        (start, end)
+    }
+
+    fn move_prompt_cursor_to_line_start(&mut self) {
+        self.cursor = self.prompt_line_bounds().0;
+    }
+
+    fn move_prompt_cursor_to_line_end(&mut self) {
+        self.cursor = self.prompt_line_bounds().1;
+    }
+
+    fn move_prompt_cursor_vertical(&mut self, direction: i8) -> bool {
+        let chars = self.prompt.chars().collect::<Vec<_>>();
+        let (start, end) = self.prompt_line_bounds();
+        let column = self.cursor.saturating_sub(start);
+        if direction < 0 {
+            if start == 0 {
+                return false;
+            }
+            let previous_end = start - 1;
+            let previous_start = chars[..previous_end]
+                .iter()
+                .rposition(|ch| *ch == '\n')
+                .map_or(0, |index| index + 1);
+            self.cursor = previous_start + column.min(previous_end - previous_start);
+        } else {
+            if end >= chars.len() {
+                return false;
+            }
+            let next_start = end + 1;
+            let next_end = chars[next_start..]
+                .iter()
+                .position(|ch| *ch == '\n')
+                .map_or(chars.len(), |offset| next_start + offset);
+            self.cursor = next_start + column.min(next_end - next_start);
+        }
+        true
+    }
+
     fn insert_char(&mut self, ch: char) {
         self.exit_prompt_history_browsing();
         let byte = self
@@ -1713,10 +1763,13 @@ async fn main() -> Result<()> {
                                     },
                                 ))) =>
                 {
-                    for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    for ch in text.chars() {
                         if tabs[active_tab].app.state == RunState::Editing {
-                            tabs[active_tab].app.insert_char(ch);
-                        } else {
+                            if ch == '\n' || !ch.is_control() {
+                                tabs[active_tab].app.insert_char(ch);
+                            }
+                        } else if !ch.is_control() {
                             tabs[active_tab].app.insert_interaction_char(ch);
                         }
                     }
@@ -3728,6 +3781,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
 
     match app.state {
         RunState::Editing => match key.code {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                app.insert_char('\n');
+                Action::None
+            }
             KeyCode::Enter => {
                 let prompt = app.prompt.trim().to_owned();
                 if prompt.is_empty() {
@@ -3741,6 +3798,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 app.exit_prompt_history_browsing();
                 app.prompt.clear();
                 app.cursor = 0;
+                Action::None
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.insert_char('\n');
                 Action::None
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3764,26 +3825,39 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 Action::None
             }
             KeyCode::Home => {
-                app.cursor = 0;
+                app.move_prompt_cursor_to_line_start();
                 Action::None
             }
             KeyCode::End => {
-                app.cursor = app.prompt.chars().count();
+                app.move_prompt_cursor_to_line_end();
                 Action::None
             }
             KeyCode::Up => {
-                if app.prompt_history_index.is_some() || app.prompt.is_empty() || app.cursor == 0 {
-                    app.navigate_prompt_history(-1);
+                let (line_start, _) = app.prompt_line_bounds();
+                if line_start == 0 {
+                    if app.prompt_history_index.is_some()
+                        || app.prompt.is_empty()
+                        || app.cursor == 0
+                    {
+                        app.navigate_prompt_history(-1);
+                    } else {
+                        app.move_prompt_cursor_to_line_start();
+                    }
                 } else {
-                    app.cursor = 0;
+                    app.move_prompt_cursor_vertical(-1);
                 }
                 Action::None
             }
             KeyCode::Down => {
-                if app.prompt_history_index.is_some() {
-                    app.navigate_prompt_history(1);
+                let (_, line_end) = app.prompt_line_bounds();
+                if line_end == app.prompt.chars().count() {
+                    if app.prompt_history_index.is_some() {
+                        app.navigate_prompt_history(1);
+                    } else {
+                        app.move_prompt_cursor_to_line_end();
+                    }
                 } else {
-                    app.cursor = app.prompt.chars().count();
+                    app.move_prompt_cursor_vertical(1);
                 }
                 Action::None
             }
@@ -4148,7 +4222,20 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
-    let status_row = safe_height.saturating_sub(2);
+    let editing_prompt =
+        app.state == RunState::Editing && app.access_panel.is_none() && !app.is_view_only();
+    let input_label_width = display_width("> ");
+    let input_width = safe_width.saturating_sub(input_label_width).max(1);
+    let prompt_layout =
+        editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, input_width));
+    let max_input_rows = (usize::from(safe_height) / 3)
+        .max(1)
+        .min(usize::from(safe_height).saturating_sub(5).max(1));
+    let input_rows = prompt_layout
+        .as_ref()
+        .map_or(1, |layout| layout.lines.len().min(max_input_rows));
+    let input_start_row = usize::from(safe_height).saturating_sub(input_rows);
+    let status_row = input_start_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let api = app
         .api_label
@@ -4178,7 +4265,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
 
     if app.show_progress_details {
         let panel_lines = render_progress_panel(app);
-        let available_rows = usize::from(status_row).saturating_sub(transcript_start + 2);
+        let available_rows = status_row.saturating_sub(transcript_start + 2);
         let visible_lines = panel_lines.len().min(available_rows);
         for (index, line) in panel_lines.iter().take(visible_lines).enumerate() {
             queue!(
@@ -4191,7 +4278,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             )?;
         }
         transcript_start += visible_lines;
-        if visible_lines > 0 && transcript_start < usize::from(status_row) {
+        if visible_lines > 0 && transcript_start < status_row {
             queue!(
                 stdout,
                 MoveTo(0, transcript_start.min(usize::from(u16::MAX)) as u16),
@@ -4200,9 +4287,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             transcript_start += 1;
         }
     }
-    let output_rows = usize::from(status_row)
-        .saturating_sub(transcript_start)
-        .max(1);
+    let output_rows = status_row.saturating_sub(transcript_start).max(1);
 
     let mut display_text = app
         .access_panel
@@ -4284,16 +4369,19 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
+    let editor_hint = if app.state == RunState::Editing {
+        " · ↑/↓ history · Shift+Enter/Ctrl+J newline"
+    } else {
+        ""
+    };
     let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
         format!("{} · view-only · Ctrl+G access", app.status)
     } else if app.provider_label == "Remote server" {
-        format!("{} · Ctrl+G access", app.status)
-    } else if app.state == RunState::Editing {
-        format!("{} · ↑/↓ history", app.status)
+        format!("{}{editor_hint} · Ctrl+G access", app.status)
     } else {
-        app.status.clone()
+        format!("{}{editor_hint}", app.status)
     };
     let status = if pending_other_tabs.is_empty() {
         format!(" {}", app_status)
@@ -4306,13 +4394,24 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     };
     queue!(
         stdout,
-        MoveTo(0, status_row),
+        MoveTo(0, status_row.min(usize::from(u16::MAX)) as u16),
         Clear(ClearType::CurrentLine),
         Print(clip_width(&status, safe_width))
     )?;
 
-    let input_row = safe_height.saturating_sub(1);
-    queue!(stdout, MoveTo(0, input_row), Clear(ClearType::CurrentLine))?;
+    let input_row = input_start_row.min(usize::from(u16::MAX)) as u16;
+    for row in 0..input_rows {
+        queue!(
+            stdout,
+            MoveTo(
+                0,
+                input_start_row
+                    .saturating_add(row)
+                    .min(usize::from(u16::MAX)) as u16
+            ),
+            Clear(ClearType::CurrentLine)
+        )?;
+    }
     if let Some(panel) = &app.access_panel {
         queue!(
             stdout,
@@ -4328,22 +4427,56 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     } else {
         match app.state {
             RunState::Editing => {
-                let label = "> ";
-                let input_width = safe_width.saturating_sub(display_width(label)).max(1);
-                let input = sanitize_single_line(&app.prompt);
-                let (visible, cursor_col) = visible_input(&input, app.cursor, input_width);
-                queue!(
-                    stdout,
-                    MoveTo(0, input_row),
-                    Print(label),
-                    Print(visible),
-                    MoveTo(
-                        display_width(label)
-                            .saturating_add(cursor_col)
-                            .min(safe_width.saturating_sub(1)) as u16,
-                        input_row
-                    )
-                )?;
+                if let Some(layout) = &prompt_layout {
+                    let scroll = layout
+                        .cursor_row
+                        .saturating_sub(input_rows.saturating_sub(1));
+                    for visible_row in 0..input_rows {
+                        let line_index = scroll + visible_row;
+                        let Some(line) = layout.lines.get(line_index) else {
+                            break;
+                        };
+                        let label = if line_index == 0 {
+                            "> "
+                        } else if visible_row == 0 && scroll > 0 {
+                            "↑ "
+                        } else {
+                            "  "
+                        };
+                        queue!(
+                            stdout,
+                            MoveTo(
+                                0,
+                                input_start_row
+                                    .saturating_add(visible_row)
+                                    .min(usize::from(u16::MAX))
+                                    as u16
+                            ),
+                            Print(label),
+                            Print(sanitize_single_line(line))
+                        )?;
+                    }
+                    let cursor_row = layout.cursor_row.saturating_sub(scroll);
+                    let cursor_label = if layout.cursor_row == 0 {
+                        display_width("> ")
+                    } else if cursor_row == 0 && scroll > 0 {
+                        display_width("↑ ")
+                    } else {
+                        display_width("  ")
+                    };
+                    queue!(
+                        stdout,
+                        MoveTo(
+                            cursor_label
+                                .saturating_add(layout.cursor_column)
+                                .min(safe_width.saturating_sub(1))
+                                as u16,
+                            input_start_row
+                                .saturating_add(cursor_row)
+                                .min(usize::from(u16::MAX)) as u16
+                        )
+                    )?;
+                }
             }
             RunState::AwaitingInteraction => {
                 match app.current_interaction().map(UiInteractionRequest::kind) {
@@ -4407,6 +4540,56 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         wrapped.push(line);
     }
     wrapped
+}
+
+struct PromptLayout {
+    lines: Vec<String>,
+    cursor_row: usize,
+    cursor_column: usize,
+}
+
+fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayout {
+    let width = width.max(1);
+    let chars = prompt.chars().collect::<Vec<_>>();
+    let cursor = cursor.min(chars.len());
+    let mut lines = vec![String::new()];
+    let mut line_width = 0usize;
+    let mut cursor_position = None;
+
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch == '\n' {
+            if index == cursor {
+                cursor_position = Some((lines.len() - 1, line_width));
+            }
+            lines.push(String::new());
+            line_width = 0;
+            continue;
+        }
+
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if line_width > 0 && line_width.saturating_add(char_width) > width {
+            lines.push(String::new());
+            line_width = 0;
+        }
+        if index == cursor {
+            cursor_position = Some((lines.len() - 1, line_width));
+        }
+        lines
+            .last_mut()
+            .expect("prompt layout has an input line")
+            .push(ch);
+        line_width = line_width.saturating_add(char_width);
+    }
+
+    if cursor == chars.len() {
+        cursor_position = Some((lines.len() - 1, line_width));
+    }
+    let (cursor_row, cursor_column) = cursor_position.unwrap_or((0, 0));
+    PromptLayout {
+        lines,
+        cursor_row,
+        cursor_column,
+    }
 }
 
 fn visible_input(input: &str, cursor: usize, width: usize) -> (String, usize) {
