@@ -18,7 +18,10 @@ use crate::{
     ProviderCallContext, ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderResponseBody,
     ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
-    model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
+    model::{
+        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
+        ToolCall, ToolSpec, parse_tool_call_arguments,
+    },
     model_catalog::{ModelRecord, find_model},
 };
 
@@ -27,6 +30,11 @@ use super::request::apply_on_payload_hook;
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
 const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
+const MISTRAL_CONTEXT_SAFETY_TOKENS: u64 = 4096;
+const MISTRAL_CONTEXT_SAFETY_PERCENT: u64 = 15;
+const MISTRAL_CONTEXT_SAFETY_DENOMINATOR: u64 = 100;
+const MISTRAL_MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32768;
+const MISTRAL_ESTIMATED_IMAGE_CHARS: u64 = 4800;
 
 pub(crate) struct MistralProvider {
     pub client: Client,
@@ -69,6 +77,14 @@ impl MistralProvider {
                 .iter()
                 .any(|modality| modality == "image")
         });
+        // Pi's simple-stream adapter defaults maxTokens to the model's catalog
+        // limit, then leaves context room for the request and a safety margin.
+        let request_max_tokens = options
+            .max_tokens
+            .map(u64::from)
+            .or_else(|| model_record.as_ref().map(|model| model.max_output_tokens));
+        let context_tokens =
+            request_max_tokens.map(|_| estimate_mistral_context_tokens(messages, system));
         let messages = transform_mistral_transcript(messages);
         let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
@@ -83,24 +99,15 @@ impl MistralProvider {
                 }
                 Message::UserWithImages { text, images } => {
                     if !supports_images {
-                        let mut content = Vec::with_capacity(
-                            usize::from(!text.is_empty()) + usize::from(!images.is_empty()),
-                        );
                         if !text.is_empty() {
-                            content.push(json!({"type": "text", "text": text}));
-                        }
-                        if !images.is_empty() {
-                            // Pi first downgrades unsupported image blocks to text, then emits
-                            // the resulting multimodal message as an array of text chunks.
-                            content.push(json!({
-                                "type": "text",
-                                "text": "(image omitted: model does not support images)"
-                            }));
-                        }
-                        if !content.is_empty() {
                             chat_messages.push(json!({
                                 "role": "user",
-                                "content": content
+                                "content": [{"type": "text", "text": text}]
+                            }));
+                        } else if !images.is_empty() {
+                            chat_messages.push(json!({
+                                "role": "user",
+                                "content": "(image omitted: model does not support images)"
                             }));
                         }
                         continue;
@@ -194,8 +201,16 @@ impl MistralProvider {
                 .map(Value::Number)
                 .unwrap_or(Value::Null);
         }
-        if let Some(max_tokens) = options.max_tokens {
-            request["maxTokens"] = json!(max_tokens);
+        if let Some(max_tokens) = request_max_tokens {
+            let context_window = model_record
+                .as_ref()
+                .map(|model| model.context_window)
+                .unwrap_or_default();
+            request["maxTokens"] = json!(clamp_mistral_max_tokens(
+                max_tokens,
+                context_tokens.unwrap_or_default(),
+                context_window
+            ));
         }
         if let Some(tool_choice) = options.tool_choice.as_ref() {
             request["toolChoice"] = mistral_tool_choice(tool_choice);
@@ -274,6 +289,7 @@ impl MistralProvider {
 
         let mut text = String::new();
         let mut tool_calls = Vec::<StreamedToolCall>::new();
+        let mut content_order = Vec::<MistralContentBlock>::new();
         let mut finish_reason: Option<String> = None;
         // pi-ai initializes every assistant response with a zeroed usage
         // record, even when the provider omits usage from the stream.
@@ -324,11 +340,18 @@ impl MistralProvider {
             };
             if let Some(content) = delta.get("content") {
                 match content {
-                    Value::String(fragment) => push_text(fragment, &mut text, on_text)?,
+                    Value::String(fragment) => {
+                        append_mistral_text(fragment, &mut text, &mut content_order, on_text)?
+                    }
                     Value::Array(chunks) => {
                         for chunk in chunks {
                             if let Some(fragment) = chunk.as_str() {
-                                push_text(fragment, &mut text, on_text)?;
+                                append_mistral_text(
+                                    fragment,
+                                    &mut text,
+                                    &mut content_order,
+                                    on_text,
+                                )?;
                                 continue;
                             }
                             match chunk.get("type").and_then(Value::as_str) {
@@ -336,12 +359,29 @@ impl MistralProvider {
                                     if let Some(fragment) =
                                         chunk.get("text").and_then(Value::as_str)
                                     {
-                                        push_text(fragment, &mut text, on_text)?;
+                                        append_mistral_text(
+                                            fragment,
+                                            &mut text,
+                                            &mut content_order,
+                                            on_text,
+                                        )?;
                                     }
                                 }
-                                // Thinking content has no representation in the
-                                // current Completion type; retain the visible
-                                // response text and ignore these private blocks.
+                                Some("thinking") => {
+                                    if let Some(thinking) =
+                                        chunk.get("thinking").and_then(Value::as_array)
+                                    {
+                                        let mut fragment = String::new();
+                                        for part in thinking {
+                                            if let Some(text) =
+                                                part.get("text").and_then(Value::as_str)
+                                            {
+                                                fragment.push_str(text);
+                                            }
+                                        }
+                                        append_mistral_thinking(&fragment, &mut content_order);
+                                    }
+                                }
                                 None | Some(_) => {}
                             }
                         }
@@ -353,7 +393,11 @@ impl MistralProvider {
 
             if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tool_delta in deltas {
+                    let call_count = tool_calls.len();
                     merge_tool_delta(&mut tool_calls, tool_delta)?;
+                    if tool_calls.len() > call_count {
+                        content_order.push(MistralContentBlock::ToolCall(call_count));
+                    }
                 }
             }
         }
@@ -368,26 +412,61 @@ impl MistralProvider {
             bail!("Request was aborted");
         }
 
-        let stop_reason = match finish_reason.as_deref() {
-            Some("stop") => "stop",
-            Some("length" | "model_length") => "length",
-            Some("tool_calls") => "toolUse",
-            Some("error") => bail!("Provider stopped with: error (server error)"),
-            Some(reason) => bail!("Provider stopped with: {reason}"),
-            None => bail!("Mistral stream ended without a finish reason"),
+        let (stop_reason, error_message) = match finish_reason.as_deref() {
+            Some("stop") => ("stop", None),
+            Some("length" | "model_length") => ("length", None),
+            Some("tool_calls") => ("toolUse", None),
+            Some("error") => (
+                "error",
+                Some("Provider stopped with: error (server error)".to_owned()),
+            ),
+            Some(reason) => ("error", Some(format!("Provider stopped with: {reason}"))),
+            None => (
+                "error",
+                Some("Mistral stream ended without a finish reason".to_owned()),
+            ),
         };
 
         let tool_calls = tool_calls
             .into_iter()
             .map(StreamedToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
+        let content = content_order
+            .into_iter()
+            .filter_map(|block| match block {
+                MistralContentBlock::Text(text) => Some(PiAssistantContent::Text(PiTextContent {
+                    text,
+                    text_signature: None,
+                })),
+                MistralContentBlock::Thinking(thinking) => {
+                    Some(PiAssistantContent::Thinking(PiThinkingContent {
+                        thinking,
+                        thinking_signature: None,
+                        redacted: None,
+                    }))
+                }
+                MistralContentBlock::ToolCall(index) => tool_calls.get(index).map(|call| {
+                    PiAssistantContent::ToolCall(PiToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.input.as_object().cloned().unwrap_or_default(),
+                        thought_signature: None,
+                        namespace: None,
+                        arguments_error: call.arguments_error.clone(),
+                    })
+                }),
+            })
+            .collect();
         Ok(Completion {
             text,
             tool_calls,
+            content,
             usage,
             cost_multiplier: None,
             stop_reason: Some(stop_reason.to_owned()),
             response_id,
+            raw_stop_reason: finish_reason,
+            error_message,
             ..Completion::default()
         })
     }
@@ -1075,6 +1154,98 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     })
 }
 
+fn estimate_mistral_context_tokens(messages: &[Message], system: &str) -> u64 {
+    let last_usage = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| match message {
+            Message::Assistant {
+                usage: Some(usage),
+                stop_reason,
+                ..
+            } if !matches!(stop_reason.as_deref(), Some("error" | "aborted")) => {
+                let tokens = if usage.total_tokens > 0 {
+                    usage.total_tokens
+                } else {
+                    usage
+                        .input_tokens
+                        .saturating_add(usage.output_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens)
+                };
+                (tokens > 0).then_some((index, tokens))
+            }
+            _ => None,
+        });
+
+    if let Some((index, tokens)) = last_usage {
+        return messages[index + 1..].iter().fold(tokens, |total, message| {
+            total.saturating_add(estimate_mistral_message_tokens(message))
+        });
+    }
+
+    messages
+        .iter()
+        .fold(estimate_mistral_text_tokens(system), |total, message| {
+            total.saturating_add(estimate_mistral_message_tokens(message))
+        })
+}
+
+fn estimate_mistral_message_tokens(message: &Message) -> u64 {
+    let chars = match message {
+        Message::User(content) => ecmascript_string_length(content),
+        Message::UserWithImages { text, images } => ecmascript_string_length(text)
+            .saturating_add((images.len() as u64).saturating_mul(MISTRAL_ESTIMATED_IMAGE_CHARS)),
+        Message::Assistant {
+            text, tool_calls, ..
+        } => tool_calls
+            .iter()
+            .fold(ecmascript_string_length(text), |total, call| {
+                total
+                    .saturating_add(ecmascript_string_length(&call.name))
+                    .saturating_add(ecmascript_string_length(&mistral_tool_arguments(
+                        &call.input,
+                    )))
+            }),
+        Message::ToolResult { content, .. } => ecmascript_string_length(content),
+    };
+    estimate_mistral_text_tokens_from_chars(chars)
+}
+
+fn estimate_mistral_text_tokens(text: &str) -> u64 {
+    estimate_mistral_text_tokens_from_chars(ecmascript_string_length(text))
+}
+
+fn estimate_mistral_text_tokens_from_chars(chars: u64) -> u64 {
+    // Pi estimates ceil(chars / 3.5) tokens.
+    chars.saturating_mul(2).saturating_add(6) / 7
+}
+
+fn ecmascript_string_length(text: &str) -> u64 {
+    text.encode_utf16().count() as u64
+}
+
+fn clamp_mistral_max_tokens(max_tokens: u64, context_tokens: u64, context_window: u64) -> u64 {
+    if context_window == 0 {
+        return max_tokens.max(1);
+    }
+
+    let ratio_margin = context_tokens
+        .saturating_mul(MISTRAL_CONTEXT_SAFETY_PERCENT)
+        .saturating_add(MISTRAL_CONTEXT_SAFETY_DENOMINATOR - 1)
+        / MISTRAL_CONTEXT_SAFETY_DENOMINATOR;
+    let margin = MISTRAL_CONTEXT_SAFETY_TOKENS.max(ratio_margin);
+    let mut room = context_window.saturating_sub(context_tokens.saturating_add(margin));
+    if room < MISTRAL_MIN_OUTPUT_WITH_RATIO_MARGIN {
+        room = MISTRAL_MIN_OUTPUT_WITH_RATIO_MARGIN.min(
+            context_window
+                .saturating_sub(context_tokens.saturating_add(MISTRAL_CONTEXT_SAFETY_TOKENS)),
+        );
+    }
+    max_tokens.min(room.max(1))
+}
+
 fn mistral_endpoint(base_url: &str) -> Result<reqwest::Url> {
     let mut base = reqwest::Url::parse(base_url)
         .with_context(|| format!("invalid Mistral base URL: {base_url}"))?;
@@ -1107,6 +1278,42 @@ where
     }
     text.push_str(fragment);
     on_text(fragment)
+}
+
+enum MistralContentBlock {
+    Text(String),
+    Thinking(String),
+    ToolCall(usize),
+}
+
+fn append_mistral_text<F>(
+    fragment: &str,
+    text: &mut String,
+    content: &mut Vec<MistralContentBlock>,
+    on_text: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    if fragment.is_empty() {
+        return Ok(());
+    }
+    push_text(fragment, text, on_text)?;
+    match content.last_mut() {
+        Some(MistralContentBlock::Text(current)) => current.push_str(fragment),
+        _ => content.push(MistralContentBlock::Text(fragment.to_owned())),
+    }
+    Ok(())
+}
+
+fn append_mistral_thinking(fragment: &str, content: &mut Vec<MistralContentBlock>) {
+    if fragment.is_empty() {
+        return;
+    }
+    match content.last_mut() {
+        Some(MistralContentBlock::Thinking(current)) => current.push_str(fragment),
+        _ => content.push(MistralContentBlock::Thinking(fragment.to_owned())),
+    }
 }
 
 fn tool_result_text(content: &str, is_error: bool) -> String {
