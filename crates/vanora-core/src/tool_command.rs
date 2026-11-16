@@ -26,6 +26,7 @@ use crate::tool_fs::ToolPath;
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 32;
 const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
+const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Boxed future used to keep ToolCommandExecutor object-safe.
 pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -310,7 +311,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
             let session = self.get_session(id).await?;
-            {
+            timeout(PROCESS_WRITE_TIMEOUT, async {
                 let mut stdin = session.stdin.lock().await;
                 let stdin = stdin
                     .as_mut()
@@ -320,7 +321,15 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .await
                     .context("write to command session standard input")?;
                 stdin.flush().await.context("flush command session input")?;
-            }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "writing to command session timed out after {} seconds; input may have been partially delivered",
+                    PROCESS_WRITE_TIMEOUT.as_secs()
+                )
+            })??;
             Ok(snapshot(id, &session).await)
         })
     }

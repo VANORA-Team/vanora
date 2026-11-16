@@ -103,14 +103,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "process".to_owned(),
-            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
                     "command": {"type": "string", "description": "Shell command to start."},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
-                    "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter."},
+                    "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."}
                 },
                 "required": ["action"],
