@@ -124,7 +124,7 @@ impl MistralProvider {
                     text, tool_calls, ..
                 } => {
                     let mut content_parts = Vec::new();
-                    if !text.trim().is_empty() {
+                    if !text.trim_matches(is_ecmascript_whitespace).is_empty() {
                         content_parts.push(json!({"type": "text", "text": text}));
                     }
                     if content_parts.is_empty() && tool_calls.is_empty() {
@@ -259,7 +259,10 @@ impl MistralProvider {
         let mut response = response;
         if !(200..300).contains(&metadata.status) {
             let body = response.read_all_body().await?;
-            let body = truncate_chars(body.trim(), MAX_MISTRAL_ERROR_BODY_CHARS);
+            let body = truncate_chars(
+                body.trim_matches(is_ecmascript_whitespace),
+                MAX_MISTRAL_ERROR_BODY_CHARS,
+            );
             if body.is_empty() {
                 let detail = reqwest::StatusCode::from_u16(metadata.status)
                     .ok()
@@ -288,7 +291,7 @@ impl MistralProvider {
         let mut response_id = None;
         let mut event_stream = MistralSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
-            if event.trim() == "[DONE]" {
+            if event.trim_matches(is_ecmascript_whitespace) == "[DONE]" {
                 break;
             }
             let payload: Value = serde_json::from_str(&event)?;
@@ -575,7 +578,7 @@ fn mistral_function_tool(tool: &ToolSpec) -> Result<Value> {
             }
         })),
         Err(error) => bail!(
-            "Tool {:?} requires JSON-schema constrained sampling, but {error}",
+            "Tool \"{}\" requires JSON-schema constrained sampling, but {error}.",
             tool.name
         ),
     }
@@ -898,10 +901,35 @@ fn mistral_frame_data(frame: &str) -> Option<String> {
     let data = frame
         .split(['\r', '\n'])
         .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim_start)
+        .map(|line| line.trim_start_matches(is_ecmascript_whitespace))
         .collect::<Vec<_>>();
     let data = data.join("\n");
-    (!data.trim().is_empty()).then(|| data.trim().to_owned())
+    (!data.trim_matches(is_ecmascript_whitespace).is_empty())
+        .then(|| data.trim_matches(is_ecmascript_whitespace).to_owned())
+}
+
+/// Pi uses JavaScript `String.trim`/`trimStart` when converting Mistral input.
+/// Rust's `char::is_whitespace` includes U+0085 and excludes U+FEFF.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 /// Apply the transcript repair rules from pi-ai's `transformMessages` that fit
@@ -1081,7 +1109,7 @@ where
 }
 
 fn tool_result_text(content: &str, is_error: bool) -> String {
-    let trimmed = content.trim();
+    let trimmed = content.trim_matches(is_ecmascript_whitespace);
     let prefix = if is_error { "[tool error] " } else { "" };
     if trimmed.is_empty() {
         format!("{prefix}(no tool output)")
