@@ -89,11 +89,11 @@ pub(crate) struct BackgroundSubagentResult {
 struct BackgroundSubagentTask {
     cancellation: CancellationToken,
     state: watch::Sender<BackgroundSubagentSnapshot>,
-    abort_handle: Option<tokio::task::AbortHandle>,
 }
 
 /// Session-local task registry. Spawned tasks own only their cancellation and
-/// state handles, so dropping the session can cancel every outstanding job.
+/// state handles, so dropping the session can request cancellation for every
+/// outstanding job.
 pub(crate) struct BackgroundSubagentManager {
     tasks: Mutex<BTreeMap<String, BackgroundSubagentTask>>,
     namespace: String,
@@ -162,7 +162,6 @@ impl BackgroundSubagentManager {
                 BackgroundSubagentTask {
                     cancellation: cancellation.clone(),
                     state: state.clone(),
-                    abort_handle: None,
                 },
             );
         }
@@ -170,7 +169,7 @@ impl BackgroundSubagentManager {
         let task_state = state;
         let task_cancel = cancellation.clone();
         let task_id_for_task = task_id.clone();
-        let task = runtime.spawn(async move {
+        drop(runtime.spawn(async move {
             let execution = AssertUnwindSafe(job(task_cancel.clone()))
                 .catch_unwind()
                 .await;
@@ -219,12 +218,7 @@ impl BackgroundSubagentManager {
                 },
             };
             task_state.send_replace(snapshot);
-        });
-        let abort_handle = task.abort_handle();
-        drop(task);
-        if let Some(task) = lock(&self.tasks).get_mut(&task_id) {
-            task.abort_handle = Some(abort_handle);
-        }
+        }));
 
         Ok(task_id)
     }
@@ -300,13 +294,13 @@ impl BackgroundSubagentManager {
         }
     }
 
+    /// Ask all outstanding jobs to stop through their cancellation tokens.
+    /// Do not force-abort them here: child request and process cleanup must be
+    /// allowed to observe cancellation and run before each job settles.
     pub(crate) fn cancel_all(&self) {
         let mut tasks = lock(&self.tasks);
         for task in tasks.values() {
             task.cancellation.cancel();
-            if let Some(abort_handle) = &task.abort_handle {
-                abort_handle.abort();
-            }
             task.state.send_if_modified(|snapshot| {
                 if snapshot.status.is_terminal() {
                     false
