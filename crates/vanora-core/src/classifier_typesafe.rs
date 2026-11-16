@@ -294,13 +294,16 @@ fn make_payload(
 
     let mut payload = Map::new();
     payload.insert("model".to_owned(), Value::String(model.id.clone()));
-    payload.insert("questions".to_owned(), wire_questions(&context.questions)?);
+    let questions = wire_questions(&context.questions)?;
     let state = js_order_classifier_value(Value::Object(context.state.clone()));
+    // Pi builds `{ model, ...{ state, questions, imageField? } }`; keep that order for hooks and JSON output.
     if context.images.is_empty() {
         payload.insert("state".to_owned(), state);
+        payload.insert("questions".to_owned(), questions);
         return Ok((Value::Object(payload), false));
     }
 
+    let mut trailing_field = None;
     match image_input {
         ClassifierImageInput::Assets => {
             let mut assets = Map::new();
@@ -320,7 +323,7 @@ fn make_payload(
             }
             image_refs.push(state);
             payload.insert("state".to_owned(), Value::Array(image_refs));
-            payload.insert("assets".to_owned(), Value::Object(assets));
+            trailing_field = Some(("assets", Value::Object(assets)));
         }
         ClassifierImageInput::Images => {
             if context.images.len() > 4 {
@@ -342,7 +345,7 @@ fn make_payload(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             payload.insert("state".to_owned(), state);
-            payload.insert("images".to_owned(), Value::Array(images));
+            trailing_field = Some(("images", Value::Array(images)));
         }
         ClassifierImageInput::StateImageUrls => {
             let mut state_parts = Vec::with_capacity(context.images.len() + 1);
@@ -356,6 +359,10 @@ fn make_payload(
             state_parts.push(state);
             payload.insert("state".to_owned(), Value::Array(state_parts));
         }
+    }
+    payload.insert("questions".to_owned(), questions);
+    if let Some((key, value)) = trailing_field {
+        payload.insert(key.to_owned(), value);
     }
 
     Ok((Value::Object(payload), send_image_opt_in_header))
