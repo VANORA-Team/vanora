@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, ImageContent,
+    AgentEvent, AgentQueueHandle, AgentSession, ImageContent, InteractionIdAllocator,
     InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, PromptBehavior, SessionForkPosition,
     SessionReadHandle, SessionReadSnapshot, parse_image_contents,
@@ -186,6 +186,8 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     spawn_input_reader(input_sender);
+    // Keep IDs unique across prompts so a delayed reply cannot target a newer request.
+    let interaction_ids = InteractionIdAllocator::new();
 
     loop {
         match input_receiver.recv().await {
@@ -207,7 +209,9 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     };
                     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
                     let (interaction_client, interaction_receiver) =
-                        vanora_core::InteractionClient::channel();
+                        vanora_core::InteractionClient::channel_with_allocator(
+                            interaction_ids.clone(),
+                        );
                     agent.set_interaction_client(interaction_client);
                     spawn_interaction_writer(
                         interaction_receiver,
