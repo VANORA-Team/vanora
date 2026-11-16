@@ -279,8 +279,7 @@ fn anthropic_thread_fallback(status: u16, body: &str) -> Option<AnthropicThreadF
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or(body);
-    (status == 400 && message.to_ascii_lowercase().contains("thread"))
-        .then_some(AnthropicThreadFallback::Disable)
+    (status == 400 && message.contains("thread")).then_some(AnthropicThreadFallback::Disable)
 }
 
 fn anthropic_reply_message(completion: &Completion, is_oauth_token: bool) -> Option<Value> {
