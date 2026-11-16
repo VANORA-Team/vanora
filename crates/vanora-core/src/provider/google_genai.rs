@@ -708,6 +708,28 @@ pub(super) async fn send_google_request(
         for (name, value) in model_headers {
             headers.insert(name.clone(), value.clone());
         }
+        // Pi's OpenCode provider wrapper adds this routing header to every
+        // API adapter before dispatch, including Google Generative AI.
+        // Caller header keys suppress the wrapper default case-insensitively;
+        // caller values are still applied below and take precedence.
+        let has_opencode_session_override = options.headers.as_ref().is_some_and(|overrides| {
+            overrides
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+        });
+        if matches!(self.provider.as_str(), "opencode" | "opencode-go")
+            && !has_opencode_session_override
+            && let Some(session_id) = options
+                .session_id
+                .as_deref()
+                .filter(|session_id| !session_id.is_empty())
+        {
+            headers.insert(
+                HeaderName::from_static("x-opencode-session"),
+                HeaderValue::from_str(session_id)
+                    .context("invalid OpenCode session header value")?,
+            );
+        }
         if let Some(request_headers) = &options.headers {
             for (name, value) in request_headers {
                 let name = HeaderName::from_bytes(name.as_bytes())
