@@ -11,11 +11,11 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, ImageContent,
-    InteractionIdAllocator, InteractionKind as CoreInteractionKind, InteractionReceiver,
-    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    PromptBehavior, QueueMode, RetryControlHandle, SessionForkPosition, SessionReadHandle,
-    SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
+    ImageContent, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
+    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
+    ManualCompactionResult, PromptBehavior, QueueMode, RetryControlHandle, SessionForkPosition,
+    SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
@@ -253,6 +253,7 @@ fn respond_new_session(
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
+    let bash_control = agent.bash_control_handle();
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
@@ -283,6 +284,28 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         break;
                     }
                     session_reader = agent.session_read_handle();
+                } else if let RpcCommand::Bash {
+                    id,
+                    command,
+                    exclude_from_context,
+                } = command
+                {
+                    let eof = run_bash(
+                        agent,
+                        &queue,
+                        &output,
+                        id,
+                        command,
+                        exclude_from_context,
+                        session_reader.as_ref(),
+                        &bash_control,
+                        &mut input_receiver,
+                    )
+                    .await?;
+                    session_reader = agent.session_read_handle();
+                    if eof {
+                        break;
+                    }
                 } else if let RpcCommand::Prompt {
                     id,
                     message,
@@ -368,6 +391,115 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
     Ok(())
 }
 
+async fn run_bash(
+    agent: &mut AgentSession,
+    queue: &AgentQueueHandle,
+    output: &Output,
+    id: Option<String>,
+    command: String,
+    exclude_from_context: bool,
+    session_reader: Option<&SessionReadHandle>,
+    bash_control: &BashControlHandle,
+    input: &mut mpsc::UnboundedReceiver<InputRecord>,
+) -> Result<bool> {
+    let command_id = id.clone();
+    let event_command = command.clone();
+    let mut event_mapper = PiJsonEventMapper::default();
+    let mut sink = |event: AgentEvent| -> Result<()> {
+        for value in event_mapper.map(event)? {
+            write_record(output, &RpcOutputRecord::Event(value))?;
+        }
+        Ok(())
+    };
+    let mut on_output = |chunk: &str| -> Result<()> {
+        let mut event = json!({
+            "type": "bash_execution_update",
+            "command": event_command.clone(),
+            "output": chunk,
+        });
+        if let Some(id) = &command_id {
+            event["id"] = json!(id);
+        }
+        write_record(output, &RpcOutputRecord::Event(event))
+    };
+
+    let (result, eof) = {
+        let bash_future =
+            agent.execute_bash_rpc(&command, exclude_from_context, &mut on_output, &mut sink);
+        tokio::pin!(bash_future);
+        let mut eof = false;
+        let result = loop {
+            if eof {
+                break bash_future.await;
+            }
+            tokio::select! {
+                biased;
+                result = &mut bash_future => break result,
+                record = input.recv() => {
+                    match record {
+                        Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
+                        Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id }))) => {
+                            bash_control.abort_bash();
+                            write_response(output, RpcResponse::success(id, "abort_bash", None))?;
+                        }
+                        Some(InputRecord::Record(RpcInputRecord::Command(command @ (
+                            RpcCommand::GetState { .. }
+                            | RpcCommand::GetMessages { .. }
+                            | RpcCommand::GetForkMessages { .. }
+                            | RpcCommand::GetEntries { .. }
+                            | RpcCommand::GetTree { .. }
+                            | RpcCommand::GetLastAssistantText { .. }
+                            | RpcCommand::GetSessionStats { .. }
+                        )))) => {
+                            let response = session_read_response(
+                                &command,
+                                session_reader,
+                                Some(&queue.snapshot()),
+                            ).expect("matched session read command");
+                            write_response(output, response)?;
+                        }
+                        Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                            write_failure(
+                                output,
+                                command.id().map(str::to_owned),
+                                command.command_name(),
+                                "cannot modify the session while direct bash is running; retry after it settles",
+                            )?;
+                        }
+                        Some(InputRecord::ParseError(error)) => write_failure(
+                            output,
+                            None,
+                            "parse",
+                            format!("failed to parse command: {error}"),
+                        )?,
+                        Some(InputRecord::ReadError(error)) => {
+                            write_failure(output, None, "input", format!("could not read stdin: {error}"))?;
+                            bash_control.abort_bash();
+                            eof = true;
+                        }
+                        Some(InputRecord::Eof) | None => {
+                            bash_control.abort_bash();
+                            eof = true;
+                        }
+                    }
+                }
+            }
+        };
+        (result, eof)
+    };
+
+    drop(on_output);
+    drop(sink);
+    match result {
+        Ok(result) => write_response(
+            output,
+            RpcResponse::success(id, "bash", Some(serde_json::to_value(result)?)),
+        )?,
+        Err(error) => write_failure(output, id, "bash", format!("{error:#}"))?,
+    }
+    Ok(eof)
+}
+
 async fn run_compact(
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
@@ -402,6 +534,9 @@ async fn run_compact(
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortRetry { id }))) => {
                         write_response(output, RpcResponse::success(id, "abort_retry", None))?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id }))) => {
+                        write_response(output, RpcResponse::success(id, "abort_bash", None))?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(command @ (
                         RpcCommand::GetState { .. }
@@ -579,6 +714,10 @@ async fn handle_idle_command(
         RpcCommand::AbortRetry { id } => {
             agent.retry_control_handle().abort_retry();
             write_response(output, RpcResponse::success(id, "abort_retry", None))
+        }
+        RpcCommand::AbortBash { id } => {
+            agent.bash_control_handle().abort_bash();
+            write_response(output, RpcResponse::success(id, "abort_bash", None))
         }
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session)
@@ -851,6 +990,9 @@ fn handle_running_command(
             retry_control.abort_retry();
             write_response(output, RpcResponse::success(id, "abort_retry", None))
         }
+        RpcCommand::AbortBash { id } => {
+            write_response(output, RpcResponse::success(id, "abort_bash", None))
+        }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             write_response(
@@ -893,6 +1035,12 @@ fn handle_running_command(
             id,
             "set_auto_retry",
             "cannot set auto retry while the session is running; retry after it settles",
+        ),
+        RpcCommand::Bash { id, .. } => write_failure(
+            output,
+            id,
+            "bash",
+            "cannot execute direct bash while the session is running; retry after it settles",
         ),
         RpcCommand::Compact { id, .. } => write_failure(
             output,

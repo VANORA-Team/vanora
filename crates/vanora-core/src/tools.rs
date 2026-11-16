@@ -18,9 +18,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    AgentScope, CancellationToken, ConstrainedSampling, GoalState, InteractionClient,
-    InteractionKind, InteractionResponse, PermissionDecision, PermissionMode, StrictSampling,
-    SubagentConfig, TodoState,
+    AgentScope, BashExecutionResult, CancellationToken, ConstrainedSampling, GoalState,
+    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
+    StrictSampling, SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
@@ -30,8 +30,8 @@ use crate::{
     },
     subagents::{SubagentDefinition, discover_agents},
     tool_command::{
-        ToolCommandExecutor, ToolCommandRequest, ToolCommandSessionSnapshot,
-        ToolCommandSessionStart, ToolCommandSessionStatus,
+        ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
+        ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
     tool_fs::ToolWorkspace,
 };
@@ -2665,6 +2665,155 @@ async fn run_shell(
         combined.push_str("(no output)");
     }
     Ok(combined)
+}
+
+/// Run a user-requested RPC bash command, streaming every observed output
+/// chunk to the client while retaining a Pi-sized tail in session context.
+pub(crate) async fn run_rpc_bash<F>(
+    command: &str,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    on_output: &mut F,
+) -> Result<BashExecutionResult>
+where
+    F: FnMut(&str) -> Result<()> + Send,
+{
+    let working_directory = executor.working_directory(root).await?;
+    let mut output = BashOutputAccumulator::default();
+    let mut decoder = LossyUtf8Stream::default();
+    let execution = {
+        let mut stream_output = |bytes: &[u8]| -> Result<()> {
+            let decoded = decoder.push(bytes);
+            output.push(&decoded);
+            if !decoded.is_empty() {
+                on_output(&decoded)?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = executor.execute_combined_stream(
+                ToolCommandRequest {
+                    command: command.to_owned(),
+                    working_directory,
+                    timeout: BASH_TIMEOUT,
+                },
+                &mut stream_output as &mut ToolCommandOutputCallback<'_>,
+            ) => Some(result),
+        }
+    };
+    let final_chunk = decoder.finish();
+    output.push(&final_chunk);
+    if !final_chunk.is_empty() {
+        on_output(&final_chunk)?;
+    }
+
+    let (exit_code, cancelled) = match execution {
+        None => (None, true),
+        Some(Ok(exit_code)) => (exit_code, false),
+        Some(Err(error)) => return Err(error),
+    };
+    let (output, truncated) = output.finish();
+    Ok(BashExecutionResult {
+        output,
+        exit_code,
+        cancelled,
+        truncated,
+        // All output chunks are delivered over the RPC stream, so Vanora does
+        // not create a temporary full-output file.
+        full_output_path: None,
+    })
+}
+
+#[derive(Default)]
+struct BashOutputAccumulator {
+    tail: String,
+    total_bytes: u64,
+    newlines: u64,
+    ends_with_newline: bool,
+}
+
+impl BashOutputAccumulator {
+    fn push(&mut self, text: &str) {
+        self.total_bytes = self.total_bytes.saturating_add(text.len() as u64);
+        self.newlines = self
+            .newlines
+            .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64);
+        if !text.is_empty() {
+            self.ends_with_newline = text.ends_with('\n');
+        }
+        self.tail.push_str(text);
+        if self.tail.len() > MAX_BASH_OUTPUT_BYTES {
+            let mut remove = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
+            while !self.tail.is_char_boundary(remove) {
+                remove += 1;
+            }
+            self.tail.drain(..remove);
+        }
+    }
+
+    fn finish(self) -> (String, bool) {
+        let total_lines = if self.total_bytes == 0 {
+            0
+        } else if self.ends_with_newline {
+            self.newlines
+        } else {
+            self.newlines.saturating_add(1)
+        };
+        let (tail, tail_truncated) = truncate_bash_tail(&self.tail);
+        (
+            tail,
+            self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
+                || total_lines > MAX_BASH_OUTPUT_LINES as u64
+                || tail_truncated.truncated,
+        )
+    }
+}
+
+#[derive(Default)]
+struct LossyUtf8Stream {
+    pending: Vec<u8>,
+}
+
+impl LossyUtf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut output = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    output.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        output.push_str(
+                            std::str::from_utf8(&self.pending[..valid])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    if let Some(invalid_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        self.pending.drain(..valid + invalid_len);
+                    } else {
+                        self.pending.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn finish(&mut self) -> String {
+        let output = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        output
+    }
 }
 
 async fn run_process(

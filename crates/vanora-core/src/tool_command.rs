@@ -30,6 +30,9 @@ const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
 /// Boxed future used to keep ToolCommandExecutor object-safe.
 pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
+/// Synchronous callback for output observed from a running command.
+pub type ToolCommandOutputCallback<'a> = dyn FnMut(&[u8]) -> Result<()> + Send + 'a;
+
 /// One shell command and the executor-local working directory it should use.
 #[derive(Clone, Debug)]
 pub struct ToolCommandRequest {
@@ -101,6 +104,22 @@ pub trait ToolCommandExecutor: Send + Sync {
             let mut output = self.execute(request).await?;
             output.stdout.append(&mut output.stderr);
             Ok((output.stdout, output.exit_code))
+        })
+    }
+
+    /// Execute a command and report observed combined-output chunks as they
+    /// arrive. Executors without streaming support emit the completed output
+    /// once before returning. Output is delivered only through the callback so
+    /// implementations can avoid retaining an unbounded second copy.
+    fn execute_combined_stream<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+        on_output: &'a mut ToolCommandOutputCallback<'a>,
+    ) -> ToolCommandFuture<'a, Option<i32>> {
+        Box::pin(async move {
+            let (output, exit_code) = self.execute_combined(request).await?;
+            on_output(&output)?;
+            Ok(exit_code)
         })
     }
 
@@ -189,6 +208,19 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .context("combined shell output was not captured")?,
                 output.status.code(),
             ))
+        })
+    }
+
+    fn execute_combined_stream<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+        on_output: &'a mut ToolCommandOutputCallback<'a>,
+    ) -> ToolCommandFuture<'a, Option<i32>> {
+        Box::pin(async move {
+            let output =
+                execute_local_command_stream(request, OutputCapture::StreamOnly, Some(on_output))
+                    .await?;
+            Ok(output.status.code())
         })
     }
 
@@ -516,11 +548,20 @@ struct CollectedChildOutput {
 enum OutputCapture {
     Separate,
     Combined,
+    StreamOnly,
 }
 
 async fn execute_local_command(
     request: ToolCommandRequest,
     capture: OutputCapture,
+) -> Result<CollectedChildOutput> {
+    execute_local_command_stream(request, capture, None).await
+}
+
+async fn execute_local_command_stream<'a>(
+    request: ToolCommandRequest,
+    capture: OutputCapture,
+    on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
 ) -> Result<CollectedChildOutput> {
     let mut command = shell_command(&request.command);
     command
@@ -531,14 +572,17 @@ async fn execute_local_command(
         .kill_on_drop(true);
     let mut child = command.spawn().context("start shell command")?;
     let mut termination_guard = ChildTerminationGuard::new(child.id());
-    let output = timeout(request.timeout, collect_child_output(&mut child, capture))
-        .await
-        .with_context(|| {
-            format!(
-                "shell command exceeded the {} second timeout",
-                request.timeout.as_secs()
-            )
-        })??;
+    let output = timeout(
+        request.timeout,
+        collect_child_output(&mut child, capture, on_output),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "shell command exceeded the {} second timeout",
+            request.timeout.as_secs()
+        )
+    })??;
     // Match Pi's bash lifecycle: after the shell exits, a 100 ms quiet window
     // ends collection even if a deliberately backgrounded child still holds a
     // pipe. Successful completion leaves that child running; timeout or
@@ -547,9 +591,10 @@ async fn execute_local_command(
     Ok(output)
 }
 
-async fn collect_child_output(
+async fn collect_child_output<'a>(
     child: &mut Child,
     capture: OutputCapture,
+    mut on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
 ) -> Result<CollectedChildOutput> {
     let mut stdout_reader = child
         .stdout
@@ -567,6 +612,7 @@ async fn collect_child_output(
     let mut combined = match capture {
         OutputCapture::Separate => None,
         OutputCapture::Combined => Some(Vec::new()),
+        OutputCapture::StreamOnly => None,
     };
     let mut stdout_buffer = [0_u8; 8192];
     let mut stderr_buffer = [0_u8; 8192];
@@ -590,12 +636,16 @@ async fn collect_child_output(
                     Ok(0) => stdout_open = false,
                     Ok(read) => {
                         let bytes = &stdout_buffer[..read];
+                        if let Some(on_output) = on_output.as_deref_mut() {
+                            on_output(bytes)?;
+                        }
                         match capture {
                             OutputCapture::Separate => stdout.extend_from_slice(bytes),
                             OutputCapture::Combined => combined
                                 .as_mut()
                                 .expect("combined mode allocates a merged output buffer")
                                 .extend_from_slice(bytes),
+                            OutputCapture::StreamOnly => {}
                         }
                         if status.is_some() {
                             output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
@@ -609,12 +659,16 @@ async fn collect_child_output(
                     Ok(0) => stderr_open = false,
                     Ok(read) => {
                         let bytes = &stderr_buffer[..read];
+                        if let Some(on_output) = on_output.as_deref_mut() {
+                            on_output(bytes)?;
+                        }
                         match capture {
                             OutputCapture::Separate => stderr.extend_from_slice(bytes),
                             OutputCapture::Combined => combined
                                 .as_mut()
                                 .expect("combined mode allocates a merged output buffer")
                                 .extend_from_slice(bytes),
+                            OutputCapture::StreamOnly => {}
                         }
                         if status.is_some() {
                             output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);

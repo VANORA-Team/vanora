@@ -59,6 +59,10 @@ pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
 /// Cancel a pending automatic retry without aborting the current prompt.
 pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
+/// Execute a user-requested shell command and stream its output.
+pub const COMMAND_BASH: &str = "bash";
+/// Abort a running direct bash command.
+pub const COMMAND_ABORT_BASH: &str = "abort_bash";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -162,6 +166,21 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    Bash {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        command: String,
+        #[serde(
+            default,
+            rename = "excludeFromContext",
+            skip_serializing_if = "is_false"
+        )]
+        exclude_from_context: bool,
+    },
+    AbortBash {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -248,6 +267,8 @@ impl RpcCommand {
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
             | Self::AbortRetry { id }
+            | Self::Bash { id, .. }
+            | Self::AbortBash { id }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -277,6 +298,8 @@ impl RpcCommand {
             Self::SetAutoCompaction { .. } => COMMAND_SET_AUTO_COMPACTION,
             Self::SetAutoRetry { .. } => COMMAND_SET_AUTO_RETRY,
             Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
+            Self::Bash { .. } => COMMAND_BASH,
+            Self::AbortBash { .. } => COMMAND_ABORT_BASH,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -425,6 +448,10 @@ pub struct RpcSessionState {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Result data for `get_messages`. Message values remain opaque to avoid

@@ -212,6 +212,8 @@ The command records are:
 
 - `prompt`, `steer`, `follow_up`, `abort`, and `clear_queue` for running and
   controlling work;
+- `bash` to run one direct shell command while the session is idle, and
+  `abort_bash` to stop that command;
 - `new_session` for replacing the session attached to this connection;
 - `fork` and `clone` for creating a separate branch session;
 - `get_state`, `get_messages`, `get_fork_messages`, `get_entries`, `get_tree`,
@@ -242,6 +244,17 @@ gets a new `runId` when it starts. RPC request IDs only need to correlate
 requests and responses on their connection; use `runId` for attribution across
 clients. The `agent_end` event marks the end of one agent pass; use
 `session_settled` to detect that the queue is idle.
+
+The `bash` command accepts `command` and optional `excludeFromContext` fields.
+It emits `bash_execution_update` records as stdout and stderr arrive, then
+returns `output`, `exitCode`, `cancelled`, and `truncated`. Its result is added
+to the session conversation; set `excludeFromContext` to `true` to keep that
+result in history while excluding it from the next model request. Vanora keeps
+a bounded output tail in the result and context, while the event stream carries
+the complete output; it does not create a temporary full-output file. A
+read-only history or state command can run while Bash is active. Other session
+mutations must wait until Bash settles. `abort_bash` is a no-op when no direct
+Bash command is running.
 
 The TUI displays events from every client on the shared session. It uses
 `runId` to update a local prompt's lifecycle state; if a runtime event arrives

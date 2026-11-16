@@ -28,6 +28,7 @@ pub mod tools;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
@@ -90,8 +91,8 @@ pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
-    ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
-    ToolCommandSessionStatus,
+    ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
+    ToolCommandSessionStart, ToolCommandSessionStatus,
 };
 pub use tool_fs::{
     LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath,
@@ -489,6 +490,48 @@ impl RetryControlHandle {
         if let Some(token) = token {
             token.cancel();
         }
+    }
+}
+
+/// Cloneable control for aborting a direct RPC bash command.
+#[derive(Clone, Default)]
+pub struct BashControlHandle(Arc<Mutex<Option<CancellationToken>>>);
+
+impl BashControlHandle {
+    fn begin_bash(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.clone());
+        token
+    }
+
+    fn clear_bash(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Abort the currently running direct bash command, if there is one.
+    pub fn abort_bash(&self) {
+        let token = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
+
+struct BashControlGuard(BashControlHandle);
+
+impl Drop for BashControlGuard {
+    fn drop(&mut self) {
+        self.0.clear_bash();
     }
 }
 
@@ -1272,7 +1315,7 @@ impl CancellationToken {
         *self.cancelled.borrow()
     }
 
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let mut receiver = self.cancelled.subscribe();
         loop {
             if *receiver.borrow_and_update() {
@@ -1289,6 +1332,19 @@ impl Default for CancellationToken {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Output returned by a direct headless RPC bash command.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BashExecutionResult {
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_output_path: Option<String>,
 }
 
 /// A headless conversation runtime. Frontends own presentation and send prompts
@@ -1315,6 +1371,7 @@ pub struct AgentSession {
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
     retry_control: RetryControlHandle,
+    bash_control: BashControlHandle,
     queue: AgentQueueHandle,
     mcp: mcp::McpClientManager,
 }
@@ -1838,6 +1895,7 @@ impl AgentSession {
             auto_compaction_enabled: true,
             auto_retry_enabled: true,
             retry_control: RetryControlHandle::default(),
+            bash_control: BashControlHandle::default(),
             queue: AgentQueueHandle::new(),
             mcp,
         })
@@ -2309,6 +2367,84 @@ impl AgentSession {
     /// Return cloneable control for cancelling a pending retry delay.
     pub fn retry_control_handle(&self) -> RetryControlHandle {
         self.retry_control.clone()
+    }
+
+    /// Return cloneable control for aborting a currently running direct RPC
+    /// bash command.
+    pub fn bash_control_handle(&self) -> BashControlHandle {
+        self.bash_control.clone()
+    }
+
+    /// Execute one direct RPC bash command, persist its result in the active
+    /// conversation, and stream output chunks to the caller.
+    pub async fn execute_bash_rpc<F, E>(
+        &mut self,
+        command: &str,
+        exclude_from_context: bool,
+        on_output: &mut F,
+        sink: &mut E,
+    ) -> Result<BashExecutionResult>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+        E: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot execute direct bash while the agent is running");
+        }
+        let cancellation = self.bash_control.begin_bash();
+        let _guard = BashControlGuard(self.bash_control.clone());
+        self.queue.start(cancellation.clone())?;
+        let _queue_guard = QueueRunGuard(self.queue.clone());
+        let result = tools::run_rpc_bash(
+            command,
+            &self.tool_dir,
+            self.command_executor.as_ref(),
+            &cancellation,
+            on_output,
+        )
+        .await?;
+
+        let context_output = if result.output.is_empty() {
+            "(no output)"
+        } else {
+            &result.output
+        };
+        let message = model::Message::User(format!("Ran `{command}`\n```\n{context_output}\n```"));
+        let message_index = self.messages.len();
+        let persisted_entry = if let Some(persistence) = self.persistence.as_ref() {
+            Some(persistence.store.append(
+                persistence.id,
+                "message",
+                serde_json::to_value(&message)?,
+            )?)
+        } else {
+            None
+        };
+        self.messages.push(message.clone());
+        if exclude_from_context {
+            if let (Some(persistence), Some(entry)) =
+                (self.persistence.as_ref(), persisted_entry.as_ref())
+            {
+                persistence.store.append(
+                    persistence.id,
+                    "context_edit",
+                    serde_json::json!({
+                        "excludeEntryIds": [entry.id.to_string()],
+                        "reason": "rpc_bash_excluded",
+                    }),
+                )?;
+            }
+            self.retry_excluded_messages.insert(message_index);
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        sink(AgentEvent::MessageEnd {
+            message: message.pi_event_value(timestamp)?,
+        })?;
+        Ok(result)
     }
 
     /// Attach a frontend that can answer `ask` and permission requests.
