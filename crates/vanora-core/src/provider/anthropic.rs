@@ -1515,14 +1515,12 @@ fn prompt_cache_control(compat: Option<&Value>, options: &ProviderRequestOptions
     let retention = options.cache_retention.unwrap_or_else(|| {
         let vanora_retention = provider_env_value(options, "VANORA_CACHE_RETENTION");
         let pi_retention = provider_env_value(options, "PI_CACHE_RETENTION");
-        if vanora_retention.as_deref() == Some("none") {
-            CacheRetention::None
-        } else if vanora_retention.as_deref() == Some("long")
-            || pi_retention.as_deref() == Some("long")
-        {
-            CacheRetention::Long
-        } else {
-            CacheRetention::Short
+        match vanora_retention.as_deref() {
+            Some("none") => CacheRetention::None,
+            Some("long") => CacheRetention::Long,
+            Some(_) => CacheRetention::Short,
+            None if pi_retention.as_deref() == Some("long") => CacheRetention::Long,
+            None => CacheRetention::Short,
         }
     });
     if retention == CacheRetention::None {
