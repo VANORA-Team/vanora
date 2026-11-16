@@ -1795,6 +1795,7 @@ fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens: candidate_tokens.saturating_add(thought_tokens),
         cache_read_tokens: cached_tokens,
         cache_write_tokens: 0,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(thought_tokens),
         total_tokens: value

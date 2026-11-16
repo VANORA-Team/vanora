@@ -432,6 +432,7 @@ impl BedrockProvider {
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
+                            cost: None,
                             cache_write_1h_tokens,
                             reasoning_tokens: None,
                             total_tokens,

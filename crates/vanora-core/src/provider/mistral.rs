@@ -983,6 +983,7 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens: 0,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: None,
         total_tokens: if total_tokens > 0 {

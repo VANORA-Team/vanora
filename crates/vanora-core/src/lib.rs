@@ -526,6 +526,9 @@ pub struct ProviderUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Estimated cost calculated from the selected model's catalog rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ProviderUsageCost>,
     /// One-hour cache writes, which are included in `cache_write_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
@@ -533,6 +536,19 @@ pub struct ProviderUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     pub total_tokens: u64,
+}
+
+/// Per-response cost in USD, with the same buckets used by Pi's usage model.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
 }
 
 /// Runtime inputs used to start a headless agent session.

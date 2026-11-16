@@ -2646,6 +2646,7 @@ fn codex_responses_usage(value: &Value) -> Option<crate::ProviderUsage> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(
             value

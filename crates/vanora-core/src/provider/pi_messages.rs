@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, UserAgentMode,
+    ProviderUsageCost, StandardUserAgent, UserAgentMode,
     model::{
         Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
         parse_tool_call_arguments,
@@ -716,7 +716,7 @@ fn pi_context(
                         "cacheRead": usage.cache_read_tokens,
                         "cacheWrite": usage.cache_write_tokens,
                         "totalTokens": usage.total_tokens,
-                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+                        "cost": pi_cost_value(usage.cost.as_ref())
                     });
                     if let Some(tokens) = usage.cache_write_1h_tokens {
                         value["cacheWrite1h"] = json!(tokens);
@@ -767,6 +767,21 @@ fn empty_usage() -> Value {
         "totalTokens": 0,
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
     })
+}
+
+fn pi_cost_value(cost: Option<&ProviderUsageCost>) -> Value {
+    let cost = cost.cloned().unwrap_or_default();
+    let mut value = json!({
+        "input": cost.input,
+        "output": cost.output,
+        "cacheRead": cost.cache_read,
+        "cacheWrite": cost.cache_write,
+        "total": cost.total
+    });
+    if let Some(total_from_provider) = cost.total_from_provider {
+        value["totalFromProvider"] = json!(total_from_provider);
+    }
+    value
 }
 
 fn pi_messages_headers(
@@ -878,12 +893,40 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
             .get("cacheWrite")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+        cost: pi_usage_cost(value),
         cache_write_1h_tokens: value.get("cacheWrite1h").and_then(Value::as_u64),
         reasoning_tokens: value.get("reasoning").and_then(Value::as_u64),
         total_tokens: value
             .get("totalTokens")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+    })
+}
+
+fn pi_usage_cost(value: &Value) -> Option<ProviderUsageCost> {
+    let cost = value.get("cost")?;
+    Some(ProviderUsageCost {
+        input: cost
+            .get("input")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+        output: cost
+            .get("output")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+        cache_read: cost
+            .get("cacheRead")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+        cache_write: cost
+            .get("cacheWrite")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+        total: cost
+            .get("total")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+        total_from_provider: cost.get("totalFromProvider").and_then(Value::as_bool),
     })
 }
 

@@ -1875,6 +1875,7 @@ fn azure_responses_usage(value: &Value) -> ProviderUsage {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(
             value

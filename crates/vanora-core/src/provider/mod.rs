@@ -22,9 +22,9 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response, header::HeaderMap};
 
 use crate::{
-    ProviderUsage,
+    ProviderUsage, ProviderUsageCost,
     model::{Completion, Message, ToolSpec},
-    model_catalog::find_model,
+    model_catalog::{ModelCost, find_model},
     provider::{
         anthropic::AnthropicProvider,
         azure_responses::{
@@ -98,7 +98,12 @@ impl FromStr for ProviderKind {
     }
 }
 
-pub(crate) enum ProviderClient {
+pub(crate) struct ProviderClient {
+    adapter: ProviderAdapter,
+    model_cost: Option<ModelCost>,
+}
+
+enum ProviderAdapter {
     OpenAiResponses(OpenAiProvider),
     OpenAiCompletions(OpenAiCompletionsProvider),
     OpenAiCodexResponses(OpenAiCodexResponsesProvider),
@@ -186,7 +191,8 @@ impl ProviderClient {
             ChatApi::GoogleVertex | ChatApi::BedrockConverseStream => base_url.or(default_url),
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
-        let provider = match api {
+        let model_cost = model_record.as_ref().map(|record| record.cost.clone());
+        let provider: ProviderAdapter = match api {
             ChatApi::OpenAiResponses => {
                 let compat = model_record
                     .as_ref()
@@ -199,7 +205,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create OpenAI Responses client")?;
-                Self::OpenAiResponses(OpenAiProvider {
+                ProviderAdapter::OpenAiResponses(OpenAiProvider {
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -224,7 +230,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create OpenAI Chat Completions client")?;
-                Self::OpenAiCompletions(OpenAiCompletionsProvider {
+                ProviderAdapter::OpenAiCompletions(OpenAiCompletionsProvider {
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -237,7 +243,7 @@ impl ProviderClient {
                 })
             }
             ChatApi::OpenAiCodexResponses => {
-                Self::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
+                ProviderAdapter::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
                     client,
                     model: model.to_owned(),
                     base_url,
@@ -251,27 +257,29 @@ impl ProviderClient {
                         .and_then(|record| record.thinking_level_map.clone()),
                 })
             }
-            ChatApi::AzureOpenAiResponses => Self::AzureResponses(AzureOpenAiResponsesProvider {
-                client,
-                model: model.to_owned(),
-                deployment_name: azure_deployment_name(model),
-                base_url: base_url.expect("Azure Responses requires an endpoint"),
-                api_version: azure_api_version(),
-                api_key,
-                supports_reasoning: model_record
-                    .as_ref()
-                    .is_some_and(|record| record.capabilities.reasoning),
-                supports_prompt_cache_key: model_record
-                    .as_ref()
-                    .and_then(|record| record.compat.as_ref())
-                    .and_then(|compat| compat.get("promptCacheKeyMode"))
-                    .and_then(serde_json::Value::as_str)
-                    != Some("disabled"),
-                thinking_level_map: model_record
-                    .as_ref()
-                    .and_then(|record| record.thinking_level_map.clone()),
-            }),
-            ChatApi::BedrockConverseStream => Self::Bedrock(BedrockProvider::new(
+            ChatApi::AzureOpenAiResponses => {
+                ProviderAdapter::AzureResponses(AzureOpenAiResponsesProvider {
+                    client,
+                    model: model.to_owned(),
+                    deployment_name: azure_deployment_name(model),
+                    base_url: base_url.expect("Azure Responses requires an endpoint"),
+                    api_version: azure_api_version(),
+                    api_key,
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
+                    supports_prompt_cache_key: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.as_ref())
+                        .and_then(|compat| compat.get("promptCacheKeyMode"))
+                        .and_then(serde_json::Value::as_str)
+                        != Some("disabled"),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                })
+            }
+            ChatApi::BedrockConverseStream => ProviderAdapter::Bedrock(BedrockProvider::new(
                 model,
                 base_url,
                 if api_key.is_empty() {
@@ -288,7 +296,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create Anthropic client")?;
-                Self::Anthropic(AnthropicProvider {
+                ProviderAdapter::Anthropic(AnthropicProvider {
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -309,7 +317,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create Google Generative AI client")?;
-                Self::GoogleGenAi(GoogleGenAiProvider {
+                ProviderAdapter::GoogleGenAi(GoogleGenAiProvider {
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -322,7 +330,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create Google Vertex client")?;
-                Self::GoogleVertex(GoogleVertexProvider::new(
+                ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
                     client,
                     model_headers.clone(),
                     kind.id().to_owned(),
@@ -339,7 +347,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create Mistral Conversations client")?;
-                Self::Mistral(MistralProvider {
+                ProviderAdapter::Mistral(MistralProvider {
                     client,
                     model: model.to_owned(),
                     base_url: base_url.expect("Mistral has a registered endpoint"),
@@ -352,7 +360,7 @@ impl ProviderClient {
                 let client = Client::builder()
                     .build()
                     .context("create Pi Messages client")?;
-                Self::PiMessages(PiMessagesProvider {
+                ProviderAdapter::PiMessages(PiMessagesProvider {
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -362,7 +370,10 @@ impl ProviderClient {
                 })
             }
         };
-        Ok(provider)
+        Ok(Self {
+            adapter: provider,
+            model_cost,
+        })
     }
 
     pub(crate) async fn complete<F>(
@@ -376,8 +387,8 @@ impl ProviderClient {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let supported_options: &[&str] = match self {
-            Self::OpenAiResponses(_) => &[
+        let supported_options: &[&str] = match &self.adapter {
+            ProviderAdapter::OpenAiResponses(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -400,7 +411,7 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
-            Self::OpenAiCompletions(_) => &[
+            ProviderAdapter::OpenAiCompletions(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -422,7 +433,7 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
-            Self::Anthropic(_) => &[
+            ProviderAdapter::Anthropic(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -447,7 +458,7 @@ impl ProviderClient {
                 "disable_continuation",
                 "metadata",
             ],
-            Self::GoogleGenAi(_) => &[
+            ProviderAdapter::GoogleGenAi(_) => &[
                 "api_key",
                 "headers",
                 "identity",
@@ -466,7 +477,7 @@ impl ProviderClient {
                 "thinking_budgets",
                 "google_thinking",
             ],
-            Self::GoogleVertex(_) => &[
+            ProviderAdapter::GoogleVertex(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -488,7 +499,7 @@ impl ProviderClient {
                 "project",
                 "location",
             ],
-            Self::PiMessages(_) => &[
+            ProviderAdapter::PiMessages(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -507,7 +518,7 @@ impl ProviderClient {
                 "session_id",
                 "debug",
             ],
-            Self::OpenAiCodexResponses(_) => &[
+            ProviderAdapter::OpenAiCodexResponses(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -531,7 +542,7 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
-            Self::AzureResponses(_) => &[
+            ProviderAdapter::AzureResponses(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -552,7 +563,7 @@ impl ProviderClient {
                 "sampling_params",
                 "session_id",
             ],
-            Self::Bedrock(_) => &[
+            ProviderAdapter::Bedrock(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -575,7 +586,7 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
             ],
-            Self::Mistral(_) => &[
+            ProviderAdapter::Mistral(_) => &[
                 "api_key",
                 "signal",
                 "headers",
@@ -609,73 +620,112 @@ impl ProviderClient {
             );
         }
 
-        match self {
-            Self::OpenAiResponses(provider) => {
+        let mut completion = match &self.adapter {
+            ProviderAdapter::OpenAiResponses(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::OpenAiCompletions(provider) => {
+            ProviderAdapter::OpenAiCompletions(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::OpenAiCodexResponses(provider) => {
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::AzureResponses(provider) => {
+            ProviderAdapter::AzureResponses(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::Bedrock(provider) => {
+            ProviderAdapter::Bedrock(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::Anthropic(provider) => {
+            ProviderAdapter::Anthropic(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::GoogleGenAi(provider) => {
+            ProviderAdapter::GoogleGenAi(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::GoogleVertex(provider) => {
+            ProviderAdapter::GoogleVertex(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::Mistral(provider) => {
+            ProviderAdapter::Mistral(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
-            Self::PiMessages(provider) => {
+            ProviderAdapter::PiMessages(provider) => {
                 provider
                     .complete(model, system, tools, options, on_text)
                     .await
             }
+        }?;
+        if let (Some(cost), Some(usage)) = (&self.model_cost, completion.usage.as_mut()) {
+            usage.cost = Some(calculate_usage_cost(cost, usage));
         }
+        Ok(completion)
     }
 
     fn api_name(&self) -> &'static str {
-        match self {
-            Self::OpenAiResponses(_) => "openai-responses",
-            Self::OpenAiCompletions(_) => "openai-completions",
-            Self::OpenAiCodexResponses(_) => "openai-codex-responses",
-            Self::AzureResponses(_) => "azure-openai-responses",
-            Self::Bedrock(_) => "bedrock-converse-stream",
-            Self::Anthropic(_) => "anthropic-messages",
-            Self::GoogleGenAi(_) => "google-generative-ai",
-            Self::GoogleVertex(_) => "google-vertex",
-            Self::Mistral(_) => "mistral-conversations",
-            Self::PiMessages(_) => "pi-messages",
+        match &self.adapter {
+            ProviderAdapter::OpenAiResponses(_) => "openai-responses",
+            ProviderAdapter::OpenAiCompletions(_) => "openai-completions",
+            ProviderAdapter::OpenAiCodexResponses(_) => "openai-codex-responses",
+            ProviderAdapter::AzureResponses(_) => "azure-openai-responses",
+            ProviderAdapter::Bedrock(_) => "bedrock-converse-stream",
+            ProviderAdapter::Anthropic(_) => "anthropic-messages",
+            ProviderAdapter::GoogleGenAi(_) => "google-generative-ai",
+            ProviderAdapter::GoogleVertex(_) => "google-vertex",
+            ProviderAdapter::Mistral(_) => "mistral-conversations",
+            ProviderAdapter::PiMessages(_) => "pi-messages",
         }
+    }
+}
+
+fn calculate_usage_cost(model: &ModelCost, usage: &ProviderUsage) -> ProviderUsageCost {
+    let input_tokens = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    let tier = model
+        .tiers
+        .iter()
+        .filter(|tier| input_tokens > tier.input_tokens_above)
+        .max_by_key(|tier| tier.input_tokens_above);
+    let rate = |base: Option<f64>, tier_rate: Option<f64>| tier_rate.or(base).unwrap_or_default();
+    let input_rate = rate(model.input, tier.and_then(|tier| tier.input));
+    let output_rate = rate(model.output, tier.and_then(|tier| tier.output));
+    let cache_read_rate = rate(model.cache_read, tier.and_then(|tier| tier.cache_read));
+    let cache_write_rate = rate(model.cache_write, tier.and_then(|tier| tier.cache_write));
+    let cache_write_1h_tokens = usage.cache_write_1h_tokens.unwrap_or_default();
+    let short_cache_write_tokens = usage
+        .cache_write_tokens
+        .saturating_sub(cache_write_1h_tokens);
+    let input = input_rate * usage.input_tokens as f64 / 1_000_000.0;
+    let output = output_rate * usage.output_tokens as f64 / 1_000_000.0;
+    let cache_read = cache_read_rate * usage.cache_read_tokens as f64 / 1_000_000.0;
+    let cache_write = (cache_write_rate * short_cache_write_tokens as f64
+        + input_rate * 2.0 * cache_write_1h_tokens as f64)
+        / 1_000_000.0;
+    ProviderUsageCost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+        total_from_provider: Some(false),
     }
 }
 
@@ -742,6 +792,7 @@ pub(crate) fn openai_responses_usage(value: &serde_json::Value) -> Option<Provid
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(
             value
@@ -784,6 +835,7 @@ pub(crate) fn openai_chat_usage(value: &serde_json::Value) -> Option<ProviderUsa
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(
             value
@@ -829,6 +881,7 @@ pub(crate) fn google_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
         output_tokens: output_tokens.saturating_add(reasoning_tokens),
         cache_read_tokens,
         cache_write_tokens: 0,
+        cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(reasoning_tokens),
         total_tokens,
