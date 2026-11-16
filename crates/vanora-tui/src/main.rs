@@ -992,17 +992,55 @@ async fn main() -> Result<()> {
             api: args.api,
             model: model.clone(),
             api_key,
-            request_options,
+            request_options: request_options.clone(),
             base_url: args.base_url.clone(),
             google_cloud_project: args
                 .google_cloud_project
                 .clone()
-                .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
-                .or_else(|| env::var("GCLOUD_PROJECT").ok()),
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    request_options
+                        .env
+                        .as_ref()
+                        .and_then(|values| values.get("GOOGLE_CLOUD_PROJECT"))
+                        .cloned()
+                        .filter(|value| !value.is_empty())
+                })
+                .or_else(|| {
+                    request_options
+                        .env
+                        .as_ref()
+                        .and_then(|values| values.get("GCLOUD_PROJECT"))
+                        .cloned()
+                        .filter(|value| !value.is_empty())
+                })
+                .or_else(|| {
+                    env::var("GOOGLE_CLOUD_PROJECT")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                })
+                .or_else(|| {
+                    env::var("GCLOUD_PROJECT")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                }),
             google_cloud_location: args
                 .google_cloud_location
                 .clone()
-                .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok()),
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    request_options
+                        .env
+                        .as_ref()
+                        .and_then(|values| values.get("GOOGLE_CLOUD_LOCATION"))
+                        .cloned()
+                        .filter(|value| !value.is_empty())
+                })
+                .or_else(|| {
+                    env::var("GOOGLE_CLOUD_LOCATION")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                }),
             tool_dir: args.tool_dir.clone(),
             agent_user_dir: user_agent_dir()?,
             agent_project_dir: project_agent_dir,
@@ -3311,10 +3349,16 @@ async fn provider_auth(
     if let Some(value) = explicit {
         return Ok((value, request_options));
     }
-    if let Some(value) =
-        vanora_core::resolve_pi_credential_token_for_gateway(provider.id(), base_url).await?
+    if let Some(auth) =
+        vanora_core::resolve_pi_credential_auth_for_gateway(provider.id(), base_url).await?
     {
-        return Ok((value, request_options));
+        if !auth.env.is_empty() {
+            request_options.env = Some(auth.env);
+        }
+        if !auth.headers.is_empty() {
+            request_options.headers = Some(auth.headers);
+        }
+        return Ok((auth.api_key.unwrap_or_default(), request_options));
     }
     if provider.id() == "anthropic"
         && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
@@ -3337,11 +3381,14 @@ async fn provider_auth(
         if provider.id() == "anthropic" && *variable == "ANTHROPIC_AUTH_TOKEN" {
             continue;
         }
-        if let Ok(value) = env::var(variable) {
+        if let Some(value) = env::var(variable).ok().filter(|value| !value.is_empty()) {
             return Ok((value, request_options));
         }
     }
-    if let Ok(value) = env::var("VANORA_API_KEY") {
+    if let Some(value) = env::var("VANORA_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
         return Ok((value, request_options));
     }
     Ok((String::new(), request_options))

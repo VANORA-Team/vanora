@@ -259,15 +259,22 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .context("select a provider with --provider or VANORA_PROVIDER")?;
     let provider = provider_name.parse::<ProviderKind>()?;
     let mut request_options = vanora_core::ProviderRequestOptions::default();
+    let pi_auth = if args.api_key.is_none() {
+        vanora_core::resolve_pi_credential_auth_for_gateway(provider.id(), args.base_url.as_deref())
+            .await?
+    } else {
+        None
+    };
     let api_key = if let Some(api_key) = args.api_key.clone() {
         api_key
-    } else if let Some(api_key) = vanora_core::resolve_pi_credential_token_for_gateway(
-        provider.id(),
-        args.base_url.as_deref(),
-    )
-    .await?
-    {
-        api_key
+    } else if let Some(auth) = pi_auth {
+        if !auth.env.is_empty() {
+            request_options.env = Some(auth.env);
+        }
+        if !auth.headers.is_empty() {
+            request_options.headers = Some(auth.headers);
+        }
+        auth.api_key.unwrap_or_default()
     } else if provider.id() == "anthropic"
         && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
             .ok()
@@ -283,8 +290,12 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             .api_key_env()
             .iter()
             .filter(|name| provider.id() != "anthropic" || *name != "ANTHROPIC_AUTH_TOKEN")
-            .find_map(|name| env::var(name).ok())
-            .or_else(|| env::var("VANORA_API_KEY").ok())
+            .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
+            .or_else(|| {
+                env::var("VANORA_API_KEY")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+            })
             .unwrap_or_default()
     };
     refresh_runtime_model_catalog(
@@ -296,12 +307,50 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     let google_cloud_project = args
         .google_cloud_project
         .clone()
-        .or_else(|| env::var("GOOGLE_CLOUD_PROJECT").ok())
-        .or_else(|| env::var("GCLOUD_PROJECT").ok());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            request_options
+                .env
+                .as_ref()
+                .and_then(|values| values.get("GOOGLE_CLOUD_PROJECT"))
+                .cloned()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            request_options
+                .env
+                .as_ref()
+                .and_then(|values| values.get("GCLOUD_PROJECT"))
+                .cloned()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            env::var("GOOGLE_CLOUD_PROJECT")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            env::var("GCLOUD_PROJECT")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
     let google_cloud_location = args
         .google_cloud_location
         .clone()
-        .or_else(|| env::var("GOOGLE_CLOUD_LOCATION").ok());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            request_options
+                .env
+                .as_ref()
+                .and_then(|values| values.get("GOOGLE_CLOUD_LOCATION"))
+                .cloned()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            env::var("GOOGLE_CLOUD_LOCATION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
     let project_root = args
         .tool_dir
         .canonicalize()

@@ -17,8 +17,8 @@ use reqwest::Client;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
-use super::ProviderEnv;
 use super::radius_config::RadiusGatewayConfig;
+use super::{ProviderEnv, ProviderHeaders};
 
 mod anthropic;
 mod github_copilot;
@@ -35,7 +35,22 @@ const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const AUTH_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOUDFLARE_API_KEY_ENV: &str = "CLOUDFLARE_API_KEY";
+const CLOUDFLARE_ACCOUNT_ID_ENV: &str = "CLOUDFLARE_ACCOUNT_ID";
+const CLOUDFLARE_GATEWAY_ID_ENV: &str = "CLOUDFLARE_GATEWAY_ID";
 static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Provider auth resolved from Pi's credential store.
+///
+/// `api_key` remains separate from `headers` for compatibility with callers
+/// that construct provider clients from a token. Some Pi providers, such as
+/// Cloudflare AI Gateway, authenticate through request headers instead.
+#[derive(Clone, Default)]
+pub struct PiCredentialAuth {
+    pub api_key: Option<String>,
+    pub env: ProviderEnv,
+    pub headers: ProviderHeaders,
+}
 
 /// Resolve the active credential token for a provider from Pi's `auth.json`.
 ///
@@ -56,6 +71,243 @@ pub async fn resolve_pi_credential_token_for_gateway(
     gateway: Option<&str>,
 ) -> Result<Option<String>> {
     resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None).await
+}
+
+/// Resolve Pi authentication for a request, including provider-scoped env and
+/// header overrides produced by custom Pi auth resolvers.
+///
+/// The token-only resolver remains available for callers that only need an
+/// API key. Cloudflare, Bedrock, and Vertex return additional request options
+/// when their Pi credential has provider-specific configuration.
+pub async fn resolve_pi_credential_auth_for_gateway(
+    provider_id: &str,
+    gateway: Option<&str>,
+) -> Result<Option<PiCredentialAuth>> {
+    let path = pi_auth_path()?;
+    let Some(data) = read_auth_data(&path)? else {
+        return resolve_ambient_custom_auth(provider_id, None);
+    };
+    let credentials = data
+        .as_object()
+        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+    let Some(credential) = credentials.get(provider_id) else {
+        return resolve_ambient_custom_auth(provider_id, None);
+    };
+    let credential = credential.as_object().with_context(|| {
+        format!("Pi credential for provider {provider_id:?} must be a JSON object")
+    })?;
+    let credential_type = credential
+        .get("type")
+        .and_then(Value::as_str)
+        .with_context(|| format!("Pi credential for provider {provider_id:?} has no type"))?;
+
+    match credential_type {
+        "api_key" => {
+            if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
+                return resolve_cloudflare_auth(provider_id, credential);
+            }
+            if provider_id == "google-vertex" {
+                return resolve_vertex_auth(Some(credential));
+            }
+            let key = credential
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|key| resolve_config_value(key, credential.get("env"), None))
+                .transpose()?
+                .flatten()
+                .filter(|key| !key.is_empty());
+            if let Some(api_key) = key {
+                return Ok(Some(PiCredentialAuth {
+                    api_key: Some(api_key),
+                    env: provider_env_from_credential(credential.get("env")),
+                    headers: ProviderHeaders::new(),
+                }));
+            }
+            resolve_ambient_custom_auth(provider_id, Some(credential))
+        }
+        "oauth" => {
+            // Cloudflare providers expose ApiKeyAuth only. Pi does not fall
+            // back to ambient auth when a stored credential has the wrong type.
+            if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
+                return Ok(None);
+            }
+            let token =
+                resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None)
+                    .await?;
+            Ok(token.map(|api_key| PiCredentialAuth {
+                api_key: Some(api_key),
+                ..PiCredentialAuth::default()
+            }))
+        }
+        other => bail!("unsupported Pi credential type {other:?} for provider {provider_id:?}"),
+    }
+}
+
+fn resolve_ambient_custom_auth(
+    provider_id: &str,
+    credential: Option<&Map<String, Value>>,
+) -> Result<Option<PiCredentialAuth>> {
+    match provider_id {
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            let empty = Map::new();
+            resolve_cloudflare_auth(provider_id, credential.unwrap_or(&empty))
+        }
+        "amazon-bedrock" => resolve_bedrock_scoped_auth(credential),
+        "google-vertex" => resolve_vertex_scoped_auth(credential),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_cloudflare_auth(
+    provider_id: &str,
+    credential: &Map<String, Value>,
+) -> Result<Option<PiCredentialAuth>> {
+    let kind_is_gateway = provider_id == "cloudflare-ai-gateway";
+    let api_key = if let Some(key) = credential.get("key").and_then(Value::as_str) {
+        resolve_config_value(key, credential.get("env"), None)?
+    } else {
+        env::var(CLOUDFLARE_API_KEY_ENV).ok()
+    };
+    let account_id = cloudflare_credential_value(credential, CLOUDFLARE_ACCOUNT_ID_ENV);
+    let gateway_id = kind_is_gateway
+        .then(|| cloudflare_credential_value(credential, CLOUDFLARE_GATEWAY_ID_ENV))
+        .flatten();
+    if !api_key.as_deref().is_some_and(|value| !value.is_empty())
+        || !account_id.as_deref().is_some_and(|value| !value.is_empty())
+        || (kind_is_gateway && !gateway_id.as_deref().is_some_and(|value| !value.is_empty()))
+    {
+        return Ok(None);
+    }
+
+    let mut env = ProviderEnv::from([(
+        CLOUDFLARE_ACCOUNT_ID_ENV.to_owned(),
+        account_id.expect("validated Cloudflare account ID"),
+    )]);
+    if let Some(gateway_id) = gateway_id {
+        env.insert(CLOUDFLARE_GATEWAY_ID_ENV.to_owned(), gateway_id);
+    }
+    let api_key = api_key.expect("validated Cloudflare API key");
+    let mut headers = ProviderHeaders::new();
+    if kind_is_gateway {
+        headers.insert(
+            "cf-aig-authorization".to_owned(),
+            Some(format!("Bearer {api_key}")),
+        );
+        headers.insert("Authorization".to_owned(), None);
+        headers.insert("x-api-key".to_owned(), None);
+    }
+    Ok(Some(PiCredentialAuth {
+        // Keep the key available to legacy/token-only callers. Header
+        // overrides select the correct Cloudflare AI Gateway auth on requests.
+        api_key: Some(api_key),
+        env,
+        headers,
+    }))
+}
+
+fn cloudflare_credential_value(credential: &Map<String, Value>, name: &str) -> Option<String> {
+    let configured = credential
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get(name));
+    if let Some(value) = configured {
+        return value.as_str().map(str::to_owned);
+    }
+    env::var(name).ok()
+}
+
+fn resolve_bedrock_scoped_auth(
+    credential: Option<&Map<String, Value>>,
+) -> Result<Option<PiCredentialAuth>> {
+    let Some(credential) = credential else {
+        return Ok(None);
+    };
+    if env::var("AWS_BEARER_TOKEN_BEDROCK")
+        .ok()
+        .is_some_and(|token| !token.is_empty())
+    {
+        return Ok(Some(PiCredentialAuth::default()));
+    }
+    let env = provider_env_from_credential(credential.get("env"));
+    let profile = env
+        .get("AWS_PROFILE")
+        .cloned()
+        .or_else(|| env::var("AWS_PROFILE").ok());
+    if profile
+        .as_deref()
+        .is_some_and(|profile| !profile.is_empty())
+    {
+        return Ok(Some(PiCredentialAuth {
+            env,
+            ..PiCredentialAuth::default()
+        }));
+    }
+    Ok(None)
+}
+
+fn resolve_vertex_scoped_auth(
+    credential: Option<&Map<String, Value>>,
+) -> Result<Option<PiCredentialAuth>> {
+    resolve_vertex_auth(credential)
+}
+
+fn resolve_vertex_auth(
+    credential: Option<&Map<String, Value>>,
+) -> Result<Option<PiCredentialAuth>> {
+    let configured_env = credential.and_then(|credential| credential.get("env"));
+    let key = credential
+        .and_then(|credential| credential.get("key"))
+        .and_then(Value::as_str)
+        .map(|key| resolve_config_value(key, configured_env, None))
+        .transpose()?
+        .flatten()
+        .or_else(|| std::env::var("GOOGLE_CLOUD_API_KEY").ok());
+    if let Some(api_key) = key.filter(|key| !key.is_empty()) {
+        return Ok(Some(PiCredentialAuth {
+            api_key: Some(api_key),
+            ..PiCredentialAuth::default()
+        }));
+    }
+
+    let env = provider_env_from_credential(configured_env);
+    let credentials_path = env
+        .get("GOOGLE_APPLICATION_CREDENTIALS")
+        .cloned()
+        .or_else(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok());
+    let credentials_path = credentials_path.map(expand_home).unwrap_or_else(|| {
+        home_directory()
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".config/gcloud/application_default_credentials.json")
+    });
+    let project = env
+        .get("GOOGLE_CLOUD_PROJECT")
+        .cloned()
+        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+        .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+    let location = env
+        .get("GOOGLE_CLOUD_LOCATION")
+        .cloned()
+        .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+    if credentials_path.is_file()
+        && project.as_deref().is_some_and(|value| !value.is_empty())
+        && location.as_deref().is_some_and(|value| !value.is_empty())
+    {
+        return Ok(Some(PiCredentialAuth {
+            env,
+            ..PiCredentialAuth::default()
+        }));
+    }
+    Ok(None)
+}
+
+fn provider_env_from_credential(value: Option<&Value>) -> ProviderEnv {
+    value
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|values| values.iter())
+        .filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_owned())))
+        .collect()
 }
 
 /// Read the legacy Radius model catalog embedded in Pi's OAuth credential.
@@ -123,6 +375,7 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
             })?;
             resolve_config_value(key, credential.get("env"), env_override)
                 .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
+                .map(|value| value.filter(|value| !value.is_empty()))
         }
         "oauth" => {
             let access = credential
