@@ -227,6 +227,7 @@ where
                 String::new(),
                 turn,
                 false,
+                None,
                 provider,
                 Vec::new(),
                 persist,
@@ -251,6 +252,7 @@ where
                 String::new(),
                 turn,
                 false,
+                None,
                 provider,
                 Vec::new(),
                 persist,
@@ -261,12 +263,13 @@ where
         let context_messages = compaction::project_context(messages, provider.history_identity());
 
         let (provider_id, api, model_id) = provider.history_identity();
+        let assistant_timestamp = unix_timestamp_ms();
         sink(AgentEvent::MessageStart {
             message: pending_pi_assistant_event_value(
                 provider_id,
                 api,
                 model_id,
-                unix_timestamp_ms(),
+                assistant_timestamp,
             )?,
         })?;
         let mut streamed_text = String::new();
@@ -340,6 +343,7 @@ where
                 streamed_text,
                 turn,
                 true,
+                Some(assistant_timestamp),
                 provider,
                 Vec::new(),
                 persist,
@@ -394,7 +398,7 @@ where
             model_id,
             thinking_level,
             &streamed_text,
-            unix_timestamp_ms(),
+            assistant_timestamp,
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
         let text = replay.text_projection();
@@ -685,6 +689,7 @@ fn finish_cancelled<F>(
     text: String,
     turn: usize,
     assistant_started: bool,
+    assistant_timestamp: Option<u64>,
     provider: &ProviderClient,
     tool_results: Vec<Value>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -694,7 +699,7 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     let (provider_id, api, model_id) = provider.history_identity();
-    let timestamp = unix_timestamp_ms();
+    let timestamp = assistant_timestamp.unwrap_or_else(unix_timestamp_ms);
     let completion = Completion {
         text: text.clone(),
         stop_reason: Some("aborted".to_owned()),
@@ -928,6 +933,7 @@ where
         String::new(),
         aborted_turn,
         false,
+        None,
         provider,
         Vec::new(),
         persist,
