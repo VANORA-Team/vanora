@@ -670,6 +670,7 @@ struct App {
     status: String,
     last_response_usage: Option<String>,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
+    streaming_thinking: BTreeMap<usize, String>,
     state: RunState,
     goal_state: GoalState,
     todo_state: TodoState,
@@ -838,6 +839,7 @@ impl App {
             status: "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             streaming_tool_calls: BTreeMap::new(),
+            streaming_thinking: BTreeMap::new(),
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
@@ -943,6 +945,7 @@ impl App {
         match event {
             AgentEvent::AgentStart => {
                 self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
                 } else {
@@ -963,6 +966,7 @@ impl App {
             }
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
+                self.finish_streaming_thinking();
                 self.transcript.push_str(&sanitize_terminal_text(&text));
                 self.follow_output();
             }
@@ -1022,6 +1026,7 @@ impl App {
                 ..
             } => {
                 self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
                 self.last_response_usage = usage.as_ref().and_then(response_usage_summary);
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
@@ -1050,6 +1055,7 @@ impl App {
             }
             AgentEvent::AgentError { message } => {
                 self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
                 self.transcript.push_str(&format!(
                     "\n[agent error] {}\n",
                     sanitize_terminal_text(&message)
@@ -1059,6 +1065,7 @@ impl App {
             }
             AgentEvent::AgentEnd => {
                 self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
@@ -1068,6 +1075,7 @@ impl App {
             }
             AgentEvent::AgentCancelled => {
                 self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
                 self.transcript.push_str("\n[interrupted]\n");
                 self.status = "Interrupted · finishing current turn…".to_owned();
                 self.follow_output();
@@ -1080,13 +1088,35 @@ impl App {
 
     fn handle_assistant_stream_event(&mut self, event: AssistantStreamEvent) {
         match event {
-            AssistantStreamEvent::Start => self.streaming_tool_calls.clear(),
+            AssistantStreamEvent::Start => {
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+            }
+            AssistantStreamEvent::ThinkingStart { content_index } => {
+                self.start_streaming_thinking(content_index);
+            }
+            AssistantStreamEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } => {
+                self.append_streaming_thinking(content_index, &delta);
+            }
+            AssistantStreamEvent::ThinkingEnd {
+                content_index,
+                content,
+            } => {
+                self.end_streaming_thinking(content_index, Some(&content));
+            }
+            AssistantStreamEvent::TextStart { .. } => {
+                self.finish_streaming_thinking();
+            }
             AssistantStreamEvent::ToolCallStart {
                 content_index,
                 id,
                 name,
                 arguments,
             } => {
+                self.finish_streaming_thinking();
                 self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
                 self.streaming_tool_calls.insert(
                     content_index,
@@ -1119,10 +1149,75 @@ impl App {
                         serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
                 }
             }
-            AssistantStreamEvent::Error { .. } => self.streaming_tool_calls.clear(),
+            AssistantStreamEvent::Error { .. } => {
+                self.streaming_tool_calls.clear();
+                self.finish_streaming_thinking();
+            }
             _ => {}
         }
         self.follow_output();
+    }
+
+    fn start_streaming_thinking(&mut self, content_index: usize) {
+        self.streaming_thinking.entry(content_index).or_default();
+    }
+
+    fn open_streaming_thinking(&mut self) {
+        if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
+            self.transcript.push('\n');
+        }
+        self.transcript.push_str("[thinking]\n");
+    }
+
+    fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
+        self.start_streaming_thinking(content_index);
+        if delta.is_empty() {
+            return;
+        }
+        if self
+            .streaming_thinking
+            .get(&content_index)
+            .is_some_and(String::is_empty)
+        {
+            self.open_streaming_thinking();
+        }
+        if let Some(content) = self.streaming_thinking.get_mut(&content_index) {
+            content.push_str(delta);
+        }
+        self.transcript.push_str(&sanitize_terminal_text(delta));
+    }
+
+    fn end_streaming_thinking(&mut self, content_index: usize, content: Option<&str>) {
+        let streamed = self.streaming_thinking.remove(&content_index);
+        let streamed = match streamed {
+            Some(streamed) if !streamed.is_empty() => streamed,
+            Some(_) | None => {
+                let Some(content) = content.filter(|content| !content.is_empty()) else {
+                    return;
+                };
+                self.open_streaming_thinking();
+                self.transcript.push_str(&sanitize_terminal_text(content));
+                String::new()
+            }
+        };
+        if !streamed.is_empty()
+            && let Some(content) = content
+        {
+            if let Some(suffix) = content.strip_prefix(&streamed) {
+                self.transcript.push_str(&sanitize_terminal_text(suffix));
+            }
+        }
+        if !self.transcript.ends_with('\n') {
+            self.transcript.push('\n');
+        }
+        self.transcript.push_str("[/thinking]\n\n");
+    }
+
+    fn finish_streaming_thinking(&mut self) {
+        let open_blocks = self.streaming_thinking.keys().copied().collect::<Vec<_>>();
+        for content_index in open_blocks {
+            self.end_streaming_thinking(content_index, None);
+        }
     }
 
     fn handle_worker_event(&mut self, event: UiEvent) {
@@ -2697,14 +2792,7 @@ fn transcript_from_session(
                 let Some(payload) = payload else {
                     continue;
                 };
-                if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
-                    if !text.is_empty() {
-                        transcript.push_str(&sanitize_terminal_text(text));
-                        if !text.ends_with('\n') {
-                            transcript.push('\n');
-                        }
-                    }
-                }
+                append_assistant_content(&mut transcript, payload);
                 if let Some(calls) = payload
                     .get("tool_calls")
                     .and_then(serde_json::Value::as_array)
@@ -2774,6 +2862,61 @@ fn transcript_from_session(
         }
     }
     Ok(transcript)
+}
+
+fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::Value) {
+    let replay_content = payload
+        .get("replay")
+        .and_then(|replay| replay.get("content"))
+        .and_then(serde_json::Value::as_array);
+    if let Some(blocks) = replay_content.filter(|blocks| !blocks.is_empty()) {
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        transcript.push_str(&sanitize_terminal_text(text));
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(thinking) =
+                        block.get("thinking").and_then(serde_json::Value::as_str)
+                    {
+                        append_thinking_block(transcript, thinking);
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(text) = payload
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        transcript.push_str(&sanitize_terminal_text(text));
+    }
+    if !transcript.ends_with('\n') {
+        transcript.push('\n');
+    }
+}
+
+fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
+    let thinking = sanitize_terminal_text(thinking);
+    if thinking.trim().is_empty() {
+        return;
+    }
+    if !transcript.is_empty() && !transcript.ends_with('\n') {
+        transcript.push('\n');
+    }
+    transcript.push_str("[thinking]\n");
+    transcript.push_str(&thinking);
+    if !transcript.ends_with('\n') {
+        transcript.push('\n');
+    }
+    transcript.push_str("[/thinking]\n");
 }
 
 fn user_agent_dir() -> Result<PathBuf> {
@@ -3565,14 +3708,7 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                 let Some(payload) = payload else {
                     continue;
                 };
-                if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
-                    if !text.is_empty() {
-                        transcript.push_str(&sanitize_terminal_text(text));
-                        if !text.ends_with('\n') {
-                            transcript.push('\n');
-                        }
-                    }
-                }
+                append_assistant_content(&mut transcript, payload);
                 if let Some(calls) = payload
                     .get("tool_calls")
                     .and_then(serde_json::Value::as_array)
