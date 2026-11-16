@@ -125,7 +125,8 @@ impl ModelRecord {
     ///
     /// The returned JSON preserves Pi-only fields that `ModelRecord` does not
     /// represent, and can be serialized with `serde_json` without losing them.
-    /// Modified or dynamically discovered models have no original static entry.
+    /// The input is matched by its normalized value, so a dynamic model that is
+    /// identical to a bundled entry resolves to that same original record.
     pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
         let catalog = static_catalog();
         catalog
@@ -140,7 +141,8 @@ impl ImagesModel {
     /// Return this unchanged bundled image model's original Pi catalog entry.
     ///
     /// The returned JSON preserves Pi-only fields such as `inputLimits`, which
-    /// are not represented by `ImagesModel` itself.
+    /// are not represented by `ImagesModel` itself. Matching is by normalized
+    /// value, so an identical dynamic record resolves to the bundled entry.
     pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
         let catalog = static_catalog();
         catalog
@@ -152,7 +154,8 @@ impl ImagesModel {
 }
 
 impl ClassifierModel {
-    /// Return this unchanged bundled classifier's original Pi catalog entry.
+    /// Return the original Pi catalog entry for this normalized classifier.
+    /// An identical dynamic record resolves to the same bundled entry.
     pub fn original_pi_catalog_entry(&self) -> Option<&'static serde_json::Value> {
         let catalog = static_catalog();
         catalog
