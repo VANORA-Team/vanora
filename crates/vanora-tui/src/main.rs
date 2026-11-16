@@ -492,20 +492,51 @@ impl Transcript {
         true
     }
 
-    fn render(&self, show_details: bool) -> String {
+    fn tool_detail_ids_in_order(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let mut rest = self.text.as_str();
+        while let Some(marker_start) = rest.find(TOOL_DETAIL_MARKER_PREFIX) {
+            let marker_body = &rest[marker_start + TOOL_DETAIL_MARKER_PREFIX.len()..];
+            let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                break;
+            };
+            if let Ok(detail_id) = marker_body[..marker_end].parse::<u64>()
+                && self.tool_details.contains_key(&detail_id)
+                && !ids.contains(&detail_id)
+            {
+                ids.push(detail_id);
+            }
+            rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+        }
+        ids
+    }
+
+    fn render(
+        &self,
+        expanded_details: &HashSet<u64>,
+        focused_detail: Option<u64>,
+    ) -> (String, Option<usize>) {
         let mut rendered = String::with_capacity(self.text.len());
+        let mut focused_detail_offset = None;
         let mut rest = self.text.as_str();
         while let Some(marker_start) = rest.find(TOOL_DETAIL_MARKER_PREFIX) {
             rendered.push_str(&rest[..marker_start]);
             let marker_body = &rest[marker_start + TOOL_DETAIL_MARKER_PREFIX.len()..];
             let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
                 rendered.push_str(&rest[marker_start..]);
-                return rendered;
+                return (rendered, focused_detail_offset);
             };
             let marker_id = &marker_body[..marker_end];
             if let Ok(detail_id) = marker_id.parse::<u64>() {
                 if let Some(detail) = self.tool_details.get(&detail_id) {
-                    rendered.push_str(&render_tool_call_details(detail, show_details));
+                    if focused_detail == Some(detail_id) {
+                        focused_detail_offset = Some(rendered.len());
+                    }
+                    rendered.push_str(&render_tool_call_details(
+                        detail,
+                        expanded_details.contains(&detail_id),
+                        focused_detail == Some(detail_id),
+                    ));
                 } else {
                     rendered.push_str("[tool details unavailable]");
                 }
@@ -515,7 +546,7 @@ impl Transcript {
             rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
         }
         rendered.push_str(rest);
-        rendered
+        (rendered, focused_detail_offset)
     }
 
     fn merge_history_after_header(&mut self, history: Transcript) {
@@ -560,7 +591,7 @@ fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
-fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool) -> String {
+fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
     let status = match (&detail.output, detail.is_error) {
         (None, _) => "running",
         (Some(_), true) => "failed",
@@ -578,7 +609,8 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool) -> Str
             .count()
             .saturating_sub(preview_lines.len());
         let mut collapsed = format!(
-            "[tool call] {} · {status}{duration} · Show details (Ctrl+T)",
+            "{}{} · {status}{duration} · + Show details",
+            if focused { "› " } else { "  " },
             sanitize_single_line(&detail.name)
         );
         if !preview_lines.is_empty() {
@@ -599,7 +631,8 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool) -> Str
 
     let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
     let mut expanded = format!(
-        "[tool call] {} · {status}{duration} · Hide details (Ctrl+T)\nInput:\n{}\n",
+        "{}{} · {status}{duration} · − Hide details\nInput:\n{}\n",
+        if focused { "› " } else { "  " },
         sanitize_single_line(&detail.name),
         sanitize_terminal_text(&input)
     );
@@ -639,7 +672,10 @@ struct App {
     goal_state: GoalState,
     todo_state: TodoState,
     show_progress_details: bool,
-    show_tool_details: bool,
+    expanded_tool_details: HashSet<u64>,
+    tool_detail_focus: Option<usize>,
+    reveal_focused_tool_detail: bool,
+    show_streaming_tool_details: bool,
     scroll_from_bottom: usize,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<String>,
@@ -797,14 +833,17 @@ impl App {
             prompt_history_draft: None,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             streaming_tool_calls: BTreeMap::new(),
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
             show_progress_details: false,
-            show_tool_details: false,
+            expanded_tool_details: HashSet::new(),
+            tool_detail_focus: None,
+            reveal_focused_tool_detail: false,
+            show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
@@ -1111,6 +1150,8 @@ impl App {
                 ) || (request.remote_id().is_some() && self.state != RunState::Unavailable)
                 {
                     let was_empty = self.pending_interactions.is_empty();
+                    self.tool_detail_focus = None;
+                    self.reveal_focused_tool_detail = false;
                     self.pending_interactions.push_back(request);
                     if was_empty {
                         self.reset_interaction_input();
@@ -1177,7 +1218,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -1188,6 +1229,9 @@ impl App {
                     .map(|index| self.transcript[..index + 2].to_owned())
                     .unwrap_or_default();
                 self.transcript.replace_history(session_header, history);
+                self.expanded_tool_details.clear();
+                self.tool_detail_focus = None;
+                self.reveal_focused_tool_detail = false;
                 if let Some(prompt) = self.pending_remote_prompt.as_deref() {
                     let prompt_line = format!("> {}\n\n", sanitize_terminal_text(prompt));
                     if !self.transcript.contains(&prompt_line) {
@@ -1377,6 +1421,122 @@ impl App {
 
     fn current_interaction(&self) -> Option<&UiInteractionRequest> {
         self.pending_interactions.front()
+    }
+
+    fn tool_detail_ids(&self) -> Vec<u64> {
+        self.transcript.tool_detail_ids_in_order()
+    }
+
+    fn focused_tool_detail_id(&self) -> Option<u64> {
+        self.tool_detail_focus
+            .and_then(|index| self.tool_detail_ids().get(index).copied())
+    }
+
+    fn toggle_tool_details(&mut self) {
+        let ids = self.tool_detail_ids();
+        let selected = self
+            .tool_detail_focus
+            .and_then(|index| ids.get(index).copied());
+        if let Some(id) = selected {
+            if !self.expanded_tool_details.remove(&id) {
+                self.expanded_tool_details.insert(id);
+                self.status = "Tool details shown · Ctrl+T to hide · F4 to browse calls".to_owned();
+            } else {
+                self.status =
+                    "Tool details hidden · Ctrl+T to show · F4 to browse calls".to_owned();
+            }
+        } else if !self.streaming_tool_calls.is_empty() {
+            self.show_streaming_tool_details = !self.show_streaming_tool_details;
+            self.status = if self.show_streaming_tool_details {
+                "Streaming tool details shown · Ctrl+T to hide".to_owned()
+            } else {
+                "Streaming tool details hidden · Ctrl+T to show".to_owned()
+            };
+        } else if let Some(id) = ids.last().copied() {
+            if !self.expanded_tool_details.remove(&id) {
+                self.expanded_tool_details.insert(id);
+                self.status = "Tool details shown · Ctrl+T to hide · F4 to browse calls".to_owned();
+            } else {
+                self.status =
+                    "Tool details hidden · Ctrl+T to show · F4 to browse calls".to_owned();
+            }
+        } else {
+            self.status = "No tool call details available".to_owned();
+        }
+    }
+
+    fn focus_tool_details(&mut self) {
+        let len = self.tool_detail_ids().len();
+        if len == 0 {
+            self.status = if self.streaming_tool_calls.is_empty() {
+                "No tool calls to browse".to_owned()
+            } else {
+                "Tool call is still streaming · Ctrl+T toggles its preview".to_owned()
+            };
+            return;
+        }
+        self.tool_detail_focus = Some(len - 1);
+        self.reveal_focused_tool_detail = true;
+        self.follow_output();
+        self.status =
+            "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
+    }
+
+    fn move_tool_detail_focus(&mut self, direction: isize) {
+        let len = self.tool_detail_ids().len();
+        if len == 0 {
+            self.tool_detail_focus = None;
+            self.reveal_focused_tool_detail = false;
+            return;
+        }
+        let index = self.tool_detail_focus.unwrap_or(len - 1);
+        let next = if direction < 0 {
+            index.saturating_sub(direction.unsigned_abs())
+        } else {
+            index.saturating_add(direction as usize).min(len - 1)
+        };
+        self.tool_detail_focus = Some(next);
+        self.reveal_focused_tool_detail = true;
+        self.follow_output();
+        self.status = format!(
+            "Tool call {}/{} · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return",
+            next + 1,
+            len
+        );
+    }
+
+    fn toggle_focused_tool_detail(&mut self) {
+        let Some(id) = self.focused_tool_detail_id() else {
+            return;
+        };
+        if !self.expanded_tool_details.remove(&id) {
+            self.expanded_tool_details.insert(id);
+        }
+        self.reveal_focused_tool_detail = true;
+        self.follow_output();
+        self.status =
+            "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
+    }
+
+    fn set_focused_tool_detail_expanded(&mut self, expanded: bool) {
+        let Some(id) = self.focused_tool_detail_id() else {
+            return;
+        };
+        if expanded {
+            self.expanded_tool_details.insert(id);
+        } else {
+            self.expanded_tool_details.remove(&id);
+        }
+        self.reveal_focused_tool_detail = true;
+        self.follow_output();
+        self.status =
+            "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
+    }
+
+    fn exit_tool_detail_focus(&mut self) {
+        self.tool_detail_focus = None;
+        self.reveal_focused_tool_detail = false;
+        self.status = "Tool call focus closed · F4 to browse calls".to_owned();
     }
 
     fn update_interaction_status(&mut self) {
@@ -2103,14 +2263,25 @@ async fn main() -> Result<()> {
                                 };
                         }
                         Action::ToggleToolDetails => {
-                            tabs[active_tab].app.show_tool_details =
-                                !tabs[active_tab].app.show_tool_details;
-                            tabs[active_tab].app.status = if tabs[active_tab].app.show_tool_details
-                            {
-                                "Tool details shown · Ctrl+T to hide".to_owned()
-                            } else {
-                                "Tool details hidden · Ctrl+T to show".to_owned()
-                            };
+                            tabs[active_tab].app.toggle_tool_details();
+                        }
+                        Action::FocusToolDetails => {
+                            tabs[active_tab].app.focus_tool_details();
+                        }
+                        Action::ExitToolDetailFocus => {
+                            tabs[active_tab].app.exit_tool_detail_focus();
+                        }
+                        Action::MoveToolDetailFocus(direction) => {
+                            tabs[active_tab].app.move_tool_detail_focus(direction);
+                        }
+                        Action::ToggleFocusedToolDetail => {
+                            tabs[active_tab].app.toggle_focused_tool_detail();
+                        }
+                        Action::ExpandFocusedToolDetail => {
+                            tabs[active_tab].app.set_focused_tool_detail_expanded(true);
+                        }
+                        Action::CollapseFocusedToolDetail => {
+                            tabs[active_tab].app.set_focused_tool_detail_expanded(false);
                         }
                         Action::ToggleAccess => match &mode {
                             SessionMode::Remote { client, access } => {
@@ -4039,6 +4210,12 @@ enum Action {
     PreviousTab,
     ToggleProgressDetails,
     ToggleToolDetails,
+    FocusToolDetails,
+    ExitToolDetailFocus,
+    MoveToolDetailFocus(isize),
+    ToggleFocusedToolDetail,
+    ExpandFocusedToolDetail,
+    CollapseFocusedToolDetail,
     ToggleAccess,
     Access(AccessAction),
     Quit,
@@ -4107,6 +4284,34 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             };
         }
         return Action::None;
+    }
+
+    if app.tool_detail_focus.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(4) => {
+                return Action::ExitToolDetailFocus;
+            }
+            KeyCode::Up | KeyCode::Char('k') => return Action::MoveToolDetailFocus(-1),
+            KeyCode::Down | KeyCode::Char('j') => return Action::MoveToolDetailFocus(1),
+            KeyCode::Enter => return Action::ToggleFocusedToolDetail,
+            KeyCode::Left => return Action::CollapseFocusedToolDetail,
+            KeyCode::Right => return Action::ExpandFocusedToolDetail,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.reveal_focused_tool_detail = false;
+                return Action::None;
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.reveal_focused_tool_detail = false;
+                return Action::None;
+            }
+            _ => {}
+        }
+    }
+
+    if key.code == KeyCode::F(4) && app.state != RunState::AwaitingInteraction {
+        return Action::FocusToolDetails;
     }
 
     if app.is_view_only() {
@@ -4773,14 +4978,15 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     }
     let output_rows = status_row.saturating_sub(transcript_start).max(1);
 
-    let mut display_text = app
-        .access_panel
-        .as_ref()
-        .map(render_access_panel)
-        .unwrap_or_else(|| app.transcript.render(app.show_tool_details));
+    let (mut display_text, focused_detail_offset) = if let Some(panel) = &app.access_panel {
+        (render_access_panel(panel), None)
+    } else {
+        app.transcript
+            .render(&app.expanded_tool_details, app.focused_tool_detail_id())
+    };
     if app.access_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
-            if app.show_tool_details {
+            if app.show_streaming_tool_details {
                 let arguments = streaming_arguments_preview(&call.arguments);
                 display_text.push_str(&format!(
                     "\n[preparing tool] {} · Hide details (Ctrl+T)\n{}\n",
@@ -4837,8 +5043,20 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         }
     }
     let lines = wrap_text(&display_text, safe_width);
-    let end = lines.len().saturating_sub(app.scroll_from_bottom);
-    let start = end.saturating_sub(output_rows);
+    let mut end = lines.len().saturating_sub(app.scroll_from_bottom);
+    let mut start = end.saturating_sub(output_rows);
+    if app.reveal_focused_tool_detail
+        && let Some(focused_offset) = focused_detail_offset
+    {
+        let focused_line = wrap_text(&display_text[..focused_offset], safe_width).len();
+        if focused_line < start {
+            start = focused_line;
+            end = (start + output_rows).min(lines.len());
+        } else if focused_line >= end {
+            start = focused_line;
+            end = (start + output_rows).min(lines.len());
+        }
+    }
     for (row, line) in lines[start..end].iter().enumerate() {
         if row >= output_rows {
             break;
@@ -4870,19 +5088,32 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
-    let editor_hint = if app.state == RunState::Editing {
+    let editor_hint = if app.tool_detail_focus.is_some() {
+        " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
+    } else if app.state == RunState::Editing {
         " · ↑/↓ move/history · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter/Ctrl+J newline"
     } else {
         ""
     };
+    let tool_detail_hint = if app.tool_detail_focus.is_some() {
+        ""
+    } else {
+        " · Ctrl+T latest tool · F4 browse tools"
+    };
     let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
-        format!("{} · view-only · Ctrl+G access", app.status)
+        format!(
+            "{} · view-only · Ctrl+G access{tool_detail_hint}",
+            app.status
+        )
     } else if app.provider_label == "Remote server" {
-        format!("{}{editor_hint} · Ctrl+G access", app.status)
+        format!(
+            "{}{editor_hint}{tool_detail_hint} · Ctrl+G access",
+            app.status
+        )
     } else {
-        format!("{}{editor_hint}", app.status)
+        format!("{}{editor_hint}{tool_detail_hint}", app.status)
     };
     let status = if pending_other_tabs.is_empty() {
         format!(" {}", app_status)
