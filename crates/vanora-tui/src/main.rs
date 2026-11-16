@@ -290,6 +290,13 @@ enum UiEvent {
         goal: GoalState,
         todos: TodoState,
     },
+    ModelInfo(serde_json::Value),
+    ModelSwitchFinished {
+        command: String,
+        model_info: Option<serde_json::Value>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -436,6 +443,13 @@ struct StreamingTextContent {
 struct TuiPrompt {
     text: String,
     images: Vec<ImageContent>,
+}
+
+#[derive(Clone)]
+struct ModelSwitchRequest {
+    command: String,
+    provider: String,
+    model_id: String,
 }
 
 struct PendingRemotePrompt {
@@ -952,6 +966,77 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+fn parse_tui_model_command(prompt: &str) -> Option<std::result::Result<(String, String), String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/model")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    let usage = "Use /model <provider>/<model-id> to switch this tab's model";
+    if argument.is_empty() || argument.eq_ignore_ascii_case("help") {
+        return Some(Err(usage.to_owned()));
+    }
+    if argument.chars().any(char::is_whitespace) {
+        return Some(Err(format!(
+            "{usage}; provider and model ID cannot contain spaces"
+        )));
+    }
+    let Some((provider, model_id)) = argument.split_once('/') else {
+        return Some(Err(format!("{usage}; expected provider/model-id")));
+    };
+    if provider.is_empty() || model_id.is_empty() {
+        return Some(Err(format!("{usage}; provider and model ID are required")));
+    }
+    Some(Ok((provider.to_owned(), model_id.to_owned())))
+}
+
+fn handle_tui_model_command(
+    app: &mut App,
+    model_tx: &mpsc::UnboundedSender<ModelSwitchRequest>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_model_command(prompt) else {
+        return false;
+    };
+    let (provider, model_id) = match parsed {
+        Ok(selection) => selection,
+        Err(message) => {
+            app.status = message;
+            return true;
+        }
+    };
+    if app.is_view_only() {
+        app.status = "View-only guest · model changes are disabled".to_owned();
+        return true;
+    }
+    if app.model_switch_pending {
+        app.status = "A model switch is already in progress for this tab".to_owned();
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Model changes are available after the current turn and interaction settle".to_owned();
+        return true;
+    }
+
+    let command = prompt.trim().to_owned();
+    match model_tx.send(ModelSwitchRequest {
+        command,
+        provider: provider.clone(),
+        model_id: model_id.clone(),
+    }) {
+        Ok(()) => {
+            app.model_switch_pending = true;
+            app.status = format!("Switching model to {provider}/{model_id}…");
+        }
+        Err(_) => {
+            app.status = "Session unavailable · model switch was not sent".to_owned();
+        }
+    }
+    true
+}
+
 fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
     let path_text = unquote_image_path(argument.trim());
     if path_text.is_empty() {
@@ -1072,6 +1157,8 @@ struct App {
     provider_label: String,
     api_label: Option<String>,
     model_label: String,
+    model_switch_pending: bool,
+    model_switch_uncertain: bool,
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
@@ -1126,6 +1213,7 @@ struct Tab {
     app: App,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
+    model_tx: mpsc::UnboundedSender<ModelSwitchRequest>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     worker: Option<JoinHandle<Result<()>>>,
@@ -1153,6 +1241,7 @@ impl Tab {
             session_id,
         );
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (model_tx, model_rx) = mpsc::unbounded_channel::<ModelSwitchRequest>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
             id,
@@ -1165,6 +1254,7 @@ impl Tab {
             settings,
             interaction_client,
             prompt_rx,
+            model_rx,
             cancel_rx,
             event_tx,
         ));
@@ -1174,6 +1264,7 @@ impl Tab {
             app,
             remote_session_id: None,
             prompt_tx,
+            model_tx,
             remote_interaction_tx: None,
             cancel_tx,
             worker: Some(worker),
@@ -1200,6 +1291,7 @@ impl Tab {
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
+        let (model_tx, model_rx) = mpsc::unbounded_channel::<ModelSwitchRequest>();
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
@@ -1211,6 +1303,7 @@ impl Tab {
             writer,
             reader,
             prompt_rx,
+            model_rx,
             remote_interaction_rx,
             cancel_rx,
             event_tx,
@@ -1221,10 +1314,38 @@ impl Tab {
             app,
             remote_session_id: Some(session_id),
             prompt_tx,
+            model_tx,
             remote_interaction_tx: Some(remote_interaction_tx),
             cancel_tx,
             worker: Some(worker),
             interaction_worker: None,
+        }
+    }
+}
+
+fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
+    let remote_session_id = tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .and_then(|tab| tab.remote_session_id.clone());
+    let model_info = match &event {
+        UiEvent::ModelInfo(model_info) => Some(model_info.clone()),
+        UiEvent::ModelSwitchFinished {
+            model_info: Some(model_info),
+            ..
+        } => Some(model_info.clone()),
+        _ => None,
+    };
+
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.app.handle_worker_event(event);
+    }
+
+    if let (Some(session_id), Some(model_info)) = (remote_session_id, model_info) {
+        for tab in tabs.iter_mut().filter(|tab| {
+            tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id.as_str())
+        }) {
+            tab.app.update_model_info(&model_info);
         }
     }
 }
@@ -1246,6 +1367,8 @@ impl App {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
+            model_switch_pending: false,
+            model_switch_uncertain: false,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -1257,7 +1380,7 @@ impl App {
             pending_images: Vec::new(),
             prompt,
             transcript,
-            status: "Enter to send · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /model <provider>/<id> switch · /image <path> attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -1289,6 +1412,31 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    fn update_model_info(&mut self, model_info: &serde_json::Value) {
+        let provider = model_info
+            .get("provider")
+            .and_then(serde_json::Value::as_str);
+        if self.remote_access.is_none()
+            && let Some(provider) = provider
+        {
+            self.provider_label = sanitize_single_line(provider);
+        }
+        if let Some(model) = model_info.get("id").and_then(serde_json::Value::as_str) {
+            self.model_label = sanitize_terminal_text(if self.remote_access.is_some() {
+                match provider {
+                    Some(provider) => format!("{provider}/{model}"),
+                    None => model.to_owned(),
+                }
+            } else {
+                model.to_owned()
+            });
+        }
+        self.api_label = model_info
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_single_line);
     }
 
     fn set_prompt(&mut self, prompt: String) {
@@ -1800,6 +1948,58 @@ impl App {
                 self.goal_state = goal;
                 self.todo_state = todos;
             }
+            UiEvent::ModelInfo(model_info) => {
+                self.update_model_info(&model_info);
+                if self.model_switch_uncertain {
+                    self.model_switch_uncertain = false;
+                    self.status =
+                        format!("Connection restored · current model: {}", self.model_label);
+                }
+            }
+            UiEvent::ModelSwitchFinished {
+                command,
+                model_info,
+                error,
+                uncertain,
+            } => {
+                self.model_switch_pending = false;
+                if let Some(model_info) = model_info {
+                    self.model_switch_uncertain = false;
+                    self.update_model_info(&model_info);
+                    let model = model_info
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("selected model");
+                    self.status = if self.remote_access.is_some() {
+                        format!(
+                            "Selected {} · other tabs on this remote session share the model",
+                            sanitize_terminal_text(model)
+                        )
+                    } else {
+                        format!("Selected {}", sanitize_terminal_text(model))
+                    };
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.model_switch_uncertain = uncertain;
+                    let message = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Model switch result is uncertain"
+                        } else {
+                            "Model switch failed"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown model selection error")
+                        )
+                    );
+                    self.status = message;
+                }
+            }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
@@ -1877,6 +2077,7 @@ impl App {
                 message,
                 previous_session_id,
             } => {
+                self.model_switch_pending = false;
                 self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
@@ -1893,7 +2094,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /model <provider>/<id> switch · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -2043,13 +2244,18 @@ impl App {
                 self.status = "Unsupported remote protocol item".to_owned();
             }
             UiEvent::RemoteReconnecting(message) => {
-                self.status = if self.remote_turn_uncertain && self.is_view_only() {
+                let status = if self.remote_turn_uncertain && self.is_view_only() {
                     "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
                         .to_owned()
                 } else if self.remote_turn_uncertain {
                     format!("{message} · Ctrl+C to abort/recover")
                 } else {
                     message
+                };
+                self.status = if self.model_switch_uncertain {
+                    format!("{status} · last model switch result is uncertain")
+                } else {
+                    status
                 };
             }
             UiEvent::RemoteReconnected {
@@ -2064,9 +2270,14 @@ impl App {
                 } else if self.state == RunState::AwaitingInteraction {
                     self.state = RunState::Running;
                 }
-                self.status = if active_prompt && self.is_view_only() {
+                let status = if active_prompt && self.is_view_only() {
                     "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
                         .to_owned()
+                } else {
+                    status
+                };
+                self.status = if self.model_switch_uncertain {
+                    format!("{status} · last model switch result is uncertain")
                 } else {
                     status
                 };
@@ -2089,18 +2300,30 @@ impl App {
                 };
             }
             UiEvent::RemoteAuthorizationFailed(message) => {
+                self.model_switch_pending = false;
                 self.state = RunState::Unavailable;
+                let model_status = if self.model_switch_uncertain {
+                    " · model switch result is uncertain"
+                } else {
+                    ""
+                };
                 self.status = format!(
                     "Remote access rejected · refresh the grant/token, then close this tab · {}",
                     sanitize_terminal_text(&message)
-                );
+                ) + model_status;
             }
             UiEvent::RemoteProtocolMismatch(message) => {
+                self.model_switch_pending = false;
                 self.state = RunState::Unavailable;
+                let model_status = if self.model_switch_uncertain {
+                    " · model switch result is uncertain"
+                } else {
+                    ""
+                };
                 self.status = format!(
                     "Incompatible server protocol · update the Vanora client or server · {}",
                     sanitize_terminal_text(&message)
-                );
+                ) + model_status;
             }
         }
     }
@@ -2995,24 +3218,22 @@ async fn main() -> Result<()> {
 
     loop {
         while let Some((tab_id, event)) = deferred_events.pop_front() {
-            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                tab.app.handle_worker_event(event);
-            }
+            dispatch_worker_event(&mut tabs, tab_id, event);
         }
         while let Ok((tab_id, event)) = event_rx.try_recv() {
-            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                tab.app.handle_worker_event(event);
-            }
+            dispatch_worker_event(&mut tabs, tab_id, event);
         }
         for tab in &mut tabs {
             if tab.worker.as_ref().is_some_and(JoinHandle::is_finished) {
                 let task = tab.worker.take().expect("worker checked above");
                 match task.await {
                     Ok(Ok(())) => {
+                        tab.app.model_switch_pending = false;
                         tab.app.state = RunState::Unavailable;
                         tab.app.status = "Session ended · close this tab to continue".to_owned();
                     }
                     Ok(Err(error)) => {
+                        tab.app.model_switch_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3022,6 +3243,7 @@ async fn main() -> Result<()> {
                             "Session unavailable · close this tab to continue".to_owned();
                     }
                     Err(error) => {
+                        tab.app.model_switch_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session task error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3055,7 +3277,18 @@ async fn main() -> Result<()> {
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
-                            if tabs[active_tab].app.is_view_only() {
+                            let model_tx = tabs[active_tab].model_tx.clone();
+                            if tabs[active_tab].app.model_switch_pending {
+                                tabs[active_tab].app.status =
+                                    "Wait for the current model switch to finish before submitting"
+                                        .to_owned();
+                            } else if handle_tui_model_command(
+                                &mut tabs[active_tab].app,
+                                &model_tx,
+                                &prompt,
+                            ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
                             } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt) {
@@ -3299,9 +3532,7 @@ async fn main() -> Result<()> {
             _ = ticker.tick() => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
-                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                        tab.app.handle_worker_event(event);
-                    }
+                    dispatch_worker_event(&mut tabs, tab_id, event);
                 }
             }
         }
@@ -3809,6 +4040,7 @@ async fn shutdown_tab(
     tab.cancel_tx.send_replace(CancelCommand::Shutdown);
     tab.app.abandon_interactions();
     drop(tab.prompt_tx);
+    drop(tab.model_tx);
     drop(tab.cancel_tx);
     if let Some(worker) = tab.worker {
         let _ = worker.await;
@@ -3876,6 +4108,7 @@ async fn run_remote_session_worker(
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    mut model_rx: mpsc::UnboundedReceiver<ModelSwitchRequest>,
     mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -3895,6 +4128,8 @@ async fn run_remote_session_worker(
     let mut ignored_prompt_settlements = HashSet::new();
     let mut pending_settlements = HashMap::<String, PendingRemoteSettlement>::new();
     let mut event_cursors = HashMap::<String, u64>::new();
+    let mut pending_model_switches = HashMap::<String, ModelSwitchRequest>::new();
+    let mut model_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
 
@@ -4027,6 +4262,7 @@ async fn run_remote_session_worker(
             writer,
             reader,
             &mut prompt_rx,
+            &mut model_rx,
             &mut interaction_rx,
             &mut cancel_rx,
             &event_tx,
@@ -4040,6 +4276,8 @@ async fn run_remote_session_worker(
             &mut ignored_prompt_settlements,
             &mut pending_settlements,
             &mut event_cursors,
+            &mut pending_model_switches,
+            &mut model_channel_open,
             &prompt_id_namespace,
         )
         .await
@@ -4049,6 +4287,17 @@ async fn run_remote_session_worker(
                 reconnecting = true;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
                 abort_pending |= pending_abort_id.is_some();
+                for (_, request) in pending_model_switches.drain() {
+                    let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
+                        command: request.command,
+                        model_info: None,
+                        error: Some(format!(
+                            "connection was lost while setting {}/{}; the session state will be refreshed after reconnect",
+                            request.provider, request.model_id
+                        )),
+                        uncertain: true,
+                    }));
+                }
                 let status = remote_reconnect_status(
                     &active_prompt,
                     format!(
@@ -4123,6 +4372,7 @@ async fn run_remote_session_connection(
     mut writer: RemoteSessionWriter,
     mut reader: RemoteSessionReader,
     prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt>,
+    model_rx: &mut mpsc::UnboundedReceiver<ModelSwitchRequest>,
     interaction_rx: &mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
     cancel_rx: &mut tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -4136,6 +4386,8 @@ async fn run_remote_session_connection(
     ignored_prompt_settlements: &mut HashSet<String>,
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
     event_cursors: &mut HashMap<String, u64>,
+    pending_model_switches: &mut HashMap<String, ModelSwitchRequest>,
+    model_channel_open: &mut bool,
     prompt_id_namespace: &str,
 ) -> Result<()> {
     let mut reconciling_after_reconnect = *history_loaded_once;
@@ -4238,6 +4490,22 @@ async fn run_remote_session_connection(
                     images,
                     streaming_behavior: None,
                 })).await?;
+            }
+            model_switch = model_rx.recv(), if *model_channel_open && history_loaded => {
+                if let Some(request) = model_switch {
+                    let id = format!("t{tab_id}-set-model-{}", *next_command_id);
+                    *next_command_id += 1;
+                    pending_model_switches.insert(id.clone(), request.clone());
+                    writer
+                        .send_record(RpcInputRecord::Command(RpcCommand::SetModel {
+                            id: Some(id),
+                            provider: request.provider,
+                            model_id: request.model_id,
+                        }))
+                        .await?;
+                } else {
+                    *model_channel_open = false;
+                }
             }
             response = interaction_rx.recv(), if *interactions_open => {
                 match response {
@@ -4443,6 +4711,11 @@ async fn run_remote_session_connection(
                             let data = response.data.as_ref().context(
                                 "server returned get_state without session state",
                             )?;
+                            if let Some(model_info) = data.get("model").cloned() {
+                                event_tx
+                                    .send((tab_id, UiEvent::ModelInfo(model_info)))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
                             let goal = serde_json::from_value(
                                 data.get("goal")
                                     .cloned()
@@ -4487,6 +4760,38 @@ async fn run_remote_session_connection(
                                         response.error.unwrap_or_else(|| "unknown error".into())
                                     )),
                                 ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_model" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(request) = pending_model_switches.remove(id)
+                        {
+                            let (model_info, error) = if response.success {
+                                match response.data {
+                                    Some(model_info) => (Some(model_info), None),
+                                    None => (
+                                        None,
+                                        Some("server returned no selected model".to_owned()),
+                                    ),
+                                }
+                            } else {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote model selection error".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ModelSwitchFinished {
+                                    command: request.command,
+                                    model_info,
+                                    error,
+                                    uncertain: false,
+                                }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -5119,11 +5424,43 @@ async fn run_session_worker(
     settings: SessionSettings,
     interaction_client: InteractionClient,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    mut model_rx: mpsc::UnboundedReceiver<ModelSwitchRequest>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
     send_agent_state(tab_id, &session, &event_tx)?;
-    while let Some(prompt) = prompt_rx.recv().await {
+    let mut model_channel_open = true;
+    loop {
+        let prompt = tokio::select! {
+            prompt = prompt_rx.recv() => match prompt {
+                Some(prompt) => Some(prompt),
+                None => return Ok(()),
+            },
+            request = model_rx.recv(), if model_channel_open => {
+                if let Some(request) = request {
+                    let command = request.command.clone();
+                    let result = session.set_model(&request.provider, &request.model_id).await;
+                    let (model_info, error) = match result {
+                        Ok(model_info) => (Some(model_info), None),
+                        Err(error) => (None, Some(format!("{error:#}"))),
+                    };
+                    event_tx
+                        .send((tab_id, UiEvent::ModelSwitchFinished {
+                            command,
+                            model_info,
+                            error,
+                                uncertain: false,
+                        }))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    model_channel_open = false;
+                }
+                None
+            }
+        };
+        let Some(prompt) = prompt else {
+            continue;
+        };
         if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
             return Ok(());
         }
@@ -5218,7 +5555,6 @@ async fn run_session_worker(
         }
         send_agent_state(tab_id, &session, &event_tx)?;
     }
-    Ok(())
 }
 
 fn send_agent_state(
@@ -5441,8 +5777,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
-                app.status = "View-only guest · prompts are disabled".to_owned();
-                Action::None
+                let prompt = app.prompt.trim().to_owned();
+                if parse_tui_model_command(&prompt).is_some() {
+                    Action::Submit(prompt)
+                } else {
+                    app.status = "View-only guest · prompts are disabled".to_owned();
+                    Action::None
+                }
             }
             _ => Action::None,
         };
