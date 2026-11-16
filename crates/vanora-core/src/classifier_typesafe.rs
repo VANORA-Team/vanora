@@ -592,7 +592,7 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
 
 /// Match JavaScript's `Number.parseFloat` behavior for Retry-After header values.
 fn parse_finite_float_prefix(value: &str) -> Option<f64> {
-    let value = value.trim_start();
+    let value = value.trim_start_matches(is_ecmascript_whitespace);
     value
         .char_indices()
         .map(|(index, _)| index)
