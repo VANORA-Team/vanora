@@ -148,7 +148,18 @@ impl TodoState {
     }
 
     fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_id.max(1);
+        // `next_id` is persisted, but also treat the records as authoritative
+        // when loading an older or hand-edited session that omitted it or set
+        // it behind an existing item. Otherwise an add could reuse a live ID.
+        let after_existing = self
+            .items
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("TODO ID space is exhausted"))?;
+        let id = self.next_id.max(1).max(after_existing);
         self.next_id = id
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("TODO ID space is exhausted"))?;
