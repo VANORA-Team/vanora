@@ -1299,6 +1299,10 @@ impl AgentSession {
                 )
                 .await?;
                 if cancelled {
+                    // Pi emits `agent_end` after an aborted run as well. Keep
+                    // that completion marker before releasing idle waiters so
+                    // headless consumers can settle the prompt consistently.
+                    sink(AgentEvent::AgentEnd)?;
                     return Ok(true);
                 }
 
