@@ -33,8 +33,9 @@ use crate::{
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_status_label, google_tool_schema,
-    response_metadata, send_google_request, supports_google_strict_tool_sampling,
+    GoogleRequestAuth, GoogleResponse, GoogleSseReader, google_params_to_rest_body,
+    google_status_label, google_tool_schema, response_metadata, send_google_request,
+    supports_google_strict_tool_sampling,
 };
 
 const API_VERSION: &str = "v1";
@@ -119,47 +120,37 @@ impl GoogleVertexProvider {
         }
         validate_vertex_options(options, tools)?;
         let model_record = find_model("google-vertex", &self.model);
-        let mut body = Map::new();
-        body.insert(
-            "contents".to_owned(),
-            json!(google_contents(
-                messages,
-                &self.model,
-                model_record.as_ref().is_none_or(|model| {
-                    model
-                        .capabilities
-                        .input_modalities
-                        .iter()
-                        .any(|modality| modality == "image")
-                }),
-            )?),
-        );
+        let contents = json!(google_contents(
+            messages,
+            &self.model,
+            model_record.as_ref().is_none_or(|model| {
+                model
+                    .capabilities
+                    .input_modalities
+                    .iter()
+                    .any(|modality| modality == "image")
+            }),
+        )?);
+        let mut config = Map::new();
         if !system.is_empty() {
-            body.insert(
+            config.insert(
                 "systemInstruction".to_owned(),
                 json!({"parts": [{"text": system}]}),
             );
         }
-        let mut generation_config = Map::new();
         if let Some(temperature) = options.temperature {
             if !temperature.is_finite() {
                 bail!("Google Vertex temperature must be a finite number");
             }
-            generation_config.insert("temperature".to_owned(), json!(temperature));
+            config.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(max_tokens) = options.max_tokens {
-            generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
+            config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
         if let Some(thinking_config) =
             google_thinking_config(&self.model, model_record.as_ref(), options)?
         {
-            generation_config.insert("thinkingConfig".to_owned(), thinking_config);
-        }
-        if !generation_config.is_empty() {
-            body.insert(
-                "generationConfig".to_owned(),
-                Value::Object(generation_config),
-            );
+            config.insert("thinkingConfig".to_owned(), thinking_config);
         }
         if !tools.is_empty() {
             let supports_strict_sampling = supports_google_strict_tool_sampling(&self.model);
@@ -176,31 +167,39 @@ impl GoogleVertexProvider {
                     }))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            body.insert(
+            config.insert(
                 "tools".to_owned(),
                 json!([{"functionDeclarations": function_declarations}]),
             );
             if let Some(mode) =
                 google_tool_choice(options.tool_choice.as_ref(), uses_strict_sampling)?
             {
-                body.insert(
+                config.insert(
                     "toolConfig".to_owned(),
                     json!({"functionCallingConfig": {"mode": mode}}),
                 );
             }
         }
 
-        // Pi disables automatic continuation in the SDK. A direct REST request
-        // performs one stream request and therefore has no hidden continuation.
-        let mut body = Value::Object(body);
+        // Match Pi's public onPayload shape. @google/genai accepts model,
+        // contents and config as parameters, then the REST request encodes the
+        // generation settings under generationConfig.
+        config.insert("automaticContinuation".to_owned(), json!(false));
+        let mut payload = json!({
+            "model": self.model,
+            "contents": contents,
+            "config": Value::Object(config),
+        });
         let call_context = ProviderCallContext {
             provider: self.provider.clone(),
             api: "google-vertex".to_owned(),
             model: self.model.clone(),
         };
         if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut body, &call_context).await?;
+            hook(&mut payload, &call_context).await?;
         }
+        let (request_model, body) = google_params_to_rest_body(&payload, "Google Vertex AI")?;
+
         let api_key = options.api_key.as_ref().map_or_else(
             || valid_api_key(&self.api_key),
             |key| valid_api_key(key.expose_secret()),
@@ -220,8 +219,12 @@ impl GoogleVertexProvider {
                 .as_deref()
                 .context("Vertex AI requires a location")?;
         }
-        let endpoint =
-            self.stream_endpoint(api_key.is_some(), project.as_deref(), location.as_deref())?;
+        let endpoint = self.stream_endpoint(
+            api_key.is_some(),
+            project.as_deref(),
+            location.as_deref(),
+            &request_model,
+        )?;
         let mut request_model_headers = self.model_headers.clone();
         let mut credential_auth_headers = reqwest::header::HeaderMap::new();
         let access_token = if api_key.is_none() {
@@ -443,6 +446,7 @@ impl GoogleVertexProvider {
         use_api_key: bool,
         project: Option<&str>,
         location: Option<&str>,
+        model: &str,
     ) -> Result<Url> {
         let (mut url, include_project_location) = match self.base_url.as_deref() {
             Some(base_url) => (
@@ -461,7 +465,7 @@ impl GoogleVertexProvider {
             .path_segments()
             .is_some_and(|segments| segments.into_iter().any(is_api_version));
         {
-            let method = format!("{}:streamGenerateContent", self.model);
+            let method = format!("{model}:streamGenerateContent");
             let mut segments = url
                 .path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("Vertex AI base URL cannot be a base"))?;

@@ -75,24 +75,17 @@ impl GoogleGenAiProvider {
                 json!({"parts": [{"text": system}]}),
             );
         }
-        let mut generation_config = Map::new();
         if let Some(temperature) = options.temperature {
             if !temperature.is_finite() {
                 bail!("Google Generative AI temperature must be a finite number");
             }
-            generation_config.insert("temperature".to_owned(), json!(temperature));
+            config.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(max_tokens) = options.max_tokens {
-            generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
+            config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
         if let Some(thinking_config) = google_thinking_config(&self.model, options)? {
-            generation_config.insert("thinkingConfig".to_owned(), thinking_config);
-        }
-        if !generation_config.is_empty() {
-            config.insert(
-                "generationConfig".to_owned(),
-                Value::Object(generation_config),
-            );
+            config.insert("thinkingConfig".to_owned(), thinking_config);
         }
         if !tools.is_empty() {
             let supports_strict_sampling = supports_google_strict_tool_sampling(&self.model);
@@ -138,29 +131,8 @@ impl GoogleGenAiProvider {
         if let Some(hook) = options.on_payload.as_ref() {
             hook(&mut payload, &call_context).await?;
         }
-        let request_model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .context("Google Generative AI on_payload must preserve a string model")?;
-        let contents = payload
-            .get("contents")
-            .cloned()
-            .context("Google Generative AI on_payload must preserve contents")?;
-        let mut body = Map::from_iter([("contents".to_owned(), contents)]);
-        if let Some(config) = payload.get("config") {
-            let config = config
-                .as_object()
-                .context("Google Generative AI on_payload config must be an object")?;
-            for (key, value) in config {
-                // This controls SDK-side follow-up requests and has no REST
-                // representation. Pi defaults it to false for this adapter.
-                if key != "automaticContinuation" {
-                    body.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        let body = Value::Object(body);
-        let endpoint = stream_endpoint(&self.base_url, request_model)?;
+        let (request_model, body) = google_params_to_rest_body(&payload, "Google Generative AI")?;
+        let endpoint = stream_endpoint(&self.base_url, &request_model)?;
         let api_key = options
             .api_key
             .as_ref()
@@ -344,6 +316,64 @@ pub(super) enum GoogleRequestAuth<'a> {
         token: &'a str,
         headers: &'a HeaderMap,
     },
+}
+
+/// Convert Pi's `@google/genai` parameter object into the REST request body.
+/// The SDK hook receives `{ model, contents, config }`; native REST places
+/// generation settings under `generationConfig` and moves the other request
+/// fields to the body root.
+pub(super) fn google_params_to_rest_body(
+    payload: &Value,
+    provider_label: &str,
+) -> Result<(String, Value)> {
+    let request_model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{provider_label} on_payload must preserve a string model"))?
+        .to_owned();
+    let contents = payload
+        .get("contents")
+        .cloned()
+        .with_context(|| format!("{provider_label} on_payload must preserve contents"))?;
+    let mut body = Map::from_iter([("contents".to_owned(), contents)]);
+    let mut generation_config = Map::new();
+
+    if let Some(config) = payload.get("config") {
+        let config = config
+            .as_object()
+            .with_context(|| format!("{provider_label} on_payload config must be an object"))?;
+        for (key, value) in config {
+            match key.as_str() {
+                // SDK-only controls have no representation in the one-request
+                // REST API. Pi disables automatic continuation by default.
+                "automaticContinuation" | "abortSignal" | "httpOptions" => {}
+                // Request fields outside GenerateContentConfig.generationConfig.
+                "systemInstruction" | "tools" | "toolConfig" | "safetySettings"
+                | "cachedContent" | "labels" | "modelArmorConfig" => {
+                    body.insert(key.clone(), value.clone());
+                }
+                // Accept the old native body shape as an alias while keeping
+                // Pi's SDK parameter shape visible to the hook.
+                "generationConfig" => {
+                    let nested = value.as_object().with_context(|| {
+                        format!("{provider_label} on_payload generationConfig must be an object")
+                    })?;
+                    generation_config.extend(nested.clone());
+                }
+                _ => {
+                    generation_config.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    if !generation_config.is_empty() {
+        body.insert(
+            "generationConfig".to_owned(),
+            Value::Object(generation_config),
+        );
+    }
+
+    Ok((request_model, Value::Object(body)))
 }
 
 pub(super) async fn send_google_request(
