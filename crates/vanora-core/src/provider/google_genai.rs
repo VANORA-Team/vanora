@@ -52,6 +52,15 @@ impl GoogleGenAiProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|key| key.expose_secret())
+            .unwrap_or(self.api_key.as_str());
+        if api_key.trim().is_empty() {
+            bail!("No API key for provider: google-generative-ai");
+        }
+
         if options
             .signal
             .as_ref()
@@ -133,14 +142,6 @@ impl GoogleGenAiProvider {
         }
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Generative AI")?;
         let endpoint = stream_endpoint(&self.base_url, &request_model)?;
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map(|key| key.expose_secret())
-            .unwrap_or(self.api_key.as_str());
-        if api_key.trim().is_empty() {
-            bail!("No API key for provider: google-generative-ai");
-        }
         let response = send_google_request(
             &self.client,
             endpoint,
