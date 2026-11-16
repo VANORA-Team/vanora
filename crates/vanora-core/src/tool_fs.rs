@@ -318,7 +318,9 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .with_context(|| format!("read directory {}", path.display()))?
             {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let is_directory = match entry.metadata().await {
+                // Pi's `ls` stats each child (following symlinks) to decide whether to append `/`.
+                // DirEntry::metadata is symlink-aware and reports the link itself as non-directory.
+                let is_directory = match fs::metadata(entry.path()).await {
                     Ok(metadata) => metadata.is_dir(),
                     Err(_) => continue,
                 };

@@ -242,7 +242,7 @@ pub(crate) async fn execute(
     }
 
     let result = match call.name.as_str() {
-        "read" => read_file(&call.input, workspace).await,
+        "read" => read_file(&call.input, workspace, cancellation).await,
         "grep" => grep_files(&call.input, workspace, cancellation).await,
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
@@ -753,7 +753,11 @@ fn error_result(message: String) -> ToolResult {
     }
 }
 
-async fn read_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
+async fn read_file(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<String> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace
         .file_system
@@ -774,6 +778,9 @@ async fn read_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     let mut buffer = vec![0; 64 * 1024];
     let mut selection = ReadSelection::new(start_line, end_line);
     loop {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
         let read_capacity = remaining
             .map(|remaining| remaining.min(buffer.len() as u64) as usize)
             .unwrap_or(buffer.len());
@@ -889,7 +896,7 @@ async fn list_directory(
 
     let mut output = results.join("\n");
     let byte_truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
-    truncate_to_bytes(&mut output, MAX_SEARCH_OUTPUT_BYTES);
+    truncate_to_complete_lines(&mut output, MAX_SEARCH_OUTPUT_BYTES);
     let mut notices = Vec::new();
     if entry_limit_reached {
         notices.push(format!(
@@ -969,7 +976,7 @@ async fn find_files(
 
     let mut output = results.join("\n");
     let byte_truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
-    truncate_to_bytes(&mut output, MAX_SEARCH_OUTPUT_BYTES);
+    truncate_to_complete_lines(&mut output, MAX_SEARCH_OUTPUT_BYTES);
     let mut notices = Vec::new();
     if result_limit_reached {
         notices.push(format!(
@@ -1113,6 +1120,9 @@ async fn grep_files(
         let mut confirming_context = false;
 
         loop {
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
             line_buffer.clear();
             let bytes_read = reader
                 .read_until(b'\n', &mut line_buffer)
@@ -1393,7 +1403,7 @@ impl SearchOutput {
     fn finish(self) -> (String, bool) {
         let mut text = self.lines.join("\n");
         let truncated = self.total_bytes > MAX_SEARCH_OUTPUT_BYTES;
-        truncate_to_bytes(&mut text, MAX_SEARCH_OUTPUT_BYTES);
+        truncate_to_complete_lines(&mut text, MAX_SEARCH_OUTPUT_BYTES);
         (text, truncated)
     }
 }
@@ -1419,15 +1429,19 @@ fn truncate_grep_line(line: &str) -> (String, bool) {
     (head, false)
 }
 
-fn truncate_to_bytes(text: &mut String, limit: usize) {
+/// Match Pi's `truncateHead`: keep complete output rows and never split a path or line.
+fn truncate_to_complete_lines(text: &mut String, limit: usize) {
     if text.len() <= limit {
         return;
     }
-    let mut boundary = limit;
-    while !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    text.truncate(boundary);
+    let Some(end) = text.as_bytes()[..=limit.min(text.len())]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+    else {
+        text.clear();
+        return;
+    };
+    text.truncate(end);
 }
 
 fn append_notices(output: &mut String, notices: &[String]) {
@@ -1802,11 +1816,11 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
 
 async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
     let path_arg = string_arg(input, "path")?;
+    let content = string_arg(input, "content")?;
     let path = workspace
         .file_system
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
-    let content = string_arg(input, "content")?;
     workspace
         .file_system
         .write(&path, content.as_bytes().to_vec())
@@ -1894,8 +1908,8 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .await
         .with_context(|| format!("write {}", path.as_str()))?;
     Ok(format!(
-        "Edited {}.",
-        workspace.file_system.display_path(&workspace.root, &path)
+        "Successfully replaced {} block(s) in {path_arg}.",
+        edits.len()
     ))
 }
 
