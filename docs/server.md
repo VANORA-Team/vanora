@@ -62,7 +62,7 @@ by route.
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
-| `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition. |
+| `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition; optional `requestId` makes retries idempotent. |
 | `GET` | `/v2/durable/tasks` | Owner | List Durable task records. |
 | `GET` | `/v2/durable/tasks/{task_id}` | Owner | Read one task's persisted state and outcome. |
 | `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |
@@ -70,8 +70,13 @@ by route.
 | `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
 
 The first registered workflow is `server.wait_for_signal` (version 1). Submit
-one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"}}`.
-The response returns its numeric `task.id`. When it is sleeping, deliver a
+one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.
+The response returns its numeric `task.id`. Repeating the request with the
+same `requestId` and identical task parameters returns that task instead of
+creating another one. Reusing the key with a different kind, input, or task
+option returns HTTP `409`, even when the changed task kind is not registered.
+Without `requestId`, each POST creates a new task.
+When the task is sleeping, deliver a
 signal with `{"signal":"approval","key":"change-42","version":1,"value":{"approved":true}}`
 to `/v2/durable/tasks/{task_id}/signals`. Read the settled task and its Durable
 entry at `/v2/durable/tasks/{task_id}` and

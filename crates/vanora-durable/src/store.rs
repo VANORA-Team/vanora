@@ -17,7 +17,8 @@ use crate::{
     EntryDraft, EntryHead, EntryId, EntryRecord, GENERATION_TASK_KIND, JoinPolicy,
     ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SubmissionCreate,
     SubmissionDispatch, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
-    SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict,
+    TaskState, TaskStatus,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -56,6 +57,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks(status, id);
 CREATE INDEX IF NOT EXISTS tasks_by_conversation ON tasks(conversation_id, id);
 CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks(owner_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_request
+    ON tasks(conversation_id, json_extract(record, '$.requestId'))
+    WHERE json_extract(record, '$.requestId') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY,
     conversation_id INTEGER NOT NULL REFERENCES conversations(id),
@@ -385,6 +389,7 @@ impl DurableStore {
                     let task = TaskRecord {
                         id: task_id,
                         conversation_id: submission.conversation_id,
+                        request_id: None,
                         kind: kind.clone(),
                         version: *version,
                         input: task_input,
@@ -523,6 +528,18 @@ impl DurableStore {
         }
         self.transaction(|transaction| {
             ensure_conversation(transaction, create.conversation_id)?;
+            if let Some(request_id) = create.request_id.as_deref()
+                && let Some(record) =
+                    load_task_by_request(transaction, create.conversation_id, request_id)?
+            {
+                if task_create_matches(&record, &create) {
+                    return Ok(record);
+                }
+                return Err(TaskRequestConflict {
+                    request_id: request_id.to_owned(),
+                }
+                .into());
+            }
             if let Some(owner_id) = create.owner {
                 let owner = load_task(transaction, owner_id)?;
                 if owner.conversation_id != create.conversation_id {
@@ -533,6 +550,7 @@ impl DurableStore {
             let record = TaskRecord {
                 id,
                 conversation_id: create.conversation_id,
+                request_id: create.request_id,
                 kind: create.kind,
                 version: create.version,
                 input: create.input,
@@ -593,6 +611,24 @@ impl DurableStore {
             .query_row(
                 "SELECT record FROM tasks WHERE id = ?1",
                 [id.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
+    /// Find a task by its conversation-scoped idempotency key.
+    pub fn task_by_request(
+        &self,
+        conversation_id: ConversationId,
+        request_id: &str,
+    ) -> Result<Option<TaskRecord>> {
+        let connection = self.connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM tasks
+                 WHERE conversation_id = ?1 AND json_extract(record, '$.requestId') = ?2",
+                params![conversation_id.get(), request_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
@@ -1498,6 +1534,31 @@ fn load_task(transaction: &Transaction<'_>, id: DurableTaskId) -> Result<TaskRec
         .optional()?
         .with_context(|| format!("Durable task {id} does not exist"))?;
     decode(&record)
+}
+
+fn load_task_by_request(
+    transaction: &Transaction<'_>,
+    conversation_id: ConversationId,
+    request_id: &str,
+) -> Result<Option<TaskRecord>> {
+    let record = transaction
+        .query_row(
+            "SELECT record FROM tasks
+             WHERE conversation_id = ?1 AND json_extract(record, '$.requestId') = ?2",
+            params![conversation_id.get(), request_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    record.map(|record| decode(&record)).transpose()
+}
+
+fn task_create_matches(record: &TaskRecord, create: &TaskCreate) -> bool {
+    record.conversation_id == create.conversation_id
+        && record.kind == create.kind
+        && record.input == create.input
+        && record.owner == create.owner
+        && record.background == create.background
+        && record.abandon_on_restart == Some(create.abandon_on_restart)
 }
 
 fn load_submission(transaction: &Transaction<'_>, id: SubmissionId) -> Result<SubmissionRecord> {

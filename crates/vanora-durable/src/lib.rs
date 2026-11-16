@@ -24,7 +24,7 @@ pub use types::{
     ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SignalState, SubmissionCreate,
     SubmissionDispatch, SubmissionId, SubmissionKind, SubmissionRecord, SubmissionSettlement,
     SubmissionStatus, TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord,
-    TaskState, TaskStatus,
+    TaskRequestConflict, TaskState, TaskStatus,
 };
 
 /// Durable SQLite schema version for newly created stores.

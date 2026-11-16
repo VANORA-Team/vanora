@@ -48,7 +48,7 @@ use vanora_core::{
     SessionForkPosition, SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
     parse_image_contents,
 };
-use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery};
+use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetTreeResult, InteractionKind as ProtocolInteractionKind,
@@ -809,6 +809,8 @@ struct SubmitDurableTaskRequest {
     kind: String,
     input: serde_json::Value,
     #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
     background: bool,
     #[serde(default)]
     abandon_on_restart: bool,
@@ -820,19 +822,47 @@ async fn submit_durable_task(
     Json(request): Json<SubmitDurableTaskRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
+    if let Some(request_id) = request.request_id.as_deref() {
+        match state.durable.replay_or_conflict(
+            request_id,
+            &request.kind,
+            &request.input,
+            request.background,
+            request.abandon_on_restart,
+        ) {
+            Ok(Some(task)) => {
+                return Ok(Json(json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "task": task,
+                })));
+            }
+            Ok(None) => {}
+            Err(error) if error.downcast_ref::<TaskRequestConflict>().is_some() => {
+                return Err(StatusCode::CONFLICT);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
     state
         .durable
         .validate_submission(&request.kind, &request.input)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let task = state
         .durable
-        .submit(
+        .submit_with_request_id(
+            request.request_id,
             &request.kind,
             request.input,
             request.background,
             request.abandon_on_restart,
         )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|error| {
+            if error.downcast_ref::<TaskRequestConflict>().is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "task": task,

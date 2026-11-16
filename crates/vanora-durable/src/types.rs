@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -371,6 +371,8 @@ impl TaskOutcome {
 pub struct TaskRecord {
     pub id: DurableTaskId,
     pub conversation_id: ConversationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub kind: String,
     pub version: u32,
     pub input: Value,
@@ -396,6 +398,7 @@ pub struct TaskRecord {
 #[derive(Clone, Debug)]
 pub struct TaskCreate {
     pub conversation_id: ConversationId,
+    pub request_id: Option<String>,
     pub kind: String,
     pub version: u32,
     pub input: Value,
@@ -404,6 +407,24 @@ pub struct TaskCreate {
     pub background: bool,
     pub abandon_on_restart: bool,
 }
+
+/// A task request ID was reused with different task creation parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskRequestConflict {
+    pub request_id: String,
+}
+
+impl fmt::Display for TaskRequestConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Durable task request ID {:?} was already used with different parameters",
+            self.request_id
+        )
+    }
+}
+
+impl std::error::Error for TaskRequestConflict {}
 
 /// Scheduling options for a task created by a running Durable task.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

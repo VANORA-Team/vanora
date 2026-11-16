@@ -19,7 +19,7 @@ use crate::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
     GENERATION_TASK_KIND, SignalDelivery, SignalState, SubmissionCreate, SubmissionDispatch,
     SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskCreate, TaskOptions,
-    TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, TaskStatus,
+    TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict, TaskState, TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -218,6 +218,7 @@ impl TaskRuntime {
         let child = TaskRecord {
             id: self.store.reserve_task_id()?,
             conversation_id: parent.conversation_id,
+            request_id: None,
             kind: kind.to_owned(),
             version: definition.version(),
             input,
@@ -445,6 +446,43 @@ impl Harness {
         background: bool,
         abandon_on_restart: bool,
     ) -> Result<TaskRecord> {
+        self.spawn_with_request_id(
+            conversation_id,
+            None,
+            kind,
+            input,
+            background,
+            abandon_on_restart,
+        )
+    }
+
+    /// Create or replay a conversation-owned task using a scoped request ID.
+    /// Reusing the ID with different task parameters is an error.
+    pub fn spawn_with_request_id(
+        &self,
+        conversation_id: ConversationId,
+        request_id: Option<String>,
+        kind: &str,
+        input: Value,
+        background: bool,
+        abandon_on_restart: bool,
+    ) -> Result<TaskRecord> {
+        if let Some(request_id) = request_id.as_deref()
+            && let Some(existing) = self.store.task_by_request(conversation_id, request_id)?
+        {
+            if existing.kind != kind
+                || existing.input != input
+                || existing.owner.is_some()
+                || existing.background != background
+                || existing.abandon_on_restart != Some(abandon_on_restart)
+            {
+                return Err(TaskRequestConflict {
+                    request_id: request_id.to_owned(),
+                }
+                .into());
+            }
+            return Ok(existing);
+        }
         let definition = self
             .registry
             .get(kind)
@@ -452,6 +490,7 @@ impl Harness {
         let initial_checkpoint = definition.initial_checkpoint(&input)?;
         self.store.create_task(TaskCreate {
             conversation_id,
+            request_id,
             kind: kind.to_owned(),
             version: definition.version(),
             input,

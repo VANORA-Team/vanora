@@ -43,8 +43,20 @@ impl DurableManager {
         background: bool,
         abandon_on_restart: bool,
     ) -> Result<TaskRecord> {
-        self.harness.spawn(
+        self.submit_with_request_id(None, kind, input, background, abandon_on_restart)
+    }
+
+    pub fn submit_with_request_id(
+        &self,
+        request_id: Option<String>,
+        kind: &str,
+        input: Value,
+        background: bool,
+        abandon_on_restart: bool,
+    ) -> Result<TaskRecord> {
+        self.harness.spawn_with_request_id(
             ROOT_CONVERSATION_ID,
+            request_id,
             kind,
             input,
             background,
@@ -57,6 +69,34 @@ impl DurableManager {
             bail!("unknown Durable task kind {kind:?}");
         }
         WaitForSignalInput::parse(input).map(|_| ())
+    }
+
+    pub(super) fn replay_or_conflict(
+        &self,
+        request_id: &str,
+        kind: &str,
+        input: &Value,
+        background: bool,
+        abandon_on_restart: bool,
+    ) -> Result<Option<TaskRecord>> {
+        let Some(task) = self
+            .harness
+            .store()
+            .task_by_request(ROOT_CONVERSATION_ID, request_id)?
+        else {
+            return Ok(None);
+        };
+        if task.kind != kind
+            || task.input != *input
+            || task.background != background
+            || task.abandon_on_restart != Some(abandon_on_restart)
+        {
+            return Err(vanora_durable::TaskRequestConflict {
+                request_id: request_id.to_owned(),
+            }
+            .into());
+        }
+        Ok(Some(task))
     }
 
     pub fn task(&self, id: DurableTaskId) -> Result<Option<TaskRecord>> {
