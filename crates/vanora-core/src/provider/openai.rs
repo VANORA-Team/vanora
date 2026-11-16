@@ -76,6 +76,7 @@ impl OpenAiProvider {
             .unwrap_or(&self.api_key);
         let is_chatgpt_sign_in = self.provider == "openai"
             && self.base_url == "https://api.openai.com/v1"
+            && !api_key.is_empty()
             && !api_key.starts_with("sk-");
         if options
             .temperature
@@ -476,10 +477,6 @@ impl OpenAiProvider {
                     }
                 }
                 Some("response.completed") | Some("response.incomplete") => {
-                    let event_type = payload
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .expect("matched terminal response event");
                     let response = payload
                         .get("response")
                         .context("OpenAI terminal event is missing its response")?;
@@ -489,36 +486,33 @@ impl OpenAiProvider {
                     if let Some(raw_usage) = response.get("usage") {
                         usage = openai_responses_usage(raw_usage);
                     }
-                    let status = response.get("status").and_then(Value::as_str).unwrap_or(
-                        if event_type == "response.incomplete" {
-                            "incomplete"
-                        } else {
-                            "completed"
-                        },
-                    );
+                    let status = response.get("status").and_then(Value::as_str);
                     let incomplete_reason = response
                         .get("incomplete_details")
                         .and_then(|details| details.get("reason"))
                         .and_then(Value::as_str);
                     stop_reason = Some(match status {
-                        "completed" => "stop".to_owned(),
-                        "incomplete" if incomplete_reason == Some("max_output_tokens") => {
+                        None | Some("completed") => "stop".to_owned(),
+                        Some("incomplete") if incomplete_reason == Some("max_output_tokens") => {
                             "length".to_owned()
                         }
                         // Completion cannot represent an error stop reason together with
                         // partial usage, so non-length incomplete responses become Err.
-                        "incomplete" => bail!(
-                            "Response incomplete: {}",
-                            incomplete_reason.unwrap_or("without a provider reason")
+                        Some("incomplete") => bail!(
+                            "{}",
+                            match incomplete_reason {
+                                Some(reason) => format!("Response incomplete: {reason}"),
+                                None => "Response incomplete without a provider reason".to_owned(),
+                            }
                         ),
-                        "failed" | "cancelled" => {
+                        Some("failed" | "cancelled") => {
                             // Pi maps these terminal statuses to an error without retaining
                             // an error message when the server omitted a response.failed event.
                             bail!("An unknown error occurred")
                         }
                         // pi-ai currently maps these unexpected terminal statuses to stop.
-                        "in_progress" | "queued" => "stop".to_owned(),
-                        other => bail!("unknown OpenAI Responses status {other:?}"),
+                        Some("in_progress" | "queued") => "stop".to_owned(),
+                        Some(other) => bail!("unknown OpenAI Responses status {other:?}"),
                     });
                     if stop_reason.as_deref() == Some("stop")
                         && (!calls.is_empty() || !partial_calls.is_empty())
@@ -1452,11 +1446,7 @@ fn apply_responses_options(
     options: &ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
 ) -> Result<()> {
-    if let Some(service_tier) = options
-        .service_tier
-        .as_deref()
-        .filter(|service_tier| !service_tier.is_empty())
-    {
+    if let Some(service_tier) = options.service_tier.as_deref() {
         request_body["service_tier"] = json!(service_tier);
     }
     let retention = resolve_responses_cache_retention(options);
@@ -1656,9 +1646,7 @@ fn responses_headers(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let is_opencode = matches!(provider, "opencode" | "opencode-go")
-        || host == "opencode.ai"
-        || host.ends_with(".opencode.ai");
+    let is_opencode = matches!(provider, "opencode" | "opencode-go") || host == "opencode.ai";
     insert_responses_header(
         &mut headers,
         USER_AGENT.as_str(),
@@ -1826,11 +1814,14 @@ fn format_responses_http_error(provider: &str, status: u16, body: &str) -> Strin
     let body = if body.is_empty() {
         format!("{status} status code (no body)")
     } else {
-        let char_count = body.chars().count();
+        let char_count = body.encode_utf16().count();
         if char_count > 4_000 {
+            // Pi's truncateErrorText slices JavaScript UTF-16 code units. Decode
+            // a split surrogate pair lossily because Rust strings cannot retain one.
+            let utf16 = body.encode_utf16().collect::<Vec<_>>();
             format!(
                 "{}... [truncated {} chars]",
-                body.chars().take(4_000).collect::<String>(),
+                String::from_utf16_lossy(&utf16[..4_000]),
                 char_count - 4_000
             )
         } else {
@@ -1856,8 +1847,9 @@ fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error
 
 fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
     if matches!(provider, "openai" | "openai-codex" | "opencode") {
-        id.split_once('|')
-            .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+        let mut parts = id.split('|');
+        let call_id = parts.next().unwrap_or(id);
+        (call_id, parts.next())
     } else {
         (id, None)
     }
@@ -1885,13 +1877,14 @@ fn grammar_call_ids(
 }
 
 fn normalize_responses_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+    id.encode_utf16()
+        .map(|unit| match char::from_u32(u32::from(unit)) {
+            Some(character)
+                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') =>
+            {
                 character
-            } else {
-                '_'
             }
+            _ => '_',
         })
         .take(64)
         .collect::<String>()
