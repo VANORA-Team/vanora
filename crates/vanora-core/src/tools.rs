@@ -15,6 +15,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     AgentScope, CancellationToken, ConstrainedSampling, GoalState, InteractionClient,
@@ -2049,7 +2050,9 @@ fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatch {
 }
 
 fn normalize_for_fuzzy_match(text: &str) -> String {
-    text.split('\n')
+    let normalized = text.nfkc().collect::<String>();
+    normalized
+        .split('\n')
         .map(|line| {
             let normalized = line.chars().map(normalize_fuzzy_char).collect::<String>();
             normalized
@@ -2060,10 +2063,6 @@ fn normalize_for_fuzzy_match(text: &str) -> String {
         .join("\n")
 }
 
-// Pi applies full NFKC before these mappings. This port implements the edit
-// tool's explicit quote, dash, and space mappings; compatibility folding for
-// unrelated characters is intentionally left unsupported without a Unicode
-// normalization dependency.
 fn normalize_fuzzy_char(ch: char) -> char {
     match ch {
         '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' => '\'',

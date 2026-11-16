@@ -25,4 +25,5 @@ globset.workspace = true
 ignore.workspace = true
 regex.workspace = true
 zstd.workspace = true
+unicode-normalization = "0.1.25"
 
