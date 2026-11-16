@@ -2225,6 +2225,11 @@ impl TerminalSession {
             restore_terminal();
             return Err(error).context("enter alternate screen");
         }
+        #[cfg(unix)]
+        if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
+            restore_terminal();
+            return Err(error).context("limit terminal mouse events to clicks and wheel input");
+        }
         Ok(Self {
             terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState::default()))),
         })
