@@ -91,18 +91,23 @@ fn request_options_with_response_observer(
 }
 
 fn retry_delay_ms(
-    error: &anyhow::Error,
+    error_message: &str,
+    source_error: Option<&anyhow::Error>,
     observation: &RetryResponseObservation,
     retry_number: u32,
 ) -> Option<u64> {
-    let error_text = error
-        .chain()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
+    let mut error_text = error_message.to_ascii_lowercase();
+    if let Some(source_error) = source_error {
+        for cause in source_error.chain() {
+            let cause = cause.to_string().to_ascii_lowercase();
+            if !error_text.contains(&cause) {
+                error_text.push(' ');
+                error_text.push_str(&cause);
+            }
+        }
+    }
     if observation.response_hook_failed
-        || is_context_overflow_error(error)
+        || is_context_overflow_error(&error_text, observation.response.as_ref())
         || is_permanent_provider_limit_error(&error_text)
     {
         return None;
@@ -123,10 +128,12 @@ fn retry_delay_ms(
             },
         );
     let retryable_status = response.is_some_and(|response| is_retryable_status(response.status));
-    let retryable_transport_error = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|error| error.is_timeout() || error.is_connect())
+    let retryable_transport_error = source_error.is_some_and(|source_error| {
+        source_error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_timeout() || error.is_connect())
+        })
     });
     let retryable = match response_override {
         Some(false) => false,
@@ -198,23 +205,33 @@ fn is_retryable_error_text(error_text: &str) -> bool {
         "currently experiencing high demand",
         "model is at capacity",
         "rate limit",
+        "rate-limit",
+        "rate_limit",
         "too many requests",
         "service unavailable",
+        "service is unavailable",
         "temporarily unavailable",
         "server error",
         "internal error",
         "provider returned error",
+        "provider returned an error",
         "exceeded request buffer limit while retrying upstream",
         "unable to forward upstream",
         "upstream request failed",
+        "upstream-request-failed",
         "upstream_stream_read_error",
         "stream was interrupted",
         "http/2 stream failed",
+        "http2 stream failed",
         "network error",
+        "network-error",
         "connection error",
         "connection refused",
+        "connection-refused",
         "connection lost",
+        "connection-lost",
         "connection closed",
+        "connection-closed",
         "other side closed",
         "fetch failed",
         "getaddrinfo",
@@ -296,17 +313,58 @@ fn contains_numeric_code(value: &Value, expected: u32) -> bool {
     }
 }
 
-fn is_context_overflow_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let message = cause.to_string();
-        let Some(object_start) = message.find('{') else {
-            return false;
-        };
-        let Ok(details) = serde_json::from_str::<Value>(&message[object_start..]) else {
-            return false;
-        };
-        contains_context_overflow_code(&details)
-    })
+fn is_context_overflow_error(error_text: &str, response: Option<&ProviderResponse>) -> bool {
+    if response.is_some_and(|response| response.status == 413) {
+        return true;
+    }
+    if error_text.starts_with("throttling error:")
+        || error_text.starts_with("service unavailable:")
+        || error_text.contains("rate limit")
+        || error_text.contains("too many requests")
+    {
+        return false;
+    }
+    const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
+        "prompt is too long",
+        "prompt too long",
+        "request_too_large",
+        "input is too long for requested model",
+        "exceeds the context window",
+        "maximum context length",
+        "context window exceeded",
+        "input token count",
+        "exceeds the maximum number of tokens allowed",
+        "maximum prompt length is",
+        "reduce the length of the messages",
+        "maximum allowed input length",
+        "longer than the model's context length",
+        "exceeds the available context size",
+        "greater than the context length",
+        "context window exceeds limit",
+        "exceeded model token limit",
+        "too large for model with",
+        "configured context size is",
+        "model_context_window_exceeded",
+        "prompt too long; exceeded max context length",
+        "range of input length should be",
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "too many tokens",
+        "token limit exceeded",
+    ];
+    if CONTEXT_OVERFLOW_PATTERNS
+        .iter()
+        .any(|pattern| error_text.contains(pattern))
+    {
+        return true;
+    }
+
+    let Some(object_start) = error_text.find('{') else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&error_text[object_start..])
+        .ok()
+        .is_some_and(|details| contains_context_overflow_code(&details))
 }
 
 fn contains_context_overflow_code(value: &Value) -> bool {
@@ -726,13 +784,22 @@ where
             )
             .map(|()| true);
         };
-        let retry_delay = completion.as_ref().err().and_then(|error| {
-            let observation = retry_response.take();
-            retry_delay_ms(error, &observation, retry_attempt.saturating_add(1))
+        let (retry_error_message, source_error) = match &completion {
+            Err(error) => (Some(format!("{error:#}")), Some(error)),
+            Ok(completion) if completion.stop_reason.as_deref() == Some("error") => {
+                (completion.error_message.clone(), None)
+            }
+            _ => (None, None),
+        };
+        let retry_observation = retry_response.take();
+        let retry_delay = retry_error_message.as_deref().and_then(|message| {
+            retry_delay_ms(
+                message,
+                source_error,
+                &retry_observation,
+                retry_attempt.saturating_add(1),
+            )
         });
-        if completion.is_ok() {
-            let _ = retry_response.take();
-        }
         let mut completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
