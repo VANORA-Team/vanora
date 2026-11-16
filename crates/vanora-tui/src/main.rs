@@ -8,7 +8,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     fmt::Write as FmtWrite,
-    io::{self, Cursor, IsTerminal, Write},
+    fs::File,
+    io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -35,8 +36,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentSession, AssistantStreamEvent, CancellationToken, GoalState, GoalStatus,
-    ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, ProviderUsage,
-    RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection, TodoState, TodoStatus,
+    ImageContent, ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
+    ProviderUsage, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection, TodoState,
+    TodoStatus,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -431,6 +433,11 @@ struct StreamingTextContent {
     streamed: String,
 }
 
+struct TuiPrompt {
+    text: String,
+    images: Vec<ImageContent>,
+}
+
 struct ToolCallDetails {
     name: String,
     input: Value,
@@ -456,11 +463,14 @@ const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
 const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
-const MAX_TOOL_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TOOL_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TOOL_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
+const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
 const TOOL_IMAGE_THUMBNAIL_HEIGHT: u32 = 18;
+const MAX_PROMPT_IMAGES: usize = 3;
+const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
 
 impl Transcript {
     fn push_str(&mut self, value: &str) {
@@ -567,11 +577,11 @@ impl Transcript {
         detail.image_previews.clear();
         detail
             .image_previews
-            .push(render_tool_image_preview(first_image));
+            .push(render_image_preview(first_image));
         let mut rendered_previews = 1usize;
         let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
         for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
-            detail.image_previews.push(render_tool_image_preview(image));
+            detail.image_previews.push(render_image_preview(image));
             rendered_previews = rendered_previews.saturating_add(1);
         }
         if images.next().is_some() {
@@ -593,6 +603,68 @@ impl Transcript {
             return;
         };
         self.record_tool_result_images(call_id, content);
+    }
+
+    fn record_message_images(&mut self, message: &Value) {
+        let role = message.get("role").and_then(Value::as_str);
+        if !matches!(role, Some("user" | "assistant")) {
+            return;
+        }
+        let content = message
+            .get("content")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                message
+                    .get("replay")
+                    .and_then(|replay| replay.get("content"))
+                    .and_then(Value::as_array)
+            });
+        let Some(content) = content else {
+            return;
+        };
+        self.record_inline_image_blocks(
+            content
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("image")),
+        );
+    }
+
+    fn record_persisted_user_images(&mut self, payload: &Value) {
+        let Some(images) = payload.get("images").and_then(Value::as_array) else {
+            return;
+        };
+        self.record_inline_image_blocks(images.iter());
+    }
+
+    fn record_inline_image_blocks<'a>(&mut self, images: impl Iterator<Item = &'a Value>) {
+        let mut images = images.peekable();
+        if images.peek().is_none() {
+            return;
+        }
+        let allowed = MAX_MESSAGE_IMAGE_PREVIEWS
+            .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS.saturating_sub(self.image_preview_count));
+        if allowed == 0 {
+            return;
+        }
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.push_escaped_str("\n");
+        }
+        let mut preview_count = 0usize;
+        for image in images.by_ref().take(allowed) {
+            self.push_escaped_str(&render_image_preview(image));
+            self.push_escaped_str("\n");
+            preview_count = preview_count.saturating_add(1);
+        }
+        if images.next().is_some() {
+            self.push_escaped_str(&format!(
+                "[Additional image previews omitted (limit: {MAX_MESSAGE_IMAGE_PREVIEWS} per message, {MAX_TRANSCRIPT_IMAGE_PREVIEWS} per transcript).]\n"
+            ));
+        }
+        if preview_count == 0 {
+            return;
+        }
+        self.push_escaped_str("\n");
+        self.image_preview_count = self.image_preview_count.saturating_add(preview_count);
     }
 
     fn record_persisted_tool_result_images(&mut self, payload: &Value) {
@@ -765,7 +837,7 @@ fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
-fn render_tool_image_preview(image: &Value) -> String {
+fn render_image_preview(image: &Value) -> String {
     let Some(mime_type) = image
         .get("mimeType")
         .or_else(|| image.get("mime_type"))
@@ -773,31 +845,33 @@ fn render_tool_image_preview(image: &Value) -> String {
     else {
         return "[Image preview unavailable: missing MIME type.]".to_owned();
     };
+    let safe_mime_type = sanitize_single_line(mime_type);
     let Some(format) = tool_image_format(mime_type) else {
-        return "[Image preview unavailable: unsupported image format.]\n".to_owned();
+        return format!("[Image preview unavailable: unsupported {safe_mime_type} format.]\n");
     };
     let Some(encoded) = image.get("data").and_then(Value::as_str) else {
-        return format!("[Image preview unavailable: invalid {mime_type} data.]\n");
+        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
     };
-    if encoded.len() > MAX_TOOL_IMAGE_BASE64_BYTES {
-        return format!("[Image preview skipped: {mime_type} payload is too large.]\n");
+    if encoded.len() > MAX_IMAGE_BASE64_BYTES {
+        return format!("[Image preview skipped: {safe_mime_type} payload is too large.]\n");
     }
     let Ok(bytes) = STANDARD.decode(encoded) else {
-        return format!("[Image preview unavailable: invalid {mime_type} data.]\n");
+        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_TOOL_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_TOOL_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_TOOL_IMAGE_DECODED_BYTES);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
     reader.limits(limits);
     let Ok(decoded) = reader.decode() else {
-        return format!("[Image preview unavailable: could not decode {mime_type}.]\n");
+        return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
     };
     drop(reader);
     let (source_width, source_height) = decoded.dimensions();
     let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
-    let mut preview = format!("Image preview · {mime_type} · {source_width}×{source_height}\n");
+    let mut preview =
+        format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n");
     for y in (0..thumbnail.height()).step_by(2) {
         for x in 0..thumbnail.width() {
             let top = blend_preview_pixel(thumbnail.get_pixel(x, y).0);
@@ -826,6 +900,122 @@ fn tool_image_format(mime_type: &str) -> Option<ImageFormat> {
         "image/webp" => Some(ImageFormat::WebP),
         _ => None,
     }
+}
+
+fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/image") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let argument = argument.trim();
+    if argument.eq_ignore_ascii_case("clear") {
+        let removed = app.pending_images.len();
+        app.pending_images.clear();
+        app.status = if removed == 0 {
+            "No pending images to clear".to_owned()
+        } else {
+            format!("Cleared {removed} pending image(s)")
+        };
+    } else if argument.is_empty() || argument.eq_ignore_ascii_case("help") {
+        app.status = "Use /image <path> to attach an image for the next prompt; /image clear removes attachments".to_owned();
+    } else if app.pending_images.len() >= MAX_PROMPT_IMAGES {
+        app.status = format!("At most {MAX_PROMPT_IMAGES} images can be attached to one prompt");
+    } else {
+        match load_prompt_image(argument) {
+            Ok((image, name)) => {
+                app.pending_images.push(image);
+                app.status = format!(
+                    "Attached {name} · {} image(s) ready for the next prompt",
+                    app.pending_images.len()
+                );
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                app.status = format!(
+                    "Could not attach image: {}",
+                    sanitize_terminal_text(&message)
+                );
+            }
+        }
+    }
+    app.prompt.clear();
+    app.cursor = 0;
+    app.reset_prompt_undo_after_submit();
+    true
+}
+
+fn load_prompt_image(argument: &str) -> Result<(ImageContent, String)> {
+    let path_text = unquote_image_path(argument.trim());
+    if path_text.is_empty() {
+        bail!("provide a file path");
+    }
+    let path = PathBuf::from(path_text);
+    let mut reader = File::open(&path)
+        .with_context(|| format!("open {}", path.display()))?
+        .take((MAX_PROMPT_IMAGE_RAW_BYTES as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() > MAX_PROMPT_IMAGE_RAW_BYTES {
+        bail!(
+            "image file exceeds the {} MiB attachment limit",
+            MAX_PROMPT_IMAGE_RAW_BYTES / (1024 * 1024)
+        );
+    }
+    if bytes.is_empty() {
+        bail!("image file is empty");
+    }
+
+    let format = image::guess_format(&bytes).context("unrecognized image file format")?;
+    let mime_type = match format {
+        ImageFormat::Bmp => "image/bmp",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Png => "image/png",
+        ImageFormat::WebP => "image/webp",
+        _ => bail!("supported formats are BMP, GIF, JPEG, PNG, and WebP"),
+    };
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
+    decoder.limits(limits);
+    decoder
+        .decode()
+        .context("decode image within resource limits")?;
+
+    let encoded = STANDARD.encode(bytes);
+    if encoded.len() > MAX_IMAGE_BASE64_BYTES {
+        bail!("base64 image payload exceeds the 8 MiB attachment limit");
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(sanitize_single_line)
+        .unwrap_or_else(|| "image".to_owned());
+    Ok((
+        ImageContent {
+            kind: "image".to_owned(),
+            data: encoded,
+            mime_type: mime_type.to_owned(),
+        },
+        name,
+    ))
+}
+
+fn unquote_image_path(path: &str) -> &str {
+    if path.len() >= 2 {
+        let (first, last) = (path.as_bytes()[0], path.as_bytes()[path.len() - 1]);
+        if matches!((first, last), (b'"', b'"') | (b'\'', b'\'')) {
+            return &path[1..path.len() - 1];
+        }
+    }
+    path
 }
 
 fn blend_preview_pixel([red, green, blue, alpha]: [u8; 4]) -> [u8; 3] {
@@ -915,6 +1105,7 @@ struct App {
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
+    pending_images: Vec<ImageContent>,
     transcript: Transcript,
     status: String,
     last_response_usage: Option<String>,
@@ -958,7 +1149,7 @@ struct Tab {
     title: String,
     app: App,
     remote_session_id: Option<String>,
-    prompt_tx: mpsc::UnboundedSender<String>,
+    prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     worker: Option<JoinHandle<Result<()>>>,
@@ -985,7 +1176,7 @@ impl Tab {
             String::new(),
             session_id,
         );
-        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
             id,
@@ -1032,7 +1223,7 @@ impl Tab {
         app.remote_access = Some(access);
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
-        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+        let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
@@ -1087,9 +1278,10 @@ impl App {
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
+            pending_images: Vec::new(),
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -1219,6 +1411,19 @@ impl App {
                 }
             }
             AgentEvent::MessageEnd { message } => {
+                if message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| {
+                            content.iter().any(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("image")
+                            })
+                        })
+                {
+                    self.finish_assistant_markdown();
+                }
+                self.transcript.record_message_images(&message);
                 self.transcript.record_tool_result_message_images(&message);
             }
             AgentEvent::Warning { message } => {
@@ -1712,7 +1917,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+T latest tool details · F4 browse tool calls · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -2864,31 +3069,58 @@ async fn main() -> Result<()> {
                             if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
-                            } else if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
-                                tabs[active_tab].app.add_prompt_history(&prompt);
-                                tabs[active_tab].app.last_response_usage = None;
-                                if matches!(&mode, SessionMode::Remote { .. }) {
-                                    tabs[active_tab].app.pending_remote_prompt =
-                                        Some(prompt.clone());
-                                }
-                                tabs[active_tab].app.transcript.push_str(&format!(
-                                    "> {}\n\n",
-                                    sanitize_terminal_text(&prompt)
-                                ));
-                                if tabs[active_tab].title.starts_with("Session ") {
-                                    tabs[active_tab].title =
-                                        tab_title(&prompt, tabs[active_tab].id);
-                                }
-                                tabs[active_tab].app.state = RunState::Running;
-                                tabs[active_tab].app.status = "Starting agent…".to_owned();
+                            } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt) {
                                 tabs[active_tab].app.follow_output();
-                                tabs[active_tab].app.prompt.clear();
-                                tabs[active_tab].app.cursor = 0;
-                                tabs[active_tab].app.reset_prompt_undo_after_submit();
                             } else {
-                                tabs[active_tab].app.state = RunState::Unavailable;
-                                tabs[active_tab].app.status =
-                                    "Session unavailable · press Esc or q to close".to_owned();
+                                let pending_images = tabs[active_tab].app.pending_images.clone();
+                                let prompt_request = TuiPrompt {
+                                    text: prompt.clone(),
+                                    images: pending_images.clone(),
+                                };
+                                if tabs[active_tab].prompt_tx.send(prompt_request).is_ok() {
+                                    if !prompt.is_empty() {
+                                        tabs[active_tab].app.add_prompt_history(&prompt);
+                                    }
+                                    tabs[active_tab].app.last_response_usage = None;
+                                    if matches!(&mode, SessionMode::Remote { .. }) {
+                                        tabs[active_tab].app.pending_remote_prompt =
+                                            Some(prompt.clone());
+                                    }
+                                    let attached = if pending_images.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" [{} image(s) attached]", pending_images.len())
+                                    };
+                                    tabs[active_tab].app.transcript.push_str(&format!(
+                                        "> {}{}\n\n",
+                                        sanitize_terminal_text(&prompt),
+                                        attached
+                                    ));
+                                    tabs[active_tab].app.pending_images.clear();
+                                    if !prompt.is_empty()
+                                        && tabs[active_tab].title.starts_with("Session ")
+                                    {
+                                        tabs[active_tab].title =
+                                            tab_title(&prompt, tabs[active_tab].id);
+                                    }
+                                    tabs[active_tab].app.state = RunState::Running;
+                                    tabs[active_tab].app.status = if pending_images.is_empty() {
+                                        "Starting agent…".to_owned()
+                                    } else {
+                                        format!(
+                                            "Starting agent · sending {} image(s)…",
+                                            pending_images.len()
+                                        )
+                                    };
+                                    tabs[active_tab].app.follow_output();
+                                    tabs[active_tab].app.prompt.clear();
+                                    tabs[active_tab].app.cursor = 0;
+                                    tabs[active_tab].app.reset_prompt_undo_after_submit();
+                                } else {
+                                    tabs[active_tab].app.state = RunState::Unavailable;
+                                    tabs[active_tab].app.status =
+                                        "Session unavailable · press Esc or q to close".to_owned();
+                                }
                             }
                         }
                         Action::Cancel => {
@@ -3421,6 +3653,9 @@ fn transcript_from_session(
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
                     transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+                    if has_images && let Some(payload) = payload {
+                        transcript.record_persisted_user_images(payload);
+                    }
                 }
             }
             "assistant" => {
@@ -3505,6 +3740,7 @@ fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::V
     let replay_content = payload
         .get("replay")
         .and_then(|replay| replay.get("content"))
+        .or_else(|| payload.get("content"))
         .and_then(serde_json::Value::as_array);
     if let Some(blocks) = replay_content.filter(|blocks| !blocks.is_empty()) {
         for block in blocks {
@@ -3524,6 +3760,11 @@ fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::V
                     {
                         append_thinking_block(transcript, thinking);
                     }
+                }
+                Some("image") => {
+                    transcript.end_markdown();
+                    transcript.record_inline_image_blocks(std::iter::once(block));
+                    transcript.begin_markdown();
                 }
                 _ => {}
             }
@@ -3642,7 +3883,7 @@ async fn run_remote_session_worker(
     client: RemoteServerClient,
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
-    mut prompt_rx: mpsc::UnboundedReceiver<String>,
+    mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -3864,7 +4105,7 @@ fn is_remote_protocol_version_mismatch(error: &anyhow::Error) -> bool {
     })
 }
 
-fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<String>) {
+fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt>) {
     while prompt_rx.try_recv().is_ok() {}
 }
 
@@ -3889,7 +4130,7 @@ async fn run_remote_session_connection(
     tab_id: usize,
     mut writer: RemoteSessionWriter,
     mut reader: RemoteSessionReader,
-    prompt_rx: &mut mpsc::UnboundedReceiver<String>,
+    prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt>,
     interaction_rx: &mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
     cancel_rx: &mut tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -3994,10 +4235,15 @@ async fn run_remote_session_connection(
                 *next_command_id += 1;
                 pending_settlements.clear();
                 active_prompt.begin(id.clone());
+                let images = prompt
+                    .images
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 writer.send_record(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some(id),
-                    message: prompt,
-                    images: Vec::new(),
+                    message: prompt.text,
+                    images,
                     streaming_behavior: None,
                 })).await?;
             }
@@ -4403,6 +4649,9 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
                     transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+                    if has_images && let Some(payload) = payload {
+                        transcript.record_persisted_user_images(payload);
+                    }
                 }
             }
             "assistant" => {
@@ -4877,7 +5126,7 @@ async fn run_session_worker(
     mut session: AgentSession,
     settings: SessionSettings,
     interaction_client: InteractionClient,
-    mut prompt_rx: mpsc::UnboundedReceiver<String>,
+    mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
@@ -4893,8 +5142,12 @@ async fn run_session_worker(
                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
         };
         let cancellation = CancellationToken::new();
-        let mut prompt_future =
-            Box::pin(session.prompt_with_cancel(prompt, &cancellation, &mut sink));
+        let mut prompt_future = Box::pin(session.prompt_with_images_with_cancel(
+            prompt.text,
+            prompt.images,
+            &cancellation,
+            &mut sink,
+        ));
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
@@ -5221,7 +5474,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
             KeyCode::Enter => {
                 let prompt = app.prompt.trim().to_owned();
-                if prompt.is_empty() {
+                if prompt.is_empty() && app.pending_images.is_empty() {
                     app.status = "Enter a prompt before sending".to_owned();
                     Action::None
                 } else {
