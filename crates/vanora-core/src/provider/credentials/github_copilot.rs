@@ -23,7 +23,6 @@ pub(super) async fn request_refresh(
     let domain = enterprise_domain.as_deref().unwrap_or("github.com");
     let token_url = format!("https://api.{domain}/copilot_internal/v2/token");
     let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi GitHub Copilot token refresh")?;
     let token_response = client
@@ -45,9 +44,9 @@ pub(super) async fn request_refresh(
     let expires_at = token_payload
         .get("expires_at")
         .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite())
         .context("Invalid Copilot token response fields")?;
-    let expires = ((expires_at * 1000.0).round() as u128)
+    let expires = ((expires_at * 1000.0) as u128)
         .saturating_sub(EXPIRY_SKEW_MS)
         .try_into()
         .context("GitHub Copilot OAuth refresh expiry is out of range")?;
@@ -69,6 +68,7 @@ pub(super) async fn request_refresh(
         .header("Editor-Plugin-Version", "copilot-chat/0.35.0")
         .header("Copilot-Integration-Id", "vscode-chat")
         .header("X-GitHub-Api-Version", COPILOT_API_VERSION)
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .await
         .context("request Pi GitHub Copilot model catalog")?;
@@ -181,7 +181,6 @@ fn require_string(payload: &Value, field: &str) -> Result<String> {
     payload
         .get(field)
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .with_context(|| format!("Invalid Copilot token response field {field}"))
 }
