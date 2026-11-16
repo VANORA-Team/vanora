@@ -50,8 +50,9 @@ pub use model::ImageContent;
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_classifier_model, find_image_model,
-    find_static_model, replace_dynamic_provider_classifier_models,
-    replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_models,
+    find_static_model, image_models, replace_dynamic_provider_classifier_models,
+    replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_image_models,
+    static_models,
 };
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,

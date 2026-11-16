@@ -176,6 +176,48 @@ pub fn static_models() -> &'static [ModelRecord] {
     &static_catalog().models
 }
 
+/// All image models in the Pi catalog revision pinned by its Nix build.
+pub fn static_image_models() -> &'static [ImagesModel] {
+    &static_catalog().images
+}
+
+/// Return image models currently known to the runtime, optionally for one provider.
+///
+/// Dynamic entries replace bundled entries with the same provider and ID in place;
+/// new dynamic entries are appended in stable provider and model ID order.
+pub fn image_models(provider: Option<&str>) -> Vec<ImagesModel> {
+    let mut models = static_image_models()
+        .iter()
+        .filter(|model| provider.is_none_or(|provider| model.provider == provider))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut positions = models
+        .iter()
+        .enumerate()
+        .map(|(index, model)| ((model.provider.clone(), model.id.clone()), index))
+        .collect::<BTreeMap<_, _>>();
+    let snapshots = dynamic_provider_image_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for (snapshot_provider, snapshot_models) in snapshots.iter() {
+        if provider.is_some_and(|provider| snapshot_provider != provider) {
+            continue;
+        }
+        for model in snapshot_models {
+            let key = (model.provider.clone(), model.id.clone());
+            if let Some(index) = positions.get(&key) {
+                models[*index] = model.clone();
+            } else {
+                positions.insert(key, models.len());
+                models.push(model.clone());
+            }
+        }
+    }
+
+    models
+}
+
 /// Find a statically declared model by its exact provider and model id.
 pub fn find_static_model(provider: &str, id: &str) -> Option<&'static ModelRecord> {
     static_models()
