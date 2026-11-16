@@ -7,6 +7,7 @@ mod classifier_llama_cpp;
 mod classifier_openai_decisions;
 mod classifier_transport;
 mod classifier_typesafe;
+mod codemode;
 pub mod goal;
 pub mod images;
 pub mod interaction;

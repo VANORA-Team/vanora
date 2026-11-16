@@ -230,6 +230,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             }),
             constrained_sampling: None,
         },
+        ToolSpec {
+            name: "codemode",
+            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, and report with `text(value)`, `console.log(...)`, or `return value`. Nested tool calls use the normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.",
+            input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
+            constrained_sampling: None,
+        },
     ]
 }
 
@@ -298,6 +304,24 @@ pub(crate) async fn execute(
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
         "todo" => todos.execute(&call.input),
+        "codemode" => {
+            return Box::pin(crate::codemode::execute(
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                subagent_config,
+                background_subagents,
+                cancellation,
+                allowed_tools,
+            ))
+            .await;
+        }
         "subagent" => {
             return match Box::pin(run_subagents(
                 &call.input,

@@ -9,6 +9,7 @@ base64.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+rquickjs.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 indexmap.workspace = true
