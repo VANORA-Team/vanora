@@ -164,10 +164,12 @@ worker. Reconnect to the same session route with a still-valid owner or grant
 token. Pending `ask` and permission requests are replayed to the next
 subscriber. Earlier lifecycle and output events are not replayed.
 
-The per-session event stream retains up to 256 recent records for subscribers.
-If a subscriber falls behind, the server emits `server_resync_required` with
-the session ID and `droppedEvents` count. There is no cursor for replaying
-transient events.
+Each session's Tokio broadcast channel has a capacity of 256 records for
+already-open subscribers. If one falls behind, the server emits
+`server_resync_required` with the session ID and `droppedEvents` count. A new
+or reconnected subscriber does not receive buffered lifecycle or output
+events; only pending interaction requests are replayed. There is no cursor for
+replaying transient events.
 Clients can rebuild persisted state with `get_tree`, or fetch persisted
 entries after a known entry ID with `get_entries` (`since` is exclusive).
 `get_messages` reads the active conversation branch, `get_fork_messages`
