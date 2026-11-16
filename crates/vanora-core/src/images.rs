@@ -781,7 +781,7 @@ fn retry_after_delay(
     let Some(retry_after) = retry_after else {
         return Ok(None);
     };
-    if let Some(delay_seconds) = parse_float_prefix(retry_after) {
+    if let Some(delay_seconds) = parse_float_prefix(retry_after).filter(|value| value.is_finite()) {
         let delay = duration_from_seconds(delay_seconds.max(0.0)).unwrap_or(Duration::MAX);
         return validate_retry_delay(delay, max_retry_delay, provider_error).map(Some);
     }
