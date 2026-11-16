@@ -141,12 +141,13 @@ pub struct ImagesOptions {
 pub type ImagesClientIdentity = ClassifierClientIdentity;
 
 /// Future returned by an image request payload hook.
-pub type ImagesPayloadHookFuture =
-    Pin<Box<dyn Future<Output = Result<Option<Value>, String>> + Send>>;
+pub type ImagesPayloadHookFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Value>, String>> + Send + 'a>>;
 
 /// Async equivalent of Pi's image `onPayload` hook.
+/// Returning `None` keeps in-place edits; `Some(value)` replaces the payload, including `Some(Value::Null)`.
 pub type ImagesPayloadHook =
-    Arc<dyn Fn(Value, ImagesModel) -> ImagesPayloadHookFuture + Send + Sync>;
+    Arc<dyn for<'a> Fn(&'a mut Value, ImagesModel) -> ImagesPayloadHookFuture<'a> + Send + Sync>;
 
 /// Response metadata exposed to an image response hook.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -382,7 +383,7 @@ pub async fn generate_images(
         "modalities": modalities,
     });
     if let Some(on_payload) = &options.on_payload {
-        match on_payload(body.clone(), model.clone()).await {
+        match on_payload(&mut body, model.clone()).await {
             Ok(Some(next_body)) => body = next_body,
             Ok(None) => {}
             Err(error) => {
@@ -444,16 +445,14 @@ pub async fn generate_images(
         fail_or_abort(
             &mut result,
             options,
-            "OpenRouter Images response is not JSON",
+            "Cannot read properties of undefined (reading '0')",
         );
         return result;
     }
 
-    // OpenAI's SDK parses the response through Fetch's JSON body decoder, which strips a UTF-8
-    // BOM before calling JSON.parse. Match it for successful OpenRouter image responses.
-    let json_response = response_body
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&response_body);
+    // OpenAI's SDK parses JSON only when the response Content-Type is JSON. It reads the body as
+    // text first, so preserve a leading BOM as JSON.parse does in that path.
+    let json_response = response_body.as_str();
     let response: Value = match serde_json::from_str(json_response) {
         Ok(response) => response,
         Err(error) => {
