@@ -2350,6 +2350,36 @@ impl TerminationSignal {
     }
 }
 
+fn next_terminal_event(deferred: &mut VecDeque<Event>) -> Result<Option<Event>> {
+    if let Some(event) = deferred.pop_front() {
+        return Ok(Some(event));
+    }
+    if !event::poll(Duration::ZERO).context("poll terminal input")? {
+        return Ok(None);
+    }
+
+    let event = event::read().context("read terminal input")?;
+    if matches!(
+        &event,
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
+    ) {
+        for _ in 0..256 {
+            if !event::poll(Duration::ZERO).context("poll terminal input")? {
+                break;
+            }
+            let pending = event::read().context("read terminal input")?;
+            if !matches!(
+                &pending,
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
+            ) {
+                deferred.push_back(pending);
+                break;
+            }
+        }
+    }
+    Ok(Some(event))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
@@ -2598,6 +2628,7 @@ async fn main() -> Result<()> {
     let mut next_tab_id = 2usize;
     let mut ticker = time::interval(Duration::from_millis(50));
     let mut deferred_events = VecDeque::new();
+    let mut deferred_terminal_events = VecDeque::new();
 
     loop {
         while let Some((tab_id, event)) = deferred_events.pop_front() {
@@ -2651,8 +2682,8 @@ async fn main() -> Result<()> {
             &terminal_io,
         )?;
 
-        if event::poll(Duration::ZERO).context("poll terminal input")? {
-            match event::read().context("read terminal input")? {
+        if let Some(terminal_event) = next_terminal_event(&mut deferred_terminal_events)? {
+            match terminal_event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let input_width = usize::from(width.max(1))
                         .saturating_sub(display_width("> "))
