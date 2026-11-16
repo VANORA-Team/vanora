@@ -24,8 +24,9 @@ use tokio::{
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::{
-    CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig, TodoState,
-    ToolCommandExecutor, ToolWorkspace,
+    CancellationToken, GoalState, InteractionClient, InteractionKind, InteractionResponse,
+    PermissionDecision, PermissionMode, SubagentConfig, TodoState, ToolCommandExecutor,
+    ToolWorkspace,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     subagent_runtime::BackgroundSubagentManager,
@@ -45,6 +46,7 @@ const MAX_CODEMODE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CODEMODE_IMAGE_ITEMS: usize = 16;
 const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
 const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+const CODEMODE_STORE_PERMISSION_KEY: &str = "codemode_store";
 const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_ACTIVE_RUNTIMES: usize = 2;
 static RUNTIME_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -86,6 +88,55 @@ fn validate_store(store: &CodeModeStore) -> Result<()> {
         bail!("the serialized store exceeds the 1 Mi character limit");
     }
     Ok(())
+}
+
+async fn authorize_store_writes(
+    writes: &StoreWrites,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+) -> Result<()> {
+    if permission_mode == PermissionMode::Allow {
+        return Ok(());
+    }
+    if permission_mode == PermissionMode::ReadOnly {
+        bail!("CodeMode store writes are disabled in read-only permission mode");
+    }
+    if session_allowed_tools.contains(CODEMODE_STORE_PERMISSION_KEY) {
+        return Ok(());
+    }
+
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "CodeMode store writes require permission, but no interaction frontend is connected"
+        )
+    })?;
+    let input = serde_json::json!({
+        "action": "update_session_store",
+        "set_keys": writes.set.keys().collect::<Vec<_>>(),
+        "delete_keys": writes.deleted,
+    });
+    let response = interaction
+        .request(InteractionKind::Permission {
+            tool_name: "CodeMode store".to_owned(),
+            input,
+        })
+        .await
+        .context("CodeMode store permission request failed; refusing to persist writes")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.insert(CODEMODE_STORE_PERMISSION_KEY.to_owned());
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied permission to update the CodeMode store")
+        }
+        InteractionResponse::Answer(_) => {
+            bail!("CodeMode store permission request received an answer")
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -495,6 +546,14 @@ pub(crate) async fn execute(
             apply_store_writes(&mut updated_store, &writes);
             if let Err(error) = validate_store(&updated_store) {
                 return error_result(format!("codemode store update was rejected: {error:#}"));
+            }
+            if let Err(error) =
+                authorize_store_writes(&writes, permission_mode, interaction, session_allowed_tools)
+                    .await
+            {
+                return error_result(format!(
+                    "codemode store update was not authorized: {error:#}"
+                ));
             }
             if let Err(error) = persist_codemode_store(&writes) {
                 return error_result(format!("could not persist CodeMode store: {error:#}"));
