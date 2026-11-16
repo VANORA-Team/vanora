@@ -159,6 +159,11 @@ pub struct SubmissionRecord {
     pub task_id: Option<DurableTaskId>,
 }
 
+/// Request fields used to admit a Durable conversation submission.
+///
+/// A `request_id` is scoped to `conversation_id`; reusing it requires the same
+/// kind and payload. Submission execution also checks the placed entry draft
+/// when the earlier request has already placed one.
 #[derive(Clone, Debug)]
 pub struct SubmissionCreate {
     pub conversation_id: ConversationId,

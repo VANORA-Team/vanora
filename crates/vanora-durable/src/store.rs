@@ -249,8 +249,8 @@ impl DurableStore {
         rows.map(|row| decode(&row?)).collect()
     }
 
-    /// Admit a submission. A repeated request ID in one conversation returns
-    /// the original record, making network retries idempotent.
+    /// Admit a submission. A repeated request ID in one conversation replays
+    /// the original record only when its kind and payload match.
     pub fn admit_submission(&self, create: SubmissionCreate) -> Result<SubmissionRecord> {
         self.transaction(|transaction| {
             ensure_conversation(transaction, create.conversation_id)?;
@@ -258,9 +258,7 @@ impl DurableStore {
                 && let Some(record) =
                     load_submission_by_request(transaction, create.conversation_id, request_id)?
             {
-                if record.kind != create.kind {
-                    bail!("submission request ID was already used with another kind");
-                }
+                ensure_submission_request_matches(&record, &create)?;
                 return Ok(record);
             }
 
@@ -290,7 +288,8 @@ impl DurableStore {
     }
 
     /// Admit a submission and atomically place its entry and create its
-    /// generation task. `request_id` retries return the original submission.
+    /// generation task. `request_id` retries return the original submission
+    /// only when the kind, payload, and already placed entry draft match.
     ///
     /// Input submissions require an entry draft and a task definition;
     /// continuation submissions require a task definition but no entry;
@@ -327,8 +326,14 @@ impl DurableStore {
             {
                 match load_submission_by_request(transaction, create.conversation_id, request_id)? {
                     Some(record) => {
-                        if record.kind != create.kind {
-                            bail!("submission request ID was already used with another kind");
+                        ensure_submission_request_matches(&record, &create)?;
+                        if let (Some(entry_id), Some(draft)) = (record.entry, placement.as_ref()) {
+                            let entry = load_entry(transaction, entry_id)?;
+                            if !entry_matches_draft(&entry, draft) {
+                                bail!(
+                                    "submission request ID was already used with different input"
+                                );
+                            }
                         }
                         (record, true)
                     }
@@ -1295,6 +1300,32 @@ fn new_submission(
     let seq = next_seq(transaction)?;
     insert_submission(transaction, &record, seq)?;
     Ok(record)
+}
+
+fn ensure_submission_request_matches(
+    existing: &SubmissionRecord,
+    create: &SubmissionCreate,
+) -> Result<()> {
+    if existing.kind != create.kind {
+        bail!("submission request ID was already used with another kind");
+    }
+    if existing.payload != create.payload {
+        bail!("submission request ID was already used with a different payload");
+    }
+    Ok(())
+}
+
+fn entry_matches_draft(entry: &EntryRecord, draft: &EntryDraft) -> bool {
+    let draft_head = match draft.head {
+        Some(EntryHead::Entry(id)) => Some(id),
+        Some(EntryHead::SelfEntry) => Some(entry.id),
+        None => None,
+    };
+    entry.kind == draft.kind
+        && entry.model == draft.model
+        && entry.data == draft.data
+        && entry.head == draft_head
+        && entry.edits == draft.edits
 }
 
 fn settle_submission_tx(
