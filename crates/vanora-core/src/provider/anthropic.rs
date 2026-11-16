@@ -2580,10 +2580,7 @@ fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<(String, Opt
             "error".to_owned(),
             Some("Provider stopped with: sensitive".to_owned()),
         )),
-        other => Ok((
-            "error".to_owned(),
-            Some(format!("Unhandled stop reason: {other}")),
-        )),
+        other => bail!("Unhandled stop reason: {other}"),
     }
 }
 
