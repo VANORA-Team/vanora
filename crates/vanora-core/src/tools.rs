@@ -1841,7 +1841,10 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .read_text(&path)
         .await
         .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
-    let normalized = NormalizedFileContent::new(&raw_content);
+    let (bom, edit_content) = raw_content
+        .strip_prefix('\u{feff}')
+        .map_or(("", raw_content.as_str()), |content| ("\u{feff}", content));
+    let normalized = NormalizedFileContent::new(edit_content);
     let content = &normalized.text;
 
     let mut replacements = Vec::with_capacity(edits.len());
@@ -1909,8 +1912,11 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .file_system
         .write(
             &path,
-            apply_edit_replacements_to_original(&raw_content, &normalized, &replacements)
-                .into_bytes(),
+            format!(
+                "{bom}{}",
+                apply_edit_replacements_to_original(edit_content, &normalized, &replacements)
+            )
+            .into_bytes(),
         )
         .await
         .with_context(|| format!("write {}", path.as_str()))?;
