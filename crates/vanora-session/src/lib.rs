@@ -127,6 +127,35 @@ fn branch_metadata(
     SessionMetadata(Value::Object(metadata))
 }
 
+fn remap_context_edit_exclusions(
+    kind: &str,
+    data: &Value,
+    entry_ids: &HashMap<EntryId, EntryId>,
+) -> Value {
+    if kind != "context_edit" {
+        return data.clone();
+    }
+
+    let mut data = data.clone();
+    if let Some(excluded_ids) = data
+        .get_mut("excludeEntryIds")
+        .and_then(Value::as_array_mut)
+    {
+        for value in excluded_ids {
+            let Some(source_id) = value
+                .as_str()
+                .and_then(|value| value.parse::<EntryId>().ok())
+            else {
+                continue;
+            };
+            if let Some(branch_id) = entry_ids.get(&source_id) {
+                *value = Value::String(branch_id.to_string());
+            }
+        }
+    }
+    data
+}
+
 /// One immutable node in the session tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
@@ -284,8 +313,9 @@ impl SessionStore {
 
     /// Create an independent session containing the path through `at` from an
     /// existing session. Passing `None` creates an empty child session.
-    /// Source entries receive new IDs while preserving their order, payloads,
-    /// and timestamps; the source session is left unchanged.
+    /// Source entries receive new IDs while preserving their order and
+    /// timestamps. Context edit exclusion references to copied entries are
+    /// remapped to the new IDs; the source session is left unchanged.
     pub fn create_branch(
         &self,
         source_id: SessionId,
@@ -309,15 +339,23 @@ impl SessionStore {
                 continue;
             }
 
+            let entry_ids = source_path
+                .iter()
+                .map(|source_entry| (source_entry.id, EntryId::new()))
+                .collect::<HashMap<_, _>>();
             let mut entries = Vec::with_capacity(source_path.len());
             let mut parent_id = None;
             for source_entry in source_path {
                 let entry = SessionEntry {
-                    id: EntryId::new(),
+                    id: entry_ids[&source_entry.id],
                     parent_id,
                     created_at_ms: source_entry.created_at_ms,
                     kind: source_entry.kind.clone(),
-                    data: source_entry.data.clone(),
+                    data: remap_context_edit_exclusions(
+                        &source_entry.kind,
+                        &source_entry.data,
+                        &entry_ids,
+                    ),
                 };
                 parent_id = Some(entry.id);
                 entries.push(entry);
