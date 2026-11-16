@@ -913,7 +913,7 @@ fn azure_backoff_delay(retry_index: u32) -> Duration {
 }
 
 fn parse_azure_retry_date_ms(value: &str) -> Option<f64> {
-    let value = value.trim();
+    let value = value.trim_matches(is_azure_js_trim_character);
     let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
         let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
         if fields.first().is_some_and(|date| date.contains('-')) {
@@ -1061,7 +1061,7 @@ fn is_azure_js_trim_character(character: char) -> bool {
 
 /// Match JavaScript `Number.parseFloat` prefix parsing used by Pi's retry helper.
 fn parse_azure_float_prefix(value: &str) -> Option<f64> {
-    let value = value.trim_start();
+    let value = value.trim_start_matches(is_azure_js_trim_character);
     if value.starts_with("Infinity") || value.starts_with("+Infinity") {
         return Some(f64::INFINITY);
     }
