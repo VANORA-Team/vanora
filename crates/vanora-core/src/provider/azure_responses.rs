@@ -297,7 +297,7 @@ impl AzureOpenAiResponsesProvider {
         let mut response_id = None;
         let stream_result = async {
             let mut event_stream = AzureResponsesSseReader::new(response);
-            while let Some(event) = event_stream.next_event().await? {
+            while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
                     continue;
                 }
@@ -1088,7 +1088,10 @@ impl AzureResponsesSseReader {
         }
     }
 
-    async fn next_event(&mut self) -> Result<Option<String>> {
+    async fn next_event(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+    ) -> Result<Option<String>> {
         loop {
             if let Some((frame_end, delimiter_len)) = find_azure_sse_frame_end(&self.buffer) {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
@@ -1106,7 +1109,7 @@ impl AzureResponsesSseReader {
                 self.buffer.clear();
                 return Ok(azure_sse_frame_data(&frame));
             }
-            match self.response.next_chunk(None).await? {
+            match self.response.next_chunk(signal).await? {
                 Some(chunk) => self.buffer.extend_from_slice(&chunk),
                 None => self.finished = true,
             }
