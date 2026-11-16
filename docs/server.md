@@ -164,12 +164,14 @@ account.
 | Answer `ask` questions or tool permission requests | Yes | No | Yes |
 | Create or list grants; create sessions; fork over HTTP | Yes | No | No |
 | Switch to a new session; fork or clone over WebSocket | Yes | No | No |
+| Export a session to a host file | Yes | No | No |
 
 The read-only RPC commands are `get_state`, `get_messages`,
-`get_fork_messages`, `get_entries`, `get_tree`, and `get_last_assistant_text`.
-Both grant types may use these commands. `full` also allows the normal session
-control commands and interaction replies, but it does not allow a grant holder
-to create grants or change which session the connection is attached to.
+`get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`,
+`get_session_stats`, and `get_commands`. Both grant types may use these
+commands. `full` also allows the normal session control commands and
+interaction replies, but it does not allow a grant holder to create grants or
+change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `goal`, `todos`, and `isBusy`. For a live session worker, `isBusy` is true while
@@ -215,10 +217,12 @@ The command records are:
 - `bash` to run one direct shell command while the session is idle, and
   `abort_bash` to stop that command;
 - `set_session_name` to set the display name for the session;
+- `export_html` to write a standalone HTML copy of a persisted session;
 - `new_session` for replacing the session attached to this connection;
 - `fork` and `clone` for creating a separate branch session;
 - `get_state`, `get_messages`, `get_fork_messages`, `get_entries`, `get_tree`,
-  and `get_last_assistant_text` for reading session state.
+  `get_last_assistant_text`, and `get_session_stats` for reading session state;
+- `get_commands` for listing commands available for invocation via prompts.
 
 `new_session` first aborts current work and clears queued input, then creates a
 new empty persistent session. Its optional `parentSession` value is recorded in
@@ -262,6 +266,16 @@ rejects an empty result. It updates the persisted session metadata and is
 available while a prompt, Bash command, or compaction is running. `get_state`
 includes `sessionName` when a name has been set; starting a fresh session clears
 the name, while a fork inherits the copied session metadata.
+
+`export_html` requires a persisted session, accepts an optional `outputPath`,
+and returns the written path in `data.path`. Without a path it writes
+`vanora-session-<session-id>.html` in the session working directory. The file
+is written on the CLI/server host; a remote client receives the server-side
+path. Parent directories must already exist. Session grants cannot export files;
+the owner token is required.
+`get_commands` returns `{ "commands": [] }`: Vanora does not load Pi extensions,
+prompt templates, or skills, so it has no prompt-invokable command sources to
+list.
 
 The TUI displays events from every client on the shared session. It uses
 `runId` to update a local prompt's lifecycle state; if a runtime event arrives

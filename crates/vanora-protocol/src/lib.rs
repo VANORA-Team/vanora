@@ -63,6 +63,8 @@ pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
 pub const COMMAND_BASH: &str = "bash";
 /// Abort a running direct bash command.
 pub const COMMAND_ABORT_BASH: &str = "abort_bash";
+/// Export the current persisted session as a standalone HTML file.
+pub const COMMAND_EXPORT_HTML: &str = "export_html";
 /// Set the current session's display name.
 pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 /// Manually compact the current session context.
@@ -88,6 +90,8 @@ pub const COMMAND_GET_TREE: &str = "get_tree";
 pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
 /// Read aggregate session message, token, and cost statistics.
 pub const COMMAND_GET_SESSION_STATS: &str = "get_session_stats";
+/// List commands available for invocation via prompts.
+pub const COMMAND_GET_COMMANDS: &str = "get_commands";
 
 /// Commands accepted by the headless runtime.
 ///
@@ -183,6 +187,16 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    ExportHtml {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(
+            default,
+            rename = "outputPath",
+            skip_serializing_if = "Option::is_none"
+        )]
+        output_path: Option<String>,
+    },
     SetSessionName {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -256,6 +270,10 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    GetCommands {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
 }
 
 impl RpcCommand {
@@ -276,6 +294,7 @@ impl RpcCommand {
             | Self::AbortRetry { id }
             | Self::Bash { id, .. }
             | Self::AbortBash { id }
+            | Self::ExportHtml { id, .. }
             | Self::SetSessionName { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
@@ -287,7 +306,8 @@ impl RpcCommand {
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
             | Self::GetLastAssistantText { id }
-            | Self::GetSessionStats { id } => id.as_deref(),
+            | Self::GetSessionStats { id }
+            | Self::GetCommands { id } => id.as_deref(),
         }
     }
 
@@ -308,6 +328,7 @@ impl RpcCommand {
             Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
             Self::Bash { .. } => COMMAND_BASH,
             Self::AbortBash { .. } => COMMAND_ABORT_BASH,
+            Self::ExportHtml { .. } => COMMAND_EXPORT_HTML,
             Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
@@ -320,6 +341,7 @@ impl RpcCommand {
             Self::GetTree { .. } => COMMAND_GET_TREE,
             Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
             Self::GetSessionStats { .. } => COMMAND_GET_SESSION_STATS,
+            Self::GetCommands { .. } => COMMAND_GET_COMMANDS,
         }
     }
 }

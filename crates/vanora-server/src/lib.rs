@@ -1477,7 +1477,10 @@ fn authorize_rpc_input(
 
     if matches!(
         command,
-        RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
+        RpcCommand::ExportHtml { .. }
+            | RpcCommand::NewSession { .. }
+            | RpcCommand::Fork { .. }
+            | RpcCommand::Clone { .. }
     ) {
         return Ok(RpcAccess::Forbidden);
     }
@@ -1491,7 +1494,8 @@ fn authorize_rpc_input(
             | RpcCommand::GetEntries { .. }
             | RpcCommand::GetTree { .. }
             | RpcCommand::GetLastAssistantText { .. }
-            | RpcCommand::GetSessionStats { .. } => RpcAccess::Allowed,
+            | RpcCommand::GetSessionStats { .. }
+            | RpcCommand::GetCommands { .. } => RpcAccess::Allowed,
             RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. }
@@ -1506,6 +1510,7 @@ fn authorize_rpc_input(
             | RpcCommand::AbortRetry { .. }
             | RpcCommand::Bash { .. }
             | RpcCommand::AbortBash { .. }
+            | RpcCommand::ExportHtml { .. }
             | RpcCommand::SetSessionName { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
@@ -2470,6 +2475,14 @@ async fn run_bash(
                                 ),
                             }
                         }
+                        RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }) => {
+                            send_export_html_response(
+                                request.response,
+                                id,
+                                output_path.as_deref(),
+                                session_reader,
+                            );
+                        }
                         RpcInputRecord::Command(command @ (
                             RpcCommand::GetState { .. }
                             | RpcCommand::GetMessages { .. }
@@ -2478,6 +2491,7 @@ async fn run_bash(
                             | RpcCommand::GetTree { .. }
                             | RpcCommand::GetLastAssistantText { .. }
                             | RpcCommand::GetSessionStats { .. }
+                            | RpcCommand::GetCommands { .. }
                         )) => send_response(
                             request.response,
                             session_read_response(&command, session_reader, Some(&queue.snapshot()))
@@ -2570,6 +2584,14 @@ async fn run_compact(
                             ),
                         }
                     }
+                    RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }) => {
+                        send_export_html_response(
+                            request.response,
+                            id,
+                            output_path.as_deref(),
+                            session_reader,
+                        );
+                    }
                     RpcInputRecord::Command(command @ (
                         RpcCommand::GetState { .. }
                         | RpcCommand::GetMessages { .. }
@@ -2578,6 +2600,7 @@ async fn run_compact(
                         | RpcCommand::GetTree { .. }
                         | RpcCommand::GetLastAssistantText { .. }
                         | RpcCommand::GetSessionStats { .. }
+                        | RpcCommand::GetCommands { .. }
                     )) => send_response(
                         request.response,
                         session_read_response(&command, session_reader, Some(&queue.snapshot()))
@@ -2638,6 +2661,33 @@ fn send_failure(
     error: impl Into<String>,
 ) {
     send_response(response, RpcResponse::failure(id, command, error));
+}
+
+fn send_export_html_response(
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    id: Option<String>,
+    output_path: Option<&str>,
+    reader: Option<&SessionReadHandle>,
+) {
+    let Some(reader) = reader else {
+        return send_failure(
+            response,
+            id,
+            "export_html",
+            "cannot export an in-memory session to HTML",
+        );
+    };
+    match reader.export_html(output_path) {
+        Ok(path) => send_response(
+            response,
+            RpcResponse::success(
+                id,
+                "export_html",
+                Some(json!({ "path": path.to_string_lossy().into_owned() })),
+            ),
+        ),
+        Err(error) => send_failure(response, id, "export_html", format!("{error:#}")),
+    }
 }
 
 fn success(
@@ -2794,6 +2844,26 @@ async fn handle_idle_command(
             Ok(()) => Ok(Some(success(id, "set_session_name", None))),
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
+        RpcCommand::ExportHtml { id, output_path } => {
+            let reader = agent.session_read_handle();
+            match reader
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("cannot export an in-memory session to HTML"))
+                .and_then(|reader| reader.export_html(output_path.as_deref()))
+            {
+                Ok(path) => Ok(Some(success(
+                    id,
+                    "export_html",
+                    Some(json!({ "path": path.to_string_lossy().into_owned() })),
+                ))),
+                Err(error) => Ok(Some(failure(id, "export_html", format!("{error:#}")))),
+            }
+        }
+        RpcCommand::GetCommands { id } => Ok(Some(success(
+            id,
+            "get_commands",
+            Some(json!({ "commands": [] })),
+        ))),
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
@@ -3080,6 +3150,9 @@ fn handle_running_command(
             Ok(()) => send_response(response, RpcResponse::success(id, "set_session_name", None)),
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
+        RpcCommand::ExportHtml { id, output_path } => {
+            send_export_html_response(response, id, output_path.as_deref(), session_reader)
+        }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             send_response(
@@ -3147,7 +3220,8 @@ fn handle_running_command(
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }
-        | RpcCommand::GetSessionStats { .. }) => send_response(
+        | RpcCommand::GetSessionStats { .. }
+        | RpcCommand::GetCommands { .. }) => send_response(
             response,
             session_read_response(&command, session_reader, Some(&queue.snapshot()))
                 .expect("matched session read command"),
@@ -3173,6 +3247,9 @@ fn session_read_response(
     queue: Option<&AgentQueueSnapshot>,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
+        RpcCommand::GetCommands { id } => {
+            (id.clone(), "get_commands", Ok(json!({ "commands": [] })))
+        }
         RpcCommand::GetState { id } => (
             id.clone(),
             "get_state",

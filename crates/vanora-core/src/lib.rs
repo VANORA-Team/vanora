@@ -8,6 +8,7 @@ mod classifier_openai_decisions;
 mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
+mod export_html;
 pub mod goal;
 pub mod images;
 pub mod interaction;
@@ -26,7 +27,7 @@ mod tool_sampling;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
@@ -1489,6 +1490,7 @@ fn decode_persisted_session(
 pub struct SessionReadHandle {
     store: SessionStore,
     id: SessionId,
+    working_directory: PathBuf,
 }
 
 /// Cloneable control for reading and changing one session's display name.
@@ -1719,6 +1721,16 @@ impl SessionReadSnapshot {
 }
 
 impl SessionReadHandle {
+    /// Write the complete persisted session tree as a standalone HTML file.
+    /// A relative output path is resolved from the session working directory.
+    pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
+        let snapshot = self.store.load(self.id)?;
+        let path = resolve_session_export_path(&self.working_directory, self.id, output_path)?;
+        std::fs::write(&path, export_html::render(&snapshot))
+            .with_context(|| format!("write HTML session export at {}", path.display()))?;
+        Ok(path)
+    }
+
     /// Load and decode a consistent snapshot of a persisted session.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
         let snapshot = self.store.load(self.id)?;
@@ -1885,6 +1897,46 @@ impl SessionReadHandle {
             last_assistant_text,
         })
     }
+}
+
+fn resolve_session_export_path(
+    working_directory: &Path,
+    session_id: SessionId,
+    output_path: Option<&str>,
+) -> Result<PathBuf> {
+    let mut path = match output_path {
+        Some(path) if path.trim().is_empty() => {
+            anyhow::bail!("HTML export output path cannot be empty")
+        }
+        Some(path) if path == "~" => {
+            home_directory().context("cannot expand `~` because the home directory is unknown")?
+        }
+        Some(path) if path.starts_with("~/") => home_directory()
+            .context("cannot expand `~` because the home directory is unknown")?
+            .join(&path[2..]),
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!("vanora-session-{session_id}.html")),
+    };
+    if !path.is_absolute() {
+        path = working_directory.join(path);
+    }
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("HTML export path must name a file"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("HTML export path has no parent directory"))?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("resolve HTML export directory {}", parent.display()))?;
+    Ok(parent.join(file_name))
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 fn build_session_tree_node(index: usize, entries: &[Value], children: &[Vec<usize>]) -> Value {
@@ -2446,6 +2498,7 @@ impl AgentSession {
             .map(|persistence| SessionReadHandle {
                 store: persistence.store.clone(),
                 id: persistence.id,
+                working_directory: self.tool_dir.clone(),
             })
     }
 
