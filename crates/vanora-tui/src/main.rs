@@ -23,7 +23,8 @@ use crossterm::{
 };
 use serde_json::json;
 use tokio::{sync::mpsc, task::JoinHandle, time};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, ModelConfig,
     PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig, SessionId,
@@ -549,6 +550,7 @@ impl App {
         prompt: String,
         session_id: Option<String>,
     ) -> Self {
+        let prompt = normalize_prompt_newlines(prompt);
         let transcript = session_id.as_deref().map_or_else(String::new, |id| {
             format!("[session id: {}]\n\n", sanitize_terminal_text(id))
         });
@@ -556,7 +558,7 @@ impl App {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
-            cursor: prompt.chars().count(),
+            cursor: prompt.graphemes(true).count(),
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -585,6 +587,12 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    fn set_prompt(&mut self, prompt: String) {
+        self.prompt = normalize_prompt_newlines(prompt);
+        self.cursor = self.prompt.graphemes(true).count();
+        self.exit_prompt_history_browsing();
     }
 
     #[allow(unreachable_patterns)]
@@ -1124,7 +1132,7 @@ impl App {
                 self.prompt_history_index = None;
                 if let Some((draft, cursor)) = self.prompt_history_draft.take() {
                     self.prompt = draft;
-                    self.cursor = cursor.min(self.prompt.chars().count());
+                    self.cursor = cursor.min(self.prompt.graphemes(true).count());
                 } else {
                     self.prompt.clear();
                     self.cursor = 0;
@@ -1142,7 +1150,7 @@ impl App {
                 self.cursor = if direction < 0 {
                     0
                 } else {
-                    self.prompt.chars().count()
+                    self.prompt.graphemes(true).count()
                 };
             }
         }
@@ -1154,16 +1162,16 @@ impl App {
     }
 
     fn prompt_line_bounds(&self) -> (usize, usize) {
-        let chars = self.prompt.chars().collect::<Vec<_>>();
-        let cursor = self.cursor.min(chars.len());
-        let start = chars[..cursor]
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let start = graphemes[..cursor]
             .iter()
-            .rposition(|ch| *ch == '\n')
+            .rposition(|grapheme| *grapheme == "\n")
             .map_or(0, |index| index + 1);
-        let end = chars[cursor..]
+        let end = graphemes[cursor..]
             .iter()
-            .position(|ch| *ch == '\n')
-            .map_or(chars.len(), |offset| cursor + offset);
+            .position(|grapheme| *grapheme == "\n")
+            .map_or(graphemes.len(), |offset| cursor + offset);
         (start, end)
     }
 
@@ -1176,7 +1184,7 @@ impl App {
     }
 
     fn move_prompt_cursor_vertical(&mut self, direction: i8) -> bool {
-        let chars = self.prompt.chars().collect::<Vec<_>>();
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let (start, end) = self.prompt_line_bounds();
         let column = self.cursor.saturating_sub(start);
         if direction < 0 {
@@ -1184,20 +1192,20 @@ impl App {
                 return false;
             }
             let previous_end = start - 1;
-            let previous_start = chars[..previous_end]
+            let previous_start = graphemes[..previous_end]
                 .iter()
-                .rposition(|ch| *ch == '\n')
+                .rposition(|grapheme| *grapheme == "\n")
                 .map_or(0, |index| index + 1);
             self.cursor = previous_start + column.min(previous_end - previous_start);
         } else {
-            if end >= chars.len() {
+            if end >= graphemes.len() {
                 return false;
             }
             let next_start = end + 1;
-            let next_end = chars[next_start..]
+            let next_end = graphemes[next_start..]
                 .iter()
-                .position(|ch| *ch == '\n')
-                .map_or(chars.len(), |offset| next_start + offset);
+                .position(|grapheme| *grapheme == "\n")
+                .map_or(graphemes.len(), |offset| next_start + offset);
             self.cursor = next_start + column.min(next_end - next_start);
         }
         true
@@ -1207,12 +1215,12 @@ impl App {
         self.exit_prompt_history_browsing();
         let byte = self
             .prompt
-            .char_indices()
+            .grapheme_indices(true)
             .nth(self.cursor)
             .map(|(byte, _)| byte)
             .unwrap_or(self.prompt.len());
         self.prompt.insert(byte, ch);
-        self.cursor += 1;
+        self.cursor = self.prompt[..byte + ch.len_utf8()].graphemes(true).count();
     }
 
     fn delete_before_cursor(&mut self) {
@@ -1220,78 +1228,71 @@ impl App {
         if self.cursor == 0 {
             return;
         }
-        let start = self
-            .prompt
-            .char_indices()
-            .nth(self.cursor - 1)
-            .map(|(i, _)| i);
-        let end = self
-            .prompt
-            .char_indices()
-            .nth(self.cursor)
-            .map(|(i, _)| i)
-            .unwrap_or(self.prompt.len());
-        if let Some(start) = start {
-            self.prompt.replace_range(start..end, "");
-            self.cursor -= 1;
-        }
+        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let Some(&(start, _)) = cursor.checked_sub(1).and_then(|index| graphemes.get(index)) else {
+            return;
+        };
+        let end = graphemes
+            .get(cursor)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        self.prompt.replace_range(start..end, "");
+        self.cursor = self.prompt[..start].graphemes(true).count();
     }
 
     fn delete_at_cursor(&mut self) {
         self.exit_prompt_history_browsing();
-        let start = self.prompt.char_indices().nth(self.cursor).map(|(i, _)| i);
-        let end = self
-            .prompt
-            .char_indices()
-            .nth(self.cursor + 1)
-            .map(|(i, _)| i)
-            .unwrap_or(self.prompt.len());
-        if let Some(start) = start {
-            self.prompt.replace_range(start..end, "");
-        }
+        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
+        let Some(&(start, _)) = graphemes.get(self.cursor) else {
+            return;
+        };
+        let end = graphemes
+            .get(self.cursor + 1)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        self.prompt.replace_range(start..end, "");
     }
 
     fn insert_interaction_char(&mut self, ch: char) {
         let byte = self
             .interaction_input
-            .char_indices()
+            .grapheme_indices(true)
             .nth(self.interaction_cursor)
             .map(|(byte, _)| byte)
             .unwrap_or(self.interaction_input.len());
         self.interaction_input.insert(byte, ch);
-        self.interaction_cursor += 1;
+        self.interaction_cursor = self.interaction_input[..byte + ch.len_utf8()]
+            .graphemes(true)
+            .count();
     }
 
     fn delete_interaction_before_cursor(&mut self) {
         if self.interaction_cursor == 0 {
             return;
         }
-        let start = self
+        let graphemes = self
             .interaction_input
-            .char_indices()
-            .nth(self.interaction_cursor - 1)
-            .map(|(i, _)| i);
-        let end = self
-            .interaction_input
-            .char_indices()
-            .nth(self.interaction_cursor)
-            .map(|(i, _)| i)
-            .unwrap_or(self.interaction_input.len());
-        if let Some(start) = start {
-            self.interaction_input.replace_range(start..end, "");
-            self.interaction_cursor -= 1;
-        }
+            .grapheme_indices(true)
+            .collect::<Vec<_>>();
+        let cursor = self.interaction_cursor.min(graphemes.len());
+        let Some(&(start, _)) = cursor.checked_sub(1).and_then(|index| graphemes.get(index)) else {
+            return;
+        };
+        let end = graphemes
+            .get(cursor)
+            .map_or(self.interaction_input.len(), |(byte, _)| *byte);
+        self.interaction_input.replace_range(start..end, "");
+        self.interaction_cursor = self.interaction_input[..start].graphemes(true).count();
     }
 
     fn delete_interaction_at_cursor(&mut self) {
         let start = self
             .interaction_input
-            .char_indices()
+            .grapheme_indices(true)
             .nth(self.interaction_cursor)
             .map(|(i, _)| i);
         let end = self
             .interaction_input
-            .char_indices()
+            .grapheme_indices(true)
             .nth(self.interaction_cursor + 1)
             .map(|(i, _)| i)
             .unwrap_or(self.interaction_input.len());
@@ -1550,8 +1551,7 @@ async fn main() -> Result<()> {
     if let Some(transcript) = resumed_transcript {
         tabs[0].app.transcript.insert_str(0, &transcript);
     }
-    tabs[0].app.prompt = prompt;
-    tabs[0].app.cursor = tabs[0].app.prompt.chars().count();
+    tabs[0].app.set_prompt(prompt);
     let mut active_tab = 0usize;
     let mut next_tab_id = 2usize;
     let mut ticker = time::interval(Duration::from_millis(50));
@@ -2006,7 +2006,7 @@ fn tab_title(prompt: &str, id: usize) -> String {
     let title = prompt.chars().take(18).collect::<String>();
     if title.is_empty() {
         format!("Session {id}")
-    } else if prompt.chars().count() > 18 {
+    } else if prompt.graphemes(true).count() > 18 {
         format!("{title}…")
     } else {
         title
@@ -3821,7 +3821,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 Action::None
             }
             KeyCode::Right => {
-                app.cursor = (app.cursor + 1).min(app.prompt.chars().count());
+                app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
                 Action::None
             }
             KeyCode::Home => {
@@ -3850,7 +3850,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             KeyCode::Down => {
                 let (_, line_end) = app.prompt_line_bounds();
-                if line_end == app.prompt.chars().count() {
+                if line_end == app.prompt.graphemes(true).count() {
                     if app.prompt_history_index.is_some() {
                         app.navigate_prompt_history(1);
                     } else {
@@ -3948,8 +3948,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         Action::None
                     }
                     KeyCode::Right => {
-                        app.interaction_cursor =
-                            (app.interaction_cursor + 1).min(app.interaction_input.chars().count());
+                        app.interaction_cursor = (app.interaction_cursor + 1)
+                            .min(app.interaction_input.graphemes(true).count());
                         Action::None
                     }
                     KeyCode::Home => {
@@ -3957,7 +3957,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                         Action::None
                     }
                     KeyCode::End => {
-                        app.interaction_cursor = app.interaction_input.chars().count();
+                        app.interaction_cursor = app.interaction_input.graphemes(true).count();
                         Action::None
                     }
                     KeyCode::PageUp => {
@@ -4528,14 +4528,14 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     for logical_line in text.split('\n') {
         let mut line = String::new();
         let mut columns = 0usize;
-        for ch in logical_line.chars() {
-            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if columns > 0 && columns + char_width > width {
+        for grapheme in logical_line.graphemes(true) {
+            let grapheme_width = grapheme.width();
+            if columns > 0 && columns + grapheme_width > width {
                 wrapped.push(std::mem::take(&mut line));
                 columns = 0;
             }
-            line.push(ch);
-            columns += char_width;
+            line.push_str(grapheme);
+            columns += grapheme_width;
         }
         wrapped.push(line);
     }
@@ -4550,24 +4550,28 @@ struct PromptLayout {
 
 fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayout {
     let width = width.max(1);
-    let chars = prompt.chars().collect::<Vec<_>>();
-    let cursor = cursor.min(chars.len());
+    let graphemes = prompt.graphemes(true).collect::<Vec<_>>();
+    let cursor = cursor.min(graphemes.len());
     let mut lines = vec![String::new()];
     let mut line_width = 0usize;
     let mut cursor_position = None;
 
-    for (index, ch) in chars.iter().copied().enumerate() {
-        if ch == '\n' {
+    for (index, grapheme) in graphemes.iter().copied().enumerate() {
+        if grapheme == "\n" {
             if index == cursor {
-                cursor_position = Some((lines.len() - 1, line_width));
+                cursor_position = if line_width >= width {
+                    Some((lines.len(), 0))
+                } else {
+                    Some((lines.len() - 1, line_width))
+                };
             }
             lines.push(String::new());
             line_width = 0;
             continue;
         }
 
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if line_width > 0 && line_width.saturating_add(char_width) > width {
+        let grapheme_width = grapheme.width();
+        if line_width > 0 && line_width.saturating_add(grapheme_width) > width {
             lines.push(String::new());
             line_width = 0;
         }
@@ -4577,12 +4581,17 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
         lines
             .last_mut()
             .expect("prompt layout has an input line")
-            .push(ch);
-        line_width = line_width.saturating_add(char_width);
+            .push_str(grapheme);
+        line_width = line_width.saturating_add(grapheme_width);
     }
 
-    if cursor == chars.len() {
-        cursor_position = Some((lines.len() - 1, line_width));
+    if cursor == graphemes.len() {
+        if line_width >= width {
+            lines.push(String::new());
+            cursor_position = Some((lines.len() - 1, 0));
+        } else {
+            cursor_position = Some((lines.len() - 1, line_width));
+        }
     }
     let (cursor_row, cursor_column) = cursor_position.unwrap_or((0, 0));
     PromptLayout {
@@ -4593,49 +4602,50 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
 }
 
 fn visible_input(input: &str, cursor: usize, width: usize) -> (String, usize) {
-    let chars = input.chars().collect::<Vec<_>>();
-    let cursor = cursor.min(chars.len());
+    let graphemes = input.graphemes(true).collect::<Vec<_>>();
+    let cursor = cursor.min(graphemes.len());
     let mut start = 0usize;
-    let mut cursor_width = chars[..cursor]
+    let mut cursor_width = graphemes[..cursor]
         .iter()
-        .map(|ch| UnicodeWidthChar::width(*ch).unwrap_or(0))
+        .map(|grapheme| grapheme.width())
         .sum::<usize>();
     while cursor_width >= width && start < cursor {
-        cursor_width =
-            cursor_width.saturating_sub(UnicodeWidthChar::width(chars[start]).unwrap_or(0));
+        cursor_width = cursor_width.saturating_sub(graphemes[start].width());
         start += 1;
     }
     let mut visible = String::new();
     let mut visible_width = 0usize;
-    for ch in chars.into_iter().skip(start) {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if visible_width + char_width > width {
+    for grapheme in graphemes.into_iter().skip(start) {
+        let grapheme_width = grapheme.width();
+        if visible_width + grapheme_width > width {
             break;
         }
-        visible.push(ch);
-        visible_width += char_width;
+        visible.push_str(grapheme);
+        visible_width += grapheme_width;
     }
     (visible, cursor_width)
 }
 
 fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
-        .sum()
+    text.width()
 }
 
 fn clip_width(text: &str, width: usize) -> String {
     let mut clipped = String::new();
     let mut columns = 0usize;
-    for ch in text.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if columns + char_width > width {
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = grapheme.width();
+        if columns + grapheme_width > width {
             break;
         }
-        clipped.push(ch);
-        columns += char_width;
+        clipped.push_str(grapheme);
+        columns += grapheme_width;
     }
     clipped
+}
+
+fn normalize_prompt_newlines(prompt: String) -> String {
+    prompt.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn sanitize_terminal_text(text: &str) -> String {

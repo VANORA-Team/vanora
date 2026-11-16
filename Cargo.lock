@@ -3607,6 +3607,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
  "unicode-width",
  "uuid",
  "vanora-core",
