@@ -979,6 +979,8 @@ pub struct SessionReadSnapshot {
     pub session_id: SessionId,
     pub message_count: usize,
     pub stats: SessionStatsSnapshot,
+    /// Explicit thinking choice on the active branch, if one was persisted.
+    pub thinking_selection: ThinkingSelection,
     pub goal: Value,
     pub todos: Value,
     pub messages: Vec<Value>,
@@ -1156,6 +1158,7 @@ impl SessionReadHandle {
     pub fn load(&self) -> Result<SessionReadSnapshot> {
         let snapshot = self.store.load(self.id)?;
         let stats = session_stats(&snapshot);
+        let thinking_selection = persisted_thinking_selection(&snapshot)?;
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
@@ -1262,6 +1265,7 @@ impl SessionReadHandle {
             session_id: snapshot.id,
             message_count: messages.len(),
             stats,
+            thinking_selection,
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
             messages,
@@ -1347,6 +1351,37 @@ impl AgentSession {
         persistence
             .store
             .append(persistence.id, "thinking_level_change", data)?;
+        Ok(())
+    }
+
+    /// Return the explicitly selected reasoning level for the active session.
+    /// `Unspecified` means the provider/model default is in effect.
+    pub fn thinking_selection(&self) -> ThinkingSelection {
+        self.thinking_selection
+    }
+
+    /// Set reasoning effort for subsequent provider requests.
+    ///
+    /// This is an idle-session operation: changing request options while an
+    /// agent run is in flight would otherwise make different turns in the same
+    /// run observe different values. RPC frontends reject the command while
+    /// busy and can retry after the run settles.
+    pub fn set_thinking_selection(&mut self, selection: ThinkingSelection) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set thinking level while the session is running");
+        }
+        if self.thinking_selection == selection {
+            return Ok(());
+        }
+        if let (Some(persistence), Some(data)) = (
+            self.persistence.as_ref(),
+            thinking_selection_entry(selection),
+        ) {
+            persistence
+                .store
+                .append(persistence.id, "thinking_level_change", data)?;
+        }
+        self.apply_thinking_selection(selection);
         Ok(())
     }
 

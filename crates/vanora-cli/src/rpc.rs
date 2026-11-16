@@ -14,13 +14,14 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, ImageContent,
     InteractionIdAllocator, InteractionKind as CoreInteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, PromptBehavior, QueueMode,
-    SessionForkPosition, SessionReadHandle, SessionReadSnapshot, parse_image_contents,
+    SessionForkPosition, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
 };
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, GetTreeResult, InteractionKind,
     InteractionRequestMessage, InteractionRequestType, InteractionResponseMessage, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
     SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
@@ -197,6 +198,31 @@ fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     match mode {
         QueueMode::All => RpcQueueMode::All,
         QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
+    match level {
+        RpcThinkingLevel::Off => ThinkingSelection::Off,
+        RpcThinkingLevel::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        RpcThinkingLevel::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+        RpcThinkingLevel::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+        RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
+        RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+    }
+}
+
+fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> {
+    match selection {
+        ThinkingSelection::Unspecified => None,
+        ThinkingSelection::Off => Some(RpcThinkingLevel::Off),
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => Some(RpcThinkingLevel::Minimal),
+        ThinkingSelection::Level(ThinkingLevel::Low) => Some(RpcThinkingLevel::Low),
+        ThinkingSelection::Level(ThinkingLevel::Medium) => Some(RpcThinkingLevel::Medium),
+        ThinkingSelection::Level(ThinkingLevel::High) => Some(RpcThinkingLevel::High),
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some(RpcThinkingLevel::Xhigh),
+        ThinkingSelection::Level(ThinkingLevel::Max) => Some(RpcThinkingLevel::Max),
     }
 }
 
@@ -378,6 +404,14 @@ fn handle_idle_command(
             queue.set_follow_up_mode(core_queue_mode(mode));
             write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
         }
+        RpcCommand::SetThinkingLevel { id, level } => {
+            match agent.set_thinking_selection(core_thinking_selection(level)) {
+                Ok(()) => {
+                    write_response(output, RpcResponse::success(id, "set_thinking_level", None))
+                }
+                Err(error) => write_failure(output, id, "set_thinking_level", format!("{error:#}")),
+            }
+        }
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session)
         }
@@ -427,6 +461,7 @@ fn handle_idle_command(
                 ),
                 steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
+                thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 goal: serde_json::to_value(agent.goal_state())?,
                 todos: serde_json::to_value(agent.todo_state())?,
             };
@@ -658,6 +693,12 @@ fn handle_running_command(
             queue.set_follow_up_mode(core_queue_mode(mode));
             write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
         }
+        RpcCommand::SetThinkingLevel { id, .. } => write_failure(
+            output,
+            id,
+            "set_thinking_level",
+            "cannot set thinking level while the session is running; retry after it settles",
+        ),
         RpcCommand::NewSession { id, parent_session } => {
             *pending_new_session = Some(PendingNewSession { id, parent_session });
             Ok(())
@@ -706,6 +747,7 @@ fn session_read_response(
                     }),
                     steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
+                    thinking_level: rpc_thinking_level(snapshot.thinking_selection),
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)

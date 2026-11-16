@@ -49,6 +49,8 @@ pub const COMMAND_CLEAR_QUEUE: &str = "clear_queue";
 pub const COMMAND_SET_STEERING_MODE: &str = "set_steering_mode";
 /// Set the number of queued follow-ups consumed after each completed run.
 pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
+/// Set the reasoning effort for subsequent model requests.
+pub const COMMAND_SET_THINKING_LEVEL: &str = "set_thinking_level";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
 /// connected and are rebound to the new session when the command succeeds.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
@@ -124,6 +126,11 @@ pub enum RpcCommand {
         id: Option<String>,
         mode: RpcQueueMode,
     },
+    SetThinkingLevel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        level: RpcThinkingLevel,
+    },
     NewSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -195,6 +202,7 @@ impl RpcCommand {
             | Self::ClearQueue { id }
             | Self::SetSteeringMode { id, .. }
             | Self::SetFollowUpMode { id, .. }
+            | Self::SetThinkingLevel { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
             | Self::Clone { id }
@@ -218,6 +226,7 @@ impl RpcCommand {
             Self::ClearQueue { .. } => COMMAND_CLEAR_QUEUE,
             Self::SetSteeringMode { .. } => COMMAND_SET_STEERING_MODE,
             Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
+            Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
             Self::Clone { .. } => COMMAND_CLONE,
@@ -238,6 +247,19 @@ impl RpcCommand {
 pub enum RpcQueueMode {
     All,
     OneAtATime,
+}
+
+/// Thinking level accepted by `set_thinking_level` and returned by `get_state`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RpcThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
 }
 
 /// How to handle a prompt received while the agent is streaming.
@@ -319,6 +341,10 @@ pub struct RpcSessionState {
     pub steering_mode: Option<RpcQueueMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up_mode: Option<RpcQueueMode>,
+    /// Explicit active-branch thinking level. Omitted when the provider/model
+    /// default remains in effect and no explicit branch setting was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<RpcThinkingLevel>,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]

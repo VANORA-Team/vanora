@@ -50,7 +50,7 @@ use vanora_core::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, PromptBehavior, QueueMode,
     RunConfig, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
-    SessionReadSnapshot, SessionStore, parse_image_contents,
+    SessionReadSnapshot, SessionStore, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -59,7 +59,8 @@ use vanora_protocol::{
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, SessionEventEnvelope, SessionEventType, SessionStatsTokens, StreamingBehavior,
+    RpcSessionState, RpcThinkingLevel, SessionEventEnvelope, SessionEventType, SessionStatsTokens,
+    StreamingBehavior,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -1462,6 +1463,7 @@ fn authorize_rpc_input(
             | RpcCommand::ClearQueue { .. }
             | RpcCommand::SetSteeringMode { .. }
             | RpcCommand::SetFollowUpMode { .. }
+            | RpcCommand::SetThinkingLevel { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. } => RpcAccess::Forbidden,
@@ -2302,7 +2304,7 @@ async fn run_worker(
             }
             RpcInputRecord::Command(command) => {
                 let response =
-                    handle_idle_command(command, &agent, &queue, session_reader.as_ref());
+                    handle_idle_command(command, &mut agent, &queue, session_reader.as_ref());
                 let _ = request.response.send(response);
             }
         }
@@ -2351,9 +2353,34 @@ fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     }
 }
 
+fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
+    match level {
+        RpcThinkingLevel::Off => ThinkingSelection::Off,
+        RpcThinkingLevel::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        RpcThinkingLevel::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+        RpcThinkingLevel::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+        RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
+        RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+    }
+}
+
+fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> {
+    match selection {
+        ThinkingSelection::Unspecified => None,
+        ThinkingSelection::Off => Some(RpcThinkingLevel::Off),
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => Some(RpcThinkingLevel::Minimal),
+        ThinkingSelection::Level(ThinkingLevel::Low) => Some(RpcThinkingLevel::Low),
+        ThinkingSelection::Level(ThinkingLevel::Medium) => Some(RpcThinkingLevel::Medium),
+        ThinkingSelection::Level(ThinkingLevel::High) => Some(RpcThinkingLevel::High),
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some(RpcThinkingLevel::Xhigh),
+        ThinkingSelection::Level(ThinkingLevel::Max) => Some(RpcThinkingLevel::Max),
+    }
+}
+
 fn handle_idle_command(
     command: RpcCommand,
-    agent: &AgentSession,
+    agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     session_reader: Option<&SessionReadHandle>,
 ) -> Result<Option<RpcOutputRecord>, String> {
@@ -2414,6 +2441,16 @@ fn handle_idle_command(
             queue.set_follow_up_mode(core_queue_mode(mode));
             Ok(Some(success(id, "set_follow_up_mode", None)))
         }
+        RpcCommand::SetThinkingLevel { id, level } => {
+            match agent.set_thinking_selection(core_thinking_selection(level)) {
+                Ok(()) => Ok(Some(success(id, "set_thinking_level", None))),
+                Err(error) => Ok(Some(failure(
+                    id,
+                    "set_thinking_level",
+                    format!("{error:#}"),
+                ))),
+            }
+        }
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
@@ -2424,6 +2461,7 @@ fn handle_idle_command(
                 ),
                 steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
+                thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
                 todos: serde_json::to_value(agent.todo_state())
@@ -2704,6 +2742,12 @@ fn handle_running_command(
                 RpcResponse::success(id, "set_follow_up_mode", None),
             );
         }
+        RpcCommand::SetThinkingLevel { id, .. } => send_failure(
+            response,
+            id,
+            "set_thinking_level",
+            "cannot set thinking level while the session is running; retry after it settles",
+        ),
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }
         | RpcCommand::GetForkMessages { .. }
@@ -2748,6 +2792,7 @@ fn session_read_response(
                     }),
                     steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
+                    thinking_level: rpc_thinking_level(snapshot.thinking_selection),
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)
