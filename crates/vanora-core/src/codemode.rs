@@ -5,7 +5,7 @@
 //! so every nested call uses the normal permission and cancellation path.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rquickjs::{Async, AsyncContext, AsyncRuntime, CatchResultExt, Function};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
@@ -39,9 +39,50 @@ const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_QUEUE: usize = 8;
 const MAX_NESTED_ARGUMENTS_BYTES: usize = 256 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
+const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
+const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
 const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_ACTIVE_RUNTIMES: usize = 2;
 static RUNTIME_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+pub(crate) type CodeModeStore = BTreeMap<String, Value>;
+
+/// Branch-local changes written by one successful CodeMode script.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoreWrites {
+    #[serde(default)]
+    pub set: CodeModeStore,
+    #[serde(default, rename = "delete")]
+    pub deleted: Vec<String>,
+}
+
+impl StoreWrites {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.deleted.is_empty()
+    }
+}
+
+pub(crate) fn apply_store_writes(store: &mut CodeModeStore, writes: &StoreWrites) {
+    for key in &writes.deleted {
+        store.remove(key);
+    }
+    store.extend(writes.set.clone());
+}
+
+fn validate_store(store: &CodeModeStore) -> Result<()> {
+    for value in store.values() {
+        let serialized = serde_json::to_string(value)?;
+        if serialized.encode_utf16().count() > MAX_STORE_VALUE_CHARS {
+            bail!("a serialized value exceeds the 256 Ki character limit");
+        }
+    }
+    let serialized = serde_json::to_string(store)?;
+    if serialized.encode_utf16().count() > MAX_STORE_TOTAL_CHARS {
+        bail!("the serialized store exceeds the 1 Mi character limit");
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 struct ToolManifestEntry {
@@ -102,6 +143,8 @@ pub(crate) async fn execute(
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     subagent_config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
@@ -165,6 +208,10 @@ pub(crate) async fn execute(
     let worker_pending_calls = Arc::clone(&pending_calls);
     let worker_tool_calls = Arc::clone(&tool_calls);
     let worker_cancellation = cancellation.clone();
+    let codemode_store_json = match serde_json::to_string(codemode_store) {
+        Ok(json) => json,
+        Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
+    };
     let script = tokio::task::spawn_blocking(move || {
         let _runtime_slot = permit;
         let worker_runtime = match tokio::runtime::Builder::new_current_thread()
@@ -177,6 +224,7 @@ pub(crate) async fn execute(
         worker_runtime.block_on(run_script(
             parsed.code,
             manifest,
+            codemode_store_json,
             sender,
             worker_pending_calls,
             worker_tool_calls,
@@ -240,6 +288,8 @@ pub(crate) async fn execute(
                         todos,
                         persist_goal,
                         persist_todos,
+                        codemode_store,
+                        persist_codemode_store,
                         subagent_config,
                         background_subagents,
                         cancellation,
@@ -312,6 +362,25 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("codemode runtime error: {error:#}")),
     };
     let succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
+    if succeeded && let Some(raw_writes) = response.get("storeWrites") {
+        let writes = match serde_json::from_value::<StoreWrites>(raw_writes.clone()) {
+            Ok(writes) => writes,
+            Err(error) => {
+                return error_result(format!("codemode returned invalid store updates: {error}"));
+            }
+        };
+        if !writes.is_empty() {
+            let mut updated_store = codemode_store.clone();
+            apply_store_writes(&mut updated_store, &writes);
+            if let Err(error) = validate_store(&updated_store) {
+                return error_result(format!("codemode store update was rejected: {error:#}"));
+            }
+            if let Err(error) = persist_codemode_store(&writes) {
+                return error_result(format!("could not persist CodeMode store: {error:#}"));
+            }
+            *codemode_store = updated_store;
+        }
+    }
     let mut output = String::new();
     output.push_str(if succeeded {
         "Script completed\n"
@@ -359,6 +428,7 @@ pub(crate) async fn execute(
 async fn run_script(
     code: String,
     manifest: Vec<ToolManifestEntry>,
+    codemode_store_json: String,
     sender: mpsc::Sender<NestedToolCall>,
     pending_calls: Arc<AtomicUsize>,
     tool_calls: Arc<AtomicUsize>,
@@ -381,7 +451,10 @@ async fn run_script(
         .await
         .context("create isolated QuickJS context")?;
     let manifest_json = serde_json::to_string(&manifest).context("serialize built-in tool list")?;
-    let source = runtime_source(&manifest_json, &code);
+    let store_json_literal = serde_json::to_string(&codemode_store_json)
+        .context("serialize CodeMode store for JavaScript")?;
+    let code_literal = serde_json::to_string(&code).context("serialize CodeMode source")?;
+    let source = runtime_source(&manifest_json, &store_json_literal, &code_literal);
 
     context
         .async_with(async move |ctx| {
@@ -495,13 +568,54 @@ fn stop_runtime(
     }
 }
 
-fn runtime_source(manifest_json: &str, code: &str) -> String {
+fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> String {
     format!(
         r#"(async () => {{
 const __bridge = globalThis.__vanoraCodeModeBridge;
 delete globalThis.__vanoraCodeModeBridge;
 delete globalThis.WebAssembly;
 const __manifest = {manifest_json};
+const __jsonParse = JSON.parse;
+const __jsonStringify = JSON.stringify;
+const __store = new Map(Object.entries(__jsonParse({store_json_literal})).map(([key, value]) => [key, __jsonStringify(value)]));
+const __originalStoreKeys = new Set(__store.keys());
+const __storeWrites = new Map();
+const __storeDeletes = new Set();
+const __MAX_STORE_VALUE_CHARS = {max_store_value_chars};
+const __MAX_STORE_TOTAL_CHARS = {max_store_total_chars};
+function store(key, value) {{
+    if (typeof key !== "string") throw new TypeError("store key must be a string");
+    if (value === undefined) {{
+        __store.delete(key);
+        __storeWrites.delete(key);
+        if (__originalStoreKeys.has(key)) __storeDeletes.add(key);
+        else __storeDeletes.delete(key);
+        return;
+    }}
+    let serialized;
+    try {{
+        serialized = __jsonStringify(value);
+    }} catch (error) {{
+        throw new TypeError(`store value is not JSON serializable: ${{error}}`);
+    }}
+    if (serialized === undefined) throw new TypeError("store value is not JSON serializable");
+    if (serialized.length > __MAX_STORE_VALUE_CHARS) throw new RangeError("store value exceeds the 256 Ki character limit");
+    const previous = __store.get(key);
+    __store.set(key, serialized);
+    const total = __jsonStringify(Object.fromEntries([...__store].map(([itemKey, itemValue]) => [itemKey, __jsonParse(itemValue)]))).length;
+    if (total > __MAX_STORE_TOTAL_CHARS) {{
+        if (previous === undefined) __store.delete(key);
+        else __store.set(key, previous);
+        throw new RangeError("store exceeds the 1 Mi character limit");
+    }}
+    __storeWrites.set(key, serialized);
+    __storeDeletes.delete(key);
+}}
+function load(key) {{
+    if (typeof key !== "string") throw new TypeError("load key must be a string");
+    const serialized = __store.get(key);
+    return serialized === undefined ? undefined : __jsonParse(serialized);
+}}
 const __output = [];
 let __outputSize = 0;
 let __fatalOutputError;
@@ -511,7 +625,7 @@ function __render(value) {{
     if (value instanceof Error) return value.stack || `${{value.name}}: ${{value.message}}`;
     if (value === undefined) return "undefined";
     try {{
-        const json = JSON.stringify(value);
+        const json = __jsonStringify(value);
         return json === undefined ? String(value) : json;
     }} catch (_) {{
         return String(value);
@@ -535,8 +649,8 @@ const ALL_TOOLS = [];
 for (const item of __manifest) {{
     const invoke = async (...args) => {{
         if (__fatalOutputError) throw new RangeError(__fatalOutputError);
-        const raw = await __bridge(item.name, JSON.stringify(args.length === 0 || args[0] === undefined ? {{}} : args[0]));
-        const result = JSON.parse(raw);
+        const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {{}} : args[0]));
+        const result = __jsonParse(raw);
         if (!result.ok) throw new Error(result.error || "nested tool call failed");
         return result.value;
     }};
@@ -551,18 +665,22 @@ Object.freeze(ALL_TOOLS);
 const __exit = Object.freeze({{}});
 function exit() {{ throw __exit; }}
 let __value;
+const __AsyncFunction = Object.getPrototypeOf(async function() {{}}).constructor;
+const __run = new __AsyncFunction("tools", "ALL_TOOLS", "text", "console", "store", "load", "exit", {code});
 try {{
-    __value = await (async function() {{
-{code}
-    }}).call(undefined);
+    __value = await __run(tools, ALL_TOOLS, text, console, store, load, exit);
 }} catch (error) {{
     if (error !== __exit) {{
-        return JSON.stringify({{ ok: false, output: __output, error: __render(error) }});
+        return __jsonStringify({{ ok: false, output: __output, error: __render(error) }});
     }}
 }}
-if (__fatalOutputError) return JSON.stringify({{ ok: false, output: __output, error: __fatalOutputError }});
-return JSON.stringify({{ ok: true, output: __output, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
-}})()"#
+if (__fatalOutputError) return __jsonStringify({{ ok: false, output: __output, error: __fatalOutputError }});
+const __storeSet = Object.create(null);
+for (const [key, serialized] of __storeWrites) __storeSet[key] = __jsonParse(serialized);
+return __jsonStringify({{ ok: true, output: __output, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
+}})()"#,
+        max_store_value_chars = MAX_STORE_VALUE_CHARS,
+        max_store_total_chars = MAX_STORE_TOTAL_CHARS,
     )
 }
 

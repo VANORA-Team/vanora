@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Result;
 
+use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
     ProviderRequestOptions, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
@@ -51,6 +52,8 @@ pub(crate) async fn run_prompt<F>(
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
+    let mut codemode_store = CodeModeStore::default();
+    let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
     run_prompt_inner(
         provider,
         messages,
@@ -71,6 +74,8 @@ where
         persist,
         persist_goal,
         persist_todos,
+        &mut codemode_store,
+        &mut persist_codemode_store,
         None,
         request_options,
         sink,
@@ -98,6 +103,8 @@ pub(crate) async fn run_prompt_with_queue<F>(
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
     sink: &mut F,
@@ -125,6 +132,8 @@ where
         persist,
         persist_goal,
         persist_todos,
+        codemode_store,
+        persist_codemode_store,
         Some(queue),
         request_options,
         sink,
@@ -153,6 +162,8 @@ async fn run_prompt_inner<F>(
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
     sink: &mut F,
@@ -443,6 +454,8 @@ where
                     todos,
                     persist_goal,
                     persist_todos,
+                    codemode_store,
+                    persist_codemode_store,
                     subagent_config,
                     background_subagents,
                     cancellation,

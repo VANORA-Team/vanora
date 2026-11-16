@@ -19,6 +19,14 @@ through `console.debug()` add visible output; `return value` adds a final value,
 and `exit()` ends a script successfully. Nested tool errors reject their
 promises, so JavaScript `try`/`catch` and `Promise.allSettled()` can handle them.
 
+`store(key, value)` and `load(key)` keep JSON-compatible values between
+successful CodeMode calls in the same conversation. Keys must be strings;
+`store(key, undefined)` deletes a key. `load()` returns a copy, so changing a
+loaded object does not write it back. A serialized value is limited to 256 Ki
+characters and the complete serialized store to 1 Mi characters. Writes from a
+failed script are discarded. Persistent sessions save changes on the active
+session branch and restore them when resumed or forked.
+
 ## Sandbox and limits
 
 The runtime is embedded with `rquickjs` and is created without QuickJS's module
@@ -47,12 +55,12 @@ for that lifetime.
 
 ## Current scope
 
-This is the first executable vertical slice, not a full port of Pi's CodeMode
-package or extension UI. It supports JavaScript, nested built-in tools,
-`ALL_TOOLS`, text/console output, return values, `exit()`, timeout, and resource
-limits. It does not yet implement persistent `store()`/`load()`, image output,
-discovery/model globals, TypeScript declarations, or extension hooks. Scripts
-can call `goal` and `todo`; state changes are persisted by the outer agent loop
-before each nested result is returned to the script, using the same session
-entries as direct calls. This also preserves completed state changes if the
-script later fails or is cancelled.
+This is a focused port of Pi's CodeMode behavior, not its extension UI. It
+supports JavaScript, nested built-in tools, `ALL_TOOLS`, text/console output,
+return values, `exit()`, timeout, resource limits, and conversation-scoped
+`store()`/`load()`. Image output, discovery/model globals, TypeScript
+declarations, and extension hooks are not implemented. Scripts can call `goal`
+and `todo`; state changes are persisted by the outer agent loop before each
+nested result is returned to the script, using the same session entries as
+direct calls. This also preserves completed state changes if the script later
+fails or is cancelled.

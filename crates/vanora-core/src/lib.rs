@@ -741,6 +741,7 @@ pub struct AgentSession {
     interaction: Option<InteractionClient>,
     goal: GoalState,
     todos: TodoState,
+    codemode_store: codemode::CodeModeStore,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
     background_subagents: BackgroundSubagentManager,
@@ -755,10 +756,16 @@ struct Persistence {
 
 fn decode_persisted_session(
     snapshot: &vanora_session::SessionSnapshot,
-) -> Result<(Vec<model::Message>, GoalState, TodoState)> {
+) -> Result<(
+    Vec<model::Message>,
+    GoalState,
+    TodoState,
+    codemode::CodeModeStore,
+)> {
     let mut messages = Vec::new();
     let mut goal = GoalState::default();
     let mut todos = TodoState::default();
+    let mut codemode_store = codemode::CodeModeStore::default();
     for entry in snapshot.active_branch()? {
         match entry.kind.as_str() {
             "message" => messages
@@ -773,10 +780,17 @@ fn decode_persisted_session(
                 todos = serde_json::from_value(entry.data.clone())
                     .with_context(|| format!("decode persisted TODO state entry {}", entry.id))?;
             }
+            "codemode_store" => {
+                let writes: codemode::StoreWrites = serde_json::from_value(entry.data.clone())
+                    .with_context(|| {
+                        format!("decode persisted CodeMode store entry {}", entry.id)
+                    })?;
+                codemode::apply_store_writes(&mut codemode_store, &writes);
+            }
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
-    Ok((messages, goal, todos))
+    Ok((messages, goal, todos, codemode_store))
 }
 
 /// A cloneable reader for a persistent session's most recently saved state.
@@ -869,10 +883,15 @@ impl SessionReadHandle {
                         format!("decode persisted TODO state entry {}", entry.id)
                     })?;
                 }
+                "codemode_store" => {
+                    let _: codemode::StoreWrites = serde_json::from_value(entry.data.clone())
+                        .with_context(|| {
+                            format!("decode persisted CodeMode store entry {}", entry.id)
+                        })?;
+                }
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
-
         let entries = snapshot
             .entries
             .iter()
@@ -980,6 +999,7 @@ impl AgentSession {
             interaction: None,
             goal: GoalState::default(),
             todos: TodoState::default(),
+            codemode_store: codemode::CodeModeStore::default(),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
             background_subagents: BackgroundSubagentManager::new(),
@@ -1021,12 +1041,13 @@ impl AgentSession {
     /// Resume the active branch of a persistent Vanora conversation.
     pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
-        let (messages, goal, todos) = decode_persisted_session(&snapshot)?;
+        let (messages, goal, todos, codemode_store) = decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config)?;
         session.messages = messages;
         session.goal = goal;
         session.todos = todos;
+        session.codemode_store = codemode_store;
         session.persistence = Some(Persistence { store, id });
         Ok(session)
     }
@@ -1070,6 +1091,7 @@ impl AgentSession {
         self.messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();
+        self.codemode_store.clear();
         self.session_allowed_tools.clear();
         self.persistence = new_persistence;
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
@@ -1139,10 +1161,11 @@ impl AgentSession {
             }
         };
         let branch = store.create_branch(source_id, fork_at)?;
-        let (messages, goal, todos) = decode_persisted_session(&branch)?;
+        let (messages, goal, todos, codemode_store) = decode_persisted_session(&branch)?;
         self.messages = messages;
         self.goal = goal;
         self.todos = todos;
+        self.codemode_store = codemode_store;
         self.session_allowed_tools.clear();
         self.persistence
             .as_mut()
@@ -1301,6 +1324,7 @@ impl AgentSession {
                 interaction,
                 goal,
                 todos,
+                codemode_store,
                 session_allowed_tools,
                 subagent_config,
                 background_subagents,
@@ -1335,6 +1359,16 @@ impl AgentSession {
                 }
                 Ok(())
             };
+            let mut persist_codemode_store = |writes: &codemode::StoreWrites| -> Result<()> {
+                if let Some(persistence) = persistence {
+                    persistence.store.append(
+                        persistence.id,
+                        "codemode_store",
+                        serde_json::to_value(writes)?,
+                    )?;
+                }
+                Ok(())
+            };
 
             let mut next_prompt = Some(model::UserInput {
                 text: prompt,
@@ -1361,6 +1395,8 @@ impl AgentSession {
                     &mut persist,
                     &mut persist_goal,
                     &mut persist_todos,
+                    codemode_store,
+                    &mut persist_codemode_store,
                     &queue,
                     request_options,
                     sink,
