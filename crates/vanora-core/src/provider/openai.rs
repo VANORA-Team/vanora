@@ -89,6 +89,12 @@ impl OpenAiProvider {
             .as_ref()
             .map(crate::provider::SecretString::expose_secret)
             .unwrap_or(&self.api_key);
+        // Pi resolves the client key before it builds the payload or invokes
+        // onPayload. Keep the same ordering so a missing credential cannot
+        // run a request hook before the call fails.
+        if api_key.is_empty() && !has_nonempty_responses_auth_header(options) {
+            bail!("No API key for provider: {}", self.provider);
+        }
         let is_chatgpt_sign_in = is_chatgpt_sign_in(
             &self.provider,
             &self.base_url,
@@ -1835,6 +1841,18 @@ fn header_has_nonempty_value(headers: &HeaderMap, name: &str) -> bool {
         .get(name)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn has_nonempty_responses_auth_header(options: &ProviderRequestOptions) -> bool {
+    options.headers.as_ref().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            (name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("cf-aig-authorization"))
+                && value
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
+    })
 }
 
 fn insert_responses_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
