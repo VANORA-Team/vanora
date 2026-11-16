@@ -413,6 +413,12 @@ struct StreamingToolCall {
     arguments: String,
 }
 
+struct StreamingTextContent {
+    content_index: Option<usize>,
+    start_offset: usize,
+    streamed: String,
+}
+
 struct ToolCallDetails {
     name: String,
     input: Value,
@@ -431,15 +437,36 @@ struct Transcript {
 
 const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
 const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
+const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";
+const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
+const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
 
 impl Transcript {
     fn push_str(&mut self, value: &str) {
-        let escaped = value.replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:");
+        let escaped = Self::escape_reserved_markers(value);
         self.text.push_str(&escaped);
+    }
+
+    fn push_escaped_str(&mut self, value: &str) {
+        self.text.push_str(value);
+    }
+
+    fn escape_reserved_markers(value: &str) -> String {
+        value
+            .replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(MARKDOWN_MARKER_PREFIX, "\u{e000}vanora-text:")
     }
 
     fn push(&mut self, value: char) {
         self.text.push(value);
+    }
+
+    fn begin_markdown(&mut self) {
+        self.text.push_str(MARKDOWN_START_MARKER);
+    }
+
+    fn end_markdown(&mut self) {
+        self.text.push_str(MARKDOWN_END_MARKER);
     }
 
     fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
@@ -520,34 +547,79 @@ impl Transcript {
     ) -> (String, Option<usize>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
+        let mut markdown = MarkdownLayout::default();
+        let mut in_markdown = false;
         let mut rest = self.text.as_str();
-        while let Some(marker_start) = rest.find(TOOL_DETAIL_MARKER_PREFIX) {
-            rendered.push_str(&rest[..marker_start]);
-            let marker_body = &rest[marker_start + TOOL_DETAIL_MARKER_PREFIX.len()..];
-            let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                rendered.push_str(&rest[marker_start..]);
-                return (rendered, focused_detail_offset);
-            };
-            let marker_id = &marker_body[..marker_end];
-            if let Ok(detail_id) = marker_id.parse::<u64>() {
-                if let Some(detail) = self.tool_details.get(&detail_id) {
-                    if focused_detail == Some(detail_id) {
-                        focused_detail_offset = Some(rendered.len());
-                    }
-                    rendered.push_str(&render_tool_call_details(
-                        detail,
-                        expanded_details.contains(&detail_id),
-                        focused_detail == Some(detail_id),
-                    ));
-                } else {
-                    rendered.push_str("[tool details unavailable]");
+        loop {
+            let mut next_position = None;
+            for (marker, kind) in [
+                (TOOL_DETAIL_MARKER_PREFIX, TranscriptMarkerKind::Tool),
+                (MARKDOWN_START_MARKER, TranscriptMarkerKind::MarkdownStart),
+                (MARKDOWN_END_MARKER, TranscriptMarkerKind::MarkdownEnd),
+            ] {
+                if let Some(position) = rest.find(marker)
+                    && next_position.is_none_or(|(best, _)| position < best)
+                {
+                    next_position = Some((position, kind));
                 }
-            } else {
-                rendered.push_str("[invalid tool details marker]");
             }
-            rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+            let Some((marker_start, marker_kind)) = next_position else {
+                append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                break;
+            };
+
+            append_transcript_segment(
+                &mut rendered,
+                &rest[..marker_start],
+                in_markdown,
+                &mut markdown,
+            );
+            rest = &rest[marker_start..];
+
+            match marker_kind {
+                TranscriptMarkerKind::MarkdownStart => {
+                    close_markdown_layout(&mut rendered, &markdown);
+                    markdown = MarkdownLayout::default();
+                    in_markdown = true;
+                    rest = &rest[MARKDOWN_START_MARKER.len()..];
+                }
+                TranscriptMarkerKind::MarkdownEnd => {
+                    close_markdown_layout(&mut rendered, &markdown);
+                    markdown = MarkdownLayout::default();
+                    in_markdown = false;
+                    rest = &rest[MARKDOWN_END_MARKER.len()..];
+                }
+                TranscriptMarkerKind::Tool => {
+                    let marker_body = &rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                        break;
+                    };
+                    let marker_id = &marker_body[..marker_end];
+                    let detail_id = marker_id.parse::<u64>();
+                    if let Ok(detail_id) = detail_id {
+                        if let Some(detail) = self.tool_details.get(&detail_id) {
+                            if focused_detail == Some(detail_id) {
+                                focused_detail_offset = Some(rendered.len());
+                            }
+                            rendered.push_str(&render_tool_call_details(
+                                detail,
+                                expanded_details.contains(&detail_id),
+                                focused_detail == Some(detail_id),
+                            ));
+                        } else {
+                            rendered.push_str("[tool details unavailable]");
+                        }
+                    } else {
+                        rendered.push_str("[invalid tool details marker]");
+                    }
+                    rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+                }
+            }
         }
-        rendered.push_str(rest);
+        if in_markdown {
+            close_markdown_layout(&mut rendered, &markdown);
+        }
         (rendered, focused_detail_offset)
     }
 
@@ -671,6 +743,8 @@ struct App {
     last_response_usage: Option<String>,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
+    streaming_text_content: Option<StreamingTextContent>,
+    assistant_markdown_open: bool,
     state: RunState,
     goal_state: GoalState,
     todo_state: TodoState,
@@ -840,6 +914,8 @@ impl App {
             last_response_usage: None,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
+            streaming_text_content: None,
+            assistant_markdown_open: false,
             state: RunState::Editing,
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
@@ -946,6 +1022,7 @@ impl App {
             AgentEvent::AgentStart => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
                 } else {
@@ -967,7 +1044,7 @@ impl App {
             AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
             AgentEvent::TextDelta { text } => {
                 self.finish_streaming_thinking();
-                self.transcript.push_str(&sanitize_terminal_text(&text));
+                self.append_streaming_text(&text);
                 self.follow_output();
             }
             AgentEvent::AssistantStream { event } => {
@@ -978,6 +1055,7 @@ impl App {
             } => {
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
+                self.finish_assistant_markdown();
                 self.transcript.record_tool_start(id, name.clone(), input);
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
                 self.follow_output();
@@ -1027,6 +1105,7 @@ impl App {
             } => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.last_response_usage = usage.as_ref().and_then(response_usage_summary);
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
@@ -1056,6 +1135,7 @@ impl App {
             AgentEvent::AgentError { message } => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.transcript.push_str(&format!(
                     "\n[agent error] {}\n",
                     sanitize_terminal_text(&message)
@@ -1066,6 +1146,7 @@ impl App {
             AgentEvent::AgentEnd => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
@@ -1076,6 +1157,7 @@ impl App {
             AgentEvent::AgentCancelled => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.transcript.push_str("\n[interrupted]\n");
                 self.status = "Interrupted · finishing current turn…".to_owned();
                 self.follow_output();
@@ -1091,8 +1173,10 @@ impl App {
             AssistantStreamEvent::Start => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
             }
             AssistantStreamEvent::ThinkingStart { content_index } => {
+                self.finish_assistant_markdown();
                 self.start_streaming_thinking(content_index);
             }
             AssistantStreamEvent::ThinkingDelta {
@@ -1107,9 +1191,14 @@ impl App {
             } => {
                 self.end_streaming_thinking(content_index, Some(&content));
             }
-            AssistantStreamEvent::TextStart { .. } => {
+            AssistantStreamEvent::TextStart { content_index } => {
                 self.finish_streaming_thinking();
+                self.start_streaming_text_content(content_index);
             }
+            AssistantStreamEvent::TextEnd {
+                content_index,
+                content,
+            } => self.finish_streaming_text_content(content_index, &content),
             AssistantStreamEvent::ToolCallStart {
                 content_index,
                 id,
@@ -1117,6 +1206,7 @@ impl App {
                 arguments,
             } => {
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
                 self.streaming_tool_calls.insert(
                     content_index,
@@ -1152,6 +1242,7 @@ impl App {
             AssistantStreamEvent::Error { .. } => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
             }
             _ => {}
         }
@@ -1162,7 +1253,97 @@ impl App {
         self.streaming_thinking.entry(content_index).or_default();
     }
 
+    fn start_assistant_markdown(&mut self) {
+        if !self.assistant_markdown_open {
+            self.transcript.begin_markdown();
+            self.assistant_markdown_open = true;
+        }
+    }
+
+    fn finish_assistant_markdown(&mut self) {
+        self.streaming_text_content = None;
+        if self.assistant_markdown_open {
+            self.transcript.end_markdown();
+            self.assistant_markdown_open = false;
+        }
+    }
+
+    fn start_streaming_text_content(&mut self, content_index: usize) {
+        if let Some(streaming) = self.streaming_text_content.as_mut() {
+            if streaming.content_index.is_none() {
+                streaming.content_index = Some(content_index);
+                return;
+            }
+            if streaming.content_index == Some(content_index) {
+                return;
+            }
+        }
+        self.finish_assistant_markdown();
+        self.start_assistant_markdown();
+        self.streaming_text_content = Some(StreamingTextContent {
+            content_index: Some(content_index),
+            start_offset: self.transcript.text.len(),
+            streamed: String::new(),
+        });
+    }
+
+    fn append_streaming_text(&mut self, text: &str) {
+        self.start_assistant_markdown();
+        if self.streaming_text_content.is_none() {
+            self.streaming_text_content = Some(StreamingTextContent {
+                content_index: None,
+                start_offset: self.transcript.text.len(),
+                streamed: String::new(),
+            });
+        }
+        let sanitized = sanitize_terminal_text(text);
+        let escaped = Transcript::escape_reserved_markers(&sanitized);
+        if let Some(streaming) = self.streaming_text_content.as_mut() {
+            streaming.streamed.push_str(&escaped);
+        }
+        self.transcript.push_escaped_str(&escaped);
+    }
+
+    fn finish_streaming_text_content(&mut self, content_index: usize, final_content: &str) {
+        let matches_current = self
+            .streaming_text_content
+            .as_ref()
+            .is_some_and(|streaming| {
+                streaming
+                    .content_index
+                    .is_none_or(|current| current == content_index)
+            });
+        if !matches_current {
+            self.finish_assistant_markdown();
+            if !final_content.is_empty() {
+                self.start_assistant_markdown();
+                self.transcript
+                    .push_str(&sanitize_terminal_text(final_content));
+            }
+            self.finish_assistant_markdown();
+            return;
+        }
+
+        let streaming = self
+            .streaming_text_content
+            .take()
+            .expect("matching streamed text block exists");
+        let final_content = sanitize_terminal_text(final_content);
+        if !final_content.is_empty() {
+            let escaped_final = Transcript::escape_reserved_markers(&final_content);
+            if escaped_final.starts_with(&streaming.streamed) {
+                self.transcript
+                    .push_escaped_str(&escaped_final[streaming.streamed.len()..]);
+            } else if escaped_final != streaming.streamed {
+                self.transcript.text.truncate(streaming.start_offset);
+                self.transcript.push_escaped_str(&escaped_final);
+            }
+        }
+        self.finish_assistant_markdown();
+    }
+
     fn open_streaming_thinking(&mut self) {
+        self.start_assistant_markdown();
         if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
         }
@@ -1211,6 +1392,7 @@ impl App {
             self.transcript.push('\n');
         }
         self.transcript.push_str("[/thinking]\n\n");
+        self.finish_assistant_markdown();
     }
 
     fn finish_streaming_thinking(&mut self) {
@@ -2865,6 +3047,7 @@ fn transcript_from_session(
 }
 
 fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::Value) {
+    transcript.begin_markdown();
     let replay_content = payload
         .get("replay")
         .and_then(|replay| replay.get("content"))
@@ -2898,6 +3081,7 @@ fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::V
     {
         transcript.push_str(&sanitize_terminal_text(text));
     }
+    transcript.end_markdown();
     if !transcript.ends_with('\n') {
         transcript.push('\n');
     }
@@ -5394,17 +5578,227 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     stdout.flush().context("draw TUI")
 }
 
+#[derive(Clone, Copy)]
+enum TranscriptMarkerKind {
+    Tool,
+    MarkdownStart,
+    MarkdownEnd,
+}
+
+fn append_transcript_segment(
+    output: &mut String,
+    text: &str,
+    markdown_enabled: bool,
+    layout: &mut MarkdownLayout,
+) {
+    if markdown_enabled {
+        append_markdown_layout(output, text, layout);
+    } else {
+        output.push_str(text);
+    }
+}
+
+#[derive(Default)]
+struct MarkdownLayout {
+    fence: Option<(char, usize)>,
+}
+
+fn append_markdown_layout(output: &mut String, text: &str, layout: &mut MarkdownLayout) {
+    let mut rest = text;
+    while let Some(newline) = rest.find('\n') {
+        append_markdown_line(output, &rest[..newline], true, layout);
+        rest = &rest[newline + 1..];
+    }
+    if !rest.is_empty() {
+        append_markdown_line(output, rest, false, layout);
+    }
+}
+
+fn append_markdown_line(
+    output: &mut String,
+    line: &str,
+    has_newline: bool,
+    layout: &mut MarkdownLayout,
+) {
+    if let Some((fence_char, fence_len)) = layout.fence {
+        if is_closing_fence(line, fence_char, fence_len) {
+            output.push_str("└─");
+            layout.fence = None;
+        } else {
+            output.push_str("│ ");
+            output.push_str(line);
+        }
+    } else if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
+        if language.is_empty() {
+            output.push_str("┌─ code");
+        } else {
+            output.push_str("┌─ ");
+            output.push_str(language);
+        }
+        layout.fence = Some((fence_char, fence_len));
+    } else {
+        output.push_str(&render_markdown_block_line(line));
+    }
+    if has_newline {
+        output.push('\n');
+    }
+}
+
+fn close_markdown_layout(output: &mut String, layout: &MarkdownLayout) {
+    if layout.fence.is_some() {
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("└─");
+    }
+}
+
+fn parse_markdown_fence(line: &str) -> Option<(char, usize, &str)> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return None;
+    }
+    let marker = line.get(indentation..)?;
+    let fence_char = marker.chars().next()?;
+    if !matches!(fence_char, '`' | '~') {
+        return None;
+    }
+    let fence_len = marker.chars().take_while(|ch| *ch == fence_char).count();
+    (fence_len >= 3).then(|| (fence_char, fence_len, marker[fence_len..].trim()))
+}
+
+fn is_closing_fence(line: &str, fence_char: char, minimum_len: usize) -> bool {
+    let Some((candidate, length, trailing)) = parse_markdown_fence(line) else {
+        return false;
+    };
+    candidate == fence_char && length >= minimum_len && trailing.is_empty()
+}
+
+fn render_markdown_block_line(line: &str) -> String {
+    if let Some((level, heading)) = markdown_heading(line) {
+        let (indent, marker) = match level {
+            1 => ("", "◆"),
+            2 => ("", "◇"),
+            3 => ("  ", "▸"),
+            _ => ("    ", "·"),
+        };
+        return format!("{indent}{marker} {heading}");
+    }
+
+    if let Some((indent, quote)) = markdown_quote(line) {
+        return format!("{indent}│ {quote}");
+    }
+
+    if let Some((indent, marker, item)) = markdown_list_item(line) {
+        return format!("{indent}{marker} {item}");
+    }
+
+    if is_markdown_rule(line) {
+        return "────────".to_owned();
+    }
+
+    line.to_owned()
+}
+
+fn markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return None;
+    }
+    let rest = line.get(indentation..)?;
+    let level = rest.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let suffix = rest.get(level..)?;
+    if suffix
+        .chars()
+        .next()
+        .is_some_and(|character| !character.is_whitespace())
+    {
+        return None;
+    }
+    Some((level, suffix.trim()))
+}
+
+fn markdown_quote(line: &str) -> Option<(&str, &str)> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return None;
+    }
+    let rest = line.get(indentation..)?;
+    let quote = rest.strip_prefix('>')?;
+    Some((
+        &line[..indentation],
+        quote.strip_prefix(' ').unwrap_or(quote),
+    ))
+}
+
+fn markdown_list_item(line: &str) -> Option<(&str, String, &str)> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    let rest = line.get(indentation..)?;
+    let indent = &line[..indentation];
+    if rest.len() >= 2
+        && rest.as_bytes()[1] == b' '
+        && matches!(rest.as_bytes()[0], b'-' | b'+' | b'*')
+    {
+        return Some((indent, "•".to_owned(), rest[2..].trim_start()));
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && rest
+            .as_bytes()
+            .get(digits..digits + 2)
+            .is_some_and(|suffix| suffix[0] == b'.' && suffix[1] == b' ')
+    {
+        return Some((
+            indent,
+            rest[..digits].to_owned() + ".",
+            rest[digits + 2..].trim_start(),
+        ));
+    }
+    None
+}
+
+fn is_markdown_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let Some(marker) = trimmed.chars().next() else {
+        return false;
+    };
+    matches!(marker, '-' | '*' | '_') && trimmed.chars().all(|character| character == marker)
+}
+
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut wrapped = Vec::new();
     for logical_line in text.split('\n') {
-        let mut line = String::new();
-        let mut columns = 0usize;
+        let (logical_line, continuation, first_prefix) =
+            if let Some(content) = logical_line.strip_prefix("│ ") {
+                let first_width = content.graphemes(true).next().map_or(0, |g| g.width());
+                if width > 2 && 2 + first_width <= width {
+                    (content, "│ ", "│ ")
+                } else {
+                    (content, "", "")
+                }
+            } else {
+                (logical_line, "", "")
+            };
+        let mut line = first_prefix.to_owned();
+        let mut columns = first_prefix.width();
         for grapheme in logical_line.graphemes(true) {
             let grapheme_width = grapheme.width();
             if columns > 0 && columns + grapheme_width > width {
                 wrapped.push(std::mem::take(&mut line));
-                columns = 0;
+                let continuation = if continuation.width() + grapheme_width <= width {
+                    continuation
+                } else {
+                    ""
+                };
+                line.push_str(continuation);
+                columns = continuation.width();
             }
             line.push_str(grapheme);
             columns += grapheme_width;
