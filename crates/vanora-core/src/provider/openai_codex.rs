@@ -1447,7 +1447,13 @@ fn codex_http_error_message(status: u16, body: &str) -> String {
                 format!(" Try again in ~{minutes} min.")
             })
             .unwrap_or_default();
-        return format!("You have hit your ChatGPT usage limit{plan}.{when}");
+        let friendly = format!("You have hit your ChatGPT usage limit{plan}.{when}");
+        return error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(friendly);
     }
     error
         .get("message")
