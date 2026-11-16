@@ -68,6 +68,8 @@ pub const COMMAND_GET_ENTRIES: &str = "get_entries";
 pub const COMMAND_GET_TREE: &str = "get_tree";
 /// Read the most recent assistant text.
 pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
+/// Read aggregate session message, token, and cost statistics.
+pub const COMMAND_GET_SESSION_STATS: &str = "get_session_stats";
 
 /// Commands accepted by the headless runtime.
 ///
@@ -176,6 +178,10 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    GetSessionStats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
 }
 
 impl RpcCommand {
@@ -197,7 +203,8 @@ impl RpcCommand {
             | Self::GetForkMessages { id }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
-            | Self::GetLastAssistantText { id } => id.as_deref(),
+            | Self::GetLastAssistantText { id }
+            | Self::GetSessionStats { id } => id.as_deref(),
         }
     }
 
@@ -220,6 +227,7 @@ impl RpcCommand {
             Self::GetEntries { .. } => COMMAND_GET_ENTRIES,
             Self::GetTree { .. } => COMMAND_GET_TREE,
             Self::GetLastAssistantText { .. } => COMMAND_GET_LAST_ASSISTANT_TEXT,
+            Self::GetSessionStats { .. } => COMMAND_GET_SESSION_STATS,
         }
     }
 }
@@ -367,6 +375,36 @@ pub struct GetTreeResult {
 pub struct GetLastAssistantTextResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Aggregate counts and usage from all persisted message entries in the session
+/// tree. Compaction-summary usage is not currently persisted by Vanora and is
+/// therefore excluded. `sessionFile` and `contextUsage` are returned as `null`
+/// because the store has no Pi-compatible file path or context estimate.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSessionStatsResult {
+    pub session_file: Option<String>,
+    pub session_id: String,
+    pub user_messages: usize,
+    pub assistant_messages: usize,
+    pub tool_calls: usize,
+    pub tool_results: usize,
+    pub total_messages: usize,
+    pub tokens: SessionStatsTokens,
+    pub cost: f64,
+    pub context_usage: Option<Value>,
+}
+
+/// Token buckets reported by `get_session_stats`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatsTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
 }
 
 /// Standard success or failure response emitted for a command.

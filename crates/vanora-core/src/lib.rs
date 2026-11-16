@@ -978,6 +978,7 @@ pub struct SessionReadHandle {
 pub struct SessionReadSnapshot {
     pub session_id: SessionId,
     pub message_count: usize,
+    pub stats: SessionStatsSnapshot,
     pub goal: Value,
     pub todos: Value,
     pub messages: Vec<Value>,
@@ -986,6 +987,143 @@ pub struct SessionReadSnapshot {
     pub tree: Vec<Value>,
     pub active_leaf: Option<String>,
     pub last_assistant_text: Option<String>,
+}
+
+/// Statistics that can be verified from persisted message entries across the
+/// session tree. Compaction-summary usage is not currently persisted, so it is
+/// not included. `session_file` and `context_usage` are `None`: Vanora stores
+/// sessions in its own managed store and this snapshot does not identify an
+/// active model context window.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatsSnapshot {
+    pub session_file: Option<String>,
+    pub session_id: String,
+    pub user_messages: usize,
+    pub assistant_messages: usize,
+    pub tool_calls: usize,
+    pub tool_results: usize,
+    pub total_messages: usize,
+    pub tokens: SessionStatsTokens,
+    pub cost: f64,
+    pub context_usage: Option<Value>,
+}
+
+/// Token totals included in [`SessionStatsSnapshot`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatsTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+fn session_stats(snapshot: &vanora_session::SessionSnapshot) -> SessionStatsSnapshot {
+    let mut stats = SessionStatsSnapshot {
+        session_id: snapshot.id.to_string(),
+        ..SessionStatsSnapshot::default()
+    };
+    for entry in &snapshot.entries {
+        if entry.kind != "message" {
+            continue;
+        }
+        stats.total_messages = stats.total_messages.saturating_add(1);
+        let Some(kind) = entry.data.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let payload = entry.data.get("payload");
+        match kind {
+            "user" | "user_with_images" => {
+                stats.user_messages = stats.user_messages.saturating_add(1);
+            }
+            "assistant" => {
+                stats.assistant_messages = stats.assistant_messages.saturating_add(1);
+                let tool_call_count = payload
+                    .and_then(|payload| payload.get("replay"))
+                    .and_then(|replay| replay.get("content"))
+                    .and_then(Value::as_array)
+                    .map(|content| {
+                        content
+                            .iter()
+                            .filter(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("toolCall")
+                            })
+                            .count()
+                    })
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("tool_calls"))
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                    })
+                    .unwrap_or_default();
+                stats.tool_calls = stats.tool_calls.saturating_add(tool_call_count);
+                let usage = payload
+                    .and_then(|payload| payload.get("usage"))
+                    .filter(|usage| usage.is_object())
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("replay"))
+                            .and_then(|replay| replay.get("usage"))
+                    });
+                if let Some(usage) = usage {
+                    add_session_usage(&mut stats, usage);
+                }
+            }
+            "tool_result" => {
+                stats.tool_results = stats.tool_results.saturating_add(1);
+                if let Some(usage) = payload
+                    .and_then(|payload| payload.get("replay"))
+                    .and_then(|replay| replay.get("usage"))
+                {
+                    add_session_usage(&mut stats, usage);
+                }
+            }
+            _ => {}
+        }
+    }
+    stats.tokens.total = stats
+        .tokens
+        .input
+        .saturating_add(stats.tokens.output)
+        .saturating_add(stats.tokens.cache_read)
+        .saturating_add(stats.tokens.cache_write);
+    stats
+}
+
+fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
+    let bucket = |snake_case: &str, camel_case: &str| {
+        usage
+            .get(snake_case)
+            .or_else(|| usage.get(camel_case))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    stats.tokens.input = stats
+        .tokens
+        .input
+        .saturating_add(bucket("input_tokens", "input"));
+    stats.tokens.output = stats
+        .tokens
+        .output
+        .saturating_add(bucket("output_tokens", "output"));
+    stats.tokens.cache_read = stats
+        .tokens
+        .cache_read
+        .saturating_add(bucket("cache_read_tokens", "cacheRead"));
+    stats.tokens.cache_write = stats
+        .tokens
+        .cache_write
+        .saturating_add(bucket("cache_write_tokens", "cacheWrite"));
+    if let Some(cost) = usage
+        .get("cost")
+        .and_then(|cost| cost.get("total"))
+        .and_then(Value::as_f64)
+    {
+        stats.cost += cost;
+    }
 }
 
 impl SessionReadSnapshot {
@@ -1017,6 +1155,7 @@ impl SessionReadHandle {
     /// Load and decode a consistent snapshot of a persisted session.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
         let snapshot = self.store.load(self.id)?;
+        let stats = session_stats(&snapshot);
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
@@ -1122,6 +1261,7 @@ impl SessionReadHandle {
         Ok(SessionReadSnapshot {
             session_id: snapshot.id,
             message_count: messages.len(),
+            stats,
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
             messages,

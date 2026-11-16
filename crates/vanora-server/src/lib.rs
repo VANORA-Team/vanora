@@ -55,11 +55,11 @@ use vanora_core::{
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
-    GetMessagesResult, GetTreeResult, InteractionKind as ProtocolInteractionKind,
-    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponseMessage, PROTOCOL_VERSION, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
-    SessionEventEnvelope, SessionEventType, StreamingBehavior,
+    GetMessagesResult, GetSessionStatsResult, GetTreeResult,
+    InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
+    InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcSessionState, SessionEventEnvelope, SessionEventType, SessionStatsTokens, StreamingBehavior,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -1453,7 +1453,8 @@ fn authorize_rpc_input(
             | RpcCommand::GetForkMessages { .. }
             | RpcCommand::GetEntries { .. }
             | RpcCommand::GetTree { .. }
-            | RpcCommand::GetLastAssistantText { .. } => RpcAccess::Allowed,
+            | RpcCommand::GetLastAssistantText { .. }
+            | RpcCommand::GetSessionStats { .. } => RpcAccess::Allowed,
             RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. }
@@ -2436,7 +2437,8 @@ fn handle_idle_command(
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
-        | RpcCommand::GetLastAssistantText { .. }) => Ok(Some(RpcOutputRecord::Response(
+        | RpcCommand::GetLastAssistantText { .. }
+        | RpcCommand::GetSessionStats { .. }) => Ok(Some(RpcOutputRecord::Response(
             session_read_response(&command, session_reader, Some(&queue.snapshot()))
                 .expect("matched session read command"),
         ))),
@@ -2707,7 +2709,8 @@ fn handle_running_command(
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
-        | RpcCommand::GetLastAssistantText { .. }) => send_response(
+        | RpcCommand::GetLastAssistantText { .. }
+        | RpcCommand::GetSessionStats { .. }) => send_response(
             response,
             session_read_response(&command, session_reader, Some(&queue.snapshot()))
                 .expect("matched session read command"),
@@ -2797,6 +2800,31 @@ fn session_read_response(
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(GetLastAssistantTextResult {
                     text: snapshot.last_assistant_text,
+                })?)
+            }),
+        ),
+        RpcCommand::GetSessionStats { id } => (
+            id.clone(),
+            "get_session_stats",
+            session_read_value(reader, |snapshot| {
+                let stats = snapshot.stats;
+                Ok(serde_json::to_value(GetSessionStatsResult {
+                    session_file: stats.session_file,
+                    session_id: stats.session_id,
+                    user_messages: stats.user_messages,
+                    assistant_messages: stats.assistant_messages,
+                    tool_calls: stats.tool_calls,
+                    tool_results: stats.tool_results,
+                    total_messages: stats.total_messages,
+                    tokens: SessionStatsTokens {
+                        input: stats.tokens.input,
+                        output: stats.tokens.output,
+                        cache_read: stats.tokens.cache_read,
+                        cache_write: stats.tokens.cache_write,
+                        total: stats.tokens.total,
+                    },
+                    cost: stats.cost,
+                    context_usage: stats.context_usage,
                 })?)
             }),
         ),
