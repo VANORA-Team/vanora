@@ -48,7 +48,7 @@ use vanora_protocol::{
     InteractionKind as RpcInteractionKind, InteractionRequestMessage,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, PermissionDecision as RpcPermissionDecision, RpcCommand,
-    RpcInputRecord, RpcOutputRecord,
+    RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
 };
 use vanora_tui::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
@@ -297,6 +297,13 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    ThinkingInfo(ThinkingSelection),
+    ThinkingLevelFinished {
+        command: String,
+        selection: Option<ThinkingSelection>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -450,6 +457,18 @@ struct ModelSwitchRequest {
     command: String,
     provider: String,
     model_id: String,
+}
+
+#[derive(Clone)]
+struct ThinkingLevelRequest {
+    command: String,
+    selection: ThinkingSelection,
+}
+
+#[derive(Clone)]
+enum SessionSettingRequest {
+    Model(ModelSwitchRequest),
+    Thinking(ThinkingLevelRequest),
 }
 
 struct PendingRemotePrompt {
@@ -993,7 +1012,7 @@ fn parse_tui_model_command(prompt: &str) -> Option<std::result::Result<(String, 
 
 fn handle_tui_model_command(
     app: &mut App,
-    model_tx: &mpsc::UnboundedSender<ModelSwitchRequest>,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     prompt: &str,
 ) -> bool {
     let Some(parsed) = parse_tui_model_command(prompt) else {
@@ -1014,6 +1033,11 @@ fn handle_tui_model_command(
         app.status = "A model switch is already in progress for this tab".to_owned();
         return true;
     }
+    if app.thinking_switch_pending {
+        app.status =
+            "Wait for the thinking level change to finish before switching models".to_owned();
+        return true;
+    }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
         app.status =
             "Model changes are available after the current turn and interaction settle".to_owned();
@@ -1021,17 +1045,151 @@ fn handle_tui_model_command(
     }
 
     let command = prompt.trim().to_owned();
-    match model_tx.send(ModelSwitchRequest {
+    match setting_tx.send(SessionSettingRequest::Model(ModelSwitchRequest {
         command,
         provider: provider.clone(),
         model_id: model_id.clone(),
-    }) {
+    })) {
         Ok(()) => {
             app.model_switch_pending = true;
             app.status = format!("Switching model to {provider}/{model_id}…");
         }
         Err(_) => {
             app.status = "Session unavailable · model switch was not sent".to_owned();
+        }
+    }
+    true
+}
+
+enum ThinkingCommand {
+    Show,
+    Set(ThinkingSelection),
+}
+
+fn parse_tui_thinking_command(
+    prompt: &str,
+) -> Option<std::result::Result<ThinkingCommand, String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/think")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Some(Ok(ThinkingCommand::Show));
+    }
+    let usage = "Use /think <off|minimal|low|medium|high|xhigh|max> to set reasoning effort";
+    if argument.chars().any(char::is_whitespace) {
+        return Some(Err(format!("{usage}; provide exactly one level")));
+    }
+    let selection = match argument.to_ascii_lowercase().as_str() {
+        "off" => ThinkingSelection::Off,
+        "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+        "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+        "high" => ThinkingSelection::Level(ThinkingLevel::High),
+        "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+        _ => return Some(Err(format!("{usage}; unknown level {argument:?}"))),
+    };
+    Some(Ok(ThinkingCommand::Set(selection)))
+}
+
+fn thinking_selection_label(selection: ThinkingSelection) -> &'static str {
+    match selection {
+        ThinkingSelection::Unspecified => "provider default",
+        ThinkingSelection::Off => "off",
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => "minimal",
+        ThinkingSelection::Level(ThinkingLevel::Low) => "low",
+        ThinkingSelection::Level(ThinkingLevel::Medium) => "medium",
+        ThinkingSelection::Level(ThinkingLevel::High) => "high",
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => "xhigh",
+        ThinkingSelection::Level(ThinkingLevel::Max) => "max",
+    }
+}
+
+fn rpc_thinking_selection(level: Option<RpcThinkingLevel>) -> ThinkingSelection {
+    match level {
+        None => ThinkingSelection::Unspecified,
+        Some(RpcThinkingLevel::Off) => ThinkingSelection::Off,
+        Some(RpcThinkingLevel::Minimal) => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        Some(RpcThinkingLevel::Low) => ThinkingSelection::Level(ThinkingLevel::Low),
+        Some(RpcThinkingLevel::Medium) => ThinkingSelection::Level(ThinkingLevel::Medium),
+        Some(RpcThinkingLevel::High) => ThinkingSelection::Level(ThinkingLevel::High),
+        Some(RpcThinkingLevel::Xhigh) => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        Some(RpcThinkingLevel::Max) => ThinkingSelection::Level(ThinkingLevel::Max),
+    }
+}
+
+fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> {
+    match selection {
+        ThinkingSelection::Unspecified => None,
+        ThinkingSelection::Off => Some(RpcThinkingLevel::Off),
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => Some(RpcThinkingLevel::Minimal),
+        ThinkingSelection::Level(ThinkingLevel::Low) => Some(RpcThinkingLevel::Low),
+        ThinkingSelection::Level(ThinkingLevel::Medium) => Some(RpcThinkingLevel::Medium),
+        ThinkingSelection::Level(ThinkingLevel::High) => Some(RpcThinkingLevel::High),
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some(RpcThinkingLevel::Xhigh),
+        ThinkingSelection::Level(ThinkingLevel::Max) => Some(RpcThinkingLevel::Max),
+    }
+}
+
+fn handle_tui_thinking_command(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_thinking_command(prompt) else {
+        return false;
+    };
+    let raw_command = prompt.trim().to_owned();
+    let selection = match parsed {
+        Ok(ThinkingCommand::Show) => {
+            app.status = format!(
+                "Thinking level: {} · use /think <off|minimal|low|medium|high|xhigh|max> to change",
+                thinking_selection_label(app.thinking_selection)
+            );
+            if app.prompt.trim() == raw_command {
+                app.prompt.clear();
+                app.cursor = 0;
+                app.exit_prompt_history_browsing();
+                app.reset_prompt_undo_after_submit();
+            }
+            return true;
+        }
+        Ok(ThinkingCommand::Set(selection)) => selection,
+        Err(message) => {
+            app.status = message;
+            return true;
+        }
+    };
+    if app.is_view_only() {
+        app.status = "View-only guest · thinking level changes are disabled".to_owned();
+        return true;
+    }
+    if app.model_switch_pending || app.thinking_switch_pending {
+        app.status = "Wait for the current session setting to finish before changing it".to_owned();
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Thinking level changes are available after the current turn and interaction settle"
+                .to_owned();
+        return true;
+    }
+    match setting_tx.send(SessionSettingRequest::Thinking(ThinkingLevelRequest {
+        command: prompt.trim().to_owned(),
+        selection,
+    })) {
+        Ok(()) => {
+            app.thinking_switch_pending = true;
+            app.status = format!(
+                "Setting thinking level to {}…",
+                thinking_selection_label(selection)
+            );
+        }
+        Err(_) => {
+            app.status = "Session unavailable · thinking level change was not sent".to_owned();
         }
     }
     true
@@ -1159,6 +1317,9 @@ struct App {
     model_label: String,
     model_switch_pending: bool,
     model_switch_uncertain: bool,
+    thinking_selection: ThinkingSelection,
+    thinking_switch_pending: bool,
+    thinking_switch_uncertain: bool,
     prompt: String,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
@@ -1213,7 +1374,7 @@ struct Tab {
     app: App,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
-    model_tx: mpsc::UnboundedSender<ModelSwitchRequest>,
+    setting_tx: mpsc::UnboundedSender<SessionSettingRequest>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     worker: Option<JoinHandle<Result<()>>>,
@@ -1233,15 +1394,16 @@ impl Tab {
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
-        let app = App::new(
+        let mut app = App::new(
             provider.name(),
             api.map(|api| api.to_string()),
             model,
             String::new(),
             session_id,
         );
+        app.update_thinking_selection(session.thinking_selection());
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
-        let (model_tx, model_rx) = mpsc::unbounded_channel::<ModelSwitchRequest>();
+        let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
             id,
@@ -1254,7 +1416,7 @@ impl Tab {
             settings,
             interaction_client,
             prompt_rx,
-            model_rx,
+            setting_rx,
             cancel_rx,
             event_tx,
         ));
@@ -1264,7 +1426,7 @@ impl Tab {
             app,
             remote_session_id: None,
             prompt_tx,
-            model_tx,
+            setting_tx,
             remote_interaction_tx: None,
             cancel_tx,
             worker: Some(worker),
@@ -1291,7 +1453,7 @@ impl Tab {
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
-        let (model_tx, model_rx) = mpsc::unbounded_channel::<ModelSwitchRequest>();
+        let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
@@ -1303,7 +1465,7 @@ impl Tab {
             writer,
             reader,
             prompt_rx,
-            model_rx,
+            setting_rx,
             remote_interaction_rx,
             cancel_rx,
             event_tx,
@@ -1314,7 +1476,7 @@ impl Tab {
             app,
             remote_session_id: Some(session_id),
             prompt_tx,
-            model_tx,
+            setting_tx,
             remote_interaction_tx: Some(remote_interaction_tx),
             cancel_tx,
             worker: Some(worker),
@@ -1336,16 +1498,34 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         } => Some(model_info.clone()),
         _ => None,
     };
+    let thinking_selection = match &event {
+        UiEvent::ThinkingInfo(selection) => Some(*selection),
+        UiEvent::ThinkingLevelFinished {
+            selection: Some(selection),
+            ..
+        } => Some(*selection),
+        _ => None,
+    };
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.app.handle_worker_event(event);
     }
 
-    if let (Some(session_id), Some(model_info)) = (remote_session_id, model_info) {
-        for tab in tabs.iter_mut().filter(|tab| {
-            tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id.as_str())
-        }) {
+    if let (Some(session_id), Some(model_info)) = (remote_session_id.as_deref(), model_info) {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
             tab.app.update_model_info(&model_info);
+        }
+    }
+    if let (Some(session_id), Some(selection)) = (remote_session_id.as_deref(), thinking_selection)
+    {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.update_thinking_selection(selection);
         }
     }
 }
@@ -1369,6 +1549,9 @@ impl App {
             model_label: sanitize_terminal_text(model.as_ref()),
             model_switch_pending: false,
             model_switch_uncertain: false,
+            thinking_selection: ThinkingSelection::Unspecified,
+            thinking_switch_pending: false,
+            thinking_switch_uncertain: false,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -1380,7 +1563,7 @@ impl App {
             pending_images: Vec::new(),
             prompt,
             transcript,
-            status: "Enter to send · /model <provider>/<id> switch · /image <path> attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /model <provider>/<id> switch · /think <level> reasoning · /image <path> attach · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -1437,6 +1620,21 @@ impl App {
             .get("api")
             .and_then(serde_json::Value::as_str)
             .map(sanitize_single_line);
+    }
+
+    fn update_thinking_selection(&mut self, selection: ThinkingSelection) {
+        self.thinking_selection = selection;
+        self.thinking_switch_uncertain = false;
+    }
+
+    fn with_uncertain_session_setting_status(&self, mut status: String) -> String {
+        if self.model_switch_uncertain {
+            status.push_str(" · last model switch result is uncertain");
+        }
+        if self.thinking_switch_uncertain {
+            status.push_str(" · last thinking level change is uncertain");
+        }
+        status
     }
 
     fn set_prompt(&mut self, prompt: String) {
@@ -2000,6 +2198,57 @@ impl App {
                     self.status = message;
                 }
             }
+            UiEvent::ThinkingInfo(selection) => {
+                let was_uncertain = self.thinking_switch_uncertain;
+                self.update_thinking_selection(selection);
+                if was_uncertain {
+                    self.status = format!(
+                        "Connection restored · thinking level: {}",
+                        thinking_selection_label(selection)
+                    );
+                }
+            }
+            UiEvent::ThinkingLevelFinished {
+                command,
+                selection,
+                error,
+                uncertain,
+            } => {
+                self.thinking_switch_pending = false;
+                if let Some(selection) = selection {
+                    self.update_thinking_selection(selection);
+                    self.status = if self.remote_access.is_some() {
+                        format!(
+                            "Thinking level set to {} · other tabs on this remote session share it",
+                            thinking_selection_label(selection)
+                        )
+                    } else {
+                        format!(
+                            "Thinking level set to {}",
+                            thinking_selection_label(selection)
+                        )
+                    };
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.thinking_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Thinking level change is uncertain"
+                        } else {
+                            "Thinking level change failed"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown thinking level error")
+                        )
+                    );
+                }
+            }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
@@ -2078,6 +2327,7 @@ impl App {
                 previous_session_id,
             } => {
                 self.model_switch_pending = false;
+                self.thinking_switch_pending = false;
                 self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
@@ -2094,7 +2344,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model <provider>/<id> switch · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /model <provider>/<id> switch · /think <level> reasoning · /image <path> attach · /image clear · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -2252,11 +2502,7 @@ impl App {
                 } else {
                     message
                 };
-                self.status = if self.model_switch_uncertain {
-                    format!("{status} · last model switch result is uncertain")
-                } else {
-                    status
-                };
+                self.status = self.with_uncertain_session_setting_status(status);
             }
             UiEvent::RemoteReconnected {
                 status,
@@ -2276,11 +2522,7 @@ impl App {
                 } else {
                     status
                 };
-                self.status = if self.model_switch_uncertain {
-                    format!("{status} · last model switch result is uncertain")
-                } else {
-                    status
-                };
+                self.status = self.with_uncertain_session_setting_status(status);
             }
             UiEvent::RemoteEventsResyncing { active_prompt } => {
                 self.pending_interactions.clear();
@@ -2289,7 +2531,7 @@ impl App {
                 if active_prompt {
                     self.state = RunState::Uncertain;
                 }
-                self.status = if active_prompt && self.is_view_only() {
+                let status = if active_prompt && self.is_view_only() {
                     "Server event gap · refreshing state; view-only access cannot abort · ask an owner to check the session"
                         .to_owned()
                 } else if active_prompt {
@@ -2298,32 +2540,25 @@ impl App {
                 } else {
                     "Server event gap · refreshing transcript and run state…".to_owned()
                 };
+                self.status = self.with_uncertain_session_setting_status(status);
             }
             UiEvent::RemoteAuthorizationFailed(message) => {
                 self.model_switch_pending = false;
+                self.thinking_switch_pending = false;
                 self.state = RunState::Unavailable;
-                let model_status = if self.model_switch_uncertain {
-                    " · model switch result is uncertain"
-                } else {
-                    ""
-                };
-                self.status = format!(
+                self.status = self.with_uncertain_session_setting_status(format!(
                     "Remote access rejected · refresh the grant/token, then close this tab · {}",
                     sanitize_terminal_text(&message)
-                ) + model_status;
+                ));
             }
             UiEvent::RemoteProtocolMismatch(message) => {
                 self.model_switch_pending = false;
+                self.thinking_switch_pending = false;
                 self.state = RunState::Unavailable;
-                let model_status = if self.model_switch_uncertain {
-                    " · model switch result is uncertain"
-                } else {
-                    ""
-                };
-                self.status = format!(
+                self.status = self.with_uncertain_session_setting_status(format!(
                     "Incompatible server protocol · update the Vanora client or server · {}",
                     sanitize_terminal_text(&message)
-                ) + model_status;
+                ));
             }
         }
     }
@@ -3229,11 +3464,13 @@ async fn main() -> Result<()> {
                 match task.await {
                     Ok(Ok(())) => {
                         tab.app.model_switch_pending = false;
+                        tab.app.thinking_switch_pending = false;
                         tab.app.state = RunState::Unavailable;
                         tab.app.status = "Session ended · close this tab to continue".to_owned();
                     }
                     Ok(Err(error)) => {
                         tab.app.model_switch_pending = false;
+                        tab.app.thinking_switch_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3244,6 +3481,7 @@ async fn main() -> Result<()> {
                     }
                     Err(error) => {
                         tab.app.model_switch_pending = false;
+                        tab.app.thinking_switch_pending = false;
                         tab.app.transcript.push_str(&format!(
                             "\n[session task error] {}\n",
                             sanitize_terminal_text(&format!("{error:#}"))
@@ -3277,14 +3515,22 @@ async fn main() -> Result<()> {
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
-                            let model_tx = tabs[active_tab].model_tx.clone();
-                            if tabs[active_tab].app.model_switch_pending {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            if tabs[active_tab].app.model_switch_pending
+                                || tabs[active_tab].app.thinking_switch_pending
+                            {
                                 tabs[active_tab].app.status =
-                                    "Wait for the current model switch to finish before submitting"
+                                    "Wait for the current session setting to finish before submitting"
                                         .to_owned();
                             } else if handle_tui_model_command(
                                 &mut tabs[active_tab].app,
-                                &model_tx,
+                                &setting_tx,
+                                &prompt,
+                            ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_thinking_command(
+                                &mut tabs[active_tab].app,
+                                &setting_tx,
                                 &prompt,
                             ) {
                                 tabs[active_tab].app.follow_output();
@@ -4040,7 +4286,7 @@ async fn shutdown_tab(
     tab.cancel_tx.send_replace(CancelCommand::Shutdown);
     tab.app.abandon_interactions();
     drop(tab.prompt_tx);
-    drop(tab.model_tx);
+    drop(tab.setting_tx);
     drop(tab.cancel_tx);
     if let Some(worker) = tab.worker {
         let _ = worker.await;
@@ -4108,7 +4354,7 @@ async fn run_remote_session_worker(
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
-    mut model_rx: mpsc::UnboundedReceiver<ModelSwitchRequest>,
+    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -4128,8 +4374,8 @@ async fn run_remote_session_worker(
     let mut ignored_prompt_settlements = HashSet::new();
     let mut pending_settlements = HashMap::<String, PendingRemoteSettlement>::new();
     let mut event_cursors = HashMap::<String, u64>::new();
-    let mut pending_model_switches = HashMap::<String, ModelSwitchRequest>::new();
-    let mut model_channel_open = true;
+    let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
+    let mut setting_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
 
@@ -4262,7 +4508,7 @@ async fn run_remote_session_worker(
             writer,
             reader,
             &mut prompt_rx,
-            &mut model_rx,
+            &mut setting_rx,
             &mut interaction_rx,
             &mut cancel_rx,
             &event_tx,
@@ -4276,8 +4522,8 @@ async fn run_remote_session_worker(
             &mut ignored_prompt_settlements,
             &mut pending_settlements,
             &mut event_cursors,
-            &mut pending_model_switches,
-            &mut model_channel_open,
+            &mut pending_settings,
+            &mut setting_channel_open,
             &prompt_id_namespace,
         )
         .await
@@ -4287,16 +4533,31 @@ async fn run_remote_session_worker(
                 reconnecting = true;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
                 abort_pending |= pending_abort_id.is_some();
-                for (_, request) in pending_model_switches.drain() {
-                    let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
-                        command: request.command,
-                        model_info: None,
-                        error: Some(format!(
-                            "connection was lost while setting {}/{}; the session state will be refreshed after reconnect",
-                            request.provider, request.model_id
-                        )),
-                        uncertain: true,
-                    }));
+                for (_, request) in pending_settings.drain() {
+                    match request {
+                        SessionSettingRequest::Model(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
+                                command: request.command,
+                                model_info: None,
+                                error: Some(format!(
+                                    "connection was lost while setting {}/{}; the session state will be refreshed after reconnect",
+                                    request.provider, request.model_id
+                                )),
+                                uncertain: true,
+                            }));
+                        }
+                        SessionSettingRequest::Thinking(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::ThinkingLevelFinished {
+                                command: request.command,
+                                selection: None,
+                                error: Some(format!(
+                                    "connection was lost while setting thinking level to {}; the session state will be refreshed after reconnect",
+                                    thinking_selection_label(request.selection)
+                                )),
+                                uncertain: true,
+                            }));
+                        }
+                    }
                 }
                 let status = remote_reconnect_status(
                     &active_prompt,
@@ -4372,7 +4633,7 @@ async fn run_remote_session_connection(
     mut writer: RemoteSessionWriter,
     mut reader: RemoteSessionReader,
     prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt>,
-    model_rx: &mut mpsc::UnboundedReceiver<ModelSwitchRequest>,
+    setting_rx: &mut mpsc::UnboundedReceiver<SessionSettingRequest>,
     interaction_rx: &mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
     cancel_rx: &mut tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -4386,8 +4647,8 @@ async fn run_remote_session_connection(
     ignored_prompt_settlements: &mut HashSet<String>,
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
     event_cursors: &mut HashMap<String, u64>,
-    pending_model_switches: &mut HashMap<String, ModelSwitchRequest>,
-    model_channel_open: &mut bool,
+    pending_settings: &mut HashMap<String, SessionSettingRequest>,
+    setting_channel_open: &mut bool,
     prompt_id_namespace: &str,
 ) -> Result<()> {
     let mut reconciling_after_reconnect = *history_loaded_once;
@@ -4491,20 +4752,35 @@ async fn run_remote_session_connection(
                     streaming_behavior: None,
                 })).await?;
             }
-            model_switch = model_rx.recv(), if *model_channel_open && history_loaded => {
-                if let Some(request) = model_switch {
-                    let id = format!("t{tab_id}-set-model-{}", *next_command_id);
+            setting = setting_rx.recv(), if *setting_channel_open && history_loaded => {
+                if let Some(setting) = setting {
+                    let id = format!("t{tab_id}-set-{}", *next_command_id);
                     *next_command_id += 1;
-                    pending_model_switches.insert(id.clone(), request.clone());
-                    writer
-                        .send_record(RpcInputRecord::Command(RpcCommand::SetModel {
-                            id: Some(id),
-                            provider: request.provider,
-                            model_id: request.model_id,
-                        }))
-                        .await?;
+                    match setting {
+                        SessionSettingRequest::Model(request) => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::Model(request.clone()));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::SetModel {
+                                    id: Some(id),
+                                    provider: request.provider,
+                                    model_id: request.model_id,
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::Thinking(request) => {
+                            let level = rpc_thinking_level(request.selection)
+                                .context("TUI cannot set an unspecified thinking level")?;
+                            pending_settings.insert(id.clone(), SessionSettingRequest::Thinking(request));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::SetThinkingLevel {
+                                    id: Some(id),
+                                    level,
+                                }))
+                                .await?;
+                        }
+                    }
                 } else {
-                    *model_channel_open = false;
+                    *setting_channel_open = false;
                 }
             }
             response = interaction_rx.recv(), if *interactions_open => {
@@ -4716,6 +4992,19 @@ async fn run_remote_session_connection(
                                     .send((tab_id, UiEvent::ModelInfo(model_info)))
                                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             }
+                            let thinking_level = match data.get("thinkingLevel") {
+                                None | Some(serde_json::Value::Null) => None,
+                                Some(level) => Some(
+                                    serde_json::from_value::<RpcThinkingLevel>(level.clone())
+                                        .context("decode remote session thinking level")?,
+                                ),
+                            };
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::ThinkingInfo(rpc_thinking_selection(thinking_level)),
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             let goal = serde_json::from_value(
                                 data.get("goal")
                                     .cloned()
@@ -4767,7 +5056,8 @@ async fn run_remote_session_connection(
                         if response.command == "set_model" =>
                     {
                         if let Some(id) = response.id.as_deref()
-                            && let Some(request) = pending_model_switches.remove(id)
+                            && let Some(SessionSettingRequest::Model(request)) =
+                                pending_settings.remove(id)
                         {
                             let (model_info, error) = if response.success {
                                 match response.data {
@@ -4789,6 +5079,33 @@ async fn run_remote_session_connection(
                                 .send((tab_id, UiEvent::ModelSwitchFinished {
                                     command: request.command,
                                     model_info,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_thinking_level" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Thinking(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let (selection, error) = if response.success {
+                                (Some(request.selection), None)
+                            } else {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote thinking level error".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ThinkingLevelFinished {
+                                    command: request.command,
+                                    selection,
                                     error,
                                     uncertain: false,
                                 }))
@@ -5424,36 +5741,57 @@ async fn run_session_worker(
     settings: SessionSettings,
     interaction_client: InteractionClient,
     mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
-    mut model_rx: mpsc::UnboundedReceiver<ModelSwitchRequest>,
+    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
     send_agent_state(tab_id, &session, &event_tx)?;
-    let mut model_channel_open = true;
+    let mut setting_channel_open = true;
     loop {
         let prompt = tokio::select! {
             prompt = prompt_rx.recv() => match prompt {
                 Some(prompt) => Some(prompt),
                 None => return Ok(()),
             },
-            request = model_rx.recv(), if model_channel_open => {
+            request = setting_rx.recv(), if setting_channel_open => {
                 if let Some(request) = request {
-                    let command = request.command.clone();
-                    let result = session.set_model(&request.provider, &request.model_id).await;
-                    let (model_info, error) = match result {
-                        Ok(model_info) => (Some(model_info), None),
-                        Err(error) => (None, Some(format!("{error:#}"))),
-                    };
-                    event_tx
-                        .send((tab_id, UiEvent::ModelSwitchFinished {
-                            command,
-                            model_info,
-                            error,
-                                uncertain: false,
-                        }))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    match request {
+                        SessionSettingRequest::Model(request) => {
+                            let command = request.command.clone();
+                            let result = session.set_model(&request.provider, &request.model_id).await;
+                            let (model_info, error) = match result {
+                                Ok(model_info) => (Some(model_info), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ModelSwitchFinished {
+                                    command,
+                                    model_info,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::Thinking(request) => {
+                            let command = request.command.clone();
+                            let selection = request.selection;
+                            let result = session.set_thinking_selection(selection);
+                            let (selection, error) = match result {
+                                Ok(()) => (Some(selection), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ThinkingLevelFinished {
+                                    command,
+                                    selection,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
                 } else {
-                    model_channel_open = false;
+                    setting_channel_open = false;
                 }
                 None
             }
@@ -5778,7 +6116,9 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
                 let prompt = app.prompt.trim().to_owned();
-                if parse_tui_model_command(&prompt).is_some() {
+                if parse_tui_model_command(&prompt).is_some()
+                    || parse_tui_thinking_command(&prompt).is_some()
+                {
                     Action::Submit(prompt)
                 } else {
                     app.status = "View-only guest · prompts are disabled".to_owned();
@@ -6382,8 +6722,11 @@ fn draw(
         .map(|api| format!(" · {api}"))
         .unwrap_or_default();
     let header = format!(
-        " Vanora · {}{} · {} ",
-        app.provider_label, api, app.model_label
+        " Vanora · {}{} · {} · think {} ",
+        app.provider_label,
+        api,
+        app.model_label,
+        thinking_selection_label(app.thinking_selection)
     );
     queue!(
         stdout,
