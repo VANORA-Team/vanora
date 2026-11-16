@@ -544,6 +544,8 @@ pub struct ProviderRequestOptions {
     pub deferred: Option<DeferredOptions>,
     /// Provider-specific metadata understood by some APIs.
     pub metadata: Option<BTreeMap<String, Value>>,
+    /// Bedrock Converse request metadata used for cost allocation tagging.
+    pub request_metadata: Option<BTreeMap<String, String>>,
     /// Google Cloud project override for Vertex AI requests.
     pub project: Option<String>,
     /// Google Cloud location override for Vertex AI requests.
@@ -623,6 +625,10 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("disable_continuation", &self.disable_continuation)
             .field("deferred", &self.deferred)
             .field("metadata", &self.metadata.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "request_metadata",
+                &self.request_metadata.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("project", &self.project)
             .field("location", &self.location)
             .field("region", &self.region)
@@ -777,6 +783,13 @@ impl ProviderRequestOptions {
             .is_some_and(|values| !values.is_empty())
         {
             names.push("metadata");
+        }
+        if self
+            .request_metadata
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        {
+            names.push("request_metadata");
         }
         if self
             .project

@@ -154,7 +154,7 @@ impl BedrockProvider {
             inference_configuration(&self.model, model_record.as_ref(), options)?;
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
-        let request_metadata = bedrock_request_metadata(options)?;
+        let request_metadata = bedrock_request_metadata(options);
         let supports_thinking_signature =
             is_anthropic_claude_model(&self.model, model_record.as_ref());
         let request_messages = bedrock_messages(
@@ -1379,27 +1379,12 @@ fn bedrock_request_payload(
     Ok(Value::Object(payload))
 }
 
-fn bedrock_request_metadata(
-    options: &ProviderRequestOptions,
-) -> Result<Option<BTreeMap<String, String>>> {
-    let Some(metadata) = options
-        .metadata
+fn bedrock_request_metadata(options: &ProviderRequestOptions) -> Option<BTreeMap<String, String>> {
+    options
+        .request_metadata
         .as_ref()
         .filter(|metadata| !metadata.is_empty())
-    else {
-        return Ok(None);
-    };
-
-    metadata
-        .iter()
-        .map(|(key, value)| {
-            let value = value.as_str().with_context(|| {
-                format!("Bedrock request metadata value for key {key:?} must be a string")
-            })?;
-            Ok((key.clone(), value.to_owned()))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()
-        .map(Some)
+        .cloned()
 }
 
 fn bedrock_message_value(message: &BedrockMessage) -> Result<Value> {

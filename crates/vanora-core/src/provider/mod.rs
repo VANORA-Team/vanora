@@ -589,7 +589,7 @@ impl ProviderClient {
                 "on_payload",
                 "on_response",
                 "on_provider_stream_event",
-                "metadata",
+                "request_metadata",
                 "bearer_token",
                 "region",
                 "profile",
