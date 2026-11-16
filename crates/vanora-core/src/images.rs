@@ -509,10 +509,6 @@ pub async fn generate_images_with_pi_credentials(
     context: &ImagesContext,
     options: &ImagesOptions,
 ) -> AssistantImages {
-    if options.api_key.is_some() {
-        return generate_images(model, context, options).await;
-    }
-
     if options
         .cancellation
         .as_ref()
@@ -536,6 +532,14 @@ pub async fn generate_images_with_pi_credentials(
         ));
         return result;
     };
+
+    // Models.generateImages validates the provider implementation before it
+    // applies explicit or stored credentials. Keep that check even when the
+    // caller supplied an API key; only the low-level generate_images entry
+    // point dispatches directly by API identifier.
+    if options.api_key.is_some() {
+        return generate_images(model, context, options).await;
+    }
 
     let api_key = match crate::provider::resolve_pi_credential_token_with_env(
         &model.provider,
