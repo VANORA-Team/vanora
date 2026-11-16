@@ -10,10 +10,7 @@ use std::{
     io::{self, IsTerminal, Write},
     ops::Deref,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -2171,15 +2168,28 @@ impl App {
 }
 
 struct TerminalSession {
-    restore: TerminalRestoreHandle,
+    terminal_io: TerminalIo,
 }
 
 #[derive(Clone)]
-struct TerminalRestoreHandle(Arc<AtomicBool>);
+struct TerminalIo(Arc<Mutex<TerminalState>>);
 
-impl TerminalRestoreHandle {
+#[derive(Default)]
+struct TerminalState {
+    restored: bool,
+}
+
+impl TerminalIo {
+    fn lock(&self) -> MutexGuard<'_, TerminalState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn restore(&self) {
-        if !self.0.swap(true, Ordering::AcqRel) {
+        let mut state = self.lock();
+        if !state.restored {
+            state.restored = true;
             restore_terminal();
         }
     }
@@ -2197,18 +2207,18 @@ impl TerminalSession {
             return Err(error).context("enter alternate screen");
         }
         Ok(Self {
-            restore: TerminalRestoreHandle(Arc::new(AtomicBool::new(false))),
+            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState::default()))),
         })
     }
 
-    fn restore_handle(&self) -> TerminalRestoreHandle {
-        self.restore.clone()
+    fn terminal_io(&self) -> TerminalIo {
+        self.terminal_io.clone()
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        self.restore.restore();
+        self.terminal_io.restore();
     }
 }
 
@@ -2541,10 +2551,10 @@ async fn main() -> Result<()> {
     let termination_signal = TerminationSignal::new()?;
     let terminal = TerminalSession::enter()?;
     let (termination_tx, mut termination_rx) = oneshot::channel();
-    let restore_terminal = terminal.restore_handle();
+    let terminal_io = terminal.terminal_io();
     let termination_listener = tokio::spawn(async move {
         let result = termination_signal.wait().await;
-        restore_terminal.restore();
+        terminal_io.restore();
         let _ = termination_tx.send(result);
     });
     let mut tabs = vec![initial_tab];
@@ -2603,7 +2613,14 @@ async fn main() -> Result<()> {
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
-        draw(&tabs[active_tab].app, &tabs, active_tab, width, height)?;
+        draw(
+            &tabs[active_tab].app,
+            &tabs,
+            active_tab,
+            width,
+            height,
+            &terminal_io,
+        )?;
 
         if event::poll(Duration::ZERO).context("poll terminal input")? {
             match event::read().context("read terminal input")? {
@@ -5512,7 +5529,18 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
     }
 }
 
-fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> Result<()> {
+fn draw(
+    app: &App,
+    tabs: &[Tab],
+    active_tab: usize,
+    width: u16,
+    height: u16,
+    terminal_io: &TerminalIo,
+) -> Result<()> {
+    let terminal_state = terminal_io.lock();
+    if terminal_state.restored {
+        return Ok(());
+    }
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
