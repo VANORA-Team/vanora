@@ -75,6 +75,18 @@ struct CodexContinuation {
     response_items: Vec<Value>,
 }
 
+struct CodexSseResult {
+    completion: Completion,
+    compaction_items: Vec<Value>,
+    output_item_count: usize,
+}
+
+pub(crate) struct CodexServerCompaction {
+    pub(crate) compaction_item: Value,
+    pub(crate) response_id: String,
+    pub(crate) usage: Option<crate::ProviderUsage>,
+}
+
 #[derive(Default)]
 struct CodexWebSocketState {
     session_id: String,
@@ -208,40 +220,8 @@ impl OpenAiCodexResponsesProvider {
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
-        let tool_definitions = tools
-            .iter()
-            .map(|tool| {
-                let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
-                    tool,
-                    supports_strict_mode,
-                    Value::Null,
-                )?;
-                if let Some(grammar) =
-                    resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
-                {
-                    return Ok(json!({
-                        "type": "custom",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "format": {
-                            "type": "grammar",
-                            "syntax": grammar.syntax,
-                            "definition": grammar.definition
-                        }
-                    }));
-                }
-                let mut definition = json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": parameters
-                });
-                if let Some(strict) = strict {
-                    definition["strict"] = strict;
-                }
-                Ok(definition)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let tool_definitions =
+            codex_tool_definitions(tools, supports_strict_mode, supports_openai_grammar_tools)?;
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
         let prompt_cache_key = codex_prompt_cache_key(options);
@@ -321,6 +301,168 @@ impl OpenAiCodexResponsesProvider {
             on_text,
         )
         .await
+    }
+
+    /// Ask the ChatGPT Codex Responses backend to compact an existing context.
+    ///
+    /// Codex's V2 flow uses a request-only `compaction_trigger` item rather
+    /// than the public `/responses/compact` endpoint. The server returns an
+    /// opaque `compaction` item that callers must preserve for later replay.
+    pub(crate) async fn compact_context<F>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_event_text: &mut F,
+    ) -> Result<CodexServerCompaction>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        if codex_request_cancelled(options) {
+            bail!("OpenAI Codex request was aborted");
+        }
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(|api_key| api_key.expose_secret())
+            .unwrap_or(&self.api_key);
+        if api_key.is_empty() {
+            bail!("No API key for provider: openai-codex");
+        }
+        let account_id = extract_account_id(api_key)?;
+        let model_record = crate::model_catalog::find_model("openai-codex", &self.model);
+        let model_compat = model_record
+            .as_ref()
+            .and_then(|record| record.compat.as_ref());
+        let supports_images = model_record.as_ref().is_some_and(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+        let supports_openai_grammar_tools = model_compat
+            .and_then(|compat| compat.get("supportsOpenAIGrammarTools"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let grammar_tool_input_properties =
+            resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let mut input = codex_input(
+            messages,
+            &grammar_tool_input_properties,
+            &self.model,
+            supports_images,
+        )?;
+        // This control is sent only with the compaction request; it is not
+        // persisted as part of the compacted transcript.
+        input.push(json!({"type": "compaction_trigger"}));
+
+        let supports_strict_mode = model_compat
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tool_definitions =
+            codex_tool_definitions(tools, supports_strict_mode, supports_openai_grammar_tools)?;
+        let prompt_cache_key = codex_prompt_cache_key(options);
+        let mut request_body = json!({
+            "model": self.model,
+            "store": false,
+            "stream": true,
+            "instructions": if system.is_empty() { "You are a helpful assistant." } else { system },
+            "input": input,
+            "text": {"verbosity": "low"},
+            "include": ["reasoning.encrypted_content"],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        if let Some(service_tier) = options
+            .service_tier
+            .as_deref()
+            .filter(|service_tier| !service_tier.is_empty())
+        {
+            request_body["service_tier"] = json!(service_tier);
+        }
+        if let Some(prompt_cache_key) = prompt_cache_key.as_deref() {
+            request_body["prompt_cache_key"] = json!(prompt_cache_key);
+        }
+        if !tool_definitions.is_empty() {
+            request_body["tools"] = json!(tool_definitions);
+        }
+        let mut compaction_options = options.clone();
+        compaction_options.temperature = None;
+        compaction_options.tool_choice = None;
+        compaction_options.max_tokens = None;
+        compaction_options.sampling_params = None;
+        apply_codex_generation_options(
+            &mut request_body,
+            self.supports_reasoning,
+            self.thinking_level_map.as_ref(),
+            &compaction_options,
+        )?;
+
+        let endpoint = codex_endpoint(self.base_url.as_deref())?;
+        let call_context = ProviderCallContext {
+            provider: "openai-codex".to_owned(),
+            api: "openai-codex-responses".to_owned(),
+            model: self.model.clone(),
+        };
+        if options.on_payload.is_some() {
+            await_codex_future(
+                crate::provider::request::apply_on_payload_hook(
+                    options.on_payload.as_ref(),
+                    &mut request_body,
+                    &call_context,
+                ),
+                None,
+                options.signal.as_ref(),
+                None,
+            )
+            .await?;
+        }
+
+        // Compaction requests use the Responses stream and do not reuse a
+        // generation WebSocket continuation.
+        let stream = self
+            .request_sse(
+                &endpoint,
+                &request_body,
+                api_key,
+                &account_id,
+                &grammar_tool_input_properties,
+                prompt_cache_key.as_deref(),
+                &self.model_headers,
+                options,
+                &call_context,
+                on_event_text,
+            )
+            .await?;
+        let completion = stream.completion;
+        if completion.stop_reason.as_deref() != Some("stop") {
+            bail!(
+                "OpenAI Codex server compaction failed: {}",
+                completion
+                    .error_message
+                    .as_deref()
+                    .or(completion.stop_reason.as_deref())
+                    .unwrap_or("response did not complete")
+            );
+        }
+        let response_id = completion
+            .response_id
+            .context("OpenAI Codex compaction response is missing its response ID")?;
+        if stream.compaction_items.len() != 1 {
+            bail!(
+                "OpenAI Codex server compaction expected exactly one compaction output item, got {} from {} output items",
+                stream.compaction_items.len(),
+                stream.output_item_count
+            );
+        }
+        Ok(CodexServerCompaction {
+            compaction_item: stream.compaction_items.into_iter().next().unwrap(),
+            response_id,
+            usage: completion.usage,
+        })
     }
 
     async fn complete_websocket_or_sse<F>(
@@ -806,6 +948,38 @@ impl OpenAiCodexResponsesProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        self.request_sse(
+            endpoint,
+            request_body,
+            api_key,
+            account_id,
+            grammar_tool_input_properties,
+            session_id,
+            model_headers,
+            options,
+            call_context,
+            on_text,
+        )
+        .await
+        .map(|stream| stream.completion)
+    }
+
+    async fn request_sse<F>(
+        &self,
+        endpoint: &Url,
+        request_body: &Value,
+        api_key: &str,
+        account_id: &str,
+        grammar_tool_input_properties: &BTreeMap<String, String>,
+        session_id: Option<&str>,
+        model_headers: &HeaderMap,
+        options: &ProviderRequestOptions,
+        call_context: &ProviderCallContext,
+        on_text: &mut F,
+    ) -> Result<CodexSseResult>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
         let mut headers = codex_request_headers(
             model_headers,
             options,
@@ -969,7 +1143,7 @@ impl OpenAiCodexResponsesProvider {
             if codex_request_cancelled(options) {
                 accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
             }
-            return Ok(accumulator.finish());
+            return Ok(accumulator.finish_with_compaction_items());
         }
 
         bail!("OpenAI Codex SSE request exhausted retries")
@@ -1893,6 +2067,8 @@ struct CodexStreamAccumulator {
     text_callback_indexes: BTreeSet<usize>,
     calls: BTreeMap<usize, ToolCall>,
     partial_calls: BTreeMap<usize, CodexPartialToolCall>,
+    compaction_items: Vec<Value>,
+    output_item_count: usize,
     grammar_tool_input_properties: BTreeMap<String, String>,
     saw_terminal_response: bool,
     usage: Option<crate::ProviderUsage>,
@@ -2095,8 +2271,12 @@ impl CodexStreamAccumulator {
                 }
             }
             Some("response.output_item.done") => {
+                self.output_item_count = self.output_item_count.saturating_add(1);
                 let index = output_index(&payload)?;
                 if let Some(item) = payload.get("item") {
+                    if item.get("type").and_then(Value::as_str) == Some("compaction") {
+                        self.compaction_items.push(item.clone());
+                    }
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call" | "custom_tool_call") => {
                             let partial = self.partial_calls.remove(&index);
@@ -2228,7 +2408,11 @@ impl CodexStreamAccumulator {
         Ok(())
     }
 
-    fn finish(mut self) -> Completion {
+    fn finish(self) -> Completion {
+        self.finish_with_compaction_items().completion
+    }
+
+    fn finish_with_compaction_items(mut self) -> CodexSseResult {
         if !self.saw_terminal_response {
             self.record_error(
                 "OpenAI Codex Responses stream ended before a terminal response event".to_owned(),
@@ -2251,19 +2435,23 @@ impl CodexStreamAccumulator {
         if self.error_message.is_some() {
             self.finish_partial_tool_calls();
         }
-        Completion {
-            text: self.text_by_index.into_values().collect(),
-            tool_calls: self.calls.into_values().collect(),
-            usage: self.usage,
-            cost_multiplier: self.cost_multiplier,
-            stop_reason: self.stop_reason,
-            response_id: self.response_id,
-            content: self.content_by_index.into_values().collect(),
-            response_model: self.response_model,
-            raw_stop_reason: self.raw_stop_reason,
-            error_message: self.error_message,
-            end_turn: self.end_turn,
-            ..Completion::default()
+        CodexSseResult {
+            completion: Completion {
+                text: self.text_by_index.into_values().collect(),
+                tool_calls: self.calls.into_values().collect(),
+                usage: self.usage,
+                cost_multiplier: self.cost_multiplier,
+                stop_reason: self.stop_reason,
+                response_id: self.response_id,
+                content: self.content_by_index.into_values().collect(),
+                response_model: self.response_model,
+                raw_stop_reason: self.raw_stop_reason,
+                error_message: self.error_message,
+                end_turn: self.end_turn,
+                ..Completion::default()
+            },
+            compaction_items: self.compaction_items,
+            output_item_count: self.output_item_count,
         }
     }
 
@@ -2652,6 +2840,15 @@ fn codex_input(
     let mut input = Vec::new();
     let mut message_index = 0;
     for message in messages {
+        if let Some(checkpoint) = crate::model::codex_server_compaction_checkpoint(message) {
+            if checkpoint.provider == "openai-codex"
+                && checkpoint.api == "openai-codex-responses"
+                && checkpoint.model == model
+            {
+                input.push(checkpoint.compaction_item);
+            }
+            continue;
+        }
         let message_items = codex_input_message(
             message_index,
             message,
@@ -2666,6 +2863,47 @@ fn codex_input(
         }
     }
     Ok(input)
+}
+
+fn codex_tool_definitions(
+    tools: &[ToolSpec],
+    supports_strict_mode: bool,
+    supports_openai_grammar_tools: bool,
+) -> Result<Vec<Value>> {
+    tools
+        .iter()
+        .map(|tool| {
+            let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
+                tool,
+                supports_strict_mode,
+                Value::Null,
+            )?;
+            if let Some(grammar) =
+                resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
+            {
+                return Ok(json!({
+                    "type": "custom",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "format": {
+                        "type": "grammar",
+                        "syntax": grammar.syntax,
+                        "definition": grammar.definition
+                    }
+                }));
+            }
+            let mut definition = json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": parameters
+            });
+            if let Some(strict) = strict {
+                definition["strict"] = strict;
+            }
+            Ok(definition)
+        })
+        .collect()
 }
 
 fn codex_grammar_call_ids(

@@ -86,6 +86,90 @@ pub(crate) enum Message {
     },
 }
 
+pub(crate) const CODEX_SERVER_COMPACTION_STOP_REASON: &str =
+    "vanora_codex_server_compaction_checkpoint";
+
+/// Internal storage envelope for an opaque Codex replay item persisted inside
+/// the append-only transcript. This is not an assistant response and must
+/// never be projected as ordinary conversation. The provider and model identity
+/// prevent replaying this item in a different Codex context.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexServerCompactionCheckpoint {
+    pub version: u8,
+    pub provider: String,
+    pub api: String,
+    pub model: String,
+    pub compaction_item: Value,
+    pub retained_messages: usize,
+    /// Exact append-only history boundary for the retained suffix. A count
+    /// alone could replay older raw messages that were absent from the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_source_start: Option<usize>,
+    pub tokens_before: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// The server's output-token count is the best available estimate for
+    /// the opaque compacted state when projecting the next request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_tokens: Option<u64>,
+}
+
+pub(crate) fn codex_server_compaction_checkpoint_message(
+    checkpoint: &CodexServerCompactionCheckpoint,
+) -> std::result::Result<Message, serde_json::Error> {
+    Ok(Message::Assistant {
+        text: String::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        stop_reason: Some(CODEX_SERVER_COMPACTION_STOP_REASON.to_owned()),
+        response_id: Some(serde_json::to_string(checkpoint)?),
+        replay: None,
+    })
+}
+
+pub(crate) fn codex_server_compaction_checkpoint(
+    message: &Message,
+) -> Option<CodexServerCompactionCheckpoint> {
+    let Message::Assistant {
+        text,
+        tool_calls,
+        usage,
+        stop_reason: Some(stop_reason),
+        response_id: Some(response_id),
+        replay,
+    } = message
+    else {
+        return None;
+    };
+    if stop_reason != CODEX_SERVER_COMPACTION_STOP_REASON
+        || !text.is_empty()
+        || !tool_calls.is_empty()
+        || usage.is_some()
+        || replay.is_some()
+    {
+        return None;
+    }
+
+    let checkpoint = serde_json::from_str::<CodexServerCompactionCheckpoint>(response_id).ok()?;
+    (checkpoint.version == 1
+        && !checkpoint.provider.is_empty()
+        && !checkpoint.api.is_empty()
+        && !checkpoint.model.is_empty()
+        && (checkpoint.retained_messages == 0 || checkpoint.retained_source_start.is_some())
+        && checkpoint
+            .compaction_item
+            .get("type")
+            .and_then(Value::as_str)
+            == Some("compaction")
+        && checkpoint
+            .compaction_item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.is_empty()))
+    .then_some(checkpoint)
+}
+
 /// Structured conversation record shaped like pi-ai's persisted `Message` union.
 ///
 /// `Message` above remains the agent loop's compatibility representation, with

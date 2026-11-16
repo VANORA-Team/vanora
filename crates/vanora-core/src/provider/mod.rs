@@ -40,7 +40,7 @@ use crate::{
         google_vertex::GoogleVertexProvider,
         mistral::MistralProvider,
         openai::OpenAiProvider,
-        openai_codex::OpenAiCodexResponsesProvider,
+        openai_codex::{CodexServerCompaction, OpenAiCodexResponsesProvider},
         pi_messages::PiMessagesProvider,
     },
 };
@@ -566,6 +566,26 @@ impl ProviderClient {
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
         (&self.provider_id, self.api.as_str(), &self.model)
+    }
+
+    /// Run the provider's native server-side context compaction, if it has one.
+    pub(crate) async fn compact_context(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+    ) -> Result<Option<CodexServerCompaction>> {
+        match &self.adapter {
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
+                let mut on_text = |_text: &str| Ok(());
+                provider
+                    .compact_context(messages, system, tools, options, &mut on_text)
+                    .await
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(crate) async fn complete<F>(

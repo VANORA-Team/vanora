@@ -189,6 +189,8 @@ where
         let compaction = compaction::compact_if_needed(
             provider,
             messages,
+            system_prompt,
+            &tool_specs,
             cancellation,
             request_options,
             persist,
@@ -197,7 +199,7 @@ where
         if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
             return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
         }
-        let context_messages = compaction::project_context(messages);
+        let context_messages = compaction::project_context(messages, provider.history_identity());
 
         sink(AgentEvent::TurnStart { turn })?;
         let mut streamed_text = String::new();

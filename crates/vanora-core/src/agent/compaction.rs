@@ -8,7 +8,10 @@ use anyhow::{Context, Result};
 
 use crate::{
     CancellationToken, ProviderRequestOptions,
-    model::{Completion, Message, PiAssistantContent},
+    model::{
+        CodexServerCompactionCheckpoint, Completion, Message, PiAssistantContent,
+        codex_server_compaction_checkpoint, codex_server_compaction_checkpoint_message,
+    },
     model_catalog,
     provider::ProviderClient,
 };
@@ -55,11 +58,14 @@ pub(super) enum CompactionOutcome {
 pub(super) async fn compact_if_needed(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
+    system: &str,
+    tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<CompactionOutcome> {
-    let (provider_id, _, model_id) = provider.history_identity();
+    let identity = provider.history_identity();
+    let (provider_id, _, model_id) = identity;
     let Some(model) = model_catalog::find_model(provider_id, model_id) else {
         return Ok(CompactionOutcome::Unchanged);
     };
@@ -68,8 +74,12 @@ pub(super) async fn compact_if_needed(
         return Ok(CompactionOutcome::Unchanged);
     }
 
-    let context = project_context(messages);
-    let tokens_before = estimate_context_tokens(messages, &context);
+    let projected_context = project_context_with_source_indices(messages, identity);
+    let context = projected_context
+        .iter()
+        .map(|(message, _)| message.clone())
+        .collect::<Vec<_>>();
+    let tokens_before = estimate_context_tokens(messages, &context, identity);
     let reserve_tokens = COMPACTION_RESERVE_TOKENS.min(context_window / 2);
     let threshold = context_window.saturating_sub(reserve_tokens);
     if tokens_before <= threshold {
@@ -80,12 +90,80 @@ pub(super) async fn compact_if_needed(
         return Ok(CompactionOutcome::Cancelled);
     }
 
+    // Codex's Responses V2 compaction preserves its context as an opaque
+    // server-issued replay item. Keep the same local threshold and recent-tail
+    // projection used by the generic compactor; only the old-context
+    // summarization strategy differs.
+    let remote_result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Ok(CompactionOutcome::Cancelled),
+        result = provider.compact_context(&context, system, tools, request_options) => result,
+    };
+    match remote_result {
+        Ok(Some(remote)) => {
+            if cancellation.is_cancelled() {
+                return Ok(CompactionOutcome::Cancelled);
+            }
+            let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
+            let cut = compaction_cut(&context, keep_recent_tokens);
+            let mut retained_messages = if cut == 0 || cut == context.len() {
+                0
+            } else {
+                retained_message_count_from(&context, cut)
+            };
+            let retained_source_start = if retained_messages > 0 {
+                projected_context
+                    .get(cut)
+                    .and_then(|(_, source_index)| *source_index)
+            } else {
+                None
+            };
+            if retained_source_start.is_none() {
+                // The opaque item covers the complete request. If a projected
+                // suffix has no append-only source location, keeping no tail is
+                // safer than reconstructing one across an earlier checkpoint.
+                retained_messages = 0;
+            }
+            let (provider_id, api, model_id) = identity;
+            let checkpoint = CodexServerCompactionCheckpoint {
+                version: 1,
+                provider: provider_id.to_owned(),
+                api: api.to_owned(),
+                model: model_id.to_owned(),
+                compaction_item: remote.compaction_item,
+                retained_messages,
+                retained_source_start,
+                tokens_before,
+                response_id: Some(remote.response_id),
+                compacted_tokens: remote
+                    .usage
+                    .map(|usage| usage.output_tokens)
+                    .filter(|tokens| *tokens > 0),
+            };
+            append_message(
+                messages,
+                codex_server_compaction_checkpoint_message(&checkpoint)
+                    .context("encode Codex server compaction checkpoint")?,
+                persist,
+            )?;
+            return Ok(CompactionOutcome::Compacted);
+        }
+        Ok(None) | Err(_) => {}
+    }
+
+    // If the Codex server call failed, fall back to a Pi-style local summary
+    // over the original transcript (or the latest local checkpoint), omitting
+    // opaque remote records that another provider cannot interpret.
+    let local_context = project_context(messages, ("", "", ""));
     let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-    let cut = compaction_cut(&context, keep_recent_tokens);
-    let (to_summarize, retained_messages) = if cut == 0 || cut == context.len() {
-        (&context[..], 0)
+    let cut = compaction_cut(&local_context, keep_recent_tokens);
+    let (to_summarize, retained_messages) = if cut == 0 || cut == local_context.len() {
+        (&local_context[..], 0)
     } else {
-        (&context[..cut], context.len() - cut)
+        (
+            &local_context[..cut],
+            retained_message_count_from(&local_context, cut),
+        )
     };
     let prompt = format!(
         "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}",
@@ -108,62 +186,117 @@ pub(super) async fn compact_if_needed(
 }
 
 /// Project the append-only transcript into the context sent to a provider.
-pub(super) fn project_context(messages: &[Message]) -> Vec<Message> {
-    let Some((index, checkpoint)) = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| checkpoint_from_message(message).map(|item| (index, item)))
-    else {
-        return messages.to_vec();
+/// Opaque Codex state is replayed only when all three request identity fields
+/// match; other providers see the original transcript/local checkpoint.
+pub(super) fn project_context(messages: &[Message], identity: (&str, &str, &str)) -> Vec<Message> {
+    project_context_with_source_indices(messages, identity)
+        .into_iter()
+        .map(|(message, _)| message)
+        .collect()
+}
+
+fn project_context_with_source_indices(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+) -> Vec<(Message, Option<usize>)> {
+    let checkpoint = latest_checkpoint(messages, identity);
+    let Some((index, checkpoint)) = checkpoint else {
+        return messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| codex_server_compaction_checkpoint(message).is_none())
+            .map(|(index, message)| (message.clone(), Some(index)))
+            .collect();
     };
 
-    let mut retained_start = index;
-    if checkpoint.retained_messages > 0 {
-        let mut retained_count = 0usize;
-        for (candidate, message) in messages[..index].iter().enumerate().rev() {
-            if checkpoint_from_message(message).is_some() {
-                continue;
-            }
-            retained_start = candidate;
-            retained_count = retained_count.saturating_add(1);
-            if retained_count >= checkpoint.retained_messages {
-                break;
+    let retained_messages = match &checkpoint {
+        Checkpoint::Local(checkpoint) => checkpoint.retained_messages,
+        Checkpoint::Codex(checkpoint) => checkpoint.retained_messages,
+    };
+    let codex_source_start = match &checkpoint {
+        Checkpoint::Local(_) => None,
+        Checkpoint::Codex(checkpoint) => codex_retained_source_start(messages, index, checkpoint),
+    };
+    let mut context = Vec::with_capacity(retained_messages.saturating_add(messages.len() - index));
+    match checkpoint {
+        Checkpoint::Local(checkpoint) => {
+            context.push((
+                Message::User(format!(
+                    "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
+                    checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
+                )),
+                None,
+            ));
+            if retained_messages > 0 {
+                let retained_start = retained_start(messages, index, retained_messages);
+                context.extend(
+                    messages[retained_start..index]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| !is_any_checkpoint_message(message))
+                        .map(|(offset, message)| (message.clone(), Some(retained_start + offset))),
+                );
             }
         }
+        Checkpoint::Codex(_) => {
+            if retained_messages > 0 {
+                if let Some(retained_start) = codex_source_start {
+                    let retained_end = index;
+                    let source_count =
+                        retained_message_count_from(&messages[retained_start..retained_end], 0);
+                    if source_count == retained_messages {
+                        context.extend(
+                            messages[retained_start..retained_end]
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, message)| !is_any_checkpoint_message(message))
+                                .map(|(offset, message)| {
+                                    (message.clone(), Some(retained_start + offset))
+                                }),
+                        );
+                    }
+                }
+            }
+            context.push((messages[index].clone(), Some(index)));
+        }
     }
-
-    let mut context = Vec::with_capacity(
-        checkpoint
-            .retained_messages
-            .saturating_add(messages.len() - index),
+    context.extend(
+        messages[index + 1..]
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !is_any_checkpoint_message(message))
+            .map(|(offset, message)| (message.clone(), Some(index + 1 + offset))),
     );
-    context.push(Message::User(format!(
-        "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
-        checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
-    )));
-    if checkpoint.retained_messages > 0 {
-        context.extend(
-            messages[retained_start..index]
-                .iter()
-                .filter(|message| checkpoint_from_message(message).is_none())
-                .cloned(),
-        );
-    }
-    context.extend(messages[index + 1..].iter().cloned());
     context
+}
+
+fn codex_retained_source_start(
+    messages: &[Message],
+    checkpoint_index: usize,
+    checkpoint: &CodexServerCompactionCheckpoint,
+) -> Option<usize> {
+    let source_start = checkpoint.retained_source_start?;
+    if source_start >= checkpoint_index || is_any_checkpoint_message(&messages[source_start]) {
+        return None;
+    }
+    let retained_count = retained_message_count_from(&messages[source_start..checkpoint_index], 0);
+    (retained_count == checkpoint.retained_messages).then_some(source_start)
 }
 
 /// Check whether the newest stored agent record is a compaction checkpoint.
 pub(super) fn is_checkpoint_message(message: &Message) -> bool {
-    checkpoint_from_message(message).is_some()
+    is_any_checkpoint_message(message)
 }
 
-fn estimate_context_tokens(messages: &[Message], projected: &[Message]) -> u64 {
-    let last_checkpoint = messages
-        .iter()
-        .rposition(|message| checkpoint_from_message(message).is_some());
-    let usage_start = last_checkpoint.map_or(0, |index| index.saturating_add(1));
+fn estimate_context_tokens(
+    messages: &[Message],
+    projected: &[Message],
+    identity: (&str, &str, &str),
+) -> u64 {
+    let last_checkpoint = latest_checkpoint(messages, identity);
+    let usage_start = last_checkpoint
+        .as_ref()
+        .map_or(0, |(index, _)| index.saturating_add(1));
     let latest_usage = messages
         .iter()
         .enumerate()
@@ -196,11 +329,79 @@ fn estimate_context_tokens(messages: &[Message], projected: &[Message]) -> u64 {
             .fold(0u64, u64::saturating_add);
         usage_tokens.saturating_add(trailing_tokens)
     } else {
-        projected
-            .iter()
-            .map(estimate_message_tokens)
-            .fold(0u64, u64::saturating_add)
+        let compacted_tokens = last_checkpoint
+            .as_ref()
+            .and_then(|(_, checkpoint)| match checkpoint {
+                Checkpoint::Codex(checkpoint) => checkpoint.compacted_tokens,
+                Checkpoint::Local(_) => None,
+            })
+            .unwrap_or(0);
+        compacted_tokens.saturating_add(
+            projected
+                .iter()
+                .filter(|message| codex_server_compaction_checkpoint(message).is_none())
+                .map(estimate_message_tokens)
+                .fold(0u64, u64::saturating_add),
+        )
     }
+}
+
+enum Checkpoint {
+    Local(CompactionCheckpoint),
+    Codex(CodexServerCompactionCheckpoint),
+}
+
+fn latest_checkpoint(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+) -> Option<(usize, Checkpoint)> {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            if let Some(checkpoint) = checkpoint_from_message(message) {
+                return Some((index, Checkpoint::Local(checkpoint)));
+            }
+            codex_server_compaction_checkpoint(message)
+                .filter(|checkpoint| {
+                    checkpoint.provider == identity.0
+                        && checkpoint.api == identity.1
+                        && checkpoint.model == identity.2
+                })
+                .map(|checkpoint| (index, Checkpoint::Codex(checkpoint)))
+        })
+}
+
+fn retained_start(messages: &[Message], checkpoint_index: usize, count: usize) -> usize {
+    if count == 0 {
+        return checkpoint_index;
+    }
+    let mut retained_start = checkpoint_index;
+    let mut retained_count = 0usize;
+    for (candidate, message) in messages[..checkpoint_index].iter().enumerate().rev() {
+        if is_any_checkpoint_message(message) {
+            continue;
+        }
+        retained_start = candidate;
+        retained_count = retained_count.saturating_add(1);
+        if retained_count >= count {
+            break;
+        }
+    }
+    retained_start
+}
+
+fn retained_message_count_from(messages: &[Message], start: usize) -> usize {
+    messages[start..]
+        .iter()
+        .filter(|message| !is_any_checkpoint_message(message))
+        .count()
+}
+
+fn is_any_checkpoint_message(message: &Message) -> bool {
+    checkpoint_from_message(message).is_some()
+        || codex_server_compaction_checkpoint(message).is_some()
 }
 
 fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
@@ -251,6 +452,9 @@ fn estimate_message_tokens(message: &Message) -> u64 {
 fn serialize_transcript(messages: &[Message]) -> String {
     let mut transcript = String::new();
     for message in messages {
+        if codex_server_compaction_checkpoint(message).is_some() {
+            continue;
+        }
         if let Some(checkpoint) = checkpoint_from_message(message) {
             transcript.push_str("Previous checkpoint: ");
             transcript.push_str(&checkpoint.summary);
