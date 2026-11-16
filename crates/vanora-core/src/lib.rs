@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::{fmt, str::FromStr};
 use tokio::sync::watch;
 
+use crate::subagent_runtime::BackgroundSubagentManager;
+
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -78,8 +80,8 @@ pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
 };
 pub use subagent_runtime::{
-    MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_TASKS, SubagentExecutionResult,
-    execute_subagent_invocation,
+    MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS, MAX_PARALLEL_SUBAGENTS,
+    MAX_SUBAGENT_TASKS, SubagentExecutionResult, execute_subagent_invocation,
 };
 pub use subagents::{AgentScope, SubagentDefinition, discover_agents};
 pub use todo::{TodoItem, TodoState, TodoStatus};
@@ -740,6 +742,7 @@ pub struct AgentSession {
     todos: TodoState,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
+    background_subagents: BackgroundSubagentManager,
     request_options: ProviderRequestOptions,
     queue: AgentQueueHandle,
 }
@@ -978,6 +981,7 @@ impl AgentSession {
             todos: TodoState::default(),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
+            background_subagents: BackgroundSubagentManager::new(),
             request_options: config.request_options,
             queue: AgentQueueHandle::new(),
         })
@@ -1033,6 +1037,12 @@ impl AgentSession {
         if self.queue.snapshot().running {
             anyhow::bail!("cannot create a new session while its agent is running");
         }
+        let active_background_tasks = self.background_subagents.active_count();
+        if active_background_tasks > 0 {
+            anyhow::bail!(
+                "cannot create a new session while {active_background_tasks} background subagent task(s) are active; cancel them and wait for a terminal status first"
+            );
+        }
 
         let new_persistence = if let Some(persistence) = &self.persistence {
             let (provider, api, model) = self.provider.history_identity();
@@ -1053,6 +1063,7 @@ impl AgentSession {
             None
         };
 
+        self.background_subagents.cancel_all();
         self.command_executor.reset_sessions();
         self.queue.clear_queue();
         self.messages.clear();
@@ -1291,6 +1302,7 @@ impl AgentSession {
                 todos,
                 session_allowed_tools,
                 subagent_config,
+                background_subagents,
                 request_options,
                 ..
             } = self;
@@ -1340,6 +1352,7 @@ impl AgentSession {
                     goal,
                     todos,
                     subagent_config,
+                    Some(&*background_subagents),
                     next_prompt.take(),
                     cancellation,
                     agent::SYSTEM_PROMPT,

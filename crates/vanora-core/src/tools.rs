@@ -23,7 +23,10 @@ use crate::{
     SubagentConfig, TodoState,
     model::{ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
-    subagent_runtime::execute_subagent_invocation,
+    subagent_runtime::{
+        BackgroundSubagentManager, BackgroundSubagentResult, BackgroundSubagentSnapshot,
+        BackgroundSubagentStatus, execute_subagent_invocation,
+    },
     subagents::{SubagentDefinition, discover_agents},
     tool_command::{
         ToolCommandExecutor, ToolCommandRequest, ToolCommandSessionSnapshot,
@@ -42,6 +45,7 @@ const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
+const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
 /// Result returned to the model after a built-in tool call.
@@ -51,6 +55,16 @@ pub(crate) struct ToolResult {
 }
 
 pub(crate) fn definitions() -> Vec<ToolSpec> {
+    let subagent_task = json!({
+        "type":"object",
+        "properties":{
+            "agent":{"type":"string"},
+            "task":{"type":"string"},
+            "cwd":{"type":"string"}
+        },
+        "required":["agent","task"],
+        "additionalProperties":false
+    });
     vec![
         ToolSpec {
             name: "read",
@@ -187,8 +201,33 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent",
-            description: "List configured subagents, or run one agent on a task, multiple agents in parallel, or a sequential chain. List agents first when their IDs are unknown. Project-defined agents require user confirmation before execution. Child agents use their definition's tools and instructions and cannot start further subagents.",
-            input_schema: json!({"type":"object","properties":{"action":{"type":"string","enum":["list"]},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"chain":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"}},"required":["agent","task"],"additionalProperties":false}},"agentScope":{"type":"string","enum":["user","project","both"]}},"oneOf":[{"required":["action"],"properties":{"action":{"const":"list"}}},{"required":["agent","task"],"not":{"required":["action"]}},{"required":["tasks"],"not":{"required":["action"]}},{"required":["chain"],"not":{"required":["action"]}}],"additionalProperties":false}),
+            description: "List configured subagents, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. A new session cannot start while tasks are running; cancel them and wait for a terminal status first. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.",
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["list","start","status","wait","cancel","result"]},
+                    "taskId":{"type":"string","minLength":1},
+                    "timeoutMs":{"type":"integer","minimum":0,"maximum":30000},
+                    "agent":{"type":"string"},
+                    "task":{"type":"string"},
+                    "cwd":{"type":"string"},
+                    "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "agentScope":{"type":"string","enum":["user","project","both"]}
+                },
+                "oneOf":[
+                    {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
+                    {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
+                ],
+                "additionalProperties":false
+            }),
             constrained_sampling: None,
         },
     ]
@@ -226,6 +265,7 @@ pub(crate) async fn execute(
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
 ) -> ToolResult {
@@ -268,6 +308,7 @@ pub(crate) async fn execute(
                 interaction,
                 session_allowed_tools,
                 subagent_config,
+                background_subagents,
                 cancellation,
             ))
             .await
@@ -353,7 +394,10 @@ fn is_side_effecting(call: &ToolCall) -> bool {
             call.input.get("action").and_then(Value::as_str),
             Some("read")
         ),
-        "subagent" => call.input.get("action").and_then(Value::as_str) != Some("list"),
+        "subagent" => !matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("list" | "status" | "wait" | "result")
+        ),
         _ => false,
     }
 }
@@ -400,13 +444,98 @@ async fn run_subagents(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
 ) -> Result<(String, bool)> {
-    if input.get("action").and_then(Value::as_str) == Some("list") {
-        return list_subagents(input, config);
+    let action = input.get("action").and_then(Value::as_str);
+    match action {
+        Some("list") => return list_subagents(input, config),
+        Some("status") => {
+            validate_background_control_input(input, "status")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.snapshot(background_task_id(input)?)?;
+            return Ok((format_background_snapshot(&snapshot, false), false));
+        }
+        Some("result") => {
+            validate_background_control_input(input, "result")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.snapshot(background_task_id(input)?)?;
+            let is_error = matches!(
+                snapshot.status,
+                BackgroundSubagentStatus::Failed | BackgroundSubagentStatus::Cancelled
+            );
+            return Ok((format_background_snapshot(&snapshot, true), is_error));
+        }
+        Some("cancel") => {
+            validate_background_control_input(input, "cancel")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.cancel(background_task_id(input)?)?;
+            let content = if snapshot.status == BackgroundSubagentStatus::Cancelling {
+                format!(
+                    "Cancellation requested for background subagent task {}.",
+                    snapshot.task_id
+                )
+            } else {
+                format_background_snapshot(&snapshot, false)
+            };
+            return Ok((content, false));
+        }
+        Some("wait") => {
+            validate_background_control_input(input, "wait")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let timeout_ms = input
+                .get("timeoutMs")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|value| *value <= MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
+                        .context("subagent wait timeoutMs must be an integer from 0 to 30000")
+                })
+                .transpose()?
+                .unwrap_or(MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64);
+            let snapshot = manager
+                .wait(
+                    background_task_id(input)?,
+                    cancellation,
+                    Some(Duration::from_millis(timeout_ms)),
+                )
+                .await?;
+            let Some(snapshot) = snapshot else {
+                let snapshot = manager.snapshot(background_task_id(input)?)?;
+                return Ok((
+                    format!(
+                        "Wait timed out; background subagent task {} is {}.",
+                        snapshot.task_id,
+                        snapshot.status.as_str()
+                    ),
+                    false,
+                ));
+            };
+            let is_error = matches!(
+                snapshot.status,
+                BackgroundSubagentStatus::Failed | BackgroundSubagentStatus::Cancelled
+            );
+            return Ok((format_background_snapshot(&snapshot, true), is_error));
+        }
+        Some("start") | None => {}
+        Some(other) => bail!("unknown subagent action {other:?}"),
     }
 
-    let parsed = parse_subagent_invocation(input)?;
+    let invocation_input = if action == Some("start") {
+        let mut invocation = input.clone();
+        invocation
+            .as_object_mut()
+            .context("subagent start input must be a JSON object")?
+            .remove("action");
+        invocation
+    } else {
+        input.clone()
+    };
+    let parsed = parse_subagent_invocation(&invocation_input)?;
     let definitions = discover_agents(
         &config.agent_user_dir,
         &config.agent_project_dir,
@@ -454,15 +583,130 @@ async fn run_subagents(
         .await?;
     }
 
-    let config = config.clone();
-    let root = root.to_path_buf();
-    let workspace = workspace.clone();
-    let command_executor = Arc::clone(command_executor);
-    let interaction = interaction.cloned();
-    let cancellation = cancellation.clone();
-    let is_chain = matches!(&parsed.invocation, SubagentInvocation::Chain(_));
+    let task_count = tasks.len();
+    if action == Some("start") {
+        let manager = background_subagents
+            .context("background subagent lifecycle is unavailable in this agent")?;
+        if cancellation.is_cancelled() {
+            bail!("background subagent start was cancelled before launch");
+        }
+        let invocation = parsed.invocation;
+        let config = config.clone();
+        let root = root.to_path_buf();
+        let workspace = workspace.clone();
+        let command_executor = Arc::clone(command_executor);
+        let task_id = manager.start(move |task_cancellation| async move {
+            let (output, is_error) = execute_subagent_work(
+                invocation,
+                definitions,
+                root,
+                workspace,
+                command_executor,
+                config,
+                permission_mode,
+                None,
+                task_cancellation,
+            )
+            .await?;
+            Ok(BackgroundSubagentResult {
+                output: limit_output(output),
+                is_error,
+            })
+        })?;
+        return Ok((
+            format!(
+                "Started background subagent task {task_id} ({task_count} task(s)). Use action `status`, `wait`, `cancel`, or `result` with taskId `{task_id}` to manage it."
+            ),
+            false,
+        ));
+    }
+
+    let (output, any_error) = execute_subagent_work(
+        parsed.invocation,
+        definitions,
+        root.to_path_buf(),
+        workspace.clone(),
+        Arc::clone(command_executor),
+        config.clone(),
+        permission_mode,
+        interaction.cloned(),
+        cancellation.clone(),
+    )
+    .await?;
+    Ok((output, any_error))
+}
+
+fn validate_background_control_input(input: &Value, action: &str) -> Result<()> {
+    let object = input
+        .as_object()
+        .context("subagent lifecycle input must be a JSON object")?;
+    let allowed_fields: &[&str] = if action == "wait" {
+        &["action", "taskId", "timeoutMs"]
+    } else {
+        &["action", "taskId"]
+    };
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed_fields.contains(&field.as_str()))
+    {
+        bail!("unknown subagent {action} field {field:?}");
+    }
+    if object.get("action").and_then(Value::as_str) != Some(action) {
+        bail!("subagent lifecycle action must be {action:?}");
+    }
+    background_task_id(input)?;
+    if let Some(value) = object.get("timeoutMs")
+        && action == "wait"
+        && value
+            .as_u64()
+            .is_none_or(|value| value > MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
+    {
+        bail!("subagent wait timeoutMs must be an integer from 0 to 30000");
+    }
+    Ok(())
+}
+
+fn background_task_id(input: &Value) -> Result<&str> {
+    input
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|task_id| !task_id.trim().is_empty())
+        .context("subagent lifecycle action requires a non-empty taskId")
+}
+
+fn format_background_snapshot(
+    snapshot: &BackgroundSubagentSnapshot,
+    include_output: bool,
+) -> String {
+    let mut output = format!(
+        "Background subagent task {} is {}.",
+        snapshot.task_id,
+        snapshot.status.as_str()
+    );
+    if let Some(error) = &snapshot.error {
+        output.push_str(&format!("\nError: {error}"));
+    }
+    if include_output && let Some(result) = &snapshot.output {
+        output.push_str("\n\n");
+        output.push_str(result);
+    }
+    output
+}
+
+async fn execute_subagent_work(
+    invocation: SubagentInvocation,
+    definitions: BTreeMap<String, SubagentDefinition>,
+    root: PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    config: SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    cancellation: CancellationToken,
+) -> Result<(String, bool)> {
+    let is_chain = matches!(&invocation, SubagentInvocation::Chain(_));
     let chain_failed = Arc::new(AtomicBool::new(false));
-    let results = execute_subagent_invocation(&parsed.invocation, |task| {
+    let results = execute_subagent_invocation(&invocation, |task| {
         let definition = definitions.get(&task.agent).cloned();
         let config = config.clone();
         let root = root.clone();
@@ -705,6 +949,7 @@ async fn run_one_subagent(
         &mut child_goal,
         &mut child_todos,
         config,
+        None,
         task.task,
         cancellation,
         &system_prompt,
