@@ -14,10 +14,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, MistralPromptMode, MistralReasoningEffort, ProviderCallContext,
-    ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderUsage,
-    StandardUserAgent, ThinkingLevel, UserAgentMode,
+    CacheRetention, ClientAttribution, ClientIdentity, MistralPromptMode, MistralReasoningEffort,
+    ProviderCallContext, ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest,
+    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderResponseBody,
+    ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
     model::{Completion, Message, ToolCall, ToolSpec, parse_tool_call_arguments},
     model_catalog::{ModelRecord, find_model},
 };
@@ -219,6 +219,7 @@ impl MistralProvider {
         let endpoint = mistral_endpoint(&self.base_url)?;
         let (headers, wire_headers) = mistral_request_headers(
             model_record.as_ref(),
+            &self.base_url,
             api_key,
             options.identity.as_ref(),
             options.headers.as_ref(),
@@ -744,6 +745,7 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
 
 fn mistral_request_headers(
     model: Option<&ModelRecord>,
+    base_url: &str,
     api_key: &str,
     identity: Option<&ClientIdentity>,
     overrides: Option<&ProviderHeaders>,
@@ -754,6 +756,18 @@ fn mistral_request_headers(
     insert_mistral_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
     insert_mistral_header(&mut headers, "content-type", "application/json")?;
     insert_mistral_header(&mut headers, "user-agent", &mistral_user_agent(identity))?;
+    if let Some(attribution) = identity.and_then(|identity| identity.attribution.as_ref()) {
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        if base_url.contains("openrouter.ai") {
+            insert_mistral_attribution_headers(&mut headers, attribution, "openrouter")?;
+        } else if host.as_deref() == Some("integrate.api.nvidia.com") {
+            insert_mistral_attribution_headers(&mut headers, attribution, "nvidia")?;
+        } else if host.as_deref() == Some("opencode.ai") {
+            insert_mistral_attribution_headers(&mut headers, attribution, "opencode")?;
+        }
+    }
 
     if let Some(model) = model {
         for (name, value) in &model.headers {
@@ -798,6 +812,39 @@ fn mistral_request_headers(
         })
         .collect();
     Ok((headers, wire_headers))
+}
+
+fn insert_mistral_attribution_headers(
+    headers: &mut HeaderMap,
+    attribution: &ClientAttribution,
+    target: &str,
+) -> Result<()> {
+    match target {
+        "openrouter" => {
+            insert_mistral_header(headers, "HTTP-Referer", &attribution.url)?;
+            insert_mistral_header(headers, "X-OpenRouter-Title", &attribution.name)?;
+            if let Some(categories) = attribution
+                .categories
+                .as_ref()
+                .filter(|categories| !categories.is_empty())
+            {
+                insert_mistral_header(headers, "X-OpenRouter-Categories", &categories.join(","))?;
+            }
+        }
+        "nvidia" => {
+            let mut chars = attribution.name.chars();
+            let origin = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            insert_mistral_header(headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
+        }
+        "opencode" => {
+            insert_mistral_header(headers, "x-opencode-client", &attribution.name)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn insert_mistral_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
