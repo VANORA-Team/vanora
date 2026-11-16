@@ -1,17 +1,13 @@
 # Vanora server mode
 
-`vanora serve` runs headless `AgentSession` workers in a long-lived process.
-The current `serve` command exposes them over local HTTP and WebSocket: clients
-send the existing `vanora-protocol` RPC records and receive RPC responses,
-interaction requests, and agent events over one WebSocket connection.
+`vanora serve` runs persistent, headless `AgentSession` workers in one long-lived
+process. The CLI exposes them through local HTTP and WebSocket routes. A
+WebSocket carries `vanora-protocol` RPC records, interaction requests and
+replies, and runtime events.
 
-Server mode does not inherently require HTTP. HTTP/WebSocket is the transport
-implemented by the current `vanora serve` command. The session manager and
-handles do not expose HTTP types, so another transport can attach to them; the
-`vanora-server` crate currently packages that manager with its Axum adapter.
-The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for a
-single agent process. It is useful for process-based clients, but it is not a
-second transport for the long-lived multi-session server.
+This describes the server transport currently implemented by `vanora serve`.
+The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
+agent process; it is not a second transport for the multi-session server.
 
 ## Start the server
 
@@ -21,74 +17,171 @@ Choose a provider and model, then run:
 VANORA_PROVIDER=anthropic vanora serve --model <model-id> --tool-dir .
 ```
 
-If `VANORA_SERVER_TOKEN` is set, it must contain at least 32 visible ASCII
-characters. Otherwise the server generates a random token and prints it once to
-stderr. Send it as `Authorization: Bearer <token>` on authenticated requests.
+`--listen` defaults to `127.0.0.1:7717`. It accepts a numeric loopback socket
+address; non-loopback addresses are rejected both by the CLI and by the server
+library. The server rejects WebSocket upgrades carrying an `Origin` header and
+requires the `vanora.v2` WebSocket subprotocol.
 
-The default listener is `127.0.0.1:7717`. `--listen` accepts another numeric
-loopback address; non-loopback listeners are rejected. To continue a saved
-session, pass `--session <session-id>`. Without it, startup creates a new
-persistent session and prints its ID.
+Set `VANORA_SERVER_TOKEN` to choose the owner bearer token. It must contain at
+least 32 visible ASCII characters. If it is unset, the server generates a
+random token and prints it once to stderr. Send the token as
+`Authorization: Bearer <token>` on owner-authenticated requests.
 
-## HTTP endpoints
+Pass `--session <session-id>` to resume that persisted session when the server
+starts. Without it, startup creates a new persistent session. In either case,
+the startup session ID is printed to stderr. Other saved sessions are resumed
+lazily when first opened through their WebSocket route. New sessions use the
+provider, model, tool directory, and other runtime configuration supplied at
+server startup.
 
-| Method | Path | Authentication | Purpose |
+Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
+are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
+hashes rather than bearer tokens.
+
+## HTTP API
+
+All protected requests use the `Authorization: Bearer <token>` header. The
+server supports the owner token and session grant tokens; permissions differ
+by route.
+
+| Method | Path | Access | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/v2/health` | none | Return health and protocol version. |
-| `GET` | `/v2/sessions` | bearer token | List persisted sessions in the project store. |
-| `POST` | `/v2/sessions` | bearer token | Create a persisted session using the server's startup configuration. |
-| `POST` | `/v2/sessions/{session_id}/fork` | bearer token | Create an independent session copied through a selected entry. |
-| `GET` | `/v2/sessions/{session_id}/ws` | bearer token | Upgrade to the session RPC/event stream. |
+| `GET` | `/v2/health` | Public | Return status and numeric protocol version. |
+| `GET` | `/v2/access` | Owner or grant | Identify the authenticated principal and, for a grant, its session and permission. |
+| `GET` | `/v2/sessions` | Owner or grant | List persisted session IDs; a grant sees only its granted session. |
+| `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
+| `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
+| `GET` | `/v2/sessions/{session_id}/grants` | Owner | List active grants for a session. |
+| `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant for a session. |
+| `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
+| `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
 
-`GET /v2/sessions` returns `{ "protocolVersion": "...", "sessions": ["..."] }`.
-`POST /v2/sessions` returns `{ "protocolVersion": "...", "sessionId": "..." }`.
-Workers for saved sessions are resumed lazily when a client connects to their
-WebSocket route. New sessions inherit the provider, model, and tool
-configuration supplied when the server starts.
+Responses include `protocolVersion: 2`. `GET /v2/access` returns
+`principal: {"kind":"owner"}` for the owner or a grant principal containing
+`grantId`, `sessionId`, and `permission`. `GET /v2/sessions` returns a
+`sessions` array. A grant token is bound to one session, so its session list
+contains only that session while the grant is active.
 
-`POST /v2/sessions/{session_id}/fork` accepts `{"entryId":"...","position":"before"}`
-or `{"entryId":"...","position":"at"}`. `before` is for a user message
-and starts the new session at its parent; `at` copies through the selected
-entry. Omitting `entryId` copies the current active branch through its leaf.
-The response includes the new `sessionId`; connect to that session's WebSocket
-route to continue it. The source session is unchanged, and copied entries get
-new IDs so both session trees can evolve independently.
+Create a grant with a JSON body such as `{"permission":"view"}` or
+`{"permission":"full"}`. The response includes its `grantId`, `sessionId`,
+permission, timestamps, and `bearerToken`. The bearer token is returned only at
+creation; it cannot be recovered from the grants database. `GET` on the grants
+route returns active grant metadata without bearer tokens. Revoke using the
+grant ID; revoking an unknown or already-revoked grant returns `404`.
 
-The WebSocket upgrade must request the `vanora.v2` subprotocol. Requests with an
-`Origin` header are rejected. Each WebSocket text frame carries one JSON
-`RpcInputRecord`; each text frame from the server carries one
-`RpcOutputRecord`. Binary frames receive a parse failure response. RPC commands
-use the schemas in `vanora-protocol`; clients should subscribe before sending a
-prompt so they receive its lifecycle events and any ask/permission requests.
-The prompt acknowledgement and its lifecycle events use independent response
-and event paths, so clients must allow them to interleave.
+Grant revocation is enforced on each incoming WebSocket RPC. An established
+grant connection is also closed when revocation is observed; the server checks
+the stored grant periodically as a fallback. Work already accepted by a
+session worker may finish, but the revoked token cannot submit another RPC or
+reconnect.
 
-Commands already accepted by the session worker continue if their WebSocket
-disconnects. Pending ask and permission requests remain attached to the session
-and are replayed when a client reconnects to that session. Other earlier events
-are not replayed as live events. Clients can reconstruct persisted history after
-connecting with the read-only `get_messages`, `get_fork_messages`, `get_entries`,
-and `get_tree` RPC commands. `get_messages` returns the active conversation branch;
-`get_fork_messages` lists non-empty persisted user messages with their entry IDs;
-`get_entries` returns all persisted tree entries, optionally after a `since`
-entry ID; `get_tree` returns the complete parent-linked entry tree and active
+## `view` and `full` access
+
+The owner token can access all persisted sessions and all owner-only HTTP
+operations. A session grant is a bearer capability for one session, not a user
+account.
+
+| Capability | Owner | `view` grant | `full` grant |
+| --- | --- | --- | --- |
+| Read session state and history | Yes | Yes | Yes |
+| Prompt, steer, queue follow-up, abort, clear queue | Yes | No | Yes |
+| Answer `ask` questions or tool permission requests | Yes | No | Yes |
+| Create or list grants; create sessions; fork over HTTP | Yes | No | No |
+| Switch to a new session; fork or clone over WebSocket | Yes | No | No |
+
+The read-only RPC commands are `get_state`, `get_messages`,
+`get_fork_messages`, `get_entries`, `get_tree`, and `get_last_assistant_text`.
+Both grant types may use these commands. `full` also allows the normal session
+control commands and interaction replies, but it does not allow a grant holder
+to create grants or change which session the connection is attached to.
+
+## Forking sessions
+
+The owner HTTP fork endpoint accepts an optional `entryId` and `position`:
+
+```json
+{"entryId":"<entry-id>","position":"before"}
+```
+
+`before` is the default when `entryId` is present and only accepts a user
+message; the new branch ends at that message's parent. `at` copies through the
+selected entry. Omitting `entryId` copies the active branch through its leaf.
+The response includes `sourceSessionId` and the new `sessionId`; a `before`
+fork may also return the selected user text and images. The source session is
+unchanged, and copied entries receive new IDs. Connect to the returned
+session's WebSocket route to continue on the new branch.
+
+The WebSocket `fork` command forks before the selected user `entryId`, while
+`clone` copies the current active branch through its leaf. Both return a new
+`sessionId` in the RPC response. They leave the current connection attached to
+its original session; connect to the returned session separately to continue
+there.
+
+## WebSocket protocol
+
+Each WebSocket text frame carries one JSON RPC input record and each server
+text frame carries one RPC output record. Messages are limited to 1 MiB.
+Binary frames receive a parse failure response. RPC requests and events use
+independent paths and may interleave, so clients should begin reading before
+sending a prompt and correlate command responses by their optional `id`.
+A successful `prompt` response reports that the prompt was accepted; it does
+not indicate that the run has completed.
+
+The command records are:
+
+- `prompt`, `steer`, `follow_up`, `abort`, and `clear_queue` for running and
+  controlling work;
+- `new_session` for replacing the session attached to this connection;
+- `fork` and `clone` for creating a separate branch session;
+- `get_state`, `get_messages`, `get_fork_messages`, `get_entries`, `get_tree`,
+  and `get_last_assistant_text` for reading session state.
+
+`new_session` first aborts current work and clears queued input, then creates a
+new empty persistent session. Its optional `parentSession` value is recorded in
+the new session metadata. On success, the same WebSocket is rebound to the new
+session and the response data contains its `sessionId`; subsequent commands
+and events on that connection refer to the new session. This command is
+available to the owner connection, not session grants.
+
+Alongside command responses, clients may receive runtime lifecycle/output
+events (`agent_start`, `turn_start`, `text_delta`, `tool_call_start`,
+`tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, and `agent_end`)
+and a `session_settled` event after the prompt and accepted queued work finish.
+The `agent_end` event marks the end of one agent pass; use `session_settled` to
+detect that the queue is idle.
+
+Core `ask` and tool permission requests arrive as `interaction_request` records
+with a numeric ID and either `question` or `permission` kind. Reply with an
+`interaction_response` input record using that ID and the corresponding
+`answer` or `permission` response. The server emits `interaction_resolved`
+when the request is answered or closed. A `view` grant receives request
+notifications but cannot send interaction responses; a `full` grant can.
+
+## Reconnect and resynchronization
+
+Disconnecting a WebSocket does not stop work already accepted by its session
+worker. Reconnect to the same session route with a still-valid owner or grant
+token. Pending `ask` and permission requests are replayed to the next
+subscriber. Earlier lifecycle and output events are not replayed.
+
+The per-session event stream retains up to 256 recent records for subscribers.
+If a subscriber falls behind, the server emits `server_resync_required` with
+the session ID and `droppedEvents` count. There is no cursor for replaying
+transient events.
+Clients can rebuild persisted state with `get_tree`, or fetch persisted
+entries after a known entry ID with `get_entries` (`since` is exclusive).
+`get_messages` reads the active conversation branch, `get_fork_messages`
+returns non-empty user entries with entry IDs, `get_entries` returns entries
+in append order, and `get_tree` returns the parent-linked entry tree and active
 leaf.
-The WebSocket RPC `fork` and `clone` commands create a separate session and
-return its `sessionId`; connect to that session to continue the copied branch.
-The source worker remains attached to the original session.
-
-When a client falls behind the bounded event buffer, the server emits a
-`server_resync_required` event with the number of skipped records. The current
-protocol has no cursor for transient lifecycle events, so clients must mark
-their live event view stale. Persisted transcript state can be rebuilt with
-`get_tree` or incrementally fetched with `get_entries`; transient events that
-were never persisted cannot be replayed. Read-only history and state queries
-can run while the agent is active and reflect the latest saved entries.
+These queries expose persisted state; transient events that were not stored in
+the session history cannot be recovered after a disconnect or resync.
 
 ## Current boundary
 
-This is the owner-only local server slice. All routes except health require the
-single owner bearer token, and listeners remain loopback-only. It does not yet
-provide guest accounts, `view` or `full` sharing grants, per-user identities,
-or remote network access. Multiple sessions in one process are not multiple
-users: they share one server configuration and one owner credential.
+The implemented `serve` listener is loopback-only and exposes HTTP plus
+WebSocket. It does not expose a remote network listener, app transport, or
+relay transport. Multiple sessions can run in one server process, but they
+share the server's startup configuration and owner credential; session grants
+provide per-session `view` or `full` bearer access without creating user
+accounts.
