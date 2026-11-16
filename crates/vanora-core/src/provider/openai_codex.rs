@@ -885,6 +885,9 @@ impl OpenAiCodexResponsesProvider {
                     return Err(anyhow::Error::new(error));
                 }
                 accumulator.consume(payload, on_text)?;
+                if accumulator.saw_terminal_response {
+                    break;
+                }
             }
             return accumulator.finish();
         }
