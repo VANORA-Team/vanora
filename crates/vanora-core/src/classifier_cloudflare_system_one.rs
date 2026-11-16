@@ -155,7 +155,11 @@ async fn classify_request(
                 };
                 let retry_after = retry_after(&response.headers);
                 let retry_override = response.headers.get("x-should-retry").map(String::as_str);
-                let body_text = error.body.as_deref().unwrap_or_default().trim();
+                let body_text = error
+                    .body
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_matches(is_js_trim_character);
                 let message = format_http_error(status, body_text);
                 if retry_index >= max_retries || !is_retryable(status, retry_override) {
                     return Err(ClassifierError::new(message));
@@ -802,6 +806,10 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
     } else {
         format!("{LABEL} error ({}): {body}", status.as_u16())
     }
+}
+
+fn is_js_trim_character(character: char) -> bool {
+    character.is_whitespace() || character == '\u{feff}'
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
