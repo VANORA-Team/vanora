@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     extract::{
-        Path, State,
+        Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -40,6 +40,7 @@ use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc, oneshot},
 };
+use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, EntryId, ImageContent, InteractionClient,
     InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
@@ -53,15 +54,19 @@ use vanora_protocol::{
     GetMessagesResult, GetTreeResult, InteractionKind as ProtocolInteractionKind,
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
     InteractionResolvedType, InteractionResponseMessage, PROTOCOL_VERSION, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcResponse, RpcSessionState, StreamingBehavior,
+    RpcInputRecord, RpcOutputRecord, RpcResponse, RpcSessionState, SessionEventEnvelope,
+    SessionEventType, StreamingBehavior,
 };
 
 const EVENT_CAPACITY: usize = 256;
+const EVENT_JOURNAL_CAPACITY: usize = 256;
+const EVENT_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
 const COMMAND_CAPACITY: usize = 128;
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 1024 * 1024;
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v2";
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
@@ -80,8 +85,45 @@ struct PendingInteraction {
 
 struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
-    events: broadcast::Sender<RpcOutputRecord>,
+    events: SessionEventHub,
     pending: PendingInteractionRouter,
+}
+
+#[derive(Clone)]
+struct SessionEventHub {
+    events: broadcast::Sender<PublishedSessionEvent>,
+    journal: Arc<Mutex<EventJournal>>,
+}
+
+/// One session event with an optional replay cursor.
+#[derive(Clone)]
+struct PublishedSessionEvent {
+    /// Session-local cursor for replayable agent events. Interaction records
+    /// use `None` because their active state is replayed from the pending set.
+    cursor: Option<u64>,
+    replayed: bool,
+    /// The protocol record delivered to the subscriber.
+    record: RpcOutputRecord,
+}
+
+#[derive(Default)]
+struct EventJournal {
+    cursor: u64,
+    bytes: usize,
+    events: VecDeque<JournaledEvent>,
+}
+
+struct JournaledEvent {
+    cursor: u64,
+    bytes: usize,
+    record: RpcOutputRecord,
+}
+
+struct EventJournalSnapshot {
+    receiver: broadcast::Receiver<PublishedSessionEvent>,
+    events: VecDeque<PublishedSessionEvent>,
+    cursor: u64,
+    gap: bool,
 }
 
 struct WorkerRequest {
@@ -106,7 +148,7 @@ impl SessionSupervisor {
             .session_id()
             .context("server sessions must be persisted")?;
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
-        let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
+        let event_tx = SessionEventHub::new();
         let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
             PendingInteractionState::default(),
         ))));
@@ -149,6 +191,109 @@ impl SessionSupervisor {
     /// Return IDs of sessions that currently have an in-process worker.
     pub fn session_ids(&self) -> Vec<SessionId> {
         read_lock(&self.sessions).keys().copied().collect()
+    }
+}
+
+impl SessionEventHub {
+    fn new() -> Self {
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Self {
+            events,
+            journal: Arc::new(Mutex::new(EventJournal::default())),
+        }
+    }
+
+    fn publish(&self, record: RpcOutputRecord) -> Result<()> {
+        if let RpcOutputRecord::Event(event) = &record {
+            let record_bytes = serde_json::to_vec(event).context("serialize server event")?;
+            let mut journal = mutex_lock(&self.journal);
+            journal.cursor = journal
+                .cursor
+                .checked_add(1)
+                .context("server event cursor exhausted")?;
+            let cursor = journal.cursor;
+            if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+                while journal.events.len() >= EVENT_JOURNAL_CAPACITY
+                    || journal.bytes + record_bytes.len() > EVENT_JOURNAL_MAX_BYTES
+                {
+                    let Some(expired) = journal.events.pop_front() else {
+                        break;
+                    };
+                    journal.bytes = journal.bytes.saturating_sub(expired.bytes);
+                }
+                journal.bytes += record_bytes.len();
+                journal.events.push_back(JournaledEvent {
+                    cursor,
+                    bytes: record_bytes.len(),
+                    record: record.clone(),
+                });
+            }
+            let published_record = if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+                record
+            } else {
+                RpcOutputRecord::Event(json!({ "type": "server_resync_required" }))
+            };
+            let _ = self.events.send(PublishedSessionEvent {
+                cursor: Some(cursor),
+                replayed: false,
+                record: published_record,
+            });
+            return Ok(());
+        }
+
+        let _ = self.events.send(PublishedSessionEvent {
+            cursor: None,
+            replayed: false,
+            record,
+        });
+        Ok(())
+    }
+
+    fn snapshot(&self, after: Option<u64>) -> EventJournalSnapshot {
+        let journal = mutex_lock(&self.journal);
+        // The sender serializes journal append and broadcast while holding the
+        // same lock. Subscribing before releasing it makes the replay/live
+        // boundary gap-free.
+        let receiver = self.events.subscribe();
+        let cursor = journal.cursor;
+        let after = after.unwrap_or(cursor);
+        let mut gap = after > cursor;
+        let mut expected = after.checked_add(1);
+        let mut events = VecDeque::new();
+        if !gap && after < cursor {
+            for event in journal.events.iter().filter(|event| event.cursor > after) {
+                if expected != Some(event.cursor) {
+                    gap = true;
+                    break;
+                }
+                events.push_back(PublishedSessionEvent {
+                    cursor: Some(event.cursor),
+                    replayed: true,
+                    record: event.record.clone(),
+                });
+                expected = event.cursor.checked_add(1);
+            }
+            if expected != cursor.checked_add(1) {
+                gap = true;
+            }
+        }
+        if gap {
+            events.clear();
+        }
+        EventJournalSnapshot {
+            receiver,
+            events,
+            cursor,
+            gap,
+        }
+    }
+}
+
+fn cursor_control_event(cursor: u64, event_type: &'static str) -> PublishedSessionEvent {
+    PublishedSessionEvent {
+        cursor: Some(cursor),
+        replayed: false,
+        record: RpcOutputRecord::Event(json!({ "type": event_type })),
     }
 }
 
@@ -403,14 +548,15 @@ impl std::error::Error for SessionAccessError {
 pub struct SessionHandle {
     session_id: SessionId,
     commands: mpsc::Sender<WorkerRequest>,
-    events: broadcast::Sender<RpcOutputRecord>,
+    events: SessionEventHub,
     pending: PendingInteractionRouter,
 }
 
-/// Ordered event subscription with pending interactions replayed first.
+/// Ordered event subscription with pending interactions and an initial replay.
 pub struct SessionSubscription {
-    pending: VecDeque<RpcOutputRecord>,
-    receiver: broadcast::Receiver<RpcOutputRecord>,
+    pending: VecDeque<PublishedSessionEvent>,
+    receiver: broadcast::Receiver<PublishedSessionEvent>,
+    base_cursor: u64,
 }
 
 impl SessionSubscription {
@@ -418,13 +564,21 @@ impl SessionSubscription {
     pub async fn recv(
         &mut self,
     ) -> std::result::Result<RpcOutputRecord, broadcast::error::RecvError> {
+        self.recv_published().await.map(|event| event.record)
+    }
+
+    async fn recv_published(
+        &mut self,
+    ) -> std::result::Result<PublishedSessionEvent, broadcast::error::RecvError> {
         if let Some(record) = self.pending.pop_front() {
             return Ok(record);
         }
         self.receiver.recv().await
     }
 
-    fn try_recv(&mut self) -> std::result::Result<RpcOutputRecord, broadcast::error::TryRecvError> {
+    fn try_recv_published(
+        &mut self,
+    ) -> std::result::Result<PublishedSessionEvent, broadcast::error::TryRecvError> {
         if let Some(record) = self.pending.pop_front() {
             return Ok(record);
         }
@@ -438,24 +592,56 @@ impl SessionHandle {
         self.session_id
     }
 
-    /// Subscribe to agent and interaction events for this session.
-    ///
-    /// A receiver that falls behind the bounded event buffer gets Tokio's
-    /// `Lagged` error and must resynchronize from session state.
+    /// Subscribe to live agent and interaction events for this session.
     pub fn subscribe(&self) -> SessionSubscription {
+        self.subscribe_with_cursor(None, false)
+    }
+
+    /// Subscribe at a session-local cursor, replaying retained events before
+    /// live delivery and emitting a resync control when the cursor has a gap.
+    fn subscribe_from(&self, after: Option<u64>) -> SessionSubscription {
+        self.subscribe_with_cursor(after, true)
+    }
+
+    fn subscribe_with_cursor(
+        &self,
+        after: Option<u64>,
+        include_cursor_controls: bool,
+    ) -> SessionSubscription {
         // Interaction creation sends its event while holding this same lock.
         // Taking the receiver before releasing it makes replay and live delivery
         // gap-free without delivering the same pending request twice.
         let _router_guard = read_lock(&self.pending);
         let pending_state = Arc::clone(&_router_guard);
         let pending = mutex_lock(&pending_state);
-        let receiver = self.events.subscribe();
-        let pending = pending
+        let mut replay = self.events.snapshot(after);
+        let pending_records = pending
             .requests
             .values()
-            .map(|pending| RpcOutputRecord::InteractionRequest(pending.record.clone()))
+            .map(|pending| PublishedSessionEvent {
+                cursor: None,
+                replayed: false,
+                record: RpcOutputRecord::InteractionRequest(pending.record.clone()),
+            })
             .collect();
-        SessionSubscription { pending, receiver }
+        let mut records: VecDeque<_> = pending_records;
+        if include_cursor_controls && replay.gap {
+            records.push_back(cursor_control_event(
+                replay.cursor,
+                "server_resync_required",
+            ));
+        } else if include_cursor_controls {
+            records.append(&mut replay.events);
+            records.push_back(cursor_control_event(
+                replay.cursor,
+                "server_event_stream_ready",
+            ));
+        }
+        SessionSubscription {
+            pending: records,
+            receiver: replay.receiver,
+            base_cursor: replay.cursor,
+        }
     }
 
     /// Submit one RPC input record to the session worker.
@@ -489,6 +675,12 @@ struct ServerState {
     grant_revocations: broadcast::Sender<SessionGrantId>,
 }
 
+#[derive(Default, Deserialize)]
+struct SessionWebSocketQuery {
+    #[serde(default)]
+    after: Option<u64>,
+}
+
 enum AuthenticatedPrincipal {
     Owner,
     Grant {
@@ -502,7 +694,7 @@ enum AuthenticatedPrincipal {
 /// The listener is required to be loopback-only until a remote transport has
 /// an explicit TLS or trusted-proxy boundary and principal-based authorization.
 /// Every session route requires the configured bearer token. Browser-origin
-/// WebSocket upgrades are rejected; native clients negotiate `vanora.v2`.
+/// WebSocket upgrades are rejected; native clients negotiate `vanora.v3`.
 pub async fn serve(
     listener: TcpListener,
     sessions: SessionManager,
@@ -996,6 +1188,7 @@ fn ensure_session_exists(
 async fn session_websocket(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
+    Query(resume): Query<SessionWebSocketQuery>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -1043,7 +1236,15 @@ async fn session_websocket(
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
         .protocols([WEBSOCKET_SUBPROTOCOL])
         .on_upgrade(move |socket| {
-            websocket_connection(socket, session, sessions, grants, principal, revocations)
+            websocket_connection(
+                socket,
+                session,
+                sessions,
+                grants,
+                principal,
+                revocations,
+                resume.after,
+            )
         }))
 }
 
@@ -1208,6 +1409,86 @@ enum SubscriptionSwitch {
     },
 }
 
+enum DrainSubscriptionResult {
+    CaughtUp,
+    Lagged,
+    Closed,
+}
+
+async fn send_published_event(
+    sender: &mpsc::Sender<SocketOutput>,
+    session_id: SessionId,
+    event: PublishedSessionEvent,
+    last_cursor: &mut Option<u64>,
+) -> bool {
+    let record = match (event.cursor, event.replayed, event.record) {
+        (Some(cursor), replayed, RpcOutputRecord::Event(event)) => {
+            *last_cursor = Some(cursor);
+            RpcOutputRecord::SessionEvent(SessionEventEnvelope {
+                event_type: SessionEventType::Event,
+                session_id: session_id.to_string(),
+                cursor,
+                replayed,
+                event,
+            })
+        }
+        (cursor, _, record) => {
+            if let Some(cursor) = cursor {
+                *last_cursor = Some(cursor);
+            }
+            record
+        }
+    };
+    sender
+        .send(SocketOutput::SessionEvent { session_id, record })
+        .await
+        .is_ok()
+}
+
+async fn drain_subscription_pending(
+    sender: &mpsc::Sender<SocketOutput>,
+    session_id: SessionId,
+    subscription: &mut SessionSubscription,
+    last_cursor: &mut Option<u64>,
+) -> DrainSubscriptionResult {
+    loop {
+        match subscription.try_recv_published() {
+            Ok(event) => {
+                if !send_published_event(sender, session_id, event, last_cursor).await {
+                    return DrainSubscriptionResult::Closed;
+                }
+            }
+            Err(broadcast::error::TryRecvError::Empty) => {
+                return DrainSubscriptionResult::CaughtUp;
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                return DrainSubscriptionResult::Lagged;
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                return DrainSubscriptionResult::Closed;
+            }
+        }
+    }
+}
+
+async fn recover_event_subscription(
+    sender: &mpsc::Sender<SocketOutput>,
+    session: &SessionHandle,
+    subscription: &mut SessionSubscription,
+    last_cursor: &mut Option<u64>,
+) -> bool {
+    loop {
+        *subscription = session.subscribe_from(*last_cursor);
+        match drain_subscription_pending(sender, session.session_id(), subscription, last_cursor)
+            .await
+        {
+            DrainSubscriptionResult::CaughtUp => return true,
+            DrainSubscriptionResult::Lagged => continue,
+            DrainSubscriptionResult::Closed => return false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RpcAccess {
     Allowed,
@@ -1222,6 +1503,7 @@ async fn websocket_connection(
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
     mut revocations: broadcast::Receiver<SessionGrantId>,
+    resume_after: Option<u64>,
 ) {
     let attached_session_id = session.session_id();
     let grant_id = match &principal {
@@ -1229,14 +1511,17 @@ async fn websocket_connection(
         AuthenticatedPrincipal::Owner => None,
     };
     let connection_revoked = Arc::new(AtomicBool::new(false));
-    let mut subscription = session.subscribe();
+    let mut subscription = session.subscribe_from(resume_after);
+    let initial_cursor = subscription.base_cursor;
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
     let (subscription_switches, mut subscription_switch_receiver) = mpsc::channel(1);
     let event_sender = outbound.clone();
     let mut event_session_id = session.session_id();
+    let mut event_session = session.clone();
     let event_task = tokio::spawn(async move {
         let mut prepared_session = None;
         let mut paused = false;
+        let mut last_event_cursor = Some(resume_after.unwrap_or(initial_cursor));
         loop {
             tokio::select! {
                 biased;
@@ -1247,30 +1532,24 @@ async fn websocket_connection(
                     match switch {
                         SubscriptionSwitch::Prepare { session, acknowledged } => {
                             loop {
-                                match subscription.try_recv() {
-                                    Ok(record) => {
-                                        if event_sender.send(SocketOutput::SessionEvent {
-                                            session_id: event_session_id,
-                                            record,
-                                        }).await.is_err() {
+                                match drain_subscription_pending(
+                                    &event_sender,
+                                    event_session_id,
+                                    &mut subscription,
+                                    &mut last_event_cursor,
+                                ).await {
+                                    DrainSubscriptionResult::CaughtUp => break,
+                                    DrainSubscriptionResult::Lagged => {
+                                        if !recover_event_subscription(
+                                            &event_sender,
+                                            &event_session,
+                                            &mut subscription,
+                                            &mut last_event_cursor,
+                                        ).await {
                                             return;
                                         }
                                     }
-                                    Err(broadcast::error::TryRecvError::Lagged(dropped_events)) => {
-                                        let notice = RpcOutputRecord::Event(json!({
-                                            "type": "server_resync_required",
-                                            "sessionId": event_session_id.to_string(),
-                                            "droppedEvents": dropped_events,
-                                        }));
-                                        if event_sender.send(SocketOutput::SessionEvent {
-                                            session_id: event_session_id,
-                                            record: notice,
-                                        }).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(broadcast::error::TryRecvError::Empty)
-                                    | Err(broadcast::error::TryRecvError::Closed) => break,
+                                    DrainSubscriptionResult::Closed => return,
                                 }
                             }
                             prepared_session = Some(session);
@@ -1280,33 +1559,34 @@ async fn websocket_connection(
                         SubscriptionSwitch::Activate { acknowledged } => {
                             if let Some(session) = prepared_session.take() {
                                 event_session_id = session.session_id();
-                                subscription = session.subscribe();
+                                event_session = session;
+                                subscription = event_session.subscribe_from(None);
+                                last_event_cursor = Some(subscription.base_cursor);
                             }
                             paused = false;
                             let _ = acknowledged.send(());
                         }
                     }
                 }
-                event = subscription.recv(), if !paused => {
+                event = subscription.recv_published(), if !paused => {
                     match event {
-                        Ok(record) => {
-                            if event_sender.send(SocketOutput::SessionEvent {
-                                session_id: event_session_id,
-                                record,
-                            }).await.is_err() {
+                        Ok(event) => {
+                            if !send_published_event(
+                                &event_sender,
+                                event_session_id,
+                                event,
+                                &mut last_event_cursor,
+                            ).await {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(dropped_events)) => {
-                            let notice = RpcOutputRecord::Event(json!({
-                                "type": "server_resync_required",
-                                "sessionId": event_session_id.to_string(),
-                                "droppedEvents": dropped_events,
-                            }));
-                            if event_sender.send(SocketOutput::SessionEvent {
-                                session_id: event_session_id,
-                                record: notice,
-                            }).await.is_err() {
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !recover_event_subscription(
+                                &event_sender,
+                                &event_session,
+                                &mut subscription,
+                                &mut last_event_cursor,
+                            ).await {
                                 break;
                             }
                         }
@@ -1703,14 +1983,27 @@ fn mutex_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn emit<T: Serialize>(events: &broadcast::Sender<RpcOutputRecord>, value: T) -> Result<()> {
+fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<()> {
     let value = serde_json::to_value(value).context("serialize server event")?;
-    let _ = events.send(RpcOutputRecord::Event(value));
-    Ok(())
+    events.publish(RpcOutputRecord::Event(value))
+}
+
+fn emit_prompt_event<T: Serialize>(
+    events: &SessionEventHub,
+    prompt_id: Option<&str>,
+    run_id: &str,
+    value: T,
+) -> Result<()> {
+    let mut value = serde_json::to_value(value).context("serialize server event")?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("promptId".to_owned(), json!(prompt_id));
+        object.insert("runId".to_owned(), json!(run_id));
+    }
+    events.publish(RpcOutputRecord::Event(value))
 }
 
 fn emit_interaction(
-    events: &broadcast::Sender<RpcOutputRecord>,
+    events: &SessionEventHub,
     pending: &PendingInteractions,
     request: InteractionRequest,
 ) {
@@ -1741,13 +2034,13 @@ fn emit_interaction(
             record: record.clone(),
         },
     );
-    let _ = events.send(RpcOutputRecord::InteractionRequest(record));
+    let _ = events.publish(RpcOutputRecord::InteractionRequest(record));
 }
 
 fn resolve_interaction(
     message: InteractionResponseMessage,
     pending: &PendingInteractions,
-    events: &broadcast::Sender<RpcOutputRecord>,
+    events: &SessionEventHub,
 ) {
     let Some(request) = mutex_lock(pending)
         .requests
@@ -1773,7 +2066,7 @@ fn resolve_interaction(
         }
     };
     let _ = request.respond(response);
-    let _ = events.send(RpcOutputRecord::InteractionResolved(
+    let _ = events.publish(RpcOutputRecord::InteractionResolved(
         InteractionResolvedMessage {
             message_type: InteractionResolvedType::Resolved,
             id: message.id,
@@ -1783,7 +2076,7 @@ fn resolve_interaction(
 
 async fn forward_interactions(
     mut receiver: InteractionReceiver,
-    events: broadcast::Sender<RpcOutputRecord>,
+    events: SessionEventHub,
     pending: PendingInteractions,
 ) {
     while let Some(request) = receiver.recv().await {
@@ -1791,14 +2084,11 @@ async fn forward_interactions(
     }
 }
 
-fn close_pending_interactions(
-    pending: &PendingInteractions,
-    events: &broadcast::Sender<RpcOutputRecord>,
-) {
+fn close_pending_interactions(pending: &PendingInteractions, events: &SessionEventHub) {
     let mut pending = mutex_lock(pending);
     pending.closed = true;
     for id in pending.requests.keys().copied().collect::<Vec<_>>() {
-        let _ = events.send(RpcOutputRecord::InteractionResolved(
+        let _ = events.publish(RpcOutputRecord::InteractionResolved(
             InteractionResolvedMessage {
                 message_type: InteractionResolvedType::Resolved,
                 id,
@@ -1811,7 +2101,7 @@ fn close_pending_interactions(
 async fn run_worker(
     mut agent: AgentSession,
     mut commands: mpsc::Receiver<WorkerRequest>,
-    events: broadcast::Sender<RpcOutputRecord>,
+    events: SessionEventHub,
     pending: PendingInteractionRouter,
 ) {
     let queue = agent.queue_handle();
@@ -1995,7 +2285,7 @@ async fn run_prompt(
     id: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
-    events: &broadcast::Sender<RpcOutputRecord>,
+    events: &SessionEventHub,
     pending_router: &PendingInteractionRouter,
     interaction_ids: &InteractionIdAllocator,
     session_reader: Option<&SessionReadHandle>,
@@ -2019,6 +2309,7 @@ async fn run_prompt(
     let mut response = Some(response);
     let mut abort_responses = Vec::new();
     let prompt_id = id.clone();
+    let run_id = Uuid::new_v4().to_string();
     let mut sink = |event: AgentEvent| -> Result<()> {
         if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
             send_response(
@@ -2026,11 +2317,11 @@ async fn run_prompt(
                 RpcResponse::success(
                     prompt_id.clone(),
                     "prompt",
-                    Some(json!({ "disposition": "started" })),
+                    Some(json!({ "disposition": "started", "runId": run_id.clone() })),
                 ),
             );
         }
-        emit(events, event)
+        emit_prompt_event(events, prompt_id.as_deref(), &run_id, event)
     };
 
     let result = {
@@ -2059,6 +2350,7 @@ async fn run_prompt(
                                 queue,
                                 &pending,
                                 events,
+                                &run_id,
                                 session_reader,
                                 &mut abort_responses,
                             );
@@ -2069,6 +2361,7 @@ async fn run_prompt(
         }
     };
     let prompt_succeeded = result.is_ok();
+    let settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
     drop(sink);
     agent.clear_interaction_client();
@@ -2079,17 +2372,27 @@ async fn run_prompt(
         match result {
             Ok(()) => send_response(
                 response,
-                RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
+                RpcResponse::success(
+                    id,
+                    "prompt",
+                    Some(json!({ "disposition": "started", "runId": run_id.clone() })),
+                ),
             ),
-            Err(error) => send_failure(response, id, "prompt", format!("{error:#}")),
+            Err(error) => {
+                let mut failure_response = RpcResponse::failure(id, "prompt", format!("{error:#}"));
+                failure_response.data = Some(json!({ "runId": run_id.clone() }));
+                send_response(response, failure_response)
+            }
         }
     }
 
     queue.wait_for_idle().await;
-    let _ = events.send(RpcOutputRecord::Event(json!({
+    let _ = events.publish(RpcOutputRecord::Event(json!({
         "type": "session_settled",
         "promptId": settled_prompt_id,
+        "runId": run_id,
         "success": prompt_succeeded,
+        "error": settled_error,
     })));
     for (id, response) in abort_responses {
         send_response(response, RpcResponse::success(id, "abort", None));
@@ -2101,7 +2404,8 @@ fn handle_running_command(
     command: RpcCommand,
     queue: &AgentQueueHandle,
     pending: &PendingInteractions,
-    events: &broadcast::Sender<RpcOutputRecord>,
+    events: &SessionEventHub,
+    run_id: &str,
     session_reader: Option<&SessionReadHandle>,
     abort_responses: &mut Vec<(
         Option<String>,
@@ -2130,7 +2434,14 @@ fn handle_running_command(
             match queue.prompt_with_images(message, images, behavior) {
                 Ok(disposition) => send_response(
                     response,
-                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
+                    RpcResponse::success(
+                        id,
+                        "prompt",
+                        Some(json!({
+                            "disposition": disposition,
+                            "runId": run_id
+                        })),
+                    ),
                 ),
                 Err(error) => send_failure(response, id, "prompt", format!("{error:#}")),
             }

@@ -20,7 +20,10 @@ VANORA_PROVIDER=anthropic vanora serve --model <model-id> --tool-dir .
 `--listen` defaults to `127.0.0.1:7717`. It accepts a numeric loopback socket
 address; non-loopback addresses are rejected both by the CLI and by the server
 library. The server rejects WebSocket upgrades carrying an `Origin` header and
-requires the `vanora.v2` WebSocket subprotocol.
+requires the `vanora.v3` WebSocket subprotocol. The numeric protocol version is
+3; older v2 clients and servers are rejected because they do not understand
+cursor-wrapped events or the reconnect-ready control record. The TUI checks the
+HTTP protocol version before each WebSocket connection, including reconnects.
 
 Set `VANORA_SERVER_TOKEN` to choose the owner bearer token. It must contain at
 least 32 visible ASCII characters. If it is unset, the server generates a
@@ -89,7 +92,8 @@ calls. Existing interactive session generation still goes through
 effects exactly-once; future tool tasks must define their replay policy and
 use idempotency keys where an external service supports them.
 
-Responses include `protocolVersion: 2`. `GET /v2/access` returns
+Responses include `protocolVersion: 3`. The `/v2` path is the HTTP route prefix;
+the protocol version is reported separately. `GET /v2/access` returns
 `principal: {"kind":"owner"}` for the owner or a grant principal containing
 `grantId`, `sessionId`, and `permission`. `GET /v2/sessions` returns a
 `sessions` array. A grant token is bound to one session, so its session list
@@ -185,8 +189,26 @@ Alongside command responses, clients may receive runtime lifecycle/output
 events (`agent_start`, `turn_start`, `text_delta`, `tool_call_start`,
 `tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, and `agent_end`)
 and a `session_settled` event after the prompt and accepted queued work finish.
-The `agent_end` event marks the end of one agent pass; use `session_settled` to
-detect that the queue is idle.
+Each runtime event carries the `promptId` of the top-level prompt RPC whose
+agent run emitted it and a server-generated `runId` for that execution. The
+worker serializes top-level runs; `steer`, `follow_up`, and prompt commands
+accepted into an already-running queue are part of that run. Their RPC
+responses keep their supplied request IDs and include the active `runId`,
+while runtime events and the final settlement carry the top-level prompt ID
+and that same `runId`. A prompt accepted after the current run has settled
+gets a new `runId` when it starts. RPC request IDs only need to correlate
+requests and responses on their connection; use `runId` for attribution across
+clients. The `agent_end` event marks the end of one agent pass; use
+`session_settled` to detect that the queue is idle.
+
+The TUI displays events from every client on the shared session. It uses
+`runId` to update a local prompt's lifecycle state; if a runtime event arrives
+before the prompt response, it can associate the run by matching the event's
+top-level `promptId` to its outstanding request. A settlement that arrives
+before a queued prompt's response is held temporarily until that response
+identifies its `runId`; the TUI bounds this temporary buffer to 64 settlements
+and evicts an unmatched entry if it fills. Foreign `agent_error` events remain
+visible as shared session output and are not attached to a local prompt.
 
 Core `ask` and tool permission requests arrive as `interaction_request` records
 with a numeric ID and either `question` or `permission` kind. Reply with an
@@ -199,26 +221,34 @@ notifications but cannot send interaction responses; a `full` grant can.
 
 Disconnecting a WebSocket does not stop work already accepted by its session
 worker. Reconnect to the same session route with a still-valid owner or grant
-token. Pending `ask` and permission requests are replayed to the next
-subscriber. Earlier lifecycle and output events are not replayed.
+token. The TUI includes its last received event cursor as the `after` query
+parameter. The server replays later events before switching to live delivery.
+Each replayed or live event is wrapped as
+`{"type":"session_event","sessionId":"…","cursor":N,"event":{…}}`.
+The cursor is monotonic within one in-memory session worker and is never shared
+between sessions. A new connection without `after` starts at the current live
+tail. A `server_event_stream_ready` envelope announces the starting cursor.
 
-Each session's Tokio broadcast channel has a capacity of 256 records for
-already-open subscribers. If one falls behind, the server emits
-`server_resync_required` with the session ID and `droppedEvents` count. A new
-or reconnected subscriber does not receive buffered lifecycle or output
-events; only pending interaction requests are replayed. There is no cursor for
-replaying transient events.
+The per-session event journal is bounded to 256 records and 8 MiB, with a
+256 KiB maximum per record. If the requested cursor predates retained history,
+an event was too large to retain, the server restarted, or an open subscriber
+fell behind, it sends a `server_resync_required` envelope at the current
+cursor. The TUI then reloads transcript and run state with `get_messages` and
+`get_state`. It never resends a prompt. This event journal is memory-only;
+after a server restart clients resynchronize from persisted session state.
+
+Pending `ask` and permission requests are replayed from their active pending
+set before replay/live events. They are not part of the event cursor journal.
+WebSocket grants are still checked at connection time and every inbound RPC;
+revocation closes the connection.
+
 Clients can rebuild persisted state with `get_tree`, or fetch persisted
 entries after a known entry ID with `get_entries` (`since` is exclusive).
 `get_messages` reads the active conversation branch, `get_fork_messages`
 returns non-empty user entries with entry IDs, `get_entries` returns entries
 in append order, and `get_tree` returns the parent-linked entry tree and active
-leaf.
-These queries expose persisted state; transient events that were not stored in
-the session history cannot be replayed after a disconnect or resync. The TUI
-uses `isBusy` after reconnect to recover from a missed `session_settled` event;
-it does not resend the uncertain prompt, and asks the user to review the
-refreshed history before continuing.
+leaf. These queries expose persisted state; the in-memory journal covers
+transient stream and lifecycle events only while retained.
 
 ## Current boundary
 

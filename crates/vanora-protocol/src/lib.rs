@@ -18,19 +18,22 @@
 //! extension errors, custom widgets/status, and TUI-only actions. It also omits
 //! Pi commands outside the core headless operations represented here.
 //!
-//! In server mode, Vanora emits `{"type":"session_settled","promptId":string|null,"success":bool}`
-//! after the current prompt and work accepted into its session queue have
-//! ended and the queue is idle. The lower-level `agent_end` event marks only
-//! the end of one agent pass; retries or queued work may start another pass.
-//! Clients should use `session_settled` to detect when the prompt run is over.
+//! In server mode, runtime events carry the initiating RPC `promptId` and a
+//! server-generated `runId`. `session_settled` carries both IDs and is emitted
+//! after the current run and accepted queued work have ended and the queue is
+//! idle. RPC IDs correlate requests and responses on a connection; `runId`
+//! correlates a shared session execution across clients. The lower-level
+//! `agent_end` event marks only the end of one agent pass; retries or queued
+//! work may start another pass. Clients should use `session_settled` to detect
+//! when the run is over.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Current API version for Vanora-specific protocol extensions. Existing
-/// Pi-compatible JSONL records do not carry a version field, so this constant
-/// is compile-time metadata and is not negotiated on the wire.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
+/// `protocolVersion` reject clients that do not understand session event
+/// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Prompt a session, optionally specifying how to queue it during streaming.
 pub const COMMAND_PROMPT: &str = "prompt";
@@ -490,6 +493,35 @@ pub enum PermissionDecision {
 /// client decode and preserve events without introducing a dependency cycle.
 pub type RpcEvent = Value;
 
+/// A server WebSocket wrapper for one replayable, session-local runtime event.
+///
+/// The cursor is monotonically increasing within `session_id`; it is not
+/// shared between sessions or persisted across server restarts. JSONL and
+/// stdio events remain unwrapped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventEnvelope {
+    #[serde(rename = "type")]
+    pub event_type: SessionEventType,
+    pub session_id: String,
+    pub cursor: u64,
+    /// Whether this event came from the bounded reconnect journal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replayed: bool,
+    pub event: RpcEvent,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// Discriminator for replayable server WebSocket event envelopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SessionEventType {
+    #[serde(rename = "session_event")]
+    Event,
+}
+
 /// Output records written by a headless process. Agent events are emitted in
 /// occurrence order; clients should begin reading before submitting prompts
 /// and continue reading through the runtime's completion marker.
@@ -499,6 +531,7 @@ pub enum RpcOutputRecord {
     Response(RpcResponse),
     InteractionRequest(InteractionRequestMessage),
     InteractionResolved(InteractionResolvedMessage),
+    SessionEvent(SessionEventEnvelope),
     Event(RpcEvent),
 }
 

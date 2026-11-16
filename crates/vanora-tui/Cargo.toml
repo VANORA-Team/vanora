@@ -21,3 +21,4 @@ vanora-protocol = { path = "../vanora-protocol" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 unicode-width = "=0.2.2"
+uuid.workspace = true

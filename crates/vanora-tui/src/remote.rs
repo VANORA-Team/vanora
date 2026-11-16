@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 };
 use vanora_protocol::{PROTOCOL_VERSION, RpcInputRecord, RpcOutputRecord};
 
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v2";
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
@@ -183,9 +183,26 @@ impl RemoteServerClient {
 
     /// Open the versioned WebSocket for one existing session.
     pub async fn connect_session(&self, session_id: &str) -> Result<RemoteSessionConnection> {
+        self.connect_session_after(session_id, None).await
+    }
+
+    /// Reconnect to a session and request events after its last received
+    /// session-local cursor. `None` starts at the current live tail.
+    pub async fn connect_session_after(
+        &self,
+        session_id: &str,
+        after_cursor: Option<u64>,
+    ) -> Result<RemoteSessionConnection> {
         if session_id.is_empty() {
             bail!("Vanora session ID must not be empty");
         }
+
+        let health_url = self.endpoint(&["v2", "health"])?;
+        let health: HealthResponse = self
+            .get_json(self.http.get(health_url))
+            .await
+            .context("check Vanora server protocol before connecting")?;
+        check_protocol_version(health.protocol_version)?;
 
         let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
         let websocket_scheme = match websocket_url.scheme() {
@@ -196,6 +213,11 @@ impl RemoteServerClient {
         websocket_url
             .set_scheme(websocket_scheme)
             .map_err(|_| anyhow::anyhow!("could not convert server URL to WebSocket URL"))?;
+        if let Some(cursor) = after_cursor {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("after", &cursor.to_string());
+        }
 
         let mut request = websocket_url
             .as_str()
@@ -346,6 +368,12 @@ pub struct RemoteCreatedGrant {
 struct AccessResponse {
     protocol_version: u32,
     principal: RemoteAccess,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthResponse {
+    protocol_version: u32,
 }
 
 #[derive(Deserialize)]
