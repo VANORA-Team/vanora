@@ -3357,6 +3357,7 @@ fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage>
                 .get("completion_tokens_details")
                 .and_then(|details| details.get("reasoning_tokens"))
                 .and_then(Value::as_u64)
+                .filter(|tokens| *tokens != 0)
                 .or_else(|| value.get("reasoning_tokens").and_then(Value::as_u64))
                 .unwrap_or_default(),
         ),
