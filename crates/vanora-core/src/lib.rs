@@ -457,6 +457,41 @@ impl AgentQueueHandle {
     }
 }
 
+/// Cloneable control for cancelling only an automatic retry delay. This does
+/// not cancel the surrounding prompt or an in-flight provider request.
+#[derive(Clone, Default)]
+pub struct RetryControlHandle(Arc<Mutex<Option<CancellationToken>>>);
+
+impl RetryControlHandle {
+    fn begin_retry_delay(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.clone());
+        token
+    }
+
+    fn clear_retry_delay(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Cancel a pending retry delay. This is a no-op when no retry is pending.
+    pub fn abort_retry(&self) {
+        let token = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
+
 /// Policy used to decide whether tools that can change external state may run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -903,6 +938,58 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AgentSettings {
+    auto_compaction_enabled: bool,
+    auto_retry_enabled: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+        }
+    }
+}
+
+fn agent_settings_value(settings: AgentSettings) -> Value {
+    serde_json::json!({
+        "autoCompactionEnabled": settings.auto_compaction_enabled,
+        "autoRetryEnabled": settings.auto_retry_enabled,
+    })
+}
+
+fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<AgentSettings> {
+    let auto_compaction_enabled = data
+        .get("autoCompactionEnabled")
+        .and_then(Value::as_bool)
+        .with_context(|| {
+            format!("agent-settings entry {entry_id} has no boolean autoCompactionEnabled")
+        })?;
+    let auto_retry_enabled = data
+        .get("autoRetryEnabled")
+        .and_then(Value::as_bool)
+        .with_context(|| {
+            format!("agent-settings entry {entry_id} has no boolean autoRetryEnabled")
+        })?;
+    Ok(AgentSettings {
+        auto_compaction_enabled,
+        auto_retry_enabled,
+    })
+}
+
+fn persisted_agent_settings(snapshot: &vanora_session::SessionSnapshot) -> Result<AgentSettings> {
+    snapshot
+        .active_branch()?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.kind == "agent_settings_change")
+        .map(|entry| decode_agent_settings(&entry.data, entry.id))
+        .transpose()
+        .map(|settings| settings.unwrap_or_default())
+}
+
 /// Provider and discovery settings inherited by native child agents.
 #[derive(Clone)]
 pub(crate) struct SubagentConfig {
@@ -1225,6 +1312,9 @@ pub struct AgentSession {
     request_options: ProviderRequestOptions,
     configured_reasoning: Option<ThinkingLevel>,
     thinking_selection: ThinkingSelection,
+    auto_compaction_enabled: bool,
+    auto_retry_enabled: bool,
+    retry_control: RetryControlHandle,
     queue: AgentQueueHandle,
     mcp: mcp::McpClientManager,
 }
@@ -1269,6 +1359,7 @@ fn decode_persisted_session(
     GoalState,
     TodoState,
     codemode::CodeModeStore,
+    AgentSettings,
 )> {
     let mut messages = Vec::new();
     let mut message_entry_ids = Vec::new();
@@ -1312,7 +1403,7 @@ fn decode_persisted_session(
                     })?;
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
-            "thinking_level_change" | "model_change" => {}
+            "thinking_level_change" | "model_change" | "agent_settings_change" => {}
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
@@ -1327,6 +1418,7 @@ fn decode_persisted_session(
         goal,
         todos,
         codemode_store,
+        persisted_agent_settings(snapshot)?,
     ))
 }
 
@@ -1352,6 +1444,8 @@ pub struct SessionReadSnapshot {
     pub model: Option<Value>,
     /// Explicit thinking choice on the active branch, if one was persisted.
     pub thinking_selection: ThinkingSelection,
+    /// Whether automatic context compaction is enabled on the active branch.
+    pub auto_compaction_enabled: bool,
     pub goal: Value,
     pub todos: Value,
     pub messages: Vec<Value>,
@@ -1530,6 +1624,7 @@ impl SessionReadHandle {
         let snapshot = self.store.load(self.id)?;
         let stats = session_stats(&snapshot);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
+        let agent_settings = persisted_agent_settings(&snapshot)?;
         let model = persisted_model_selection(&snapshot)?
             .as_ref()
             .map(|selection| {
@@ -1605,7 +1700,7 @@ impl SessionReadHandle {
                             format!("decode persisted CodeMode store entry {}", entry.id)
                         })?;
                 }
-                "thinking_level_change" | "model_change" => {}
+                "thinking_level_change" | "model_change" | "agent_settings_change" => {}
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
@@ -1678,6 +1773,7 @@ impl SessionReadHandle {
             stats,
             model,
             thinking_selection,
+            auto_compaction_enabled: agent_settings.auto_compaction_enabled,
             goal: serde_json::to_value(goal)?,
             todos: serde_json::to_value(todos)?,
             messages,
@@ -1739,6 +1835,9 @@ impl AgentSession {
             request_options: config.request_options,
             configured_reasoning,
             thinking_selection: config.thinking_selection,
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+            retry_control: RetryControlHandle::default(),
             queue: AgentQueueHandle::new(),
             mcp,
         })
@@ -1767,10 +1866,65 @@ impl AgentSession {
         Ok(())
     }
 
+    fn persist_agent_settings(&self, settings: AgentSettings) -> Result<()> {
+        if let Some(persistence) = self.persistence.as_ref() {
+            persistence.store.append(
+                persistence.id,
+                "agent_settings_change",
+                agent_settings_value(settings),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Return the explicitly selected reasoning level for the active session.
     /// `Unspecified` means the provider/model default is in effect.
     pub fn thinking_selection(&self) -> ThinkingSelection {
         self.thinking_selection
+    }
+
+    /// Whether automatic context compaction is enabled for this session.
+    pub fn auto_compaction_enabled(&self) -> bool {
+        self.auto_compaction_enabled
+    }
+
+    /// Whether automatic retries are enabled for this session.
+    pub fn auto_retry_enabled(&self) -> bool {
+        self.auto_retry_enabled
+    }
+
+    /// Enable or disable automatic context compaction for this session.
+    pub fn set_auto_compaction_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set auto compaction while the session is running");
+        }
+        if self.auto_compaction_enabled == enabled {
+            return Ok(());
+        }
+        let settings = AgentSettings {
+            auto_compaction_enabled: enabled,
+            auto_retry_enabled: self.auto_retry_enabled,
+        };
+        self.persist_agent_settings(settings)?;
+        self.auto_compaction_enabled = enabled;
+        Ok(())
+    }
+
+    /// Enable or disable automatic retries for this session.
+    pub fn set_auto_retry_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set auto retry while the session is running");
+        }
+        if self.auto_retry_enabled == enabled {
+            return Ok(());
+        }
+        let settings = AgentSettings {
+            auto_compaction_enabled: self.auto_compaction_enabled,
+            auto_retry_enabled: enabled,
+        };
+        self.persist_agent_settings(settings)?;
+        self.auto_retry_enabled = enabled;
+        Ok(())
     }
 
     /// Set reasoning effort for subsequent provider requests.
@@ -1968,7 +2122,7 @@ impl AgentSession {
         };
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && requested_selection != persisted_selection;
-        let (messages, retry_excluded_messages, goal, todos, codemode_store) =
+        let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config)?;
@@ -1977,6 +2131,8 @@ impl AgentSession {
         session.goal = goal;
         session.todos = todos;
         session.codemode_store = codemode_store;
+        session.auto_compaction_enabled = settings.auto_compaction_enabled;
+        session.auto_retry_enabled = settings.auto_retry_enabled;
         session.persistence = Some(Persistence { store, id });
         if selection_changed {
             session.persist_current_thinking_selection()?;
@@ -2013,6 +2169,17 @@ impl AgentSession {
                 persistence
                     .store
                     .append(snapshot.id, "thinking_level_change", data)?;
+            }
+            let settings = AgentSettings {
+                auto_compaction_enabled: self.auto_compaction_enabled,
+                auto_retry_enabled: self.auto_retry_enabled,
+            };
+            if settings != AgentSettings::default() {
+                persistence.store.append(
+                    snapshot.id,
+                    "agent_settings_change",
+                    agent_settings_value(settings),
+                )?;
             }
             Some(Persistence {
                 store: persistence.store.clone(),
@@ -2100,13 +2267,15 @@ impl AgentSession {
         };
         let branch = store.create_branch(source_id, fork_at)?;
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
-        let (messages, retry_excluded_messages, goal, todos, codemode_store) =
+        let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&branch)?;
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
         self.todos = todos;
         self.codemode_store = codemode_store;
+        self.auto_compaction_enabled = settings.auto_compaction_enabled;
+        self.auto_retry_enabled = settings.auto_retry_enabled;
         self.apply_thinking_selection(branch_thinking_selection);
         self.session_allowed_tools.clear();
         self.persistence
@@ -2135,6 +2304,11 @@ impl AgentSession {
                 store: persistence.store.clone(),
                 id: persistence.id,
             })
+    }
+
+    /// Return cloneable control for cancelling a pending retry delay.
+    pub fn retry_control_handle(&self) -> RetryControlHandle {
+        self.retry_control.clone()
     }
 
     /// Attach a frontend that can answer `ask` and permission requests.
@@ -2252,6 +2426,9 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         let queue = self.queue.clone();
+        let retry_control = self.retry_control.clone();
+        let auto_compaction_enabled = self.auto_compaction_enabled;
+        let auto_retry_enabled = self.auto_retry_enabled;
         queue.start(cancellation.clone())?;
         let result = async {
             sink(AgentEvent::AgentStart)?;
@@ -2368,6 +2545,9 @@ impl AgentSession {
                     &mut persist_codemode_store,
                     &queue,
                     request_options,
+                    auto_compaction_enabled,
+                    auto_retry_enabled,
+                    &retry_control,
                     retry_excluded_messages,
                     &mut persist_retry_exclusion,
                     sink,

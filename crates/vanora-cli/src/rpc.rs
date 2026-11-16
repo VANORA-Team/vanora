@@ -14,8 +14,8 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, ImageContent,
     InteractionIdAllocator, InteractionKind as CoreInteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    PromptBehavior, QueueMode, SessionForkPosition, SessionReadHandle, SessionReadSnapshot,
-    ThinkingLevel, ThinkingSelection, parse_image_contents,
+    PromptBehavior, QueueMode, RetryControlHandle, SessionForkPosition, SessionReadHandle,
+    SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
@@ -252,6 +252,7 @@ fn respond_new_session(
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
+    let retry_control = agent.retry_control_handle();
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
@@ -316,6 +317,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         Arc::clone(&output),
                         Arc::clone(&pending),
                         session_reader.clone(),
+                        retry_control.clone(),
                         &mut input_receiver,
                     )
                     .await;
@@ -397,6 +399,9 @@ async fn run_compact(
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Abort { id }))) => {
                         queue.abort();
                         abort_ids.push(id);
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortRetry { id }))) => {
+                        write_response(output, RpcResponse::success(id, "abort_retry", None))?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(command @ (
                         RpcCommand::GetState { .. }
@@ -556,6 +561,25 @@ async fn handle_idle_command(
             Ok(model) => write_response(output, RpcResponse::success(id, "set_model", Some(model))),
             Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
         },
+        RpcCommand::SetAutoCompaction { id, enabled } => {
+            match agent.set_auto_compaction_enabled(enabled) {
+                Ok(()) => write_response(
+                    output,
+                    RpcResponse::success(id, "set_auto_compaction", None),
+                ),
+                Err(error) => {
+                    write_failure(output, id, "set_auto_compaction", format!("{error:#}"))
+                }
+            }
+        }
+        RpcCommand::SetAutoRetry { id, enabled } => match agent.set_auto_retry_enabled(enabled) {
+            Ok(()) => write_response(output, RpcResponse::success(id, "set_auto_retry", None)),
+            Err(error) => write_failure(output, id, "set_auto_retry", format!("{error:#}")),
+        },
+        RpcCommand::AbortRetry { id } => {
+            agent.retry_control_handle().abort_retry();
+            write_response(output, RpcResponse::success(id, "abort_retry", None))
+        }
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session)
         }
@@ -607,6 +631,7 @@ async fn handle_idle_command(
                 steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
+                auto_compaction_enabled: agent.auto_compaction_enabled(),
                 goal: serde_json::to_value(agent.goal_state())?,
                 todos: serde_json::to_value(agent.todo_state())?,
             };
@@ -650,6 +675,7 @@ async fn run_prompt(
     output: Output,
     pending: PendingInteractions,
     session_reader: Option<SessionReadHandle>,
+    retry_control: RetryControlHandle,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
 ) -> Result<(bool, Option<PendingNewSession>)> {
     let (result, accepted, eof, new_session) = {
@@ -697,6 +723,7 @@ async fn run_prompt(
                                     &output,
                                     &pending,
                                     session_reader.as_ref(),
+                                    &retry_control,
                                     &mut new_session,
                                 )?;
                                 if is_new_session {
@@ -748,6 +775,7 @@ fn handle_running_command(
     output: &Output,
     pending: &PendingInteractions,
     session_reader: Option<&SessionReadHandle>,
+    retry_control: &RetryControlHandle,
     pending_new_session: &mut Option<PendingNewSession>,
 ) -> Result<()> {
     match command {
@@ -819,6 +847,10 @@ fn handle_running_command(
             });
             Ok(())
         }
+        RpcCommand::AbortRetry { id } => {
+            retry_control.abort_retry();
+            write_response(output, RpcResponse::success(id, "abort_retry", None))
+        }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             write_response(
@@ -849,6 +881,18 @@ fn handle_running_command(
             id,
             "set_model",
             "cannot set model while the session is running; retry after it settles",
+        ),
+        RpcCommand::SetAutoCompaction { id, .. } => write_failure(
+            output,
+            id,
+            "set_auto_compaction",
+            "cannot set auto compaction while the session is running; retry after it settles",
+        ),
+        RpcCommand::SetAutoRetry { id, .. } => write_failure(
+            output,
+            id,
+            "set_auto_retry",
+            "cannot set auto retry while the session is running; retry after it settles",
         ),
         RpcCommand::Compact { id, .. } => write_failure(
             output,
@@ -906,6 +950,7 @@ fn session_read_response(
                     steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),
+                    auto_compaction_enabled: snapshot.auto_compaction_enabled,
                     goal: snapshot.goal,
                     todos: snapshot.todos,
                 })?)

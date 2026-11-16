@@ -16,7 +16,7 @@ use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
     InteractionClient, PermissionMode, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    RetryControlHandle, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
@@ -472,6 +472,7 @@ where
 {
     let mut codemode_store = CodeModeStore::default();
     let mut retry_excluded_messages = HashSet::new();
+    let retry_control = RetryControlHandle::default();
     let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
     let mut persist_retry_exclusion = |_message_index: usize| Ok(());
     run_prompt_inner(
@@ -499,6 +500,9 @@ where
         &mut persist_codemode_store,
         None,
         request_options,
+        true,
+        true,
+        &retry_control,
         &mut retry_excluded_messages,
         &mut persist_retry_exclusion,
         sink,
@@ -531,6 +535,9 @@ pub(crate) async fn run_prompt_with_queue<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
+    auto_compaction_enabled: bool,
+    auto_retry_enabled: bool,
+    retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
     sink: &mut F,
@@ -563,6 +570,9 @@ where
         persist_codemode_store,
         Some(queue),
         request_options,
+        auto_compaction_enabled,
+        auto_retry_enabled,
+        retry_control,
         retry_excluded_messages,
         persist_retry_exclusion,
         sink,
@@ -596,6 +606,9 @@ async fn run_prompt_inner<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
+    auto_compaction_enabled: bool,
+    auto_retry_enabled: bool,
+    retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
     sink: &mut F,
@@ -662,6 +675,7 @@ where
         }
 
         let compaction = compaction::compact_if_needed(
+            auto_compaction_enabled,
             provider,
             messages,
             system_prompt,
@@ -792,14 +806,18 @@ where
             _ => (None, None),
         };
         let retry_observation = retry_response.take();
-        let retry_delay = retry_error_message.as_deref().and_then(|message| {
-            retry_delay_ms(
-                message,
-                source_error,
-                &retry_observation,
-                retry_attempt.saturating_add(1),
-            )
-        });
+        let retry_delay = auto_retry_enabled
+            .then(|| {
+                retry_error_message.as_deref().and_then(|message| {
+                    retry_delay_ms(
+                        message,
+                        source_error,
+                        &retry_observation,
+                        retry_attempt.saturating_add(1),
+                    )
+                })
+            })
+            .flatten();
         let mut completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
@@ -885,17 +903,27 @@ where
                     tool_results: Vec::new(),
                 })?;
                 retry_attempt = retry_attempt.saturating_add(1);
-                sink(AgentEvent::AutoRetryStart {
+                let retry_cancellation = retry_control.begin_retry_delay();
+                if let Err(error) = sink(AgentEvent::AutoRetryStart {
                     attempt: retry_attempt,
                     max_attempts: MAX_AGENT_RETRIES,
                     delay_ms,
                     error_message: error_message
                         .clone()
                         .unwrap_or_else(|| "provider request failed".to_owned()),
-                })?;
-                tokio::select! {
+                }) {
+                    retry_control.clear_retry_delay();
+                    return Err(error);
+                }
+                let delay_result = tokio::select! {
                     biased;
-                    _ = cancellation.cancelled() => {
+                    _ = cancellation.cancelled() => 0,
+                    _ = retry_cancellation.cancelled() => 1,
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
+                };
+                retry_control.clear_retry_delay();
+                match delay_result {
+                    0 => {
                         sink(AgentEvent::AutoRetryEnd {
                             success: false,
                             attempt: retry_attempt,
@@ -904,7 +932,15 @@ where
                         sink(AgentEvent::AgentCancelled)?;
                         return Ok(true);
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    1 => {
+                        sink(AgentEvent::AutoRetryEnd {
+                            success: false,
+                            attempt: retry_attempt,
+                            final_error: Some("Retry was aborted".to_owned()),
+                        })?;
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
                 turn = turn.saturating_add(1);
                 sink(AgentEvent::AgentStart)?;

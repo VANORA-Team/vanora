@@ -65,6 +65,7 @@ pub(super) struct CompactionDetails {
 /// is complete and contains no tool call. Cancellation leaves the transcript
 /// unchanged and follows the agent's usual cancellation path.
 pub(super) async fn compact_if_needed(
+    enabled: bool,
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
     system: &str,
@@ -74,6 +75,9 @@ pub(super) async fn compact_if_needed(
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<CompactionOutcome> {
+    if !enabled {
+        return Ok(CompactionOutcome::Unchanged);
+    }
     compact_context(
         provider,
         messages,

@@ -53,6 +53,12 @@ pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
 pub const COMMAND_SET_THINKING_LEVEL: &str = "set_thinking_level";
 /// Select the provider model for subsequent requests.
 pub const COMMAND_SET_MODEL: &str = "set_model";
+/// Enable or disable automatic context compaction.
+pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
+/// Enable or disable automatic retries after transient provider failures.
+pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
+/// Cancel a pending automatic retry without aborting the current prompt.
+pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -142,6 +148,20 @@ pub enum RpcCommand {
         #[serde(rename = "modelId")]
         model_id: String,
     },
+    SetAutoCompaction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        enabled: bool,
+    },
+    SetAutoRetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        enabled: bool,
+    },
+    AbortRetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -225,6 +245,9 @@ impl RpcCommand {
             | Self::SetFollowUpMode { id, .. }
             | Self::SetThinkingLevel { id, .. }
             | Self::SetModel { id, .. }
+            | Self::SetAutoCompaction { id, .. }
+            | Self::SetAutoRetry { id, .. }
+            | Self::AbortRetry { id }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -251,6 +274,9 @@ impl RpcCommand {
             Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
             Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
             Self::SetModel { .. } => COMMAND_SET_MODEL,
+            Self::SetAutoCompaction { .. } => COMMAND_SET_AUTO_COMPACTION,
+            Self::SetAutoRetry { .. } => COMMAND_SET_AUTO_RETRY,
+            Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -388,10 +414,17 @@ pub struct RpcSessionState {
     /// default remains in effect and no explicit branch setting was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<RpcThinkingLevel>,
+    /// Whether automatic context compaction is enabled for this session.
+    #[serde(default = "default_true")]
+    pub auto_compaction_enabled: bool,
     #[serde(default)]
     pub goal: Value,
     #[serde(default)]
     pub todos: Value,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Result data for `get_messages`. Message values remain opaque to avoid
