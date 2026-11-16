@@ -743,13 +743,16 @@ impl AnthropicProvider {
             bail!("No API key for provider: {}", call_context.provider);
         }
         if !is_oauth_token {
-            for (name, value) in
-                anthropic_identity_headers(&self.base_url, options.identity.as_ref())?
-            {
+            for (name, value) in anthropic_identity_headers(
+                &self.provider,
+                &self.base_url,
+                options.identity.as_ref(),
+            )? {
                 request_headers.insert(name, value);
             }
             if !is_copilot {
                 if let Some((header, session_id)) = anthropic_session_affinity(
+                    &self.provider,
                     &self.base_url,
                     self.compat.as_ref(),
                     options.session_id.as_deref(),
@@ -1740,6 +1743,7 @@ fn add_conversation_cache_control(messages: &mut [Value], cache_control: Option<
 }
 
 fn anthropic_session_affinity<'a>(
+    provider: &str,
     base_url: &str,
     compat: Option<&Value>,
     session_id: Option<&'a str>,
@@ -1749,11 +1753,7 @@ fn anthropic_session_affinity<'a>(
     if !cache_enabled {
         return None;
     }
-    let host = reqwest::Url::parse(base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    let is_openrouter = host.contains("openrouter.ai");
+    let is_openrouter = provider == "openrouter" || base_url.contains("openrouter.ai");
     let sends_affinity = compat
         .and_then(|compat| compat.get("sendSessionAffinityHeaders"))
         .and_then(Value::as_bool)
@@ -1776,6 +1776,7 @@ fn anthropic_session_affinity<'a>(
 }
 
 fn anthropic_identity_headers(
+    provider: &str,
     base_url: &str,
     identity: Option<&ClientIdentity>,
 ) -> Result<HeaderMap> {
@@ -1803,7 +1804,7 @@ fn anthropic_identity_headers(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_default();
-    if host.contains("openrouter.ai") {
+    if provider == "openrouter" || base_url.contains("openrouter.ai") {
         insert_anthropic_header(&mut headers, "HTTP-Referer", &attribution.url)?;
         insert_anthropic_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
         if let Some(categories) = attribution
@@ -1817,14 +1818,14 @@ fn anthropic_identity_headers(
                 &categories.join(","),
             )?;
         }
-    } else if host == "integrate.api.nvidia.com" {
+    } else if provider == "nvidia" || host == "integrate.api.nvidia.com" {
         let mut chars = attribution.name.chars();
         let origin = chars
             .next()
             .map(|first| first.to_uppercase().chain(chars).collect::<String>())
             .unwrap_or_default();
         insert_anthropic_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
-    } else if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+    } else if provider == "opencode" || provider == "opencode-go" || host == "opencode.ai" {
         insert_anthropic_header(&mut headers, "x-opencode-client", &attribution.name)?;
     }
     Ok(headers)
