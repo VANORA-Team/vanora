@@ -10,6 +10,9 @@ use serde_json::{Map, Value};
 /// One outcome contract attached to a Vanora session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
+    /// Stable, session-local identity for this goal.
+    #[serde(default = "initial_goal_id")]
+    pub id: u64,
     /// The outcome the agent is expected to reach.
     pub title: String,
     /// Context that helps the agent pursue the outcome.
@@ -52,6 +55,9 @@ pub enum GoalStatus {
 #[serde(default)]
 pub struct GoalState {
     pub goal: Option<Goal>,
+    /// Next session-local ID, retained even after the current goal is cleared.
+    #[serde(default, rename = "nextId")]
+    next_id: u64,
 }
 
 impl GoalState {
@@ -95,7 +101,9 @@ impl GoalState {
                 let success_criteria = optional_string(object, "success_criteria")?;
                 let verification = optional_string(object, "verification")?;
                 let constraints = optional_string(object, "constraints")?;
+                let id = self.allocate_id()?;
                 self.goal = Some(Goal {
+                    id,
                     title: title.to_owned(),
                     description,
                     success_criteria,
@@ -106,7 +114,7 @@ impl GoalState {
                     summary: None,
                     status: GoalStatus::Active,
                 });
-                Ok(format!("Goal set: {title}"))
+                Ok(format!("Goal #{id} set: {title}"))
             }
             "update" => {
                 allow_fields(object, &["action", "progress"])?;
@@ -118,7 +126,7 @@ impl GoalState {
                     .active_goal_mut()
                     .ok_or_else(|| anyhow::anyhow!("cannot update: no active goal"))?;
                 goal.progress = Some(progress.clone());
-                Ok(format!("Goal progress updated: {progress}"))
+                Ok(format!("Goal #{} progress updated: {progress}", goal.id))
             }
             "complete" => {
                 allow_fields(object, &["action", "summary", "evidence"])?;
@@ -131,7 +139,10 @@ impl GoalState {
                 goal.completion_evidence = Some(evidence.clone());
                 goal.status = GoalStatus::Completed;
                 let summary = goal.summary.as_deref().unwrap_or(&goal.title);
-                Ok(format!("Goal completed: {summary}\nEvidence: {evidence}"))
+                Ok(format!(
+                    "Goal #{} completed: {summary}\nEvidence: {evidence}",
+                    goal.id
+                ))
             }
             "get" => {
                 allow_fields(object, &["action"])?;
@@ -166,7 +177,7 @@ impl GoalState {
             .active_goal_mut()
             .ok_or_else(|| anyhow::anyhow!("cannot pause: no active goal"))?;
         goal.status = GoalStatus::Paused;
-        Ok(format!("Goal paused: {}", goal.title))
+        Ok(format!("Goal #{} paused: {}", goal.id, goal.title))
     }
 
     /// Resume a goal paused by the user.
@@ -177,16 +188,37 @@ impl GoalState {
             .filter(|goal| goal.status == GoalStatus::Paused)
             .ok_or_else(|| anyhow::anyhow!("cannot resume: no paused goal"))?;
         goal.status = GoalStatus::Active;
-        Ok(format!("Goal resumed: {}", goal.title))
+        Ok(format!("Goal #{} resumed: {}", goal.id, goal.title))
     }
 
     /// Remove the current goal from the session state.
     pub fn clear(&mut self) -> Result<String> {
         let goal = self
             .goal
-            .take()
+            .as_ref()
             .ok_or_else(|| anyhow::anyhow!("cannot clear: no current goal"))?;
-        Ok(format!("Goal cleared: {}", goal.title))
+        // Older snapshots can have a goal but no persisted nextId. Preserve
+        // monotonicity before dropping the only record of its ID.
+        self.next_id = self.next_id.max(goal.id.checked_add(1).unwrap_or(u64::MAX));
+        let goal = self.goal.take().expect("current goal was checked above");
+        Ok(format!("Goal #{} cleared: {}", goal.id, goal.title))
+    }
+
+    fn allocate_id(&mut self) -> Result<u64> {
+        // Keep IDs monotonic when restoring older snapshots whose nextId is
+        // absent or behind the currently stored goal.
+        let after_current = self
+            .goal
+            .as_ref()
+            .map(|goal| goal.id)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("goal ID space is exhausted"))?;
+        let id = self.next_id.max(1).max(after_current);
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("goal ID space is exhausted"))?;
+        Ok(id)
     }
 
     fn active_goal_mut(&mut self) -> Option<&mut Goal> {
@@ -202,6 +234,10 @@ fn required_string<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'
         .ok_or_else(|| anyhow::anyhow!("goal action is missing required field {field:?}"))?
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("goal action field {field:?} must be a string"))
+}
+
+fn initial_goal_id() -> u64 {
+    1
 }
 
 fn nonempty_string<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'a str> {
@@ -240,7 +276,7 @@ fn format_goal(goal: &Goal) -> String {
         GoalStatus::Paused => "paused",
         GoalStatus::Completed => "completed",
     };
-    let mut output = format!("Goal ({status}): {}", goal.title);
+    let mut output = format!("Goal #{} ({status}): {}", goal.id, goal.title);
     if let Some(description) = &goal.description {
         output.push_str("\nDescription: ");
         output.push_str(description);
