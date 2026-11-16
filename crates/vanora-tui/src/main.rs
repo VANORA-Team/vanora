@@ -19,8 +19,8 @@ use clap::{Parser, ValueEnum};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
     style::{Print, ResetColor},
@@ -553,9 +553,10 @@ impl Transcript {
         &self,
         expanded_details: &HashSet<u64>,
         focused_detail: Option<u64>,
-    ) -> (String, Option<usize>) {
+    ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
+        let mut tool_detail_offsets = Vec::new();
         let mut markdown = MarkdownLayout::default();
         let mut in_markdown = false;
         let mut rest = self.text.as_str();
@@ -608,6 +609,7 @@ impl Transcript {
                     let detail_id = marker_id.parse::<u64>();
                     if let Ok(detail_id) = detail_id {
                         if let Some(detail) = self.tool_details.get(&detail_id) {
+                            tool_detail_offsets.push((detail_id, rendered.len()));
                             if focused_detail == Some(detail_id) {
                                 focused_detail_offset = Some(rendered.len());
                             }
@@ -629,7 +631,7 @@ impl Transcript {
         if in_markdown {
             close_markdown_layout(&mut rendered, &markdown);
         }
-        (rendered, focused_detail_offset)
+        (rendered, focused_detail_offset, tool_detail_offsets)
     }
 
     fn merge_history_after_header(&mut self, history: Transcript) {
@@ -1845,6 +1847,21 @@ impl App {
             "Tool call focus · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return".to_owned();
     }
 
+    fn toggle_tool_detail_by_id(&mut self, id: u64) {
+        let ids = self.tool_detail_ids();
+        let Some(index) = ids.iter().position(|candidate| *candidate == id) else {
+            return;
+        };
+        self.tool_detail_focus = Some(index);
+        self.reveal_focused_tool_detail = true;
+        if !self.expanded_tool_details.remove(&id) {
+            self.expanded_tool_details.insert(id);
+            self.status = "Tool details shown · Click or Enter to hide".to_owned();
+        } else {
+            self.status = "Tool details hidden · Click or Enter to show".to_owned();
+        }
+    }
+
     fn set_focused_tool_detail_expanded(&mut self, expanded: bool) {
         let Some(id) = self.focused_tool_detail_id() else {
             return;
@@ -2198,7 +2215,13 @@ impl TerminalSession {
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste) {
+        if let Err(error) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            Hide,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             restore_terminal();
             return Err(error).context("enter alternate screen");
         }
@@ -2223,6 +2246,7 @@ fn restore_terminal() {
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
     let _ = execute!(stdout, DisableBracketedPaste);
+    let _ = execute!(stdout, DisableMouseCapture);
     let _ = execute!(stdout, ResetColor);
     let _ = execute!(stdout, Show);
     let _ = execute!(stdout, LeaveAlternateScreen);
@@ -2613,7 +2637,7 @@ async fn main() -> Result<()> {
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
-        draw(
+        let tool_detail_rows = draw(
             &tabs[active_tab].app,
             &tabs,
             active_tab,
@@ -2798,6 +2822,24 @@ async fn main() -> Result<()> {
                         Action::None => {}
                     }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some((detail_id, _)) =
+                            tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
+                        {
+                            tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        tabs[active_tab].app.scroll_from_bottom =
+                            tabs[active_tab].app.scroll_from_bottom.saturating_add(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        tabs[active_tab].app.scroll_from_bottom =
+                            tabs[active_tab].app.scroll_from_bottom.saturating_sub(3);
+                    }
+                    _ => {}
+                },
                 Event::Paste(text)
                     if tabs[active_tab].app.access_panel.is_none()
                         && !tabs[active_tab].app.is_view_only()
@@ -5532,10 +5574,10 @@ fn draw(
     width: u16,
     height: u16,
     terminal_io: &TerminalIo,
-) -> Result<()> {
+) -> Result<Vec<(u64, u16)>> {
     let terminal_state = terminal_io.lock();
     if terminal_state.restored {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
@@ -5607,12 +5649,13 @@ fn draw(
     }
     let output_rows = status_row.saturating_sub(transcript_start).max(1);
 
-    let (mut display_text, focused_detail_offset) = if let Some(panel) = &app.access_panel {
-        (render_access_panel(panel), None)
-    } else {
-        app.transcript
-            .render(&app.expanded_tool_details, app.focused_tool_detail_id())
-    };
+    let (mut display_text, focused_detail_offset, tool_detail_offsets) =
+        if let Some(panel) = &app.access_panel {
+            (render_access_panel(panel), None, Vec::new())
+        } else {
+            app.transcript
+                .render(&app.expanded_tool_details, app.focused_tool_detail_id())
+        };
     if app.access_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
             if app.show_streaming_tool_details {
@@ -5677,7 +5720,9 @@ fn draw(
     if app.reveal_focused_tool_detail
         && let Some(focused_offset) = focused_detail_offset
     {
-        let focused_line = wrap_text(&display_text[..focused_offset], safe_width).len();
+        let focused_line = wrap_text(&display_text[..focused_offset], safe_width)
+            .len()
+            .saturating_sub(1);
         if focused_line < start {
             start = focused_line;
             end = (start + output_rows).min(lines.len());
@@ -5685,6 +5730,24 @@ fn draw(
             start = focused_line;
             end = (start + output_rows).min(lines.len());
         }
+    }
+    let mut tool_detail_rows = Vec::new();
+    let mut segment_start = 0;
+    let mut header_line = 0usize;
+    for (detail_id, offset) in tool_detail_offsets {
+        if offset < segment_start
+            || offset > display_text.len()
+            || !display_text.is_char_boundary(offset)
+        {
+            continue;
+        }
+        let segment = wrap_text(&display_text[segment_start..offset], safe_width);
+        header_line = header_line.saturating_add(segment.len().saturating_sub(1));
+        if header_line >= start && header_line < end {
+            let row = transcript_start.saturating_add(header_line.saturating_sub(start));
+            tool_detail_rows.push((detail_id, row.min(usize::from(u16::MAX)) as u16));
+        }
+        segment_start = offset;
     }
     for (row, line) in lines[start..end].iter().enumerate() {
         if row >= output_rows {
@@ -5727,7 +5790,7 @@ fn draw(
     let tool_detail_hint = if app.tool_detail_focus.is_some() {
         ""
     } else {
-        " · Ctrl+T latest tool · F4 browse tools"
+        " · click tool details · Ctrl+T latest tool · F4 browse tools"
     };
     let mut app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
@@ -5892,7 +5955,8 @@ fn draw(
             }
         }
     }
-    stdout.flush().context("draw TUI")
+    stdout.flush().context("draw TUI")?;
+    Ok(tool_detail_rows)
 }
 
 #[derive(Clone, Copy)]
