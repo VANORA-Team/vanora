@@ -15,8 +15,8 @@ use clap::{Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::model_catalog::{
     RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
     merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
-    replace_dynamic_provider_classifier_models, replace_dynamic_provider_image_models,
-    replace_dynamic_provider_models,
+    replace_authoritative_dynamic_provider_models, replace_dynamic_provider_classifier_models,
+    replace_dynamic_provider_image_models, replace_dynamic_provider_models,
 };
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
@@ -507,21 +507,29 @@ async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway:
 
     // A stored entry, including an empty one, is authoritative. Only import
     // gatewayConfig from auth.json when no ModelsStore entry exists.
-    let mut models = if let Some(stored) = &stored {
-        stored.models.clone()
+    let (models, authoritative) = if let Some(stored) = &stored {
+        (stored.models.clone(), true)
     } else {
         match load_legacy_radius_gateway_config() {
-            Ok(Some(config)) => radius_gateway_models("radius", &config),
-            Ok(None) => Vec::new(),
+            Ok(Some(config)) => {
+                let models = radius_gateway_models("radius", &config);
+                let authoritative = !models.is_empty();
+                (models, authoritative)
+            }
+            Ok(None) => (Vec::new(), false),
             Err(error) => {
                 eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     };
-    replace_dynamic_provider_models("radius", models.clone());
+    if authoritative {
+        replace_authoritative_dynamic_provider_models("radius", models.clone());
+    } else {
+        replace_dynamic_provider_models("radius", models.clone());
+    }
 
-    let imported_legacy = stored.is_none() && !models.is_empty();
+    let imported_legacy = stored.is_none() && authoritative;
     if imported_legacy {
         let checked_at = radius_catalog_checked_at();
         store.insert(
@@ -537,8 +545,8 @@ async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway:
 
     match fetch_radius_gateway_config(gateway, credential).await {
         Ok(config) => {
-            models = radius_gateway_models("radius", &config);
-            replace_dynamic_provider_models("radius", models.clone());
+            let models = radius_gateway_models("radius", &config);
+            replace_authoritative_dynamic_provider_models("radius", models.clone());
             store.insert(
                 "radius".to_owned(),
                 radius_models_store_entry(&models, radius_catalog_checked_at()),

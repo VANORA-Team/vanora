@@ -233,6 +233,23 @@ pub fn find_static_model(provider: &str, id: &str) -> Option<&'static ModelRecor
 /// before publishing. Static entries remain the fallback whenever a remote
 /// snapshot does not contain a model.
 pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
+    replace_dynamic_provider_model_snapshot(provider, models, false);
+}
+
+/// Publish one provider's complete authoritative model list.
+///
+/// Unlike [`replace_dynamic_provider_models`], a missing ID in this snapshot
+/// does not fall back to the bundled catalog. Use this for account-specific
+/// catalogs where the provider can disable models.
+pub fn replace_authoritative_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
+    replace_dynamic_provider_model_snapshot(provider, models, true);
+}
+
+fn replace_dynamic_provider_model_snapshot(
+    provider: &str,
+    models: Vec<ModelRecord>,
+    authoritative: bool,
+) {
     let mut by_id = BTreeMap::new();
     for model in models
         .into_iter()
@@ -244,7 +261,13 @@ pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>)
     let mut snapshots = snapshots
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+    snapshots.insert(
+        provider.to_owned(),
+        DynamicProviderModelSnapshot {
+            models: by_id.into_values().collect(),
+            authoritative,
+        },
+    );
 }
 
 /// Publish one provider's already freshness-filtered remote image catalog.
@@ -319,20 +342,35 @@ pub fn find_classifier_model(provider: &str, id: &str) -> Option<ClassifierModel
     })
 }
 
-/// Find a runtime model record, preferring a newer published remote overlay
-/// over the bundled record with the same provider and model ID.
+/// Find a runtime model record, preferring a published dynamic record over the
+/// bundled record. An authoritative provider snapshot disables static fallback
+/// for IDs it does not contain.
 pub fn find_model(provider: &str, id: &str) -> Option<ModelRecord> {
-    let dynamic = dynamic_provider_snapshots()
+    let (dynamic, authoritative) = dynamic_provider_snapshots()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(provider)
-        .and_then(|models| models.iter().find(|model| model.id == id))
-        .cloned();
-    dynamic.or_else(|| find_static_model(provider, id).cloned())
+        .map(|snapshot| {
+            (
+                snapshot.models.iter().find(|model| model.id == id).cloned(),
+                snapshot.authoritative,
+            )
+        })
+        .unwrap_or_default();
+    if dynamic.is_some() || authoritative {
+        return dynamic;
+    }
+    find_static_model(provider, id).cloned()
 }
 
-fn dynamic_provider_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ModelRecord>>> {
-    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ModelRecord>>>> = OnceLock::new();
+struct DynamicProviderModelSnapshot {
+    models: Vec<ModelRecord>,
+    authoritative: bool,
+}
+
+fn dynamic_provider_snapshots() -> &'static RwLock<BTreeMap<String, DynamicProviderModelSnapshot>> {
+    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, DynamicProviderModelSnapshot>>> =
+        OnceLock::new();
     SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
