@@ -15,8 +15,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use google_cloud_auth::credentials::{
-    AccessTokenCredentials, Builder as AdcBuilder,
-    service_account::Builder as ServiceAccountBuilder,
+    AccessTokenCredentials, Builder as AdcBuilder, CacheableResource, CredentialsProvider,
+    external_account::Builder as ExternalAccountBuilder,
+    external_account_authorized_user::Builder as ExternalAccountAuthorizedUserBuilder,
+    impersonated::Builder as ImpersonatedBuilder,
+    service_account::Builder as ServiceAccountBuilder, user_account::Builder as UserAccountBuilder,
 };
 use reqwest::{Client, Url};
 use serde_json::{Map, Value, json};
@@ -219,6 +222,8 @@ impl GoogleVertexProvider {
         }
         let endpoint =
             self.stream_endpoint(api_key.is_some(), project.as_deref(), location.as_deref())?;
+        let mut request_model_headers = self.model_headers.clone();
+        let mut credential_auth_headers = reqwest::header::HeaderMap::new();
         let access_token = if api_key.is_none() {
             let credentials = self.adc_credentials(options).await?;
             let token = if let Some(signal) = options.signal.as_ref() {
@@ -231,13 +236,40 @@ impl GoogleVertexProvider {
                 credentials.access_token().await
             }
             .context("obtain Google Application Default Credentials access token")?;
+
+            // GoogleAuth adds the quota project from ADC credentials as
+            // x-goog-user-project. The Rust adapter sends a raw access token,
+            // so carry that auth default through the request sender.
+            let auth_headers = if let Some(signal) = options.signal.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Google Vertex request was aborted"),
+                    headers = credentials.headers(Default::default()) => headers,
+                }
+            } else {
+                credentials.headers(Default::default()).await
+            }
+            .context("obtain Google Application Default Credentials headers")?;
+            let quota_project = match auth_headers {
+                CacheableResource::New { data, .. } => data.get("x-goog-user-project").cloned(),
+                CacheableResource::NotModified => None,
+            };
+            if let Some(quota_project) = quota_project {
+                credential_auth_headers.insert(
+                    reqwest::header::HeaderName::from_static("x-goog-user-project"),
+                    quota_project,
+                );
+            }
             Some(token.token)
         } else {
             None
         };
         let auth = match (api_key.as_deref(), access_token.as_deref()) {
             (Some(api_key), _) => GoogleRequestAuth::ApiKey(api_key),
-            (_, Some(token)) => GoogleRequestAuth::Bearer(token),
+            (_, Some(token)) => GoogleRequestAuth::BearerWithHeaders {
+                token,
+                headers: &credential_auth_headers,
+            },
             _ => unreachable!("Vertex auth is either an API key or an ADC token"),
         };
         let response = send_vertex_request(
@@ -249,7 +281,7 @@ impl GoogleVertexProvider {
             self.base_url
                 .as_deref()
                 .unwrap_or("https://aiplatform.googleapis.com"),
-            &self.model_headers,
+            &request_model_headers,
         )
         .await?;
         if let Some(hook) = options.on_response.as_ref() {
@@ -485,15 +517,50 @@ fn build_vertex_adc(path: Option<&str>) -> Result<AccessTokenCredentials> {
     };
 
     let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("read Google service account credentials file {path:?}"))?;
+        .with_context(|| format!("read Google credentials file {path:?}"))?;
     let credentials: Value =
-        serde_json::from_str(&contents).context("parse Google service account credentials file")?;
-    if credentials.get("type").and_then(Value::as_str) != Some("service_account") {
-        bail!("Google Vertex credentials file must contain a service_account key");
+        serde_json::from_str(&contents).context("parse Google credentials file")?;
+    let credential_type = credentials
+        .get("type")
+        .and_then(Value::as_str)
+        .context("Google credentials file must contain a type key")?
+        .to_owned();
+    let quota_project_id = std::env::var("GOOGLE_CLOUD_QUOTA_PROJECT")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            credentials
+                .get("quota_project_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+
+    macro_rules! build_credentials {
+        ($builder:expr) => {{
+            let builder = $builder;
+            let builder = if let Some(quota_project_id) = quota_project_id.clone() {
+                builder.with_quota_project_id(quota_project_id)
+            } else {
+                builder
+            };
+            builder.build_access_token_credentials()
+        }};
     }
-    ServiceAccountBuilder::new(credentials)
-        .build_access_token_credentials()
-        .context("build Google service account credentials")
+
+    let built = match credential_type.as_str() {
+        "service_account" => build_credentials!(ServiceAccountBuilder::new(credentials)),
+        "authorized_user" => build_credentials!(UserAccountBuilder::new(credentials)),
+        "external_account" => build_credentials!(ExternalAccountBuilder::new(credentials)),
+        "external_account_authorized_user" => {
+            build_credentials!(ExternalAccountAuthorizedUserBuilder::new(credentials))
+        }
+        "impersonated_service_account" => {
+            build_credentials!(ImpersonatedBuilder::new(credentials))
+        }
+        _ => bail!("unsupported Google credentials file type {credential_type:?}"),
+    };
+    built.context("build Google Application Default Credentials")
 }
 
 fn validate_vertex_options(options: &ProviderRequestOptions, tools: &[ToolSpec]) -> Result<()> {

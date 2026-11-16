@@ -328,7 +328,10 @@ impl GoogleGenAiProvider {
 #[derive(Clone, Copy)]
 pub(super) enum GoogleRequestAuth<'a> {
     ApiKey(&'a str),
-    Bearer(&'a str),
+    BearerWithHeaders {
+        token: &'a str,
+        headers: &'a HeaderMap,
+    },
 }
 
 pub(super) async fn send_google_request(
@@ -368,7 +371,7 @@ pub(super) async fn send_google_request(
                     HeaderValue::from_str(api_key).context("invalid Google API key header")?,
                 );
             }
-            GoogleRequestAuth::Bearer(token) => {
+            GoogleRequestAuth::BearerWithHeaders { token, .. } => {
                 let authorization = format!("Bearer {token}");
                 headers.insert(
                     reqwest::header::AUTHORIZATION,
@@ -398,6 +401,20 @@ pub(super) async fn send_google_request(
                     headers.insert(name, value);
                 } else {
                     headers.remove(name);
+                }
+            }
+        }
+        if let GoogleRequestAuth::BearerWithHeaders {
+            headers: auth_headers,
+            ..
+        } = auth
+        {
+            // ADC auth headers are defaults applied after caller overrides, as
+            // GoogleAuth does in Pi. A caller value wins; a null override first
+            // removes the model value and lets this credential default return.
+            for (name, value) in auth_headers {
+                if !headers.contains_key(name) {
+                    headers.insert(name.clone(), value.clone());
                 }
             }
         }
