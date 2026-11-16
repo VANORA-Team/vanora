@@ -798,7 +798,7 @@ async fn send_with_retry(
             && retry_index < max_retries
             && is_retryable_status(status, &response_headers)
         {
-            let provider_error = format_http_error(status, &body_text);
+            let provider_error = openai_sdk_error_message(status, &body_text);
             let retry_after =
                 retry_after_delay(&response_headers, options.max_retry_delay, &provider_error)
                     .map_err(ImageRequestError::RetryDelay)?;
@@ -938,7 +938,7 @@ fn validate_retry_delay(
 /// JavaScript's `Number.parseFloat` accepts a numeric prefix rather than
 /// requiring the entire HTTP header to be a Rust `f64` literal.
 fn parse_float_prefix(value: &str) -> Option<f64> {
-    let value = value.trim_start_matches(|character: char| character.is_ascii_whitespace());
+    let value = value.trim_start_matches(is_ecmascript_whitespace);
     let bytes = value.as_bytes();
     let mut end = 0;
     if bytes
@@ -1033,7 +1033,7 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
         }
     }
 
-    let value = value.trim();
+    let value = value.trim_matches(is_ecmascript_whitespace);
     let (day, month, year, time) = if let Some((_, date_and_time)) = value.split_once(", ") {
         let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
         if fields.first().is_some_and(|date| date.contains('-')) {
@@ -1263,50 +1263,91 @@ fn token_cost(tokens: u64, dollars_per_million: f64) -> f64 {
 
 fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
     let status = status.as_u16();
-    // Fetch's UTF-8 body decoder strips a leading BOM before the OpenAI SDK's
-    // JSON.parse. Keep the same behavior for non-success responses.
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let (sdk_message, sdk_error) = openai_sdk_error(status, body);
+    let extracted_body = sdk_error
+        .as_ref()
+        .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
+        .map(Value::to_string)
+        .map(|body| truncate_error_body(&body));
+
+    // Pi's normalizeProviderError preserves the OpenAI SDK message if it
+    // already contains the parsed body; otherwise it displays `status: body`.
+    match extracted_body.as_deref() {
+        Some(body) if !sdk_message.contains(body) => format!("{status}: {body}"),
+        _ => sdk_message,
+    }
+}
+
+fn openai_sdk_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    openai_sdk_error(status.as_u16(), body).0
+}
+
+fn openai_sdk_error(status: u16, body: &str) -> (String, Option<Value>) {
     let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed.as_ref().and_then(|value| value.get("error"));
-    if let Some(error) = error.filter(|error| is_javascript_truthy(error)) {
-        let serialized = error.to_string();
-        let message = error
-            .get("message")
-            .filter(|message| is_javascript_truthy(message))
-            .map_or_else(
-                || serialized.clone(),
-                |message| match message {
+    let fallback_message = parsed
+        .as_ref()
+        .filter(|value| !is_javascript_truthy(value))
+        .map(|_| body)
+        .or_else(|| parsed.is_none().then_some(body))
+        .filter(|message| !message.is_empty());
+    let sdk_error = parsed.as_ref().and_then(|value| match value {
+        Value::Object(object) if object.get("error").is_none_or(Value::is_null) => {
+            Some(value.clone())
+        }
+        Value::Object(object) => object.get("error").cloned(),
+        Value::Array(_) => Some(value.clone()),
+        _ => None,
+    });
+
+    let sdk_message = sdk_error
+        .as_ref()
+        .and_then(|error| match error {
+            Value::Object(object) => object
+                .get("message")
+                .filter(|message| is_javascript_truthy(message))
+                .map(|message| match message {
                     Value::String(message) => message.clone(),
                     other => other.to_string(),
-                },
-            );
-        let sdk_message = format!("{status} {message}");
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            sdk_error
+                .as_ref()
+                .filter(|error| is_javascript_truthy(error))
+                .map(Value::to_string)
+        })
+        .or_else(|| fallback_message.map(str::to_owned));
+    let sdk_message = match sdk_message {
+        Some(message) if !message.is_empty() => format!("{status} {message}"),
+        _ => format!("{status} status code (no body)"),
+    };
+    (sdk_message, sdk_error)
+}
 
-        // The OpenAI SDK puts `response.error` on APIError.error. Pi keeps the
-        // SDK message when it already contains the JSON body; otherwise it
-        // formats the parsed object as `status: body`.
-        if let Value::Object(object) = error
-            && !object.is_empty()
-        {
-            let truncated = truncate_error_body(&serialized);
-            if !sdk_message.contains(&truncated) {
-                return format!("{status}: {truncated}");
-            }
-        }
-        return sdk_message;
-    }
-
-    // The OpenAI SDK uses the raw body as its message when JSON parsing fails
-    // or the parsed JSON value is falsey (for example `null` or `0`).
-    if parsed
-        .as_ref()
-        .is_none_or(|parsed| !is_javascript_truthy(parsed))
-        && !body.is_empty()
-    {
-        return format!("{status} {body}");
-    }
-
-    format!("{status} status code (no body)")
+/// JavaScript's `String.trim` and `Number.parseFloat` use ECMAScript whitespace.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn is_javascript_truthy(value: &Value) -> bool {
