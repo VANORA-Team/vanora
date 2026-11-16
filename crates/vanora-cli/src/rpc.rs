@@ -24,6 +24,8 @@ use vanora_protocol::{
     serialize_jsonl_record,
 };
 
+use crate::json_events::PiJsonEventMapper;
+
 type Output = Arc<Mutex<io::Stdout>>;
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 
@@ -446,6 +448,7 @@ async fn run_prompt(
         let mut eof = false;
         let mut new_session = None;
         let prompt_id = id.clone();
+        let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
             if !accepted && matches!(&event, AgentEvent::AgentStart) {
                 write_response(
@@ -458,8 +461,10 @@ async fn run_prompt(
                 )?;
                 accepted = true;
             }
-            let value = serde_json::to_value(event)?;
-            write_record(&output, &RpcOutputRecord::Event(value))
+            for value in event_mapper.map(event)? {
+                write_record(&output, &RpcOutputRecord::Event(value))?;
+            }
+            Ok(())
         };
 
         let result = {

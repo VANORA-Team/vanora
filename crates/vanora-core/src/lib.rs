@@ -714,6 +714,12 @@ pub enum AgentEvent {
     TurnStart {
         turn: usize,
     },
+    MessageStart {
+        message: Value,
+    },
+    MessageEnd {
+        message: Value,
+    },
     TextDelta {
         text: String,
     },
@@ -732,6 +738,8 @@ pub enum AgentEvent {
         name: String,
         content: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     TurnEnd {
         turn: usize,
@@ -741,6 +749,10 @@ pub enum AgentEvent {
         response_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_results: Vec<Value>,
     },
     AgentError {
         message: String,

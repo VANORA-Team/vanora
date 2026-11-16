@@ -26,6 +26,7 @@ use vanora_core::{
     radius_models_store_entry,
 };
 
+mod json_events;
 mod rpc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -219,6 +220,7 @@ async fn run_agent(mut args: Args) -> Result<()> {
     }
     let mut wrote_text = false;
     let mut stdout = io::stdout();
+    let mut json_event_mapper = json_events::PiJsonEventMapper::default();
     if json_mode {
         let tool_dir = args
             .runtime
@@ -237,7 +239,10 @@ async fn run_agent(mut args: Args) -> Result<()> {
     }
     let mut sink = |event: AgentEvent| -> Result<()> {
         if json_mode {
-            return write_json_line(&mut stdout, &event);
+            for record in json_event_mapper.map(event)? {
+                write_json_line(&mut stdout, &record)?;
+            }
+            return Ok(());
         }
         match event {
             AgentEvent::Warning { message } => {

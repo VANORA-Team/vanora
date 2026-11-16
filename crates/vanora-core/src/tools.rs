@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -280,7 +280,9 @@ pub(crate) async fn execute(
     background_subagents: Option<&BackgroundSubagentManager>,
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
+    execution_started_at: &mut Option<Instant>,
 ) -> ToolResult {
+    *execution_started_at = None;
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
     }
@@ -294,9 +296,20 @@ pub(crate) async fn execute(
         ));
     }
 
+    let is_known_tool = definitions()
+        .iter()
+        .any(|tool| tool.name.as_str() == call.name)
+        || mcp
+            .definitions()
+            .iter()
+            .any(|tool| tool.name.as_str() == call.name);
+    if !is_known_tool {
+        return error_result(format!("tool error: unknown tool: {}", call.name));
+    }
     if let Err(error) = authorize(call, permission_mode, interaction, session_allowed_tools).await {
         return error_result(format!("tool permission error: {error:#}"));
     }
+    *execution_started_at = Some(Instant::now());
 
     let result = match call.name.as_str() {
         "read" => read_file(&call.input, workspace, cancellation).await,

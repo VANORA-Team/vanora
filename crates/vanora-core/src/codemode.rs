@@ -269,6 +269,7 @@ pub(crate) async fn execute(
                 };
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
+                let mut nested_execution_started_at = None;
                 let result = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -298,6 +299,7 @@ pub(crate) async fn execute(
                         background_subagents,
                         cancellation,
                         allowed_tools,
+                        &mut nested_execution_started_at,
                     )) => result,
                 };
                 let mut result = result;

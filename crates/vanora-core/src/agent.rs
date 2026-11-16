@@ -10,16 +10,17 @@ use std::{
 };
 
 use anyhow::Result;
+use serde_json::Value;
 
 use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
-    InteractionClient, PermissionMode, ProviderRequestOptions, SubagentConfig, TodoState,
-    ToolCommandExecutor, ToolWorkspace,
+    InteractionClient, PermissionMode, ProviderRequestOptions, ProviderUsage, SubagentConfig,
+    TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
-        PiToolResultMessage, ToolCall, UserInput,
+        PiToolResultMessage, ToolCall, UserInput, pending_pi_assistant_event_value,
     },
     provider::ProviderClient,
     subagent_runtime::BackgroundSubagentManager,
@@ -186,15 +187,14 @@ where
             matches!(message, Message::Assistant { .. })
                 && !compaction::is_checkpoint_message(message)
         });
+    let mut pending_wire_messages = Vec::new();
     if let Some(prompt) = prompt {
-        append_message(messages, prompt.into_message(), persist)?;
+        let message = prompt.into_message();
+        append_message(messages, message.clone(), persist)?;
+        pending_wire_messages.push(message);
     }
     let mut turn = 1;
     loop {
-        if cancellation.is_cancelled() {
-            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
-        }
-
         // Pi drains steering at the initial request boundary and after every
         // completed assistant/tool turn, but never aborts the in-flight model
         // request merely because new steering arrived.
@@ -203,12 +203,36 @@ where
             if turn == 1 && continuing_assistant_tail && steering.is_empty() {
                 steering = queue.take_follow_up();
             }
-            if turn == 1 && starting_from_queue && steering.is_empty() {
+            if turn == 1
+                && starting_from_queue
+                && steering.is_empty()
+                && pending_wire_messages.is_empty()
+            {
                 return Ok(false);
             }
             for message in steering {
-                append_message(messages, message.into_message(), persist)?;
+                let message = message.into_message();
+                append_message(messages, message.clone(), persist)?;
+                pending_wire_messages.push(message);
             }
+        }
+
+        sink(AgentEvent::TurnStart { turn })?;
+        for message in pending_wire_messages.drain(..) {
+            emit_message_start_end(&message, sink)?;
+        }
+        if cancellation.is_cancelled() {
+            return finish_cancelled(
+                messages,
+                String::new(),
+                turn,
+                false,
+                provider,
+                Vec::new(),
+                persist,
+                sink,
+            )
+            .map(|()| true);
         }
 
         let compaction = compaction::compact_if_needed(
@@ -222,11 +246,29 @@ where
         )
         .await?;
         if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
-            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+            return finish_cancelled(
+                messages,
+                String::new(),
+                turn,
+                false,
+                provider,
+                Vec::new(),
+                persist,
+                sink,
+            )
+            .map(|()| true);
         }
         let context_messages = compaction::project_context(messages, provider.history_identity());
 
-        sink(AgentEvent::TurnStart { turn })?;
+        let (provider_id, api, model_id) = provider.history_identity();
+        sink(AgentEvent::MessageStart {
+            message: pending_pi_assistant_event_value(
+                provider_id,
+                api,
+                model_id,
+                unix_timestamp_ms(),
+            )?,
+        })?;
         let mut streamed_text = String::new();
         let sink_ref = RefCell::new(&mut *sink);
         let sink_error = RefCell::new(None::<String>);
@@ -293,7 +335,17 @@ where
                     },
                 })?;
             }
-            return finish_cancelled(messages, streamed_text, persist, sink).map(|()| true);
+            return finish_cancelled(
+                messages,
+                streamed_text,
+                turn,
+                true,
+                provider,
+                Vec::new(),
+                persist,
+                sink,
+            )
+            .map(|()| true);
         };
         let mut completion = match completion {
             Ok(completion) => completion,
@@ -348,18 +400,19 @@ where
         let text = replay.text_projection();
         let tool_calls = replay.tool_call_projection();
         let call_count = tool_calls.len();
-        append_message(
-            messages,
-            Message::Assistant {
-                text,
-                tool_calls: tool_calls.clone(),
-                usage: usage.clone(),
-                stop_reason: stop_reason.clone(),
-                response_id: response_id.clone(),
-                replay: Some(replay),
-            },
-            persist,
-        )?;
+        let assistant_message = Message::Assistant {
+            text,
+            tool_calls: tool_calls.clone(),
+            usage: usage.clone(),
+            stop_reason: stop_reason.clone(),
+            response_id: response_id.clone(),
+            replay: Some(replay),
+        };
+        let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
+        append_message(messages, assistant_message, persist)?;
+        sink(AgentEvent::MessageEnd {
+            message: assistant_event_value.clone(),
+        })?;
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             sink(AgentEvent::TurnEnd {
                 turn,
@@ -368,6 +421,8 @@ where
                 stop_reason,
                 response_id,
                 error_message,
+                message: Some(assistant_event_value),
+                tool_results: Vec::new(),
             })?;
             return Ok(false);
         }
@@ -379,12 +434,16 @@ where
                 stop_reason,
                 response_id,
                 error_message,
+                message: Some(assistant_event_value),
+                tool_results: Vec::new(),
             })?;
             if let Some(queue) = queue {
                 let steering = queue.take_steering();
                 if !steering.is_empty() {
                     for message in steering {
-                        append_message(messages, message.into_message(), persist)?;
+                        let message = message.into_message();
+                        append_message(messages, message.clone(), persist)?;
+                        pending_wire_messages.push(message);
                     }
                     turn = turn.saturating_add(1);
                     continue;
@@ -393,7 +452,9 @@ where
                 let follow_up = queue.take_follow_up();
                 if !follow_up.is_empty() {
                     for message in follow_up {
-                        append_message(messages, message.into_message(), persist)?;
+                        let message = message.into_message();
+                        append_message(messages, message.clone(), persist)?;
+                        pending_wire_messages.push(message);
                     }
                     turn = turn.saturating_add(1);
                     continue;
@@ -402,6 +463,7 @@ where
             return Ok(false);
         }
 
+        let mut tool_result_values = Vec::new();
         for (index, call) in tool_calls.iter().enumerate() {
             if cancellation.is_cancelled() {
                 finish_cancelled_tool_batch(
@@ -410,6 +472,15 @@ where
                     index,
                     false,
                     None,
+                    turn,
+                    provider,
+                    call_count,
+                    usage.clone(),
+                    stop_reason.clone(),
+                    response_id.clone(),
+                    error_message.clone(),
+                    assistant_event_value.clone(),
+                    &mut tool_result_values,
                     persist,
                     sink,
                 )?;
@@ -435,12 +506,15 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    duration_ms: None,
                 })?;
-                append_message(
+                let value = append_tool_result_message(
                     messages,
                     tool_result_message(call, content, true, None),
                     persist,
+                    sink,
                 )?;
+                tool_result_values.push(value);
                 continue;
             }
 
@@ -454,12 +528,15 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    duration_ms: None,
                 })?;
-                append_message(
+                let value = append_tool_result_message(
                     messages,
                     tool_result_message(call, content, true, None),
                     persist,
+                    sink,
                 )?;
+                tool_result_values.push(value);
                 continue;
             }
 
@@ -469,18 +546,21 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    duration_ms: None,
                 })?;
-                append_message(
+                let value = append_tool_result_message(
                     messages,
                     tool_result_message(call, content, true, None),
                     persist,
+                    sink,
                 )?;
+                tool_result_values.push(value);
                 continue;
             }
 
             let previous_goal = goal.clone();
             let previous_todos = todos.clone();
-            let tool_started_at = Instant::now();
+            let mut tool_execution_started_at = None;
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
@@ -503,32 +583,36 @@ where
                     background_subagents,
                     cancellation,
                     allowed_tools,
+                    &mut tool_execution_started_at,
                 ) => Some(result),
             };
             let Some(mut result) = result else {
-                let duration_ms = Some(
-                    tool_started_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                );
+                let duration_ms = tool_execution_started_at.map(|started_at| {
+                    started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+                });
                 finish_cancelled_tool_batch(
                     messages,
                     &tool_calls,
                     index,
                     true,
                     duration_ms,
+                    turn,
+                    provider,
+                    call_count,
+                    usage.clone(),
+                    stop_reason.clone(),
+                    response_id.clone(),
+                    error_message.clone(),
+                    assistant_event_value.clone(),
+                    &mut tool_result_values,
                     persist,
                     sink,
                 )?;
                 return Ok(true);
             };
-            let duration_ms = Some(
-                tool_started_at
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            );
+            let duration_ms = tool_execution_started_at.map(|started_at| {
+                started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+            });
 
             // Goal state is independent session data rather than conversation
             // text. Roll back an in-memory update if the durable append fails,
@@ -553,16 +637,33 @@ where
                 name: call.name.clone(),
                 content: result.content.clone(),
                 is_error: result.is_error,
+                duration_ms,
             })?;
-            append_message(
+            let value = append_tool_result_message(
                 messages,
                 tool_result_message(call, result.content, result.is_error, duration_ms),
                 persist,
+                sink,
             )?;
+            tool_result_values.push(value);
         }
 
         if cancellation.is_cancelled() {
-            return finish_cancelled(messages, String::new(), persist, sink).map(|()| true);
+            finish_cancelled_after_tool_turn(
+                messages,
+                turn,
+                call_count,
+                provider,
+                usage,
+                stop_reason,
+                response_id,
+                error_message,
+                assistant_event_value,
+                tool_result_values,
+                persist,
+                sink,
+            )?;
+            return Ok(true);
         }
 
         sink(AgentEvent::TurnEnd {
@@ -572,6 +673,8 @@ where
             stop_reason,
             response_id,
             error_message,
+            message: Some(assistant_event_value),
+            tool_results: tool_result_values,
         })?;
         turn = turn.saturating_add(1);
     }
@@ -580,24 +683,69 @@ where
 fn finish_cancelled<F>(
     messages: &mut Vec<Message>,
     text: String,
+    turn: usize,
+    assistant_started: bool,
+    provider: &ProviderClient,
+    tool_results: Vec<Value>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     sink: &mut F,
 ) -> Result<()>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
-    append_message(
-        messages,
-        Message::Assistant {
-            text,
-            tool_calls: Vec::new(),
-            usage: None,
-            stop_reason: Some("aborted".to_owned()),
-            response_id: None,
-            replay: None,
+    let (provider_id, api, model_id) = provider.history_identity();
+    let timestamp = unix_timestamp_ms();
+    let completion = Completion {
+        text: text.clone(),
+        stop_reason: Some("aborted".to_owned()),
+        error_message: Some("Request was aborted".to_owned()),
+        content: if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![PiAssistantContent::Text(PiTextContent {
+                text: text.clone(),
+                text_signature: None,
+            })]
         },
-        persist,
-    )?;
+        ..Completion::default()
+    };
+    let replay = completion.to_pi_assistant_message(
+        provider_id,
+        api,
+        model_id,
+        None,
+        &text,
+        timestamp,
+        None,
+    );
+    let message = Message::Assistant {
+        text,
+        tool_calls: Vec::new(),
+        usage: None,
+        stop_reason: Some("aborted".to_owned()),
+        response_id: None,
+        replay: Some(replay),
+    };
+    if !assistant_started {
+        sink(AgentEvent::MessageStart {
+            message: pending_pi_assistant_event_value(provider_id, api, model_id, timestamp)?,
+        })?;
+    }
+    let event_value = message.pi_event_value(timestamp)?;
+    append_message(messages, message, persist)?;
+    sink(AgentEvent::MessageEnd {
+        message: event_value.clone(),
+    })?;
+    sink(AgentEvent::TurnEnd {
+        turn,
+        tool_calls: tool_results.len(),
+        usage: None,
+        stop_reason: Some("aborted".to_owned()),
+        response_id: None,
+        error_message: Some("Request was aborted".to_owned()),
+        message: Some(event_value),
+        tool_results,
+    })?;
     sink(AgentEvent::AgentCancelled)
 }
 
@@ -637,23 +785,65 @@ fn tool_result_message(
     }
 }
 
+fn append_tool_result_message<F>(
+    messages: &mut Vec<Message>,
+    message: Message,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    sink: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    let event_value = message.pi_event_value(unix_timestamp_ms())?;
+    append_message(messages, message, persist)?;
+    emit_message_start_end_value(event_value.clone(), sink)?;
+    Ok(event_value)
+}
+
+fn emit_message_start_end<F>(message: &Message, sink: &mut F) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    emit_message_start_end_value(message.pi_event_value(unix_timestamp_ms())?, sink)
+}
+
+fn emit_message_start_end_value<F>(message: Value, sink: &mut F) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    sink(AgentEvent::MessageStart {
+        message: message.clone(),
+    })?;
+    sink(AgentEvent::MessageEnd { message })
+}
+
 fn finish_cancelled_tool_batch<F>(
     messages: &mut Vec<Message>,
     calls: &[ToolCall],
     first_unfinished: usize,
     first_was_started: bool,
     first_duration_ms: Option<u64>,
+    turn: usize,
+    provider: &ProviderClient,
+    tool_calls: usize,
+    usage: Option<ProviderUsage>,
+    stop_reason: Option<String>,
+    response_id: Option<String>,
+    error_message: Option<String>,
+    assistant_message: Value,
+    tool_results: &mut Vec<Value>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     sink: &mut F,
 ) -> Result<()>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
+    let first_was_dispatched = first_was_started && first_duration_ms.is_some();
     for (index, call) in calls.iter().enumerate().skip(first_unfinished) {
         // Cancellation skips argument validation in Pi's prepareToolCall; keep
         // its outcome precedence while the start event still carries any known
         // arguments_error diagnostic.
-        let content = if index == first_unfinished && first_was_started {
+        let content = if index == first_unfinished && first_was_dispatched {
             "tool execution interrupted by cancellation; side effects may have completed"
         } else {
             "tool was not executed because the agent was cancelled"
@@ -667,27 +857,82 @@ where
                 arguments_error: call.arguments_error.clone(),
             })?;
         }
-        append_message(
-            messages,
-            tool_result_message(
-                call,
-                content.to_owned(),
-                true,
-                (index == first_unfinished)
-                    .then_some(first_duration_ms)
-                    .flatten(),
-            ),
-            persist,
-        )?;
+        let duration_ms = (index == first_unfinished)
+            .then_some(first_duration_ms)
+            .flatten();
         sink(AgentEvent::ToolCallEnd {
             id: call.id.clone(),
             name: call.name.clone(),
             content: content.to_owned(),
             is_error: true,
+            duration_ms,
         })?;
+        tool_results.push(append_tool_result_message(
+            messages,
+            tool_result_message(call, content.to_owned(), true, duration_ms),
+            persist,
+            sink,
+        )?);
     }
 
-    finish_cancelled(messages, String::new(), persist, sink)
+    finish_cancelled_after_tool_turn(
+        messages,
+        turn,
+        tool_calls,
+        provider,
+        usage,
+        stop_reason,
+        response_id,
+        error_message,
+        assistant_message,
+        tool_results.clone(),
+        persist,
+        sink,
+    )
+}
+
+/// Close the tool-call turn before recording the aborted follow-up request.
+/// Pi emits the assistant-with-tool-calls `turn_end`, then starts the next
+/// turn, where the already-aborted request produces an aborted assistant.
+fn finish_cancelled_after_tool_turn<F>(
+    messages: &mut Vec<Message>,
+    turn: usize,
+    tool_calls: usize,
+    provider: &ProviderClient,
+    usage: Option<ProviderUsage>,
+    stop_reason: Option<String>,
+    response_id: Option<String>,
+    error_message: Option<String>,
+    assistant_message: Value,
+    tool_results: Vec<Value>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    sink: &mut F,
+) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    sink(AgentEvent::TurnEnd {
+        turn,
+        tool_calls,
+        usage,
+        stop_reason,
+        response_id,
+        error_message,
+        message: Some(assistant_message),
+        tool_results,
+    })?;
+    let aborted_turn = turn.saturating_add(1);
+    sink(AgentEvent::TurnStart { turn: aborted_turn })?;
+    finish_cancelled(
+        messages,
+        String::new(),
+        aborted_turn,
+        false,
+        provider,
+        Vec::new(),
+        persist,
+        sink,
+    )
 }
 
 fn append_message(

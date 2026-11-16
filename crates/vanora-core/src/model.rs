@@ -86,6 +86,80 @@ pub(crate) enum Message {
     },
 }
 
+impl Message {
+    /// Convert a runtime transcript message to Pi's public AgentMessage wire shape.
+    pub(crate) fn pi_event_value(&self, timestamp: u64) -> anyhow::Result<Value> {
+        let message = match self {
+            Self::User(content) => PiMessage::User(PiUserMessage {
+                content: PiUserContent::Text(content.clone()),
+                timestamp,
+            }),
+            Self::UserWithImages { text, images } => {
+                let text_block_count = if text.is_empty() { 0 } else { 1 };
+                let mut content = Vec::with_capacity(images.len() + text_block_count);
+                if !text.is_empty() {
+                    content.push(PiInputContent::Text(PiTextContent {
+                        text: text.clone(),
+                        text_signature: None,
+                    }));
+                }
+                content.extend(images.iter().map(|image| {
+                    PiInputContent::Image(PiImageContent {
+                        data: image.data.clone(),
+                        mime_type: image.mime_type.clone(),
+                    })
+                }));
+                PiMessage::User(PiUserMessage {
+                    content: PiUserContent::Blocks(content),
+                    timestamp,
+                })
+            }
+            Self::Assistant {
+                replay: Some(message),
+                ..
+            } => PiMessage::Assistant(message.clone()),
+            Self::ToolResult {
+                replay: Some(message),
+                ..
+            } => PiMessage::ToolResult(message.clone()),
+            Self::Assistant { replay: None, .. } | Self::ToolResult { replay: None, .. } => {
+                anyhow::bail!("message has no Pi replay record for JSON event output")
+            }
+        };
+        Ok(serde_json::to_value(message)?)
+    }
+}
+
+/// Build the real pending assistant snapshot emitted when a provider request starts.
+pub(crate) fn pending_pi_assistant_event_value(
+    provider: &str,
+    api: &str,
+    model: &str,
+    timestamp: u64,
+) -> anyhow::Result<Value> {
+    Ok(serde_json::to_value(PiMessage::Assistant(
+        PiAssistantMessage {
+            content: Vec::new(),
+            api: api.to_owned(),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            thinking_level: None,
+            usage: PiUsage::default(),
+            stop_reason: PiStopReason::Pending,
+            error_message: None,
+            diagnostics: Vec::new(),
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp,
+            duration_ms: None,
+        },
+    ))?)
+}
+
 pub(crate) const CODEX_SERVER_COMPACTION_STOP_REASON: &str =
     "vanora_codex_server_compaction_checkpoint";
 
