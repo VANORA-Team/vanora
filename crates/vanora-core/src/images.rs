@@ -18,7 +18,7 @@ use std::{
 
 use reqwest::{
     Client,
-    header::{ACCEPT, HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -438,6 +438,25 @@ pub async fn generate_images(
         return result;
     }
 
+    // OpenAI SDK 7.19.0's defaultParseResponse returns null for 204 without
+    // reading the body. The OpenRouter image adapter then dereferences
+    // `imageResponse.id`; preserve both the response-hook order and resulting
+    // null-property error.
+    if status == reqwest::StatusCode::NO_CONTENT {
+        if let Err(error) =
+            call_response_hook(options, model, status.as_u16(), &response_headers).await
+        {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
+        fail_or_abort(
+            &mut result,
+            options,
+            "Cannot read properties of null (reading 'id')",
+        );
+        return result;
+    }
+
     if !is_json_content_type(response_headers.get("content-type")) {
         if let Err(error) =
             call_response_hook(options, model, status.as_u16(), &response_headers).await
@@ -453,9 +472,35 @@ pub async fn generate_images(
         return result;
     }
 
-    // OpenAI's SDK parses JSON only when the response Content-Type is JSON. It reads the body as
-    // text first, so preserve a leading BOM as JSON.parse does in that path.
-    let json_response = response_body.as_str();
+    // The SDK treats a declared zero-length JSON response, or an empty body
+    // with JSON content type, as `undefined` instead of parsing it. The image
+    // adapter's first access is `.id`, so report that same failure after the
+    // response hook has run.
+    if response_headers
+        .get("content-length")
+        .is_some_and(|length| length == "0")
+        || response_body.is_empty()
+    {
+        if let Err(error) =
+            call_response_hook(options, model, status.as_u16(), &response_headers).await
+        {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
+        fail_or_abort(
+            &mut result,
+            options,
+            "Cannot read properties of undefined (reading 'id')",
+        );
+        return result;
+    }
+
+    // OpenAI's SDK parses JSON only when the response Content-Type is JSON. Fetch's
+    // Response.text() strips an initial UTF-8 BOM before JSON.parse; reqwest's text()
+    // does not, so mirror that decoding step here.
+    let json_response = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&response_body);
     let response: Value = match serde_json::from_str(json_response) {
         Ok(response) => response,
         Err(error) => {
@@ -818,6 +863,9 @@ async fn send_with_retry(
             .bearer_auth(api_key)
             .header(ACCEPT, "application/json")
             .headers(headers.clone())
+            // OpenAI SDK adds the JSON encoder's body headers after client
+            // default headers, so caller Content-Type values cannot override it.
+            .header(CONTENT_TYPE, "application/json")
             .json(body);
         let response = match send_cancellable(request, options.cancellation.as_ref()).await {
             Ok(response) => response,
@@ -870,15 +918,31 @@ async fn send_with_retry(
             continue;
         }
 
-        let headers = response_headers
-            .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
-            })
-            .collect();
+        let mut headers = BTreeMap::<String, String>::new();
+        for (name, value) in &response_headers {
+            if let Ok(value) = value.to_str() {
+                let name = name.as_str().to_owned();
+                headers
+                    .entry(name.clone())
+                    .and_modify(|combined| {
+                        match name.as_str() {
+                            // Fetch combines Cookie request/response values with a semicolon.
+                            "cookie" => {
+                                combined.push_str("; ");
+                                combined.push_str(value);
+                            }
+                            // Fetch exposes each Set-Cookie value separately. Pi's
+                            // headersToRecord assignment leaves the last one in its record.
+                            "set-cookie" => *combined = value.to_owned(),
+                            _ => {
+                                combined.push_str(", ");
+                                combined.push_str(value);
+                            }
+                        }
+                    })
+                    .or_insert_with(|| value.to_owned());
+            }
+        }
         return Ok(ImageHttpResponse {
             status,
             headers,
