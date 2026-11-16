@@ -81,6 +81,20 @@ struct CodexWebSocketState {
     continuation: Option<CodexContinuation>,
 }
 
+struct CodexWebSocketStateRetention {
+    state: Arc<Mutex<CodexWebSocketState>>,
+    registered: bool,
+    keep: bool,
+}
+
+impl Drop for CodexWebSocketStateRetention {
+    fn drop(&mut self) {
+        if self.registered && !self.keep {
+            remove_codex_websocket_state(&self.state);
+        }
+    }
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct CodexWebSocketCacheKey {
     provider_key: usize,
@@ -456,6 +470,11 @@ impl OpenAiCodexResponsesProvider {
                     .await
             }
         };
+        let mut state_retention = CodexWebSocketStateRetention {
+            state: shared_state.clone(),
+            registered: session_id.is_some() && request_state.is_none(),
+            keep: false,
+        };
         let now = Instant::now();
         if state.socket.is_some()
             && (state
@@ -737,6 +756,7 @@ impl OpenAiCodexResponsesProvider {
         };
         if session_id.is_some() && request_state.is_none() {
             state.last_used_at = Some(Instant::now());
+            state_retention.keep = true;
             schedule_websocket_expiry(Arc::downgrade(&shared_state));
         } else {
             clear_websocket_session(&mut state);
@@ -2162,6 +2182,16 @@ fn clear_websocket_session(state: &mut CodexWebSocketState) {
     state.continuation = None;
 }
 
+fn remove_codex_websocket_state(state: &Arc<Mutex<CodexWebSocketState>>) {
+    let Some(states) = CODEX_SESSION_STATES.get() else {
+        return;
+    };
+    states
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|_, cached| !Arc::ptr_eq(cached, state));
+}
+
 fn next_codex_session_id() -> String {
     let serial = NEXT_CODEX_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
@@ -2209,15 +2239,16 @@ fn next_codex_session_id() -> String {
 fn schedule_websocket_expiry(state: std::sync::Weak<Mutex<CodexWebSocketState>>) {
     tokio::spawn(async move {
         sleep(WEBSOCKET_CACHE_RETENTION).await;
-        let Some(state) = state.upgrade() else {
+        let Some(shared_state) = state.upgrade() else {
             return;
         };
-        let mut state = state.lock().await;
+        let mut state = shared_state.lock().await;
         if state
             .last_used_at
             .is_some_and(|last_used| last_used.elapsed() >= WEBSOCKET_CACHE_RETENTION)
         {
             clear_websocket_session(&mut state);
+            remove_codex_websocket_state(&shared_state);
         }
     });
 }
