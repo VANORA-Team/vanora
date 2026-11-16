@@ -31,11 +31,13 @@ pub(super) async fn request_refresh(identity_token: &str) -> Result<RefreshedTok
         .await
         .context("request Pi Meta API-key mint")?;
     let status = response.status();
-    let body = response
+    // Pi's readJson helper treats a body read or JSON parse failure as a
+    // missing payload, then reports the HTTP status (or missing api_key).
+    let payload = response
         .text()
         .await
-        .context("read Pi Meta API-key mint response")?;
-    let payload = serde_json::from_str::<Value>(&body).ok();
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok());
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         bail!(
             "Meta session expired (status {status}). Run `/login meta` to sign in again.{}",
@@ -88,5 +90,5 @@ fn trusted_action_url(payload: &Value) -> Option<String> {
     matches!(url.scheme(), "http" | "https")
         .then(|| url.host_str())
         .flatten()?;
-    (url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
+    Some(url.to_string())
 }
