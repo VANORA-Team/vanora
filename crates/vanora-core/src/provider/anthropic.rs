@@ -1000,6 +1000,7 @@ impl AnthropicProvider {
         let mut open_blocks = BTreeMap::<usize, OpenBlock>::new();
         let mut usage: Option<ProviderUsage> = None;
         let mut stop_reason = None;
+        let mut stop_error_message = None;
         let mut response_id = None;
         let mut response_model_matches = true;
         let mut saw_message_start = false;
@@ -1049,7 +1050,9 @@ impl AnthropicProvider {
                         let details = payload
                             .get("delta")
                             .and_then(|delta| delta.get("stop_details"));
-                        stop_reason = Some(map_stop_reason(raw_reason, details)?);
+                        let (mapped_reason, error_message) = map_stop_reason(raw_reason, details)?;
+                        stop_reason = Some(mapped_reason);
+                        stop_error_message = error_message;
                     }
                 }
                 "content_block_start" => {
@@ -1162,6 +1165,9 @@ impl AnthropicProvider {
             bail!("Anthropic stream ended before message_stop");
         }
         let stop_reason = stop_reason.context("Anthropic stream ended without a stop reason")?;
+        if let Some(error_message) = stop_error_message {
+            bail!("{error_message}");
+        }
         let should_record_thread = response_model_matches && stop_reason != "error";
         let tool_calls = calls
             .into_iter()
@@ -2389,15 +2395,26 @@ fn update_total_tokens(usage: &mut ProviderUsage) {
         .saturating_add(usage.cache_write_tokens);
 }
 
-fn map_stop_reason(reason: &str, _details: Option<&Value>) -> Result<String> {
+fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<(String, Option<String>)> {
     match reason {
-        "end_turn" | "pause_turn" | "stop_sequence" => Ok("stop".to_owned()),
-        "max_tokens" => Ok("length".to_owned()),
-        "tool_use" => Ok("toolUse".to_owned()),
-        // Pi maps these to an error stop and stores the refusal explanation in
-        // errorMessage. Completion has no errorMessage field, so preserve the
-        // stop reason without turning a model response into a request failure.
-        "refusal" | "sensitive" => Ok("error".to_owned()),
+        "end_turn" | "pause_turn" | "stop_sequence" => Ok(("stop".to_owned(), None)),
+        "max_tokens" => Ok(("length".to_owned(), None)),
+        "tool_use" => Ok(("toolUse".to_owned(), None)),
+        "refusal" => Ok((
+            "error".to_owned(),
+            Some(
+                details
+                    .and_then(|details| details.get("explanation"))
+                    .and_then(Value::as_str)
+                    .filter(|explanation| !explanation.is_empty())
+                    .unwrap_or("The model refused to complete the request")
+                    .to_owned(),
+            ),
+        )),
+        "sensitive" => Ok((
+            "error".to_owned(),
+            Some("Provider stopped with: sensitive".to_owned()),
+        )),
         other => bail!("Unhandled Anthropic stop reason: {other}"),
     }
 }
