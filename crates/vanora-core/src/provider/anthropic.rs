@@ -1015,11 +1015,6 @@ impl AnthropicProvider {
                                     .get("name")
                                     .and_then(Value::as_str)
                                     .context("Anthropic tool use is missing its name")?;
-                                let initial = block
-                                    .get("input")
-                                    .filter(|value| value.is_object())
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}));
                                 let call_index = calls.len();
                                 calls.push(PartialToolCall {
                                     id: id.to_owned(),
@@ -1028,7 +1023,6 @@ impl AnthropicProvider {
                                     } else {
                                         name.to_owned()
                                     },
-                                    initial_input: initial,
                                     arguments: String::new(),
                                 });
                                 open_blocks.insert(index, OpenBlock::Tool(call_index));
@@ -2500,7 +2494,6 @@ enum OpenBlock {
 struct PartialToolCall {
     id: String,
     name: String,
-    initial_input: Value,
     arguments: String,
 }
 
@@ -2510,7 +2503,7 @@ impl PartialToolCall {
             bail!("Anthropic returned a tool use without an ID or name");
         }
         let input = if self.arguments.is_empty() {
-            self.initial_input
+            json!({})
         } else {
             parse_tool_input(&self.arguments).context("parse Anthropic tool input")?
         };
