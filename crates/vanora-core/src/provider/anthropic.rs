@@ -191,12 +191,17 @@ fn hash_anthropic_thread_prefix(
     full_body: &Value,
     messages: &[Value],
 ) -> Result<String> {
-    let mut settings = full_body.clone();
-    let object = settings
-        .as_object_mut()
-        .context("Anthropic request payload must be an object")?;
-    object.remove("messages");
-    object.remove("thread");
+    let field = |name| full_body.get(name).cloned().unwrap_or(Value::Null);
+    let settings = json!([
+        field("model"),
+        field("system"),
+        field("tools"),
+        field("thinking"),
+        field("output_config"),
+        field("tool_choice"),
+        field("betas"),
+        field("fallbacks")
+    ]);
     let payload =
         normalize_anthropic_thread_value(&json!([provider, endpoint, settings, messages]), None);
     let encoded = serde_json::to_vec(&payload).context("encode Anthropic thread prefix")?;
