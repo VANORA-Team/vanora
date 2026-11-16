@@ -24,8 +24,8 @@ use crossterm::{
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_width::UnicodeWidthChar;
 use vanora_core::{
-    AgentEvent, AgentSession, CancellationToken, PermissionMode, ProviderApi, ProviderKind,
-    RunConfig, all_providers,
+    AgentEvent, AgentSession, CancellationToken, GoalState, GoalStatus, PermissionMode,
+    ProviderApi, ProviderKind, RunConfig, TodoState, TodoStatus, all_providers,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -227,6 +227,10 @@ impl SessionMode {
 
 enum UiEvent {
     Agent(AgentEvent),
+    AgentState {
+        goal: GoalState,
+        todos: TodoState,
+    },
     Interaction(UiInteractionRequest),
     Interrupted,
     PromptFinished {
@@ -335,6 +339,9 @@ struct App {
     transcript: String,
     status: String,
     state: RunState,
+    goal_state: GoalState,
+    todo_state: TodoState,
+    show_progress_details: bool,
     scroll_from_bottom: usize,
     pending_interactions: VecDeque<UiInteractionRequest>,
     interaction_input: String,
@@ -478,8 +485,13 @@ impl App {
             cursor: prompt.chars().count(),
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status:
+                "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close"
+                    .to_owned(),
             state: RunState::Editing,
+            goal_state: GoalState::default(),
+            todo_state: TodoState::default(),
+            show_progress_details: false,
             scroll_from_bottom: 0,
             pending_interactions: VecDeque::new(),
             interaction_input: String::new(),
@@ -575,6 +587,10 @@ impl App {
     fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Agent(event) => self.handle_agent_event(event),
+            UiEvent::AgentState { goal, todos } => {
+                self.goal_state = goal;
+                self.todo_state = todos;
+            }
             UiEvent::Interaction(request) => {
                 if self.is_view_only() && request.remote_id().is_some() {
                     self.status =
@@ -659,7 +675,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
                 }
                 self.follow_output();
             }
@@ -1181,6 +1197,16 @@ async fn main() -> Result<()> {
                         Action::NextTab => active_tab = (active_tab + 1) % tabs.len(),
                         Action::PreviousTab => {
                             active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
+                        }
+                        Action::ToggleProgressDetails => {
+                            tabs[active_tab].app.show_progress_details =
+                                !tabs[active_tab].app.show_progress_details;
+                            tabs[active_tab].app.status =
+                                if tabs[active_tab].app.show_progress_details {
+                                    "Goal/TODO details shown · Ctrl+O to hide".to_owned()
+                                } else {
+                                    "Goal/TODO details hidden · Ctrl+O to show".to_owned()
+                                };
                         }
                         Action::ToggleAccess => match &mode {
                             SessionMode::Remote { client, access } => {
@@ -1763,6 +1789,13 @@ async fn run_remote_session_worker(
         }))
         .await?;
     let mut next_command_id = 1_u64;
+    let initial_state_id = format!("t{tab_id}-{}", next_command_id);
+    next_command_id += 1;
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some(initial_state_id),
+        }))
+        .await?;
     let mut active_prompt = ActiveRemotePrompt::default();
     let mut interactions_open = true;
     let mut history_loaded = false;
@@ -1855,12 +1888,61 @@ async fn run_remote_session_worker(
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         history_loaded = true;
                     }
-                    record => handle_remote_record(
-                        tab_id,
-                        record,
-                        &mut active_prompt,
-                        &event_tx,
-                    )?,
+                    RpcOutputRecord::Response(response) if response.command == "get_state" => {
+                        if response.success {
+                            let data = response.data.as_ref().context(
+                                "server returned get_state without session state",
+                            )?;
+                            let goal = serde_json::from_value(
+                                data.get("goal")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+                            )
+                            .context("decode remote session goal state")?;
+                            let todos = serde_json::from_value(
+                                data.get("todos")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+                            )
+                            .context("decode remote session TODO state")?;
+                            event_tx
+                                .send((tab_id, UiEvent::AgentState { goal, todos }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        } else {
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::RemoteProtocolError(format!(
+                                        "server could not load session state: {}",
+                                        response.error.unwrap_or_else(|| "unknown error".into())
+                                    )),
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    record => {
+                        let refresh_state = matches!(
+                            &record,
+                            RpcOutputRecord::Event(event)
+                                if event.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("session_settled")
+                        );
+                        if refresh_state {
+                            let state_id = format!("t{tab_id}-{}", next_command_id);
+                            next_command_id += 1;
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+                                    id: Some(state_id),
+                                }))
+                                .await?;
+                        }
+                        handle_remote_record(
+                            tab_id,
+                            record,
+                            &mut active_prompt,
+                            &event_tx,
+                        )?;
+                    }
                 }
             }
         }
@@ -2206,6 +2288,7 @@ async fn run_session_worker(
     mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> Result<()> {
+    send_agent_state(tab_id, &session, &event_tx)?;
     while let Some(prompt) = prompt_rx.recv().await {
         if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
             return Ok(());
@@ -2309,8 +2392,25 @@ async fn run_session_worker(
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
         }
+        send_agent_state(tab_id, &session, &event_tx)?;
     }
     Ok(())
+}
+
+fn send_agent_state(
+    tab_id: usize,
+    session: &AgentSession,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    event_tx
+        .send((
+            tab_id,
+            UiEvent::AgentState {
+                goal: session.goal_state().clone(),
+                todos: session.todo_state().clone(),
+            },
+        ))
+        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
 }
 
 enum PromptOutcome {
@@ -2357,6 +2457,7 @@ enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    ToggleProgressDetails,
     ToggleAccess,
     Access(AccessAction),
     Quit,
@@ -2381,6 +2482,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::PageUp => return Action::PreviousTab,
             KeyCode::Char('n') => return Action::NewTab,
             KeyCode::Char('w') => return Action::CloseTab,
+            KeyCode::Char('o') => return Action::ToggleProgressDetails,
             _ => {}
         }
     }
@@ -2691,6 +2793,107 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
+fn render_progress_summary(app: &App) -> String {
+    let completed = app
+        .todo_state
+        .items()
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let goal = app.goal_state.current().map_or_else(
+        || "Goal: none".to_owned(),
+        |goal| {
+            let status = match goal.status {
+                GoalStatus::Active => "active",
+                GoalStatus::Paused => "paused",
+                GoalStatus::Completed => "completed",
+            };
+            format!(
+                "Goal #{} [{status}]: {}",
+                goal.id,
+                sanitize_single_line(&goal.title)
+            )
+        },
+    );
+    let details = if app.show_progress_details {
+        "Ctrl+O hide"
+    } else {
+        "Ctrl+O details"
+    };
+    format!(
+        " {goal} · TODO {completed}/{} done · {details} ",
+        app.todo_state.items().len()
+    )
+}
+
+fn render_progress_panel(app: &App) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(goal) = app.goal_state.current() {
+        let status = match goal.status {
+            GoalStatus::Active => "active",
+            GoalStatus::Paused => "paused",
+            GoalStatus::Completed => "completed",
+        };
+        lines.push(format!(
+            "Goal #{} [{status}]: {}",
+            goal.id,
+            sanitize_single_line(&goal.title)
+        ));
+        for (label, value) in [
+            ("Description", goal.description.as_deref()),
+            ("Progress", goal.progress.as_deref()),
+            ("Success", goal.success_criteria.as_deref()),
+            ("Verification", goal.verification.as_deref()),
+            ("Constraints", goal.constraints.as_deref()),
+            ("Evidence", goal.completion_evidence.as_deref()),
+            ("Summary", goal.summary.as_deref()),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                lines.push(format!("  {label}: {}", sanitize_single_line(value)));
+            }
+        }
+    } else {
+        lines.push("Goal: none".to_owned());
+    }
+
+    let items = app.todo_state.items();
+    let completed = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    lines.push(format!("TODO: {completed}/{} completed", items.len()));
+    const MAX_VISIBLE_TODO_ITEMS: usize = 6;
+    for item in items.iter().take(MAX_VISIBLE_TODO_ITEMS) {
+        let marker = match item.status {
+            TodoStatus::Pending => ' ',
+            TodoStatus::InProgress => '~',
+            TodoStatus::Completed => 'x',
+            TodoStatus::Blocked => '!',
+        };
+        let mut line = format!(
+            "  [{marker}] #{} {}",
+            item.id,
+            sanitize_single_line(&item.title)
+        );
+        if let Some(details) = item
+            .details
+            .as_deref()
+            .filter(|details| !details.is_empty())
+        {
+            line.push_str(" · ");
+            line.push_str(&sanitize_single_line(details));
+        }
+        lines.push(line);
+    }
+    if items.len() > MAX_VISIBLE_TODO_ITEMS {
+        lines.push(format!(
+            "  … {} more TODO item(s)",
+            items.len() - MAX_VISIBLE_TODO_ITEMS
+        ));
+    }
+    lines
+}
+
 fn render_access_panel(panel: &AccessPanel) -> String {
     let mut text = format!(
         "── Server access and sharing ──\nSession: {}\n\n",
@@ -2772,7 +2975,8 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
-    let output_rows = usize::from(safe_height.saturating_sub(6).max(1));
+    let status_row = safe_height.saturating_sub(2);
+    let mut transcript_start = 4usize;
     let api = app
         .api_label
         .as_deref()
@@ -2794,8 +2998,38 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         MoveTo(0, 1),
         Print(clip_width(&tab_strip, safe_width)),
         MoveTo(0, 2),
+        Print(clip_width(&render_progress_summary(app), safe_width)),
+        MoveTo(0, 3),
         Print("─".repeat(safe_width))
     )?;
+
+    if app.show_progress_details {
+        let panel_lines = render_progress_panel(app);
+        let available_rows = usize::from(status_row).saturating_sub(transcript_start + 2);
+        let visible_lines = panel_lines.len().min(available_rows);
+        for (index, line) in panel_lines.iter().take(visible_lines).enumerate() {
+            queue!(
+                stdout,
+                MoveTo(
+                    0,
+                    (transcript_start + index).min(usize::from(u16::MAX)) as u16
+                ),
+                Print(clip_width(line, safe_width))
+            )?;
+        }
+        transcript_start += visible_lines;
+        if visible_lines > 0 && transcript_start < usize::from(status_row) {
+            queue!(
+                stdout,
+                MoveTo(0, transcript_start.min(usize::from(u16::MAX)) as u16),
+                Print("─".repeat(safe_width))
+            )?;
+            transcript_start += 1;
+        }
+    }
+    let output_rows = usize::from(status_row)
+        .saturating_sub(transcript_start)
+        .max(1);
 
     let mut display_text = app
         .access_panel
@@ -2852,12 +3086,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         }
         queue!(
             stdout,
-            MoveTo(0, (row + 3).min(usize::from(u16::MAX)) as u16),
+            MoveTo(
+                0,
+                (transcript_start + row).min(usize::from(u16::MAX)) as u16
+            ),
             Print(clip_width(line, safe_width))
         )?;
     }
 
-    let status_row = safe_height.saturating_sub(2);
     let pending_other_tabs = tabs
         .iter()
         .enumerate()
