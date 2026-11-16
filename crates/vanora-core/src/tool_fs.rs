@@ -23,8 +23,8 @@ pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 
 ///
 /// Local implementations use an absolute native path. Other implementations
 /// may use an executor URI or another opaque identifier. A backend should use
-/// a stable representation for the same resource so concurrent writes can be
-/// serialized by the core.
+/// a stable representation for the same resource so built-in file operations
+/// can be serialized by the core.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ToolPath(String);
 
@@ -162,8 +162,8 @@ pub struct ToolWorkspace {
     pub(crate) file_system: Arc<dyn ToolFileSystem>,
     pub(crate) root: ToolPath,
     /// Per-path locks shared by cloned/scoped handles, used to serialize
-    /// built-in writes and edits without blocking operations on other files.
-    write_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    /// built-in reads and writes without blocking operations on other files.
+    path_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl ToolWorkspace {
@@ -172,7 +172,7 @@ impl ToolWorkspace {
         Self {
             file_system,
             root,
-            write_locks: Arc::new(Mutex::new(HashMap::new())),
+            path_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -196,17 +196,15 @@ impl ToolWorkspace {
         Ok(Self {
             file_system: Arc::clone(&self.file_system),
             root,
-            write_locks: Arc::clone(&self.write_locks),
+            path_locks: Arc::clone(&self.path_locks),
         })
     }
 
-    pub(crate) async fn lock_write_path(
-        &self,
-        path: &ToolPath,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Acquire the shared per-path lock used by built-in readers and writers.
+    pub(crate) async fn lock_path(&self, path: &ToolPath) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self
-                .write_locks
+                .path_locks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             locks.retain(|_, lock| lock.strong_count() > 0);

@@ -1106,6 +1106,13 @@ async fn read_file(
         .file_system
         .resolve_existing(&workspace.root, path_arg)
         .await?;
+    let _path_guard = tokio::select! {
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        guard = workspace.lock_path(&path) => guard,
+    };
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1);
     let start_line = offset - 1;
     let limit = integer_arg(input, "limit")?;
@@ -1435,6 +1442,13 @@ async fn grep_files(
     let mut last_match_trailing_end = 0u64;
 
     'files: for (file_path, display_path) in files {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let _path_guard = tokio::select! {
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            guard = workspace.lock_path(&file_path) => guard,
+        };
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
         }
@@ -2164,7 +2178,7 @@ async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> 
         .file_system
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
-    let _write_guard = workspace.lock_write_path(&path).await;
+    let _write_guard = workspace.lock_path(&path).await;
     workspace
         .file_system
         .write(&path, content.as_bytes().to_vec())
@@ -2179,7 +2193,7 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .file_system
         .resolve_existing(&workspace.root, path_arg)
         .await?;
-    let _write_guard = workspace.lock_write_path(&path).await;
+    let _write_guard = workspace.lock_path(&path).await;
     let edits = parse_edit_replacements(input)?;
     let raw_content = workspace
         .file_system
