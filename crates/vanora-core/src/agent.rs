@@ -302,6 +302,29 @@ where
                 continue;
             }
 
+            if !tool_specs
+                .iter()
+                .any(|tool| tool.name == call.name.as_str())
+            {
+                let content = format!("Tool \"{}\" not found", call.name);
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: content.clone(),
+                    is_error: true,
+                })?;
+                append_message(
+                    messages,
+                    Message::ToolResult {
+                        id: call.id.clone(),
+                        content,
+                        is_error: true,
+                    },
+                    persist,
+                )?;
+                continue;
+            }
+
             if let Some(content) = call.arguments_error_message() {
                 sink(AgentEvent::ToolCallEnd {
                     id: call.id.clone(),
