@@ -5,6 +5,7 @@
 //! and Radius sources used to generate Pi's checked-in model data.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -14,12 +15,16 @@ use serde_json::Value;
 use crate::classifier::ClassifierModel;
 use crate::images::ImagesModel;
 
-use super::{ModelCapabilities, ModelCost, ModelInputLimits, ModelRecord, static_models};
+use super::{
+    ModelCapabilities, ModelCost, ModelInputLimits, ModelRecord, PI_CATALOG_COMPAT_VERSION,
+    static_models,
+};
 
 pub const DEFAULT_REMOTE_CATALOG_URL: &str = "https://pi.dev";
 pub const REMOTE_CATALOG_REFRESH_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 pub const REMOTE_CATALOG_REQUEST_TIMEOUT_MS: u64 = 4_000;
 const REMOTE_CATALOG_TYPES: &str = "chat,image,classifier";
+const BUNDLED_CATALOG_MANIFEST: &str = include_str!("pi-catalog-manifest.json");
 
 /// A non-chat catalog payload retained verbatim alongside its typed view.
 ///
@@ -175,7 +180,8 @@ pub struct RemoteCatalogRefresh {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteCatalogRefreshOptions {
-    /// The generation time of Vanora's bundled catalog, in Unix milliseconds.
+    /// The freshness boundary of Vanora's bundled catalog, in Unix milliseconds.
+    /// Defaults to the bundled Pi revision's `Last-Modified` timestamp.
     pub local_generated_at_ms: u64,
     pub allow_network: bool,
     pub force: bool,
@@ -184,10 +190,7 @@ pub struct RemoteCatalogRefreshOptions {
 impl Default for RemoteCatalogRefreshOptions {
     fn default() -> Self {
         Self {
-            // Rust's static model catalog currently has no embedded generation
-            // timestamp. A caller with a generated catalog can pass its exact
-            // timestamp; zero admits any valid dated remote catalog meanwhile.
-            local_generated_at_ms: 0,
+            local_generated_at_ms: bundled_catalog_last_modified_ms(),
             allow_network: true,
             force: false,
         }
@@ -199,6 +202,7 @@ impl Default for RemoteCatalogRefreshOptions {
 pub struct RemoteModelCatalogClient {
     client: reqwest::Client,
     base_url: reqwest::Url,
+    pi_compat_version: &'static str,
 }
 
 impl Default for RemoteModelCatalogClient {
@@ -220,7 +224,11 @@ impl RemoteModelCatalogClient {
             .timeout(Duration::from_millis(REMOTE_CATALOG_REQUEST_TIMEOUT_MS))
             .build()
             .context("create model catalog HTTP client")?;
-        Ok(Self { client, base_url })
+        Ok(Self {
+            client,
+            base_url,
+            pi_compat_version: PI_CATALOG_COMPAT_VERSION,
+        })
     }
 
     /// Restore a cached overlay or fetch a newer catalog when appropriate.
@@ -292,11 +300,15 @@ impl RemoteModelCatalogClient {
             .client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
-            // Vanora has no Pi-version compatibility mapping. pi.dev serves its
-            // current default revision to non-Pi clients with the typed shard.
             .header(
                 reqwest::header::USER_AGENT,
-                format!("vanora/{}", env!("CARGO_PKG_VERSION")),
+                format!(
+                    "pi/{} ({}; vanora/{}; {})",
+                    self.pi_compat_version,
+                    std::env::consts::OS,
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::ARCH,
+                ),
             );
         if let Some(etag) = stored
             .filter(|cache| cache.has_models())
@@ -726,6 +738,11 @@ fn parse_chat_model(value: Value) -> Result<ModelRecord> {
         .transpose()
         .context("parse model cost")?
         .unwrap_or_default();
+    let extra = object
+        .iter()
+        .filter(|(key, _)| !is_known_chat_model_field(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
 
     Ok(ModelRecord {
         provider: String::new(),
@@ -757,7 +774,31 @@ fn parse_chat_model(value: Value) -> Result<ModelRecord> {
             .context("parse model headers")?
             .unwrap_or_default(),
         compat: object.get("compat").cloned(),
+        extra,
     })
+}
+
+fn is_known_chat_model_field(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "name"
+            | "api"
+            | "provider"
+            | "baseUrl"
+            | "contextWindow"
+            | "maxTokens"
+            | "input"
+            | "output"
+            | "reasoning"
+            | "tools"
+            | "structuredOutput"
+            | "cost"
+            | "thinkingLevelMap"
+            | "promptCache"
+            | "inputLimits"
+            | "headers"
+            | "compat"
+    )
 }
 
 fn required_string(object: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
@@ -815,6 +856,19 @@ fn unix_time_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn bundled_catalog_last_modified_ms() -> u64 {
+    static LAST_MODIFIED_MS: OnceLock<u64> = OnceLock::new();
+    *LAST_MODIFIED_MS.get_or_init(|| {
+        let manifest: Value = serde_json::from_str(BUNDLED_CATALOG_MANIFEST)
+            .expect("bundled Pi catalog manifest must be valid JSON");
+        manifest
+            .get("lastModified")
+            .and_then(Value::as_str)
+            .and_then(parse_http_date_ms)
+            .expect("bundled Pi catalog manifest must have a valid Last-Modified date")
+    })
 }
 
 fn parse_http_date_ms(value: &str) -> Option<u64> {

@@ -66,6 +66,12 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
 ];
 
+/// Pi release whose model-catalog compatibility contract Vanora currently implements.
+///
+/// pi.dev selects a catalog revision from the Pi version in the request's
+/// `User-Agent` header.
+pub const PI_CATALOG_COMPAT_VERSION: &str = "1.5.2";
+
 mod discovery;
 mod openrouter;
 pub use discovery::{
@@ -106,6 +112,12 @@ pub struct ModelRecord {
     /// Provider/API-specific compatibility data not represented by common model fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<serde_json::Value>,
+    /// Catalog properties not yet represented by this Rust model type.
+    ///
+    /// Preserving them lets dynamic models survive cache round trips as pi-ai
+    /// adds metadata without requiring a Vanora release first.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -625,6 +637,7 @@ fn build_static_catalog() -> StaticModelCatalog {
                         input_limits: model.input_limits,
                         headers: model.headers,
                         compat: model.compat,
+                        extra: BTreeMap::new(),
                     });
                 }
                 Some(model_type) => {

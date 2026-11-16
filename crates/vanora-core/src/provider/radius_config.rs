@@ -108,6 +108,7 @@ pub fn radius_gateway_models(provider_id: &str, config: &RadiusGatewayConfig) ->
             input_limits: None,
             headers: BTreeMap::new(),
             compat: None,
+            extra: BTreeMap::new(),
         })
         .collect()
 }
