@@ -772,7 +772,7 @@ fn pi_messages_headers(
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_default();
-        if provider == "openrouter" || host.ends_with("openrouter.ai") {
+        if provider == "openrouter" || base_url.contains("openrouter.ai") {
             insert_pi_messages_header(&mut headers, "HTTP-Referer", &attribution.url)?;
             insert_pi_messages_header(&mut headers, "X-OpenRouter-Title", &attribution.name)?;
             if let Some(categories) = attribution
@@ -793,11 +793,7 @@ fn pi_messages_headers(
                 .map(|first| first.to_uppercase().chain(chars).collect::<String>())
                 .unwrap_or_default();
             insert_pi_messages_header(&mut headers, "X-BILLING-INVOKE-ORIGIN", &origin)?;
-        } else if provider == "opencode"
-            || provider == "opencode-go"
-            || host == "opencode.ai"
-            || host.ends_with(".opencode.ai")
-        {
+        } else if provider == "opencode" || provider == "opencode-go" || host == "opencode.ai" {
             insert_pi_messages_header(&mut headers, "x-opencode-client", &attribution.name)?;
         }
     }
