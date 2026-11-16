@@ -1348,7 +1348,12 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
         return true;
     }
 
-    if let Some(version) = model_id.strip_prefix("gemini-") {
+    // Pi's `usesGoogleThinkingLevel` checks unanchored regular expressions, so
+    // custom IDs such as `google/gemini-3.1-pro-preview` keep the Gemini wire
+    // format too. A catalog lookup may not recognize those IDs, but the model
+    // name still carries the API's thinking-level capability.
+    for (start, _) in model_id.match_indices("gemini-") {
+        let version = &model_id[start + "gemini-".len()..];
         let mut parts = version.splitn(2, '-');
         let numeric = parts.next().unwrap_or_default();
         let suffix = parts.next().unwrap_or_default();
@@ -1774,5 +1779,17 @@ fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
             Value::Object(result)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_google_thinking_level;
+
+    #[test]
+    fn recognizes_namespaced_gemini_thinking_level_models() {
+        assert!(uses_google_thinking_level("google/gemini-3.1-pro-preview"));
+        assert!(uses_google_thinking_level("custom/gemini-4-flash"));
+        assert!(!uses_google_thinking_level("custom/gemini-2.5-flash"));
     }
 }
