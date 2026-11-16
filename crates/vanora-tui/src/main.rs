@@ -712,21 +712,28 @@ impl App {
                 name,
                 content,
                 is_error,
+                duration_ms,
                 ..
             } => {
-                if is_error {
-                    self.transcript.push_str(&format!(
-                        "[tool error: {}] {}\n",
-                        sanitize_terminal_text(&name),
-                        sanitize_terminal_text(&content)
-                    ));
-                    self.follow_output();
-                }
+                let label = if is_error {
+                    "tool error"
+                } else {
+                    "tool result"
+                };
+                let duration = duration_ms
+                    .map(|duration| format!(" · {duration} ms"))
+                    .unwrap_or_default();
+                self.transcript.push_str(&format!(
+                    "[{label}: {}{duration}]\n{}\n",
+                    sanitize_terminal_text(&name),
+                    sanitize_terminal_text(&content)
+                ));
                 self.status = if is_error {
                     format!("Tool failed: {}", sanitize_terminal_text(&name))
                 } else {
                     format!("Tool completed: {}", sanitize_terminal_text(&name))
                 };
+                self.follow_output();
             }
             AgentEvent::TurnEnd {
                 turn,
