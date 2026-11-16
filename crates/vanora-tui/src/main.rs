@@ -438,6 +438,11 @@ struct TuiPrompt {
     images: Vec<ImageContent>,
 }
 
+struct PendingRemotePrompt {
+    text: String,
+    image_count: usize,
+}
+
 struct ToolCallDetails {
     name: String,
     input: Value,
@@ -1096,7 +1101,7 @@ struct App {
     show_streaming_tool_details: bool,
     scroll_from_bottom: usize,
     pending_interactions: VecDeque<UiInteractionRequest>,
-    pending_remote_prompt: Option<String>,
+    pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
     interaction_input: String,
     interaction_cursor: usize,
@@ -1902,9 +1907,22 @@ impl App {
                 self.expanded_tool_details.clear();
                 self.tool_detail_focus = None;
                 self.reveal_focused_tool_detail = false;
-                if let Some(prompt) = self.pending_remote_prompt.as_deref() {
-                    let prompt_line = format!("> {}\n\n", sanitize_terminal_text(prompt));
-                    if !self.transcript.contains(&prompt_line) {
+                if let Some(prompt) = self.pending_remote_prompt.as_ref() {
+                    let prompt_text = sanitize_terminal_text(&prompt.text);
+                    let prompt_line = if prompt.image_count == 0 {
+                        format!("> {prompt_text}\n\n")
+                    } else {
+                        format!(
+                            "> {prompt_text} [{} image(s) attached]\n\n",
+                            prompt.image_count
+                        )
+                    };
+                    let persisted_prompt_line = if prompt.image_count == 0 {
+                        prompt_line.clone()
+                    } else {
+                        format!("> {prompt_text} [image]\n\n")
+                    };
+                    if !self.transcript.contains(&persisted_prompt_line) {
                         if self.remote_turn_uncertain {
                             self.transcript.push_str(
                                 "[prompt delivery was uncertain; it was not found in persisted history]\n",
@@ -3055,7 +3073,10 @@ async fn main() -> Result<()> {
                                     tabs[active_tab].app.last_response_usage = None;
                                     if matches!(&mode, SessionMode::Remote { .. }) {
                                         tabs[active_tab].app.pending_remote_prompt =
-                                            Some(prompt.clone());
+                                            Some(PendingRemotePrompt {
+                                                text: prompt.clone(),
+                                                image_count: pending_images.len(),
+                                            });
                                     }
                                     let attached = if pending_images.is_empty() {
                                         String::new()
