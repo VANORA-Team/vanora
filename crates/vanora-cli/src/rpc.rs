@@ -29,6 +29,10 @@ use vanora_protocol::{
 
 use crate::json_events::PiJsonEventMapper;
 
+// A 16 MiB source-image budget can expand to about 21.34 MiB of base64; leave
+// the remaining space for JSON fields and line framing.
+const MAX_RPC_RECORD_BYTES: usize = 24 * 1024 * 1024;
+
 type Output = Arc<Mutex<io::Stdout>>;
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 
@@ -43,6 +47,12 @@ enum InputRecord {
     ParseError(String),
     ReadError(String),
     Eof,
+}
+
+enum LimitedLine {
+    Eof,
+    Complete,
+    TooLarge,
 }
 
 struct PendingNewSession {
@@ -112,13 +122,19 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
         let mut input = stdin.lock();
         let mut line = Vec::new();
         loop {
-            line.clear();
-            match input.read_until(b'\n', &mut line) {
-                Ok(0) => {
+            match read_limited_line(&mut input, &mut line) {
+                Ok(LimitedLine::Eof) => {
                     let _ = sender.send(InputRecord::Eof);
                     return;
                 }
-                Ok(_) => match parse_input_record(&line) {
+                Ok(LimitedLine::TooLarge) => {
+                    let error =
+                        format!("JSONL record exceeds the {MAX_RPC_RECORD_BYTES}-byte limit");
+                    if sender.send(InputRecord::ParseError(error)).is_err() {
+                        return;
+                    }
+                }
+                Ok(LimitedLine::Complete) => match parse_input_record(&line) {
                     Ok(record) => {
                         if sender.send(InputRecord::Record(record)).is_err() {
                             return;
@@ -140,6 +156,47 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
             }
         }
     });
+}
+
+fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<LimitedLine> {
+    line.clear();
+    let mut too_large = false;
+    loop {
+        let (bytes_to_consume, has_newline) = {
+            let available = input.fill_buf()?;
+            if available.is_empty() {
+                return Ok(if too_large {
+                    LimitedLine::TooLarge
+                } else if line.is_empty() {
+                    LimitedLine::Eof
+                } else {
+                    LimitedLine::Complete
+                });
+            }
+
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let bytes_to_consume = newline.map_or(available.len(), |index| index + 1);
+            if !too_large {
+                let remaining = MAX_RPC_RECORD_BYTES.saturating_sub(line.len());
+                if bytes_to_consume <= remaining {
+                    line.extend_from_slice(&available[..bytes_to_consume]);
+                } else {
+                    too_large = true;
+                    line.clear();
+                }
+            }
+            (bytes_to_consume, newline.is_some())
+        };
+
+        input.consume(bytes_to_consume);
+        if has_newline {
+            return Ok(if too_large {
+                LimitedLine::TooLarge
+            } else {
+                LimitedLine::Complete
+            });
+        }
+    }
 }
 
 fn to_protocol_interaction(kind: &CoreInteractionKind) -> InteractionKind {

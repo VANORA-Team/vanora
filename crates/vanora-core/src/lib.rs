@@ -39,7 +39,6 @@ use tokio::sync::watch;
 use crate::subagent_runtime::BackgroundSubagentManager;
 
 use anyhow::{Context, Result};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,35 +104,85 @@ pub use tool_fs::{
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
 
-/// Parse and validate Pi-style RPC image content before adding it to a session.
+/// Parse and normalize bounded Pi-style RPC image content before adding it to a session.
 pub fn parse_image_contents(values: &[Value]) -> Result<Vec<ImageContent>> {
-    values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            if value.get("type").and_then(Value::as_str) != Some("image") {
-                anyhow::bail!("image input {index} must have type `image`");
-            }
-            let image: ImageContent = serde_json::from_value(value.clone())
-                .with_context(|| format!("decode image input {index}"))?;
-            if image.kind != "image" {
-                anyhow::bail!("image input {index} has an unsupported content type");
-            }
-            if !image.mime_type.starts_with("image/") {
-                anyhow::bail!(
-                    "image input {index} has invalid MIME type {:?}",
-                    image.mime_type
-                );
-            }
-            if image.data.is_empty() {
-                anyhow::bail!("image input {index} has empty base64 data");
-            }
-            STANDARD
-                .decode(&image.data)
-                .with_context(|| format!("image input {index} contains invalid base64 data"))?;
-            Ok(image)
-        })
-        .collect()
+    const MAX_IMAGES: usize = 16;
+    const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_NORMALIZED_BASE64_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SINGLE_BASE64_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4;
+    // Separate base64 strings can each carry up to two padding bytes, so the
+    // sum may exceed the encoding length of one concatenated byte sequence.
+    const MAX_TOTAL_BASE64_BYTES: usize = MAX_SINGLE_BASE64_BYTES + MAX_IMAGES * 4;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    if values.len() > MAX_IMAGES {
+        anyhow::bail!("image input exceeds the limit of {MAX_IMAGES} images");
+    }
+
+    let mut total_encoded_bytes = 0usize;
+    let mut encoded_images = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        if value.get("type").and_then(Value::as_str) != Some("image") {
+            anyhow::bail!("image input {index} must have type `image`");
+        }
+        let mime_type = value
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image input {index} must include a string mimeType"))?;
+        if !mime_type.starts_with("image/") || mime_type.len() > 64 {
+            anyhow::bail!("image input {index} has invalid MIME type {mime_type:?}");
+        }
+        let encoded = value.get("data").and_then(Value::as_str).ok_or_else(|| {
+            anyhow::anyhow!("image input {index} must include string base64 data")
+        })?;
+        if encoded.is_empty() {
+            anyhow::bail!("image input {index} has empty base64 data");
+        }
+        if encoded.len() > MAX_SINGLE_BASE64_BYTES {
+            anyhow::bail!("image input {index} exceeds the 16 MiB decoded source limit");
+        }
+        total_encoded_bytes = total_encoded_bytes.saturating_add(encoded.len());
+        if total_encoded_bytes > MAX_TOTAL_BASE64_BYTES {
+            anyhow::bail!("image inputs exceed the 16 MiB combined decoded source limit");
+        }
+        encoded_images.push((mime_type, encoded));
+    }
+
+    let mut total_source_bytes = 0usize;
+    let mut total_normalized_base64_bytes = 0usize;
+    let mut images = Vec::with_capacity(encoded_images.len());
+    for (index, (mime_type, encoded)) in encoded_images.into_iter().enumerate() {
+        let decoded = STANDARD
+            .decode(encoded)
+            .with_context(|| format!("image input {index} contains invalid base64 data"))?;
+        if decoded.len() > MAX_SOURCE_BYTES {
+            anyhow::bail!("image input {index} exceeds the 16 MiB decoded source limit");
+        }
+        total_source_bytes = total_source_bytes.saturating_add(decoded.len());
+        if total_source_bytes > MAX_SOURCE_BYTES {
+            anyhow::bail!("image inputs exceed the 16 MiB combined decoded source limit");
+        }
+
+        let sniffed_mime_type =
+            tool_image::detect_supported_image_mime_type(&decoded).ok_or_else(|| {
+                anyhow::anyhow!("image input {index} is not a supported raster image")
+            })?;
+        if mime_type != sniffed_mime_type {
+            anyhow::bail!(
+                "image input {index} declares MIME type {mime_type:?}, but its bytes are {sniffed_mime_type:?}"
+            );
+        }
+        let image = ImageContent::from_image_bytes(&decoded)
+            .with_context(|| format!("normalize image input {index}"))?;
+        total_normalized_base64_bytes =
+            total_normalized_base64_bytes.saturating_add(image.data.len());
+        if total_normalized_base64_bytes > MAX_NORMALIZED_BASE64_BYTES {
+            anyhow::bail!("normalized image inputs exceed the 16 MiB base64 limit");
+        }
+        images.push(image);
+    }
+    Ok(images)
 }
 
 /// Where a new session branch should end relative to a selected entry.

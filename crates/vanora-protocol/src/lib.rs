@@ -777,6 +777,7 @@ pub fn serialize_jsonl_record<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_
 
 /// Parse one JSONL input record. Accepts a line with LF, CRLF, or no trailing
 /// line ending; framing outside that single record remains the caller's job.
+/// Callers must bound record size before accumulating or passing the line here.
 pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Error> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
