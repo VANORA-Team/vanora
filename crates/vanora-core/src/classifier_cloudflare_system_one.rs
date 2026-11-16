@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
     ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifierUsage, aborted_result,
-    identity_headers, parse_usage, with_signal,
+    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
+    aborted_result, identity_headers, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -36,23 +36,26 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
         options: &'a ClassifierOptions,
     ) -> crate::classifier::ClassifierFuture<'a> {
         Box::pin(async move {
-            with_signal(options.signal.as_ref(), async {
-                let mut result = empty_result(model);
-                match classify_request(model, context, options).await {
-                    Ok((answers, usage)) => {
-                        result.answers = answers;
-                        result.usage = usage;
-                    }
-                    Err(error) => {
-                        result.stop_reason = ClassifierStopReason::Error;
-                        result.error_message = Some(error.message);
-                        result.usage = error.usage;
-                    }
+            let mut result = empty_result(model);
+            match classify_request(model, context, options).await {
+                Ok((answers, usage)) => {
+                    result.answers = answers;
+                    result.usage = usage;
                 }
-                result
-            })
-            .await
-            .unwrap_or_else(|| aborted_result(model))
+                Err(error) => {
+                    if options
+                        .signal
+                        .as_ref()
+                        .is_some_and(ClassifierSignal::is_aborted)
+                    {
+                        return aborted_result(model);
+                    }
+                    result.stop_reason = ClassifierStopReason::Error;
+                    result.error_message = Some(error.message);
+                    result.usage = error.usage;
+                }
+            }
+            result
         })
     }
 }
@@ -128,6 +131,7 @@ async fn classify_request(
                         max_retries,
                         timeout,
                         options.max_retry_delay,
+                        options.signal.as_ref(),
                     )
                     .await
                     .map_err(ClassifierError::new)?;
@@ -156,6 +160,7 @@ async fn classify_request(
                     retry_after,
                     options.max_retry_delay,
                     Some(&retry_error_message),
+                    options.signal.as_ref(),
                 )
                 .await
                 .map_err(ClassifierError::new)?;
@@ -579,11 +584,12 @@ async fn retry_timed_out_request(
     max_retries: u32,
     timeout: Duration,
     max_retry_delay: Option<Duration>,
+    signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     if *retry_index >= max_retries {
         return Err(format!("Request timed out after {}ms", timeout.as_millis()));
     }
-    pause_before_retry(*retry_index, None, max_retry_delay, None).await?;
+    pause_before_retry(*retry_index, None, max_retry_delay, None, signal).await?;
     *retry_index += 1;
     Ok(())
 }
@@ -626,29 +632,9 @@ fn parse_finite_f64(value: &str) -> Option<f64> {
 }
 
 fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    let (_, date) = value.split_once(',')?;
-    let fields = date.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 || fields[4] != "GMT" {
-        return None;
-    }
-    let day = fields[0].parse::<u32>().ok()?;
-    let month = match fields[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year = fields[2].parse::<i64>().ok()?;
-    let mut time = fields[3].split(':');
+    // Match Date.parse used by pi-ai: IMF-fixdate plus the two obsolete HTTP-date forms.
+    let (day, month, year, time) = parse_http_date_parts(value)?;
+    let mut time = time.split(':');
     let hour = time.next()?.parse::<u32>().ok()?;
     let minute = time.next()?.parse::<u32>().ok()?;
     let second = time.next()?.parse::<u32>().ok()?;
@@ -674,6 +660,70 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
     Some(Duration::from_secs_f64((timestamp as f64 - now).max(0.0)))
 }
 
+fn parse_http_date_parts(value: &str) -> Option<(u32, u32, i64, &str)> {
+    if let Some((_, date_time)) = value.split_once(", ") {
+        let mut fields = date_time.split_ascii_whitespace();
+        let date = fields.next()?;
+        if let Some((day, month_year)) = date.split_once('-') {
+            let (month, year) = month_year.split_once('-')?;
+            if year.len() != 2 {
+                return None;
+            }
+            let year = year.parse::<i64>().ok()?;
+            let year = if year <= 49 { 2000 + year } else { 1900 + year };
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((
+                day.parse::<u32>().ok()?,
+                parse_http_month(month)?,
+                year,
+                time,
+            ))
+        } else {
+            let day = date.parse::<u32>().ok()?;
+            let month = parse_http_month(fields.next()?)?;
+            let year = fields.next()?.parse::<i64>().ok()?;
+            let time = fields.next()?;
+            if fields.next()? != "GMT" || fields.next().is_some() {
+                return None;
+            }
+            Some((day, month, year, time))
+        }
+    } else {
+        // asctime-date has no timezone token; HTTP defines it as GMT.
+        let mut fields = value.split_ascii_whitespace();
+        let _weekday = fields.next()?;
+        let month = parse_http_month(fields.next()?)?;
+        let day = fields.next()?.parse::<u32>().ok()?;
+        let time = fields.next()?;
+        let year = fields.next()?.parse::<i64>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some((day, month, year, time))
+    }
+}
+
+fn parse_http_month(value: &str) -> Option<u32> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let year = year - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -689,6 +739,7 @@ fn pause_before_retry(
     retry_after: Option<Duration>,
     max_retry_delay: Option<Duration>,
     provider_error_message: Option<&str>,
+    signal: Option<&ClassifierSignal>,
 ) -> impl std::future::Future<Output = Result<(), String>> + Send {
     async move {
         let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
@@ -715,8 +766,17 @@ fn pause_before_retry(
                 max_delay.as_secs_f64().ceil()
             ));
         }
-        tokio::time::sleep(delay).await;
-        Ok(())
+        match signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.aborted() => Err("Request aborted".to_owned()),
+                _ = tokio::time::sleep(delay) => Ok(()),
+            },
+            None => {
+                tokio::time::sleep(delay).await;
+                Ok(())
+            }
+        }
     }
 }
 
