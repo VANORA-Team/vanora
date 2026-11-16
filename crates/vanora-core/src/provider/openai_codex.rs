@@ -171,8 +171,8 @@ impl OpenAiCodexResponsesProvider {
             .as_ref()
             .map(|api_key| api_key.expose_secret())
             .unwrap_or(&self.api_key);
-        if api_key.trim().is_empty() {
-            bail!("OpenAI Codex requires an explicit ChatGPT access token");
+        if api_key.is_empty() {
+            bail!("No API key for provider: openai-codex");
         }
         // The per-call credential must still identify a ChatGPT account. A
         // generic OpenAI API key is not valid for the Codex backend.
@@ -875,7 +875,20 @@ impl OpenAiCodexResponsesProvider {
                 }
             }
             if !(200..300).contains(&metadata.status) {
-                let body = response.read_body(options.signal.as_ref()).await?;
+                let body = match response.read_body(options.signal.as_ref()).await {
+                    Ok(body) => body,
+                    Err(error)
+                        if attempt < max_retries
+                            && !codex_request_cancelled(options)
+                            && !error.to_string().contains("usage limit") =>
+                    {
+                        codex_retry_sleep(attempt, None, options).await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error.context("read OpenAI Codex error response body"));
+                    }
+                };
                 let body_text = String::from_utf8_lossy(&body).into_owned();
                 if attempt < max_retries && codex_retryable_status(metadata.status, &body_text) {
                     let delay = codex_retry_after_delay(&metadata);
@@ -1448,12 +1461,7 @@ fn codex_http_error_message(status: u16, body: &str) -> String {
             })
             .unwrap_or_default();
         let friendly = format!("You have hit your ChatGPT usage limit{plan}.{when}");
-        return error
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .map(str::to_owned)
-            .unwrap_or(friendly);
+        return friendly;
     }
     error
         .get("message")
@@ -1678,9 +1686,9 @@ async fn codex_retry_sleep(
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY);
         if !maximum.is_zero() && delay > maximum {
             bail!(
-                "Codex server requested a retry delay of {}ms (maximum: {}ms)",
-                delay.as_millis(),
-                maximum.as_millis()
+                "Server requested {}s retry delay (max: {}s)",
+                delay.as_millis().div_ceil(1_000),
+                maximum.as_millis().div_ceil(1_000)
             );
         }
     }
@@ -1948,10 +1956,7 @@ impl CodexStreamAccumulator {
                     .get_mut(&index)
                     .filter(|partial| partial.is_custom && !partial.name.is_empty())
                 {
-                    let final_input = payload
-                        .get("input")
-                        .and_then(Value::as_str)
-                        .context("Codex Responses completed custom tool input is missing")?;
+                    let final_input = payload.get("input").and_then(Value::as_str);
                     let input_property = self
                         .grammar_tool_input_properties
                         .get(&partial.name)
@@ -1959,7 +1964,7 @@ impl CodexStreamAccumulator {
                         .unwrap_or("input");
                     let buffer = partial.grammar_input.get_or_insert_default();
                     if let Some(json_delta) =
-                        close_grammar_tool_input_json(buffer, input_property, Some(final_input))?
+                        close_grammar_tool_input_json(buffer, input_property, final_input)?
                     {
                         partial.arguments.push_str(&json_delta);
                     }
@@ -2104,25 +2109,6 @@ fn codex_api_error(payload: &Value) -> Option<CodexApiError> {
             Some(CodexApiError {
                 code: code.map(str::to_owned),
                 message: format!("Codex error: {message}"),
-            })
-        }
-        "response.cancelled" => {
-            let error = payload
-                .get("response")
-                .unwrap_or(payload)
-                .get("error")
-                .unwrap_or(payload);
-            let code = error.get("code").and_then(Value::as_str);
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or(code.unwrap_or("Codex response cancelled"));
-            Some(CodexApiError {
-                code: code.map(str::to_owned),
-                message: match code {
-                    Some(code) => format!("OpenAI Codex error ({code}): {message}"),
-                    None => format!("OpenAI Codex error: {message}"),
-                },
             })
         }
         _ => None,
@@ -2341,23 +2327,22 @@ fn codex_endpoint(base_url: Option<&str>) -> Result<Url> {
 }
 
 pub(super) fn extract_account_id(token: &str) -> Result<String> {
-    let mut parts = token.split('.');
-    let _header = parts.next().context("Codex token is not a JWT")?;
-    let payload = parts.next().context("Codex token is not a JWT")?;
-    let _signature = parts.next().context("Codex token is not a JWT")?;
-    if parts.next().is_some() {
-        bail!("Failed to extract accountId from token");
-    }
-    let payload = decode_base64_url(payload).context("Failed to extract accountId from token")?;
-    let payload: Value = serde_json::from_slice(&payload)
-        .context("Failed to parse account claims from Codex token")?;
-    payload
-        .get(JWT_AUTH_CLAIM)
-        .and_then(|claim| claim.get("chatgpt_account_id"))
-        .and_then(Value::as_str)
-        .filter(|account_id| !account_id.is_empty())
-        .map(str::to_owned)
-        .context("Codex token is missing the ChatGPT account ID claim")
+    let result = (|| {
+        let parts = token.split('.').collect::<Vec<_>>();
+        if parts.len() != 3 {
+            bail!("invalid JWT");
+        }
+        let payload = decode_base64_url(parts[1])?;
+        let payload: Value = serde_json::from_slice(&payload)?;
+        payload
+            .get(JWT_AUTH_CLAIM)
+            .and_then(|claim| claim.get("chatgpt_account_id"))
+            .and_then(Value::as_str)
+            .filter(|account_id| !account_id.is_empty())
+            .map(str::to_owned)
+            .context("missing account ID")
+    })();
+    result.map_err(|_| anyhow::anyhow!("Failed to extract accountId from token"))
 }
 
 /// Decode the URL-safe, optionally padded Base64 JWT segment without adding a
