@@ -153,7 +153,11 @@ impl AzureOpenAiResponsesProvider {
                     ..
                 } => {
                     let (call_id, _) = split_responses_tool_call_id(id);
-                    let item_type = if grammar_call_ids.contains(call_id) {
+                    let is_grammar_tool_result = replay.as_ref().map_or_else(
+                        || grammar_call_ids.contains(call_id),
+                        |result| grammar_tool_input_properties.contains_key(&result.tool_name),
+                    );
+                    let item_type = if is_grammar_tool_result {
                         "custom_tool_call_output"
                     } else {
                         "function_call_output"
