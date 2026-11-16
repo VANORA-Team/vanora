@@ -163,52 +163,20 @@ impl OpenAiProvider {
                     input.push(json!({"role": "user", "content": content}));
                 }
                 Message::Assistant {
-                    text, tool_calls, ..
-                } => {
-                    if !text.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "id": format!("msg_pi_{message_index}"),
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [{
-                                "type": "output_text",
-                                "text": text,
-                                "annotations": []
-                            }]
-                        }));
-                    }
-                    for call in tool_calls {
-                        let (call_id, item_id) =
-                            split_responses_tool_call_id(&self.provider, &call.id);
-                        if let Some(input_property) = grammar_tool_input_properties.get(&call.name)
-                        {
-                            let raw_input =
-                                get_grammar_tool_input(&call.name, &call.input, input_property)?;
-                            let mut item = json!({
-                                "type": "custom_tool_call",
-                                "call_id": normalize_responses_id(call_id),
-                                "name": call.name,
-                                "input": raw_input
-                            });
-                            if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
-                                item["id"] = json!(normalize_responses_custom_item_id(item_id));
-                            }
-                            input.push(item);
-                        } else {
-                            let mut item = json!({
-                                "type": "function_call",
-                                "call_id": normalize_responses_id(call_id),
-                                "name": call.name,
-                                "arguments": call.input.to_string()
-                            });
-                            if let Some(item_id) = item_id.filter(|id| id.starts_with("fc_")) {
-                                item["id"] = json!(normalize_responses_item_id(item_id));
-                            }
-                            input.push(item);
-                        }
-                    }
-                }
+                    text,
+                    tool_calls,
+                    replay,
+                    ..
+                } => input.extend(response_assistant_input_items(
+                    message_index,
+                    text,
+                    tool_calls,
+                    replay.as_ref(),
+                    &self.provider,
+                    "openai-responses",
+                    &self.model,
+                    &grammar_tool_input_properties,
+                )?),
                 Message::ToolResult { id, content, .. } => {
                     // Responses tool outputs use call_id; the optional output-item ID is
                     // carried only on the preceding function_call item.
@@ -1518,6 +1486,243 @@ pub(super) fn response_text_content(item: &Value, text: String) -> PiAssistantCo
         text,
         text_signature: response_text_signature(item),
     })
+}
+
+/// Serialize an assistant transcript for a Responses request while retaining
+/// ordered Pi content and replay data only when it belongs to this exact model.
+/// The legacy projections remain the fallback for sessions written before the
+/// structured replay record was added.
+pub(super) fn response_assistant_input_items(
+    message_index: usize,
+    text: &str,
+    tool_calls: &[ToolCall],
+    replay: Option<&crate::model::PiAssistantMessage>,
+    provider: &str,
+    api: &str,
+    model: &str,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<Vec<Value>> {
+    let mut output = Vec::new();
+    let Some(replay) = replay else {
+        if !text.is_empty() {
+            output.push(response_text_input_item(message_index, 0, text, None));
+        }
+        for call in tool_calls {
+            output.push(response_tool_input_item(
+                &call.id,
+                &call.name,
+                &call.input,
+                None,
+                true,
+                false,
+                provider,
+                grammar_tool_input_properties,
+            )?);
+        }
+        return Ok(output);
+    };
+
+    let same_provider_and_api = replay.provider == provider && replay.api == api;
+    let same_model = same_provider_and_api && replay.model == model;
+    let mut text_index = 0;
+    for block in &replay.content {
+        match block {
+            PiAssistantContent::Thinking(block) if same_model => {
+                if let Some(signature) = block
+                    .thinking_signature
+                    .as_deref()
+                    .filter(|signature| !signature.is_empty())
+                {
+                    output.push(
+                        serde_json::from_str::<Value>(signature)
+                            .context("parse OpenAI Responses reasoning replay item")?,
+                    );
+                }
+            }
+            PiAssistantContent::Thinking(_) => {}
+            PiAssistantContent::Text(block) => {
+                let signature = same_model
+                    .then_some(block.text_signature.as_deref())
+                    .flatten();
+                output.push(response_text_input_item(
+                    message_index,
+                    text_index,
+                    &block.text,
+                    signature,
+                ));
+                text_index += 1;
+            }
+            PiAssistantContent::ToolCall(call) => {
+                let input = Value::Object(call.arguments.clone());
+                output.push(response_tool_input_item(
+                    &call.id,
+                    &call.name,
+                    &input,
+                    call.namespace.as_deref().filter(|_| same_model),
+                    same_model,
+                    !same_provider_and_api,
+                    provider,
+                    grammar_tool_input_properties,
+                )?);
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn response_text_input_item(
+    message_index: usize,
+    text_index: usize,
+    text: &str,
+    signature: Option<&str>,
+) -> Value {
+    let parsed_signature = parse_response_text_signature(signature);
+    let fallback_id = if text_index == 0 {
+        format!("msg_pi_{message_index}")
+    } else {
+        format!("msg_pi_{message_index}_{text_index}")
+    };
+    let mut id = parsed_signature
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or(fallback_id);
+    if id.encode_utf16().count() > 64 {
+        id = format!("msg_{}", responses_short_hash(&id));
+    }
+    let mut item = json!({
+        "type": "message",
+        "id": id,
+        "role": "assistant",
+        "status": "completed",
+        "content": [{
+            "type": "output_text",
+            "text": text,
+            "annotations": []
+        }]
+    });
+    if let Some(phase) = parsed_signature.and_then(|(_, phase)| phase) {
+        item["phase"] = json!(phase);
+    }
+    item
+}
+
+fn parse_response_text_signature(signature: Option<&str>) -> Option<(String, Option<String>)> {
+    let signature = signature.filter(|signature| !signature.is_empty())?;
+    if signature.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<Value>(signature)
+        && value.get("v").and_then(Value::as_u64) == Some(1)
+        && let Some(id) = value.get("id").and_then(Value::as_str)
+    {
+        let phase = value
+            .get("phase")
+            .and_then(Value::as_str)
+            .filter(|phase| matches!(*phase, "commentary" | "final_answer"))
+            .map(str::to_owned);
+        return Some((id.to_owned(), phase));
+    }
+    Some((signature.to_owned(), None))
+}
+
+fn response_tool_input_item(
+    id: &str,
+    name: &str,
+    input: &Value,
+    namespace: Option<&str>,
+    same_model: bool,
+    foreign_source: bool,
+    provider: &str,
+    grammar_tool_input_properties: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let (call_id, source_item_id) = split_response_replay_tool_call_id(provider, id);
+    let input_property = grammar_tool_input_properties.get(name);
+    let mut item_id = match source_item_id {
+        Some(item_id) if same_model => Some(item_id.to_owned()),
+        Some(item_id) if foreign_source => Some(format!("fc_{}", responses_short_hash(item_id))),
+        _ => None,
+    };
+
+    if let Some(item_id_value) = item_id.as_mut() {
+        let valid_prefix = if input_property.is_some() {
+            item_id_value.starts_with("ctc_")
+        } else {
+            item_id_value.starts_with("fc_")
+        };
+        if !valid_prefix {
+            item_id = None;
+        }
+    }
+
+    if let Some(input_property) = input_property {
+        let raw_input = get_grammar_tool_input(name, input, input_property)?;
+        let mut item = json!({
+            "type": "custom_tool_call",
+            "call_id": normalize_responses_id(call_id),
+            "name": name,
+            "input": raw_input
+        });
+        if let Some(item_id) = item_id {
+            item["id"] = json!(normalize_responses_custom_item_id(&item_id));
+        }
+        if let Some(namespace) = namespace {
+            item["namespace"] = json!(namespace);
+        }
+        Ok(item)
+    } else {
+        let mut item = json!({
+            "type": "function_call",
+            "call_id": normalize_responses_id(call_id),
+            "name": name,
+            "arguments": input.to_string()
+        });
+        if let Some(item_id) = item_id {
+            item["id"] = json!(normalize_responses_item_id(&item_id));
+        }
+        if let Some(namespace) = namespace {
+            item["namespace"] = json!(namespace);
+        }
+        Ok(item)
+    }
+}
+
+fn split_response_replay_tool_call_id<'a>(
+    provider: &str,
+    id: &'a str,
+) -> (&'a str, Option<&'a str>) {
+    if provider == "azure" {
+        id.split_once('|')
+            .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
+    } else {
+        split_responses_tool_call_id(provider, id)
+    }
+}
+
+fn responses_short_hash(input: &str) -> String {
+    let mut h1 = 0xdead_beefu32;
+    let mut h2 = 0x41c6_ce57u32;
+    for character in input.encode_utf16() {
+        let character = u32::from(character);
+        h1 = (h1 ^ character).wrapping_mul(2_654_435_761);
+        h2 = (h2 ^ character).wrapping_mul(1_597_334_677);
+    }
+    h1 = (h1 ^ (h1 >> 16)).wrapping_mul(2_246_822_507)
+        ^ (h2 ^ (h2 >> 13)).wrapping_mul(3_266_489_909);
+    h2 = (h2 ^ (h2 >> 16)).wrapping_mul(2_246_822_507)
+        ^ (h1 ^ (h1 >> 13)).wrapping_mul(3_266_489_909);
+    format!("{}{}", base36(h2), base36(h1))
+}
+
+fn base36(mut value: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if value == 0 {
+        return "0".to_owned();
+    }
+    let mut output = Vec::new();
+    while value > 0 {
+        output.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    output.reverse();
+    String::from_utf8(output).expect("base36 digits are valid UTF-8")
 }
 
 pub(super) fn response_text_signature(item: &Value) -> Option<String> {

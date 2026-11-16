@@ -19,8 +19,7 @@ use serde_json::{Value, json};
 
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
-    get_grammar_tool_input, resolve_grammar_constrained_sampling,
-    resolve_grammar_tool_input_properties,
+    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
     ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
@@ -133,51 +132,20 @@ impl AzureOpenAiResponsesProvider {
                     input.push(json!({"role": "user", "content": content}));
                 }
                 Message::Assistant {
-                    text, tool_calls, ..
-                } => {
-                    if !text.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "id": format!("msg_pi_{message_index}"),
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [{
-                                "type": "output_text",
-                                "text": text,
-                                "annotations": []
-                            }]
-                        }));
-                    }
-                    for call in tool_calls {
-                        let (call_id, item_id) = split_responses_tool_call_id(&call.id);
-                        if let Some(input_property) = grammar_tool_input_properties.get(&call.name)
-                        {
-                            let raw_input =
-                                get_grammar_tool_input(&call.name, &call.input, input_property)?;
-                            let mut item = json!({
-                                "type": "custom_tool_call",
-                                "call_id": normalize_responses_id(call_id),
-                                "name": call.name,
-                                "input": raw_input
-                            });
-                            if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
-                                item["id"] = json!(item_id);
-                            }
-                            input.push(item);
-                        } else {
-                            let mut item = json!({
-                                "type": "function_call",
-                                "call_id": normalize_responses_id(call_id),
-                                "name": call.name,
-                                "arguments": call.input.to_string()
-                            });
-                            if let Some(item_id) = item_id.filter(|id| id.starts_with("fc_")) {
-                                item["id"] = json!(normalize_responses_item_id(item_id));
-                            }
-                            input.push(item);
-                        }
-                    }
-                }
+                    text,
+                    tool_calls,
+                    replay,
+                    ..
+                } => input.extend(super::openai::response_assistant_input_items(
+                    message_index,
+                    text,
+                    tool_calls,
+                    replay.as_ref(),
+                    "azure",
+                    "azure-openai-responses",
+                    &self.model,
+                    &grammar_tool_input_properties,
+                )?),
                 Message::ToolResult { id, content, .. } => {
                     let (call_id, _) = split_responses_tool_call_id(id);
                     let item_type = if grammar_call_ids.contains(call_id) {

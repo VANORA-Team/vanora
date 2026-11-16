@@ -40,8 +40,7 @@ use tokio_tungstenite::{
 
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
-    get_grammar_tool_input, resolve_grammar_constrained_sampling,
-    resolve_grammar_tool_input_properties,
+    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
     CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
@@ -189,7 +188,7 @@ impl OpenAiCodexResponsesProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let input = codex_input(messages, &grammar_tool_input_properties)?;
+        let input = codex_input(messages, &grammar_tool_input_properties, &self.model)?;
         let supports_strict_mode = model_compat
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
@@ -751,6 +750,7 @@ impl OpenAiCodexResponsesProvider {
             &completion,
             assistant_message_index,
             grammar_tool_input_properties,
+            &self.model,
         );
         state.continuation = if allow_continuation {
             completion
@@ -2279,20 +2279,31 @@ fn assistant_response_items(
     completion: &Completion,
     message_index: usize,
     grammar_tool_input_properties: &BTreeMap<String, String>,
+    model: &str,
 ) -> Vec<Value> {
+    let replay = completion.to_pi_assistant_message(
+        "openai-codex",
+        "openai-codex-responses",
+        model,
+        None,
+        &completion.text,
+        0,
+        None,
+    );
     let message = Message::Assistant {
-        text: completion.text.clone(),
-        tool_calls: completion.tool_calls.clone(),
+        text: replay.text_projection(),
+        tool_calls: replay.tool_call_projection(),
         usage: completion.usage.clone(),
         stop_reason: completion.stop_reason.clone(),
         response_id: completion.response_id.clone(),
-        replay: None,
+        replay: Some(replay),
     };
     codex_input_message(
         message_index,
         &message,
         grammar_tool_input_properties,
         &BTreeSet::new(),
+        model,
     )
     .unwrap_or_default()
 }
@@ -2518,6 +2529,7 @@ fn decode_base64_url(input: &str) -> Result<Vec<u8>> {
 fn codex_input(
     messages: &[Message],
     grammar_tool_input_properties: &BTreeMap<String, String>,
+    model: &str,
 ) -> Result<Vec<Value>> {
     let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
     let mut input = Vec::new();
@@ -2527,6 +2539,7 @@ fn codex_input(
             message,
             grammar_tool_input_properties,
             &grammar_call_ids,
+            model,
         )?);
     }
     Ok(input)
@@ -2553,6 +2566,7 @@ fn codex_input_message(
     message: &Message,
     grammar_tool_input_properties: &BTreeMap<String, String>,
     grammar_call_ids: &BTreeSet<String>,
+    model: &str,
 ) -> Result<Vec<Value>> {
     let mut input = Vec::new();
     match message {
@@ -2577,50 +2591,20 @@ fn codex_input_message(
             }
         }
         Message::Assistant {
-            text, tool_calls, ..
-        } => {
-            if !text.is_empty() {
-                input.push(json!({
-                    "type": "message",
-                    "id": format!("msg_pi_{message_index}"),
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{
-                        "type": "output_text",
-                        "text": text,
-                        "annotations": []
-                    }]
-                }));
-            }
-            for call in tool_calls {
-                let (call_id, item_id) = split_tool_call_id(&call.id);
-                if let Some(input_property) = grammar_tool_input_properties.get(&call.name) {
-                    let raw_input =
-                        get_grammar_tool_input(&call.name, &call.input, input_property)?;
-                    let mut item = json!({
-                        "type": "custom_tool_call",
-                        "call_id": normalize_call_id(call_id),
-                        "name": call.name,
-                        "input": raw_input
-                    });
-                    if let Some(item_id) = item_id.filter(|id| id.starts_with("ctc_")) {
-                        item["id"] = json!(item_id);
-                    }
-                    input.push(item);
-                } else {
-                    let mut item = json!({
-                        "type": "function_call",
-                        "call_id": normalize_call_id(call_id),
-                        "name": call.name,
-                        "arguments": call.input.to_string()
-                    });
-                    if let Some(item_id) = item_id.filter(|id| id.starts_with("fc_")) {
-                        item["id"] = json!(normalize_item_id(item_id));
-                    }
-                    input.push(item);
-                }
-            }
-        }
+            text,
+            tool_calls,
+            replay,
+            ..
+        } => input.extend(super::openai::response_assistant_input_items(
+            message_index,
+            text,
+            tool_calls,
+            replay.as_ref(),
+            "openai-codex",
+            "openai-codex-responses",
+            model,
+            grammar_tool_input_properties,
+        )?),
         Message::ToolResult { id, content, .. } => {
             let (call_id, _) = split_tool_call_id(id);
             let item_type = if grammar_call_ids.contains(call_id) {
