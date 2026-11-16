@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::codemode::{CodeModeStore, StoreWrites};
@@ -383,8 +383,7 @@ pub(super) async fn compact_manually(
     custom_instructions: Option<&str>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
-    let mut tool_specs = tools::definitions_for(None)?;
-    tool_specs.extend(mcp.definitions().iter().cloned());
+    let tool_specs = current_model_tool_specs(messages, mcp, None)?;
     let details = compaction::compact_manually(
         provider,
         messages,
@@ -579,8 +578,7 @@ async fn run_prompt_inner<F>(
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
-    let mut tool_specs = tools::definitions_for(allowed_tools)?;
-    tool_specs.extend(mcp.definitions().iter().cloned());
+    let mut tool_specs = current_model_tool_specs(messages, mcp, allowed_tools)?;
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -669,6 +667,12 @@ where
             retry_excluded_messages,
         );
 
+        // Freeze the schema set for this model response. A `tool_search` call
+        // can load tools for the next request, not the current call batch.
+        let request_tool_names = tool_specs
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<HashSet<_>>();
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
         sink(AgentEvent::MessageStart {
@@ -1046,10 +1050,7 @@ where
                 continue;
             }
 
-            if !tool_specs
-                .iter()
-                .any(|tool| tool.name == call.name.as_str())
-            {
+            if !request_tool_names.contains(&call.name) {
                 let content = format!("Tool \"{}\" not found", call.name);
                 sink(AgentEvent::ToolCallEnd {
                     id: call.id.clone(),
@@ -1082,6 +1083,34 @@ where
                     persist,
                     sink,
                 )?;
+                tool_result_values.push(value);
+                continue;
+            }
+
+            if call.name == "tool_search" {
+                let started_at = Instant::now();
+                let (content, loaded, is_error) =
+                    match load_deferred_tools(&call.input, &mut tool_specs, mcp, allowed_tools) {
+                        Ok((content, loaded)) => (content, loaded, false),
+                        Err(error) => (format!("tool error: {error}"), Vec::new(), true),
+                    };
+                let duration_ms =
+                    Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: content.clone(),
+                    is_error,
+                    duration_ms,
+                })?;
+                let message = tool_result_message_with_details(
+                    call,
+                    content,
+                    is_error,
+                    duration_ms,
+                    serde_json::json!({"loaded": loaded}),
+                );
+                let value = append_tool_result_message(messages, message, persist, sink)?;
                 tool_result_values.push(value);
                 continue;
             }
@@ -1214,6 +1243,147 @@ where
     }
 }
 
+fn current_model_tool_specs(
+    messages: &[Message],
+    mcp: &McpClientManager,
+    allowed_tools: Option<&HashSet<String>>,
+) -> Result<Vec<crate::model::ToolSpec>> {
+    let mut tool_specs = tools::definitions_for(allowed_tools)?;
+    let tool_search_spec = tool_specs
+        .iter()
+        .find(|tool| tool.name == "tool_search")
+        .cloned();
+    tool_specs.retain(|tool| tool.name != "tool_search");
+
+    let searchable_mcp = mcp
+        .searchable_definitions()
+        .into_iter()
+        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+        .collect::<Vec<_>>();
+    let direct_mcp = mcp
+        .direct_definitions()
+        .into_iter()
+        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)));
+    tool_specs.extend(direct_mcp);
+
+    let tool_search_enabled = !searchable_mcp.is_empty()
+        && (mcp.has_deferred_tools()
+            || allowed_tools.is_some_and(|allowed| allowed.contains("tool_search")));
+    if tool_search_enabled && let Some(tool_search_spec) = tool_search_spec {
+        tool_specs.push(tool_search_spec);
+    }
+
+    // Tool searches are persisted in the ordinary transcript tool result's
+    // `details.loaded` field. Replaying those results restores the loadout on
+    // the active branch, including after resume, fork, and compaction.
+    let searchable_by_name = searchable_mcp
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<std::collections::HashMap<_, _>>();
+    for name in restored_tool_search_names(messages) {
+        if let Some(tool) = searchable_by_name.get(name.as_str())
+            && !tool_specs.iter().any(|active| active.name == name)
+        {
+            tool_specs.push((*tool).clone());
+        }
+    }
+    Ok(tool_specs)
+}
+
+fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages {
+        let Message::ToolResult {
+            is_error: false,
+            replay: Some(replay),
+            ..
+        } = message
+        else {
+            continue;
+        };
+        if replay.tool_name != "tool_search" || replay.is_error {
+            continue;
+        }
+        let Some(loaded) = replay
+            .details
+            .as_ref()
+            .and_then(|details| details.get("loaded"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for name in loaded.iter().filter_map(Value::as_str) {
+            if seen.insert(name.to_owned()) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn load_deferred_tools(
+    input: &Value,
+    active_tools: &mut Vec<crate::model::ToolSpec>,
+    mcp: &McpClientManager,
+    allowed_tools: Option<&HashSet<String>>,
+) -> Result<(String, Vec<String>)> {
+    const DEFAULT_LIMIT: usize = 8;
+
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .context("`query` must be a string")?;
+    if query.trim().is_empty() {
+        anyhow::bail!("`query` must not be empty");
+    }
+    let limit = match input.get("limit") {
+        None => DEFAULT_LIMIT,
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .context("`limit` must be a positive integer")?,
+    };
+
+    let candidates = mcp
+        .searchable_definitions()
+        .into_iter()
+        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+        .filter(|tool| !active_tools.iter().any(|active| active.name == tool.name))
+        .collect::<Vec<_>>();
+    let matches = crate::codemode::search_tool_specs(query, limit, &candidates);
+    let loaded = matches
+        .into_iter()
+        .filter_map(|index| candidates.get(index).cloned())
+        .collect::<Vec<_>>();
+    let names = loaded
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    let text = if loaded.is_empty() {
+        "No matching tools found.".to_owned()
+    } else {
+        let lines = loaded
+            .iter()
+            .map(|tool| {
+                format!(
+                    "- {}: {}",
+                    tool.name,
+                    tool.description.trim().lines().next().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Loaded {} tool(s). They are available from your next model call:\n{lines}",
+            loaded.len()
+        )
+    };
+    active_tools.extend(loaded);
+    Ok((text, names))
+}
+
 fn finish_cancelled<F>(
     messages: &mut Vec<Message>,
     text: String,
@@ -1308,6 +1478,41 @@ fn tool_result_message_with_blocks(
     duration_ms: Option<u64>,
     content_blocks: Vec<PiInputContent>,
 ) -> Message {
+    tool_result_message_with_blocks_and_details(
+        call,
+        content,
+        is_error,
+        duration_ms,
+        content_blocks,
+        None,
+    )
+}
+
+fn tool_result_message_with_details(
+    call: &ToolCall,
+    content: String,
+    is_error: bool,
+    duration_ms: Option<u64>,
+    details: Value,
+) -> Message {
+    tool_result_message_with_blocks_and_details(
+        call,
+        content,
+        is_error,
+        duration_ms,
+        Vec::new(),
+        Some(details),
+    )
+}
+
+fn tool_result_message_with_blocks_and_details(
+    call: &ToolCall,
+    content: String,
+    is_error: bool,
+    duration_ms: Option<u64>,
+    content_blocks: Vec<PiInputContent>,
+    details: Option<Value>,
+) -> Message {
     let mut replay_content = Vec::with_capacity(content_blocks.len() + 1);
     replay_content.push(PiInputContent::Text(PiTextContent {
         text: content.clone(),
@@ -1318,7 +1523,7 @@ fn tool_result_message_with_blocks(
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
         content: replay_content,
-        details: None,
+        details,
         usage: None,
         nested_calls: None,
         is_error,

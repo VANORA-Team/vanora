@@ -27,7 +27,7 @@ use crate::{
     CancellationToken, GoalState, InteractionClient, PermissionMode, SubagentConfig, TodoState,
     ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
-    model::{PiInputContent, ToolCall},
+    model::{PiInputContent, ToolCall, ToolSpec},
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolResult},
 };
@@ -130,6 +130,25 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
             namespace,
         }
     }
+}
+
+/// Rank model-deferred tool definitions with the same BM25 document used by
+/// CodeMode's `searchTools()`. This keeps direct model activation and script
+/// discovery consistent.
+pub(crate) fn search_tool_specs(query: &str, limit: usize, tools: &[ToolSpec]) -> Vec<usize> {
+    let entries = tools
+        .iter()
+        .map(|tool| {
+            let manifest = ToolManifestEntry {
+                name: tool.name.clone(),
+                js_name: to_js_identifier(&tool.name),
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+            };
+            ToolSearchEntry::from(&manifest)
+        })
+        .collect::<Vec<_>>();
+    rank_tools(query, None, limit, &entries)
 }
 
 struct IndexedTool<'a> {
@@ -238,7 +257,9 @@ pub(crate) async fn execute(
         // Avoid recursive runtimes. Goal and TODO state is persisted by the
         // outer agent loop after any tool call that changes it, including a
         // nested call made by this script.
-        .filter(|tool| tool.name != "codemode")
+        // `tool_search` changes the model's declared tool loadout; it is not a
+        // script-callable operation, matching Pi's model-only tool.
+        .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"))
         .map(|tool| ToolManifestEntry {
             name: tool.name.clone(),
             js_name: to_js_identifier(&tool.name),

@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client as HttpClient, Response, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -41,12 +41,35 @@ pub struct McpConfig {
     invalid_servers: Vec<(String, String)>,
 }
 
+/// How an MCP tool is made available to the model.
+///
+/// This matches Pi's server-wide MCP exposure modes. Per-tool exposure
+/// overrides are intentionally not part of this first implementation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolExposure {
+    /// Keep tool schemas out of model requests; scripts can discover them from CodeMode.
+    #[default]
+    #[serde(alias = "codemode-deferred")]
+    Codemode,
+    /// Keep schemas out of model requests until `tool_search` loads them.
+    Deferred,
+    /// Include schemas in every model request.
+    Direct,
+    /// Do not make the tool callable from the model or CodeMode.
+    Hidden,
+}
+
 /// A configured MCP server. `command` is executed directly, without a shell.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Tool exposure. Pi defaults to CodeMode so large server schemas are not
+    /// sent to the model on every request.
+    #[serde(default)]
+    pub exposure: Option<McpToolExposure>,
     #[serde(rename = "type", default)]
     pub transport_type: Option<String>,
     #[serde(default)]
@@ -127,6 +150,7 @@ pub(crate) struct McpClientManager {
     working_directory: PathBuf,
     clients: Vec<McpClient>,
     definitions: Vec<ToolSpec>,
+    exposures: HashMap<String, McpToolExposure>,
     routes: HashMap<String, (usize, String)>,
     diagnostics: Vec<String>,
     connected: bool,
@@ -139,6 +163,7 @@ impl McpClientManager {
             working_directory,
             clients: Vec::new(),
             definitions: Vec::new(),
+            exposures: HashMap::new(),
             routes: HashMap::new(),
             diagnostics: Vec::new(),
             connected: false,
@@ -155,6 +180,7 @@ impl McpClientManager {
         }
         let mut clients = Vec::new();
         let mut definitions = Vec::new();
+        let mut exposures = HashMap::new();
         let mut routes = HashMap::new();
         let mut used_names = HashSet::new();
 
@@ -197,6 +223,7 @@ impl McpClientManager {
                 }
             };
             let client_index = clients.len();
+            let exposure = config.exposure.unwrap_or_default();
 
             let malformed_tool = tools.iter().find_map(|tool| {
                 if !tool.is_object() {
@@ -224,6 +251,9 @@ impl McpClientManager {
             for tool in tools {
                 let server_tool_name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
                 let exposed_name = unique_tool_name(server_name, server_tool_name, &mut used_names);
+                if exposure == McpToolExposure::Hidden {
+                    continue;
+                }
                 let description = tool
                     .get("description")
                     .and_then(Value::as_str)
@@ -236,6 +266,7 @@ impl McpClientManager {
                     input_schema,
                     constrained_sampling: None::<ConstrainedSampling>,
                 });
+                exposures.insert(exposed_name.clone(), exposure);
                 routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
             }
             clients.push(client);
@@ -243,6 +274,7 @@ impl McpClientManager {
 
         self.clients = clients;
         self.definitions = definitions;
+        self.exposures = exposures;
         self.routes = routes;
         self.connected = true;
         Ok(())
@@ -254,6 +286,38 @@ impl McpClientManager {
 
     pub(crate) fn definitions(&self) -> &[ToolSpec] {
         &self.definitions
+    }
+
+    /// MCP tools declared immediately to the model.
+    pub(crate) fn direct_definitions(&self) -> Vec<ToolSpec> {
+        self.definitions
+            .iter()
+            .filter(|tool| self.exposures.get(&tool.name) == Some(&McpToolExposure::Direct))
+            .cloned()
+            .collect()
+    }
+
+    /// Tools that an enabled `tool_search` may load. Pi permits both CodeMode
+    /// and deferred tools to be loaded directly after discovery.
+    pub(crate) fn searchable_definitions(&self) -> Vec<ToolSpec> {
+        self.definitions
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    self.exposures.get(&tool.name),
+                    Some(McpToolExposure::Codemode | McpToolExposure::Deferred)
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Pi enables `tool_search` when a server explicitly requests deferred
+    /// model exposure. CodeMode-only servers remain reachable through scripts.
+    pub(crate) fn has_deferred_tools(&self) -> bool {
+        self.exposures
+            .values()
+            .any(|exposure| *exposure == McpToolExposure::Deferred)
     }
 
     pub(crate) async fn call_tool(&mut self, exposed_name: &str, arguments: &Value) -> ToolResult {

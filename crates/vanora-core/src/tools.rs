@@ -249,6 +249,20 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
         },
+        ToolSpec {
+            name: "tool_search".to_owned(),
+            description: "Search deferred tool metadata with BM25 and expose matching tools for your next model call. Use this for MCP tools that were not included in the initial tool list. Newly loaded tools are not callable until the next model request.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "query":{"type":"string","description":"Search query for deferred tools."},
+                    "limit":{"type":"integer","minimum":1,"description":"Maximum number of tools to load. Defaults to 8."}
+                },
+                "required":["query"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+        },
     ]
 }
 

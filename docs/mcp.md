@@ -1,8 +1,7 @@
 # MCP servers
 
-Vanora loads user-level MCP servers from `~/.vanora/mcp.json` and adds their
-tools to the normal model tool list. A missing file disables MCP. Each server
-can use stdio or Streamable HTTP:
+Vanora loads user-level MCP servers from `~/.vanora/mcp.json`. A missing file
+disables MCP. Each server can use stdio or Streamable HTTP:
 
 ```json
 {
@@ -10,7 +9,8 @@ can use stdio or Streamable HTTP:
     "filesystem": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "exposure": "direct"
     },
     "internal": {
       "type": "http",
@@ -58,6 +58,29 @@ Children are killed when the session ends.
 MCP tools use the normal Vanora permission gate. They are treated as
 side-effecting because MCP tool annotations are not yet mapped to Vanora
 permissions. The default `ask` mode requests approval; `read-only` blocks them.
+
+## Tool exposure
+
+The server-level `exposure` field controls how MCP tool schemas reach the model:
+
+- `codemode` (default): tools are callable inside CodeMode scripts through
+  `searchTools()`, `describeTool()`, and `tools.<name>()`; their schemas are
+  omitted from ordinary model requests.
+- `deferred`: tools stay out of requests until the model calls `tool_search`.
+  Matching schemas are added for the next model call and remain available on
+  that session branch.
+- `direct`: tools are declared to the model on every request.
+- `hidden`: tools are not made available to the model or CodeMode.
+
+CodeMode and tool search use the same BM25 search over tool names,
+descriptions, and JSON Schema property names/descriptions. Tool search is
+automatically offered when at least one connected server uses `deferred`.
+Loaded tool names are persisted in the `tool_search` result details so resume,
+fork, and compaction retain the loadout on the active branch. A tool loaded
+during a response cannot be called in that same tool-call batch; it is
+available starting with the next model request. Exposure currently applies to
+the whole server; per-tool overrides and exposure changes without editing
+`mcp.json` are not implemented.
 
 Current boundaries:
 
