@@ -14,7 +14,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
     ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
     ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
-    js_ordered_entries, js_ordered_indexmap, parse_usage,
+    js_ordered_entries, js_ordered_indexmap, parse_usage, validate_classifier_input_supported,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -83,6 +83,7 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<Value, String> {
+    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::OpenAiDecisions {
         return Err(format!(
             "Unsupported classifier API: {}",
@@ -97,7 +98,11 @@ async fn classify_request(
         "input": input,
         "questions": questions,
     });
-    let api_key = resolve_api_key(model, options)
+    let api_key = options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
     // Pi runs onPayload before constructing Fetch's request headers. Keep malformed headers
     // from preventing the hook from observing the logical request.
@@ -210,26 +215,6 @@ fn endpoint(base_url: &str) -> Result<Url, String> {
     }
     base.join("decisions")
         .map_err(|error| format!("invalid {LABEL} endpoint: {error}"))
-}
-
-fn resolve_api_key(model: &ClassifierModel, options: &ClassifierOptions) -> Option<String> {
-    if let Some(api_key) = options.api_key.as_deref() {
-        // Pi's adapter uses a truthiness check: an empty explicit key fails auth, while a
-        // whitespace-only key is still passed through unchanged.
-        return (!api_key.is_empty()).then(|| api_key.to_owned());
-    }
-
-    // Match provider env-key resolution for direct classifier calls: request-scoped values win
-    // over process environment variables.
-    let provider = model.provider.parse::<crate::ProviderKind>().ok()?;
-    provider.api_key_env().iter().find_map(|name| {
-        options
-            .env
-            .get(*name)
-            .filter(|value| !value.is_empty())
-            .cloned()
-            .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
-    })
 }
 
 fn request_headers(

@@ -23,7 +23,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
     ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
     ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
-    js_ordered_entries,
+    js_ordered_entries, validate_classifier_input_supported,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -92,6 +92,7 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<IndexMap<String, ClassifierAnswer>, String> {
+    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::LlamaCppClassify {
         return Err(format!(
             "Unsupported classifier API: {}",
@@ -114,6 +115,11 @@ async fn classify_request(
     // questions do not leave a partially completed/billed classification.
     for (id, _) in js_ordered_entries(context.questions.iter()) {
         render_question(context, id)?;
+    }
+    // Pi returns the initial empty result without constructing request headers
+    // or touching the server when there are no questions.
+    if context.questions.is_empty() {
+        return Ok(IndexMap::new());
     }
 
     let headers = request_headers(model, options)?;
@@ -296,7 +302,8 @@ async fn post(
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
-    let trimmed = body.trim();
+    let trimmed = body.trim_matches(is_javascript_trim_whitespace);
+    let status_message = format!("{LABEL} returned {}", status.as_u16());
     if trimmed.is_empty() {
         return format!(
             "{LABEL} error ({}): {LABEL} returned {}",
@@ -305,7 +312,32 @@ fn format_http_error(status: StatusCode, body: &str) -> String {
         );
     }
     let body = truncate_chars(trimmed, MAX_ERROR_BODY_CHARS);
-    format!("{LABEL} error ({}): {body}", status.as_u16())
+    let detail = if status_message.contains(&body) {
+        status_message
+    } else {
+        body
+    };
+    format!("{LABEL} error ({}): {detail}", status.as_u16())
+}
+
+fn is_javascript_trim_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    ) || ('\u{2000}'..='\u{200A}').contains(&character)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

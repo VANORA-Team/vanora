@@ -369,6 +369,21 @@ pub(crate) fn js_ordered_indexmap<V>(map: IndexMap<String, V>) -> IndexMap<Strin
     entries.into_iter().collect()
 }
 
+/// Apply the model-level image capability check that Pi's `Models.classify` performs before
+/// dispatching to a classifier API implementation.
+pub(crate) fn validate_classifier_input_supported(
+    model: &ClassifierModel,
+    context: &ClassifierContext,
+) -> Result<(), String> {
+    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
+        return Err(format!(
+            "Model {}/{} does not accept image input",
+            model.provider, model.id
+        ));
+    }
+    Ok(())
+}
+
 /// Recursively reorder JSON objects to match JavaScript's `JSON.stringify` property order.
 pub(crate) fn js_order_classifier_value(value: Value) -> Value {
     match value {

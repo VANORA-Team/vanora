@@ -12,9 +12,9 @@ use serde_json::{Map, Value, json};
 
 use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierClientIdentity, ClassifierContext,
-    ClassifierImageInput, ClassifierInputModality, ClassifierModel, ClassifierOptions,
-    ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
-    ClassifierStopReason, ClassifierUsage, js_ordered_entries, parse_usage,
+    ClassifierImageInput, ClassifierModel, ClassifierOptions, ClassifierProvider,
+    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
+    js_ordered_entries, parse_usage, validate_classifier_input_supported,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -73,7 +73,10 @@ impl ClassifierProvider for TypesafeSystemOneClassifier {
                         .as_ref()
                         .is_some_and(ClassifierSignal::is_aborted)
                     {
-                        return aborted_result(model, timestamp);
+                        result.stop_reason = ClassifierStopReason::Aborted;
+                        result.error_message = Some(error.message);
+                        result.usage = error.usage;
+                        return result;
                     }
                     result.usage = error.usage;
                     result.stop_reason = ClassifierStopReason::Error;
@@ -90,21 +93,19 @@ async fn classify(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::TypesafeSystemOne {
         return Err(format!("Unsupported classifier API: {}", model.api.as_str()).into());
     }
 
+    // Pi's provider wrapper passes the effective model to the adapter. Keep that
+    // same model visible to request hooks and identity handling as well as URL
+    // construction (Copilot's System One endpoint is under `/v1`).
+    let request_model = copilot_system_one_model(model);
     // Pi constructs and validates the System One image payload and URL before checking
     // credentials. Keep that order so local input/URL errors are not hidden by a missing key.
-    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
-    // pi-ai's GitHub Copilot classifier wrapper adds `/v1` to the model URL;
-    // the chat endpoints use the unversioned host.
-    let endpoint_base = if model.provider == "github-copilot" {
-        format!("{}/v1", model.base_url.trim_end_matches('/'))
-    } else {
-        model.base_url.clone()
-    };
-    let endpoint = endpoint(&endpoint_base)?;
+    let (payload, send_image_opt_in_header) = make_payload(&request_model, context)?;
+    let endpoint = endpoint(&request_model.base_url)?;
     let api_key = options
         .api_key
         .as_deref()
@@ -112,10 +113,10 @@ async fn classify(
         .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
 
     // pi-ai invokes the payload hook before it materializes request headers.
-    let payload = prepare_classifier_payload(model, options, payload)
+    let payload = prepare_classifier_payload(&request_model, options, payload)
         .await
         .map_err(|error| ClassifierError::new(error.message))?;
-    let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
+    let headers = make_headers(&request_model, options, api_key, send_image_opt_in_header)?;
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build System One HTTP client: {error}"))?;
@@ -128,7 +129,7 @@ async fn classify(
             "System One API",
             endpoint.as_str(),
             &headers,
-            model,
+            &request_model,
             options,
             &payload,
         )
@@ -212,17 +213,19 @@ fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
     }
 }
 
-fn aborted_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
-    let mut result = empty_result(model, timestamp);
-    result.stop_reason = ClassifierStopReason::Aborted;
-    result
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_default()
+}
+
+fn copilot_system_one_model(model: &ClassifierModel) -> ClassifierModel {
+    let mut resolved = model.clone();
+    if resolved.provider == "github-copilot" {
+        resolved.base_url = format!("{}/v1", resolved.base_url.trim_end_matches('/'));
+    }
+    resolved
 }
 
 fn endpoint(base_url: &str) -> Result<Url, String> {
@@ -331,13 +334,6 @@ fn make_payload(
     model: &ClassifierModel,
     context: &ClassifierContext,
 ) -> Result<(Value, bool), String> {
-    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
-        return Err(format!(
-            "System One API does not support image input for {}",
-            model.id
-        ));
-    }
-
     let (image_input, default_image_opt_in) = detected_image_compat(model);
     let compat = model.compat.as_ref();
     let image_input = compat
@@ -759,10 +755,11 @@ async fn pause_before_retry(
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
     let body = truncate_error_body(body, 4_000);
-    if body.is_empty() {
+    let status_message = format!("System One API returned {}", status.as_u16());
+    if body.is_empty() || status_message.contains(&body) {
         format!(
-            "System One API error ({}): System One API returned {status}",
-            status.as_u16()
+            "System One API error ({}): {status_message}",
+            status.as_u16(),
         )
     } else {
         format!("System One API error ({}): {body}", status.as_u16())

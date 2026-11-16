@@ -11,10 +11,10 @@ use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
-    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
-    ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
-    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
-    identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
+    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput, ClassifierModel,
+    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
+    ClassifierStopReason, ClassifierUsage, identity_headers, js_order_classifier_value,
+    js_ordered_entries, parse_usage, validate_classifier_input_supported,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -92,14 +92,19 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+    validate_classifier_input_supported(model, context).map_err(ClassifierError::new)?;
     if model.api != ClassifierApi::CloudflareWorkersAiSystemOne {
         return Err(ClassifierError::new(format!(
             "Unsupported classifier API: {}",
             model.api.as_str()
         )));
     }
-    let (payload, send_image_opt_in_header) = make_payload(model, context)?;
-    let endpoint = endpoint(&model.base_url, options)?;
+    // Pi's Cloudflare provider wrapper resolves account and gateway placeholders
+    // before dispatch, so request hooks and identity headers observe the same
+    // effective model that is used to build the URL.
+    let request_model = resolve_cloudflare_model(model, options);
+    let (payload, send_image_opt_in_header) = make_payload(&request_model, context)?;
+    let endpoint = endpoint(&request_model.base_url)?;
     let api_key = options
         .api_key
         .as_deref()
@@ -108,10 +113,10 @@ async fn classify_request(
             ClassifierError::new(format!("No API key for provider: {}", model.provider))
         })?;
     // Pi invokes onPayload before Fetch validates the request headers.
-    let payload = prepare_classifier_payload(model, options, payload)
+    let payload = prepare_classifier_payload(&request_model, options, payload)
         .await
         .map_err(|error| ClassifierError::new(error.message))?;
-    let headers = make_headers(model, options, api_key, send_image_opt_in_header)?;
+    let headers = make_headers(&request_model, options, api_key, send_image_opt_in_header)?;
     let client = Client::builder()
         .build()
         .map_err(|error| ClassifierError::new(format!("build {LABEL} HTTP client: {error}")))?;
@@ -124,7 +129,7 @@ async fn classify_request(
             LABEL,
             endpoint.as_str(),
             &headers,
-            model,
+            &request_model,
             options,
             &payload,
         )
@@ -223,18 +228,24 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn endpoint(base_url: &str, options: &ClassifierOptions) -> Result<Url, ClassifierError> {
-    let mut resolved_base = base_url.trim_end_matches('/').to_owned();
+fn resolve_cloudflare_model(
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+) -> ClassifierModel {
+    let mut resolved = model.clone();
     for (placeholder, env_name) in [
         (ACCOUNT_ID_PLACEHOLDER, "CLOUDFLARE_ACCOUNT_ID"),
         (GATEWAY_ID_PLACEHOLDER, "CLOUDFLARE_GATEWAY_ID"),
     ] {
         if let Some(value) = options.env.get(env_name) {
-            resolved_base = resolved_base.replace(placeholder, value);
+            resolved.base_url = resolved.base_url.replace(placeholder, value);
         }
     }
+    resolved
+}
 
-    let base = Url::parse(&format!("{resolved_base}/"))
+fn endpoint(base_url: &str) -> Result<Url, ClassifierError> {
+    let base = Url::parse(&format!("{}/", base_url.trim_end_matches('/')))
         .map_err(|error| ClassifierError::new(format!("invalid {LABEL} base URL: {error}")))?;
     if base.scheme() != "http" && base.scheme() != "https" {
         return Err(ClassifierError::new(format!(
@@ -292,13 +303,6 @@ fn make_payload(
     model: &ClassifierModel,
     context: &ClassifierContext,
 ) -> Result<(Value, bool), ClassifierError> {
-    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
-        return Err(ClassifierError::new(format!(
-            "{LABEL} does not support image input for {}",
-            model.id
-        )));
-    }
-
     let (detected_image_input, detected_opt_in) = detected_image_compat(model);
     let compat = model.compat.as_ref();
     let image_input = compat
