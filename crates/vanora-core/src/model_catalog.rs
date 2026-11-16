@@ -13,6 +13,59 @@ const STATIC_CATALOG_JSON: &str = include_str!(
     "model_catalog/pi-catalog-sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1.json"
 );
 
+/// Pi coding-agent's default chat model for providers that define one.
+///
+/// Keep this in the same order as `defaultModelPerProvider` in the pinned
+/// `packages/coding-agent/src/core/model-resolver.ts`: that order is also the
+/// global preference order used when selecting an initial authenticated model.
+pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("ant-ling", "Ring-2.6-1T"),
+    ("anthropic", "claude-opus-5-5"),
+    ("openai", "gpt-6.1-sol"),
+    ("azure", "gpt-6.1-sol"),
+    ("openai-codex", "gpt-6.1-sol"),
+    ("radius", "balanced"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    ("deepseek", "deepseek-v4-pro"),
+    ("google", "gemini-4-argon"),
+    ("google-vertex", "gemini-4-argon"),
+    ("github-copilot", "gpt-6.1-sol"),
+    ("openrouter", "moonshotai/kimi-k2.7-code"),
+    ("vercel-ai-gateway", "zai/glm-5.3"),
+    ("xai", "grok-4.7"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("cerebras", "gpt-oss-120b"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+    ("mistral", "devstral-medium-latest"),
+    ("minimax", "MiniMax-M3"),
+    ("minimax-cn", "MiniMax-M3"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
+    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
+    ("fireworks", "accounts/fireworks/models/kimi-k3"),
+    ("together", "moonshotai/Kimi-K3"),
+    ("baseten", "zai-org/GLM-5.3"),
+    ("opencode", "kimi-k2.7-code"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("kimi-coding", "kimi-for-coding"),
+    ("meta", "muse-spark-1.3"),
+    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
+    (
+        "cloudflare-ai-gateway",
+        "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+    ),
+    ("qwen-token-plan", "qwen3.8-max"),
+    ("qwen-token-plan-cn", "qwen3.8-max"),
+    ("qwen-token-plan-individual", "qwen3.8-max"),
+    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+    ("xiaomi", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+];
+
 mod discovery;
 mod openrouter;
 pub use discovery::{
@@ -174,6 +227,64 @@ impl ClassifierModel {
 /// with fields outside this normalized Rust type intact.
 pub fn static_models() -> &'static [ModelRecord] {
     &static_catalog().models
+}
+
+/// Return the provider-specific Pi coding-agent initial model preference.
+pub fn default_chat_model_id(provider: &str) -> Option<&'static str> {
+    DEFAULT_CHAT_MODELS
+        .iter()
+        .find_map(|(candidate, model)| (*candidate == provider).then_some(*model))
+}
+
+/// Return a provider's current chat catalog, with dynamic entries overlaying
+/// static entries and authoritative catalogs suppressing absent static IDs.
+pub fn chat_models(provider: &str) -> Vec<ModelRecord> {
+    let snapshot = dynamic_provider_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(dynamic) = snapshot.get(provider) else {
+        return static_models()
+            .iter()
+            .filter(|model| model.provider == provider)
+            .cloned()
+            .collect();
+    };
+    if dynamic.authoritative {
+        return dynamic.models.clone();
+    }
+
+    let mut models = static_models()
+        .iter()
+        .filter(|model| model.provider == provider)
+        .cloned()
+        .collect::<Vec<_>>();
+    for model in &dynamic.models {
+        if let Some(existing) = models.iter_mut().find(|existing| existing.id == model.id) {
+            *existing = model.clone();
+        } else {
+            models.push(model.clone());
+        }
+    }
+    models
+}
+
+/// Select Pi coding-agent's initial model from an already-authenticated,
+/// already-ordered candidate list. Known per-provider defaults are considered
+/// first in Pi's declared preference order; only when none is available does
+/// selection fall back to the first available model.
+pub fn select_initial_chat_model<'a>(
+    available_models: impl IntoIterator<Item = &'a ModelRecord>,
+) -> Option<&'a ModelRecord> {
+    let available = available_models.into_iter().collect::<Vec<_>>();
+    DEFAULT_CHAT_MODELS
+        .iter()
+        .find_map(|(provider, id)| {
+            available
+                .iter()
+                .find(|model| model.provider == *provider && model.id == *id)
+                .copied()
+        })
+        .or_else(|| available.first().copied())
 }
 
 /// All image models in the Pi catalog revision pinned by its Nix build.

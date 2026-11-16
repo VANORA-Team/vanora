@@ -6,6 +6,7 @@ mod bedrock;
 mod catalog;
 mod completions;
 mod credentials;
+mod default_model;
 mod google_genai;
 mod google_vertex;
 mod mistral;
@@ -46,8 +47,12 @@ use crate::{
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
 pub(crate) use credentials::resolve_pi_credential_token_with_env;
 pub use credentials::{
-    PiCredentialAuth, load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,
-    resolve_pi_credential_token, resolve_pi_credential_token_for_gateway,
+    PiCredentialAuth, ResolvedProviderAuth, load_legacy_radius_gateway_config,
+    resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
+    resolve_pi_credential_token_for_gateway, resolve_provider_auth,
+};
+pub use default_model::{
+    ConfiguredProviderModels, configured_chat_models, select_configured_chat_model,
 };
 pub use radius_config::{
     RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config, radius_gateway_models,

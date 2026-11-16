@@ -50,11 +50,11 @@ use vanora_tui::remote::{
     about = "Terminal frontend for the Vanora agent"
 )]
 struct Args {
-    /// Provider to use. Defaults to VANORA_PROVIDER.
+    /// Provider to use. Defaults to VANORA_PROVIDER or Pi's initial-model selection.
     #[arg(long)]
     provider: Option<String>,
 
-    /// Provider model ID (required for local mode).
+    /// Provider model ID. Defaults to Pi's initial-model selection in local mode.
     #[arg(long)]
     model: Option<String>,
 
@@ -975,16 +975,65 @@ async fn main() -> Result<()> {
         let provider_name = args
             .provider
             .clone()
-            .or_else(|| env::var("VANORA_PROVIDER").ok())
-            .context("select a provider with --provider or VANORA_PROVIDER")?;
-        let provider = provider_name.parse::<ProviderKind>()?;
-        validate_provider_api(provider, args.api)?;
-        let model = args
-            .model
-            .clone()
-            .context("provide --model when running a local session")?;
-        let (api_key, request_options) =
-            provider_auth(provider, args.api_key.clone(), args.base_url.as_deref()).await?;
+            .or_else(|| env::var("VANORA_PROVIDER").ok());
+        let requested_provider = provider_name
+            .as_deref()
+            .map(|provider| provider.parse::<ProviderKind>())
+            .transpose()?;
+        if requested_provider.is_none()
+            && (args.model.is_some()
+                || args.api_key.is_some()
+                || args.base_url.is_some()
+                || args.google_cloud_project.is_some()
+                || args.google_cloud_location.is_some())
+        {
+            bail!(
+                "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
+            );
+        }
+        let (provider, model, auth) = if let Some(model) = args.model.as_ref() {
+            let provider = requested_provider
+                .context("select a provider with --provider or VANORA_PROVIDER")?;
+            validate_provider_api(provider, args.api)?;
+            let auth = vanora_core::resolve_provider_auth(
+                provider,
+                args.api_key.clone(),
+                args.base_url.as_deref(),
+                true,
+            )
+            .await?;
+            (provider, model.clone(), auth)
+        } else {
+            let candidates = vanora_core::configured_chat_models(
+                requested_provider,
+                args.api,
+                args.api_key.clone(),
+                args.base_url.as_deref(),
+            )
+            .await?;
+            let (selected_provider, selected_model) =
+                vanora_core::select_configured_chat_model(&candidates).with_context(|| {
+                    if requested_provider.is_some() {
+                        format!(
+                            "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
+                            requested_provider.expect("checked above").id()
+                        )
+                    } else {
+                        "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
+                    }
+                })?;
+            if args.api.is_some() {
+                validate_provider_api(selected_provider.provider, args.api)?;
+            }
+            (
+                selected_provider.provider,
+                selected_model.id.clone(),
+                selected_provider.auth.clone(),
+            )
+        };
+        let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
+        let api_key = auth.api_key;
+        let request_options = auth.request_options;
         let store = vanora_core::SessionStore::project(&args.tool_dir);
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
         let settings = SessionSettings {
@@ -1047,12 +1096,15 @@ async fn main() -> Result<()> {
             store: store.clone(),
             permission_mode: args.permission_mode,
         };
-        let display_api = args.api.or_else(|| {
-            all_providers()
-                .iter()
-                .find(|spec| spec.id == provider.id())
-                .and_then(|spec| spec.chat_apis.first().copied())
-        });
+        let display_api = args
+            .api
+            .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
+            .or_else(|| {
+                all_providers()
+                    .iter()
+                    .find(|spec| spec.id == provider.id())
+                    .and_then(|spec| spec.chat_apis.first().copied())
+            });
         let (session, resumed_transcript) = match args.resume {
             Some(id) => (
                 AgentSession::resume(settings.run_config(), store.clone(), id)?,
@@ -3338,60 +3390,6 @@ fn sanitize_single_line(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
-}
-
-async fn provider_auth(
-    provider: ProviderKind,
-    explicit: Option<String>,
-    base_url: Option<&str>,
-) -> Result<(String, ProviderRequestOptions)> {
-    let mut request_options = ProviderRequestOptions::default();
-    if let Some(value) = explicit {
-        return Ok((value, request_options));
-    }
-    if let Some(auth) =
-        vanora_core::resolve_pi_credential_auth_for_gateway(provider.id(), base_url).await?
-    {
-        if !auth.env.is_empty() {
-            request_options.env = Some(auth.env);
-        }
-        if !auth.headers.is_empty() {
-            request_options.headers = Some(auth.headers);
-        }
-        return Ok((auth.api_key.unwrap_or_default(), request_options));
-    }
-    if provider.id() == "anthropic"
-        && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty())
-    {
-        request_options.headers = Some(BTreeMap::from([(
-            "authorization".to_owned(),
-            Some(format!("Bearer {auth_token}")),
-        )]));
-        return Ok((String::new(), request_options));
-    }
-    // Use the environment names already declared by the provider catalog.
-    // Providers that authenticate through ambient cloud credentials may have
-    // no API-key environment names, so an empty key is passed through for the
-    // core adapter to validate against the selected API.
-    for variable in provider.api_key_env() {
-        // This variable uses Bearer authentication and must never enter the
-        // Anthropic adapter's api_key path (which sends x-api-key).
-        if provider.id() == "anthropic" && *variable == "ANTHROPIC_AUTH_TOKEN" {
-            continue;
-        }
-        if let Some(value) = env::var(variable).ok().filter(|value| !value.is_empty()) {
-            return Ok((value, request_options));
-        }
-    }
-    if let Some(value) = env::var("VANORA_API_KEY")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
-        return Ok((value, request_options));
-    }
-    Ok((String::new(), request_options))
 }
 
 fn validate_provider_api(provider: ProviderKind, api: Option<ProviderApi>) -> Result<()> {

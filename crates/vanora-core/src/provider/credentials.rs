@@ -4,6 +4,7 @@
 //! expiring OAuth tokens, and leaves API-key credentials intact.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -18,7 +19,7 @@ use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
 use super::radius_config::RadiusGatewayConfig;
-use super::{ProviderEnv, ProviderHeaders};
+use super::{ProviderEnv, ProviderHeaders, ProviderKind, ProviderRequestOptions};
 
 mod anthropic;
 mod github_copilot;
@@ -50,6 +51,101 @@ pub struct PiCredentialAuth {
     pub api_key: Option<String>,
     pub env: ProviderEnv,
     pub headers: ProviderHeaders,
+}
+
+/// Runtime auth and request options resolved for a provider.
+#[derive(Clone, Default)]
+pub struct ResolvedProviderAuth {
+    pub api_key: String,
+    pub request_options: ProviderRequestOptions,
+    /// Whether Pi credentials, provider env, an explicit key, or supported
+    /// ambient credentials make this provider available for model selection.
+    pub configured: bool,
+}
+
+/// Resolve request auth using the same sources as the CLI and TUI.
+///
+/// `allow_generic_api_key` must only be true when the provider is already
+/// selected. `VANORA_API_KEY` does not identify a provider by itself and must
+/// not make every provider appear available during global model discovery.
+pub async fn resolve_provider_auth(
+    provider: ProviderKind,
+    explicit_api_key: Option<String>,
+    gateway: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<ResolvedProviderAuth> {
+    if let Some(api_key) = explicit_api_key {
+        let configured = !api_key.is_empty();
+        return Ok(ResolvedProviderAuth {
+            api_key,
+            request_options: ProviderRequestOptions::default(),
+            configured,
+        });
+    }
+
+    let mut request_options = ProviderRequestOptions::default();
+    if let Some(auth) = resolve_pi_credential_auth_for_gateway(provider.id(), gateway).await? {
+        if !auth.env.is_empty() {
+            request_options.env = Some(auth.env);
+        }
+        if !auth.headers.is_empty() {
+            request_options.headers = Some(auth.headers);
+        }
+        return Ok(ResolvedProviderAuth {
+            api_key: auth.api_key.unwrap_or_default(),
+            request_options,
+            configured: true,
+        });
+    }
+
+    if provider.id() == "anthropic"
+        && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    {
+        request_options.headers = Some(BTreeMap::from([(
+            "authorization".to_owned(),
+            Some(format!("Bearer {auth_token}")),
+        )]));
+        return Ok(ResolvedProviderAuth {
+            api_key: String::new(),
+            request_options,
+            configured: true,
+        });
+    }
+
+    for name in provider.api_key_env() {
+        // These Anthropic values use Bearer auth and must not be sent through
+        // the provider's x-api-key path.
+        if provider.id() == "anthropic" && *name == "ANTHROPIC_AUTH_TOKEN" {
+            continue;
+        }
+        if let Some(api_key) = env::var(name).ok().filter(|value| !value.is_empty()) {
+            return Ok(ResolvedProviderAuth {
+                api_key,
+                request_options,
+                configured: true,
+            });
+        }
+    }
+
+    if allow_generic_api_key
+        && let Some(api_key) = env::var("VANORA_API_KEY")
+            .ok()
+            .filter(|value| !value.is_empty())
+    {
+        return Ok(ResolvedProviderAuth {
+            api_key,
+            request_options,
+            configured: true,
+        });
+    }
+
+    Ok(ResolvedProviderAuth {
+        configured: provider.id() == "amazon-bedrock" && bedrock_ambient_credentials_configured(),
+        api_key: String::new(),
+        request_options,
+    })
 }
 
 /// Resolve the active credential token for a provider from Pi's `auth.json`.
@@ -219,23 +315,27 @@ fn cloudflare_credential_value(credential: &Map<String, Value>, name: &str) -> O
 fn resolve_bedrock_scoped_auth(
     credential: Option<&Map<String, Value>>,
 ) -> Result<Option<PiCredentialAuth>> {
-    let Some(credential) = credential else {
-        return Ok(None);
-    };
-    if env::var("AWS_BEARER_TOKEN_BEDROCK")
+    if let Some(token) = env::var("AWS_BEARER_TOKEN_BEDROCK")
         .ok()
-        .is_some_and(|token| !token.is_empty())
+        .filter(|token| !token.is_empty())
     {
-        return Ok(Some(PiCredentialAuth::default()));
+        return Ok(Some(PiCredentialAuth {
+            api_key: Some(token),
+            ..PiCredentialAuth::default()
+        }));
     }
-    let env = provider_env_from_credential(credential.get("env"));
+    let env = credential
+        .map(|credential| provider_env_from_credential(credential.get("env")))
+        .unwrap_or_default();
     let profile = env
         .get("AWS_PROFILE")
         .cloned()
-        .or_else(|| env::var("AWS_PROFILE").ok());
+        .or_else(|| env::var("AWS_PROFILE").ok())
+        .or_else(|| env::var("AWS_DEFAULT_PROFILE").ok());
     if profile
         .as_deref()
         .is_some_and(|profile| !profile.is_empty())
+        || bedrock_ambient_credentials_configured()
     {
         return Ok(Some(PiCredentialAuth {
             env,
@@ -243,6 +343,86 @@ fn resolve_bedrock_scoped_auth(
         }));
     }
     Ok(None)
+}
+
+fn bedrock_ambient_credentials_configured() -> bool {
+    let access_key = env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    let secret_key = env::var("AWS_SECRET_ACCESS_KEY")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    if (access_key && secret_key)
+        || env::var("AWS_WEB_IDENTITY_TOKEN_FILE")
+            .ok()
+            .zip(env::var("AWS_ROLE_ARN").ok())
+            .is_some_and(|(path, role)| !role.is_empty() && Path::new(&path).is_file())
+        || env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+            .ok()
+            .is_some_and(|value| !value.is_empty())
+        || env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+            .ok()
+            .is_some_and(|value| !value.is_empty())
+    {
+        return true;
+    }
+
+    let profile = env::var("AWS_PROFILE")
+        .ok()
+        .or_else(|| env::var("AWS_DEFAULT_PROFILE").ok())
+        .filter(|profile| !profile.is_empty())
+        .unwrap_or_else(|| "default".to_owned());
+    let Some(home) = home_directory() else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    let credentials_path = env::var_os("AWS_SHARED_CREDENTIALS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".aws/credentials"));
+    let config_path = env::var_os("AWS_CONFIG_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".aws/config"));
+
+    aws_profile_has_credentials(&credentials_path, &profile, false)
+        || aws_profile_has_credentials(&config_path, &profile, true)
+}
+
+fn aws_profile_has_credentials(path: &Path, profile: &str, config_file: bool) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let section = if config_file && profile != "default" {
+        format!("profile {profile}")
+    } else {
+        profile.to_owned()
+    };
+    let mut in_profile = false;
+    let mut has_auth_config = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_profile = line[1..line.len() - 1].trim() == section;
+            continue;
+        }
+        if !in_profile {
+            continue;
+        }
+        let key = line
+            .split_once('=')
+            .map(|(key, _)| key.trim())
+            .unwrap_or_default();
+        has_auth_config |= matches!(
+            key,
+            "aws_access_key_id"
+                | "aws_secret_access_key"
+                | "credential_process"
+                | "sso_start_url"
+                | "sso_session"
+                | "role_arn"
+                | "web_identity_token_file"
+        );
+    }
+    has_auth_config
 }
 
 fn resolve_vertex_scoped_auth(

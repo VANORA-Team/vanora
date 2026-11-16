@@ -34,13 +34,13 @@ enum RunMode {
 
 #[derive(Clone, Debug, ClapArgs)]
 struct RuntimeArgs {
-    /// Provider to use. Defaults to VANORA_PROVIDER.
+    /// Provider to use. Defaults to VANORA_PROVIDER or Pi's initial-model selection.
     #[arg(long)]
     provider: Option<String>,
 
-    /// Provider model ID.
+    /// Provider model ID. Defaults to Pi's initial-model selection.
     #[arg(long)]
-    model: String,
+    model: Option<String>,
 
     /// Provider API base URL.
     #[arg(long)]
@@ -84,7 +84,7 @@ struct RuntimeArgs {
     name = "vanora",
     version,
     about = "Headless Rust coding agent",
-    after_help = "Server mode: vanora serve --model <MODEL> [OPTIONS]"
+    after_help = "Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]"
 )]
 struct Args {
     #[command(flatten)]
@@ -255,49 +255,61 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     let provider_name = args
         .provider
         .clone()
-        .or_else(|| env::var("VANORA_PROVIDER").ok())
-        .context("select a provider with --provider or VANORA_PROVIDER")?;
-    let provider = provider_name.parse::<ProviderKind>()?;
-    let mut request_options = vanora_core::ProviderRequestOptions::default();
-    let pi_auth = if args.api_key.is_none() {
-        vanora_core::resolve_pi_credential_auth_for_gateway(provider.id(), args.base_url.as_deref())
-            .await?
-    } else {
-        None
-    };
-    let api_key = if let Some(api_key) = args.api_key.clone() {
-        api_key
-    } else if let Some(auth) = pi_auth {
-        if !auth.env.is_empty() {
-            request_options.env = Some(auth.env);
-        }
-        if !auth.headers.is_empty() {
-            request_options.headers = Some(auth.headers);
-        }
-        auth.api_key.unwrap_or_default()
-    } else if provider.id() == "anthropic"
-        && let Some(auth_token) = env::var("ANTHROPIC_AUTH_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty())
+        .or_else(|| env::var("VANORA_PROVIDER").ok());
+    let requested_provider = provider_name
+        .as_deref()
+        .map(|provider| provider.parse::<ProviderKind>())
+        .transpose()?;
+    if requested_provider.is_none()
+        && (args.model.is_some()
+            || args.api_key.is_some()
+            || args.base_url.is_some()
+            || args.google_cloud_project.is_some()
+            || args.google_cloud_location.is_some())
     {
-        request_options.headers = Some(BTreeMap::from([(
-            "authorization".to_owned(),
-            Some(format!("Bearer {auth_token}")),
-        )]));
-        String::new()
+        bail!(
+            "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
+        );
+    }
+
+    let (provider, model, auth) = if let Some(model) = args.model.as_ref() {
+        let provider =
+            requested_provider.context("select a provider with --provider or VANORA_PROVIDER")?;
+        let auth = vanora_core::resolve_provider_auth(
+            provider,
+            args.api_key.clone(),
+            args.base_url.as_deref(),
+            true,
+        )
+        .await?;
+        (provider, model.clone(), auth)
     } else {
-        provider
-            .api_key_env()
-            .iter()
-            .filter(|name| provider.id() != "anthropic" || *name != "ANTHROPIC_AUTH_TOKEN")
-            .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
-            .or_else(|| {
-                env::var("VANORA_API_KEY")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            })
-            .unwrap_or_default()
+        let candidates = vanora_core::configured_chat_models(
+            requested_provider,
+            args.api,
+            args.api_key.clone(),
+            args.base_url.as_deref(),
+        )
+        .await?;
+        let (selected_provider, selected_model) =
+            vanora_core::select_configured_chat_model(&candidates).with_context(|| {
+                if requested_provider.is_some() {
+                    format!(
+                        "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
+                        requested_provider.expect("checked above").id()
+                    )
+                } else {
+                    "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
+                }
+            })?;
+        (
+            selected_provider.provider,
+            selected_model.id.clone(),
+            selected_provider.auth.clone(),
+        )
     };
+    let api_key = auth.api_key;
+    let request_options = auth.request_options;
     refresh_runtime_model_catalog(
         provider.id(),
         (!api_key.is_empty()).then_some(api_key.as_str()),
@@ -358,7 +370,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
     Ok(RunConfig {
         provider,
         api: args.api,
-        model: args.model.clone(),
+        model,
         api_key,
         base_url: args.base_url.clone(),
         google_cloud_project,
