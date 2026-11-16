@@ -20,6 +20,11 @@ const SNAPSHOT_EXCLUDES: &[&str] = &[
     ":(exclude,glob)**/.vanora/sessions/**",
     ":(exclude,glob)**/.vanora/grants.sqlite*",
     ":(exclude,glob)**/.vanora/durable.sqlite*",
+    // Project-local configuration may contain provider endpoint credentials;
+    // the child currently does not consume these files.
+    ":(exclude,glob)**/.vanora/mcp.json",
+    ":(exclude,glob)**/.vanora/models.json",
+    ":(exclude,glob)**/.vanora/models-store.json",
     ":(exclude,glob)**/.vanora/logs/**",
     ":(exclude,glob)**/.vanora/tokens/**",
     ":(exclude,glob)**/.vanora/subagent-worktrees/**",
@@ -223,7 +228,10 @@ impl IsolatedSubagentWorkspace {
                     &state.snapshot_commit,
                     "delivery_failed",
                     None,
-                    Some(&format!("{error:#}")),
+                    Some(&format!(
+                        "{error:#}; {}",
+                        recovery_summary(&state.repo_root, &state.worktree_root, &state.branch)
+                    )),
                 );
             }
             state
@@ -243,7 +251,14 @@ impl IsolatedSubagentWorkspace {
                 &self.state.snapshot_commit,
                 "delivery_failed",
                 None,
-                Some("Delivery finalization failed; inspect the retained worktree."),
+                Some(&format!(
+                    "Delivery finalization task failed; {}",
+                    recovery_summary(
+                        &self.state.repo_root,
+                        &self.state.worktree_root,
+                        &self.state.branch
+                    )
+                )),
             );
             self.state
                 .lifecycle
@@ -254,11 +269,16 @@ impl IsolatedSubagentWorkspace {
 
     pub(crate) fn failure_delivery(&self, error: &str) -> String {
         format!(
-            "Workspace delivery could not be finalized: {error}\nbranch: {}\npath: {}\nsource snapshot: {}\nmanifest: {}\nWorktree retained for manual inspection; nothing was merged into the parent workspace.",
+            "Workspace delivery could not be finalized: {error}\nbranch: {}\npath: {}\nsource snapshot: {}\nmanifest: {}\nRecovery: {}. Nothing was merged into the parent workspace.",
             self.state.branch,
             self.state.worktree_root.display(),
             self.state.snapshot_commit,
-            self.state.container.join("manifest.json").display()
+            self.state.container.join("manifest.json").display(),
+            recovery_summary(
+                &self.state.repo_root,
+                &self.state.worktree_root,
+                &self.state.branch
+            )
         )
     }
 
@@ -560,7 +580,14 @@ fn is_private_snapshot_path(path: &[u8]) -> bool {
         pair[0] == ".vanora"
             && (matches!(
                 pair[1],
-                "sessions" | "logs" | "tokens" | "subagents" | "subagent-worktrees"
+                "sessions"
+                    | "logs"
+                    | "tokens"
+                    | "subagents"
+                    | "subagent-worktrees"
+                    | "mcp.json"
+                    | "models.json"
+                    | "models-store.json"
             ) || pair[1].starts_with("grants.sqlite")
                 || pair[1].starts_with("durable.sqlite")
                 || pair[1].contains("token"))
@@ -912,13 +939,55 @@ fn cleanup_worktree(
         ],
     )
     .with_context(|| format!("remove isolated worktree {}", worktree_root.display()))?;
-    git_output(repo_root, ["branch", "-D", branch])
-        .with_context(|| format!("remove unchanged subagent branch {branch}"))?;
+    if let Err(error) = git_output(repo_root, ["branch", "-D", branch]) {
+        let branch_status = if git_branch_exists(repo_root, branch) {
+            format!("branch-only recovery remains available as {branch}")
+        } else {
+            format!("branch {branch} is not present after the cleanup failure")
+        };
+        return Err(error).context(format!(
+            "worktree {} was removed; {branch_status}",
+            worktree_root.display()
+        ));
+    }
     if container.exists() {
         fs::remove_dir_all(container)
             .with_context(|| format!("remove empty subagent workspace {}", container.display()))?;
     }
     Ok(())
+}
+
+fn recovery_summary(repo_root: &Path, worktree_root: &Path, branch: &str) -> String {
+    let worktree_exists = worktree_root.is_dir();
+    let branch_exists = git_branch_exists(repo_root, branch);
+    match (worktree_exists, branch_exists) {
+        (true, true) => format!(
+            "worktree and branch remain available at {} ({branch})",
+            worktree_root.display()
+        ),
+        (true, false) => format!(
+            "worktree directory remains at {}, but branch {branch} could not be found",
+            worktree_root.display()
+        ),
+        (false, true) => format!(
+            "worktree directory was removed; branch-only recovery remains available as {branch}"
+        ),
+        (false, false) => "neither the worktree directory nor branch remains; inspect the manifest for the failure details".to_owned(),
+    }
+}
+
+fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    matches!(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["show-ref", "--verify", "--quiet", &reference])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+        Ok(status) if status.success()
+    )
 }
 
 fn write_manifest(
@@ -1005,11 +1074,15 @@ pub(crate) fn list_managed_workspaces(managed_root: &Path) -> Result<String> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("(unknown)")
             };
+            let repository_path = PathBuf::from(value("repository"));
+            let branch = value("branch");
+            let worktree_path = PathBuf::from(value("worktree"));
             rows.push(format!(
-                "status: {}\nbranch: {}\npath: {}\nrepository: {}\nsource snapshot: {}\npatch: {}\nmanifest: {}\ndetails: {}",
+                "status: {}\nbranch: {}\npath: {}\nrecovery: {}\nrepository: {}\nsource snapshot: {}\npatch: {}\nmanifest: {}\ndetails: {}",
                 value("status"),
-                value("branch"),
-                value("worktree"),
+                branch,
+                worktree_path.display(),
+                recovery_summary(&repository_path, &worktree_path, branch),
                 value("repository"),
                 value("sourceSnapshot"),
                 data.get("patch")
