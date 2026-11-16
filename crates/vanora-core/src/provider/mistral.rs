@@ -188,10 +188,10 @@ impl MistralProvider {
         }
 
         if let Some(temperature) = options.temperature {
-            if !temperature.is_finite() {
-                bail!("Mistral temperature must be a finite number");
-            }
-            request["temperature"] = json!(temperature);
+            // Pi's JSON.stringify turns NaN and infinities into null in the payload.
+            request["temperature"] = serde_json::Number::from_f64(temperature)
+                .map(Value::Number)
+                .unwrap_or(Value::Null);
         }
         if let Some(max_tokens) = options.max_tokens {
             request["maxTokens"] = json!(max_tokens);
@@ -308,8 +308,8 @@ impl MistralProvider {
                 finish_reason = Some(reason.to_owned());
             }
 
-            let Some(delta) = choice.get("delta") else {
-                continue;
+            let Some(delta) = choice.get("delta").filter(|delta| !delta.is_null()) else {
+                bail!("Invalid Mistral streaming event");
             };
             if let Some(content) = delta.get("content") {
                 match content {
@@ -1264,9 +1264,11 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
     let arguments = function.and_then(|value| value.get("arguments"));
     let argument_fragment = match arguments {
         Some(Value::String(fragment)) => fragment.clone(),
-        Some(value @ Value::Object(_)) => serde_json::to_string(value)?,
-        Some(Value::Null) | None => String::new(),
-        Some(other) => bail!("unsupported Mistral tool argument delta: {other}"),
+        Some(value) if mistral_js_truthy(value) => {
+            serde_json::to_string(&crate::classifier::js_order_classifier_value(value.clone()))?
+        }
+        // Pi uses `JSON.stringify(arguments || {})`, so falsy or absent chunks append `{}`.
+        _ => "{}".to_owned(),
     };
 
     let call = if let Some(position) = position {
@@ -1282,4 +1284,14 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
     };
     call.arguments.push_str(&argument_fragment);
     Ok(())
+}
+
+fn mistral_js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_none_or(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }
