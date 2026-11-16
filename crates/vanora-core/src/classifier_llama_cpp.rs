@@ -360,8 +360,27 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
 fn parse_finite_float(value: &str) -> Option<f64> {
     // Pi uses JavaScript's Number.parseFloat, which accepts a numeric prefix
     // (for example, "1.5ms") instead of requiring the whole header to parse.
-    let value = value
-        .trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    let value = value.trim_start_matches(|character: char| {
+        matches!(
+            character,
+            '\u{0009}'
+                | '\u{000A}'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{000D}'
+                | '\u{0020}'
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'
+                ..='\u{200A}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202F}'
+                    | '\u{205F}'
+                    | '\u{3000}'
+                    | '\u{FEFF}'
+        )
+    });
     let bytes = value.as_bytes();
     let mut end = 0;
     if bytes
