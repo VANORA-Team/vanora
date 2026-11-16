@@ -1,0 +1,520 @@
+//! Standalone HTML rendering for persisted Vanora sessions.
+//!
+//! The renderer is deliberately self-contained: session values are escaped
+//! into static markup, images use validated inline raster data URLs, and the
+//! page has no external scripts, stylesheets, or runtime dependencies.
+
+use std::fmt::Write as FmtWrite;
+
+use serde_json::Value;
+use vanora_session::{SessionEntry, SessionSnapshot};
+
+/// Render a complete session tree as a standalone HTML document.
+///
+/// Every persisted entry is included in append order. The sidebar links to
+/// each entry and indents it under its parent; entries on the selected branch
+/// and the active leaf are marked explicitly.
+pub(crate) fn render(snapshot: &SessionSnapshot) -> String {
+    let active_path: std::collections::HashSet<_> = snapshot
+        .active_leaf
+        .and_then(|leaf| snapshot.branch_to(leaf).ok())
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.id)
+        .collect();
+    let depths = entry_depths(snapshot);
+    let title = snapshot
+        .display_name()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Session {}", snapshot.id));
+
+    let mut html = String::with_capacity(4096 + snapshot.entries.len() * 512);
+    html.push_str(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n<title>",
+    );
+    push_escaped(&mut html, &title);
+    html.push_str(
+        "</title>\n<style>
+:root{color-scheme:light dark;font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;background:#17191f;color:#e5e7eb}
+*{box-sizing:border-box}body{margin:0}a{color:#7dd3fc;text-decoration:none}a:hover{text-decoration:underline}
+#layout{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);min-height:100vh}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:20px 14px;border-right:1px solid #353944;background:#1d2028}
+aside h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#aeb5c2;margin:0 0 14px}
+aside ol{list-style:none;padding:0;margin:0}.nav-entry{margin:5px 0}.nav-entry a{display:block;padding:5px 8px;border-radius:6px;overflow-wrap:anywhere;color:#cbd5e1}
+.nav-entry.active a{background:#263746;color:#bae6fd}.nav-entry.leaf a{box-shadow:inset 2px 0 #38bdf8}.nav-kind{font-size:11px;color:#9ca3af;text-transform:uppercase}
+main{min-width:0;max-width:1100px;width:100%;margin:0 auto;padding:28px clamp(16px,4vw,56px)}
+header{padding:18px 20px;margin-bottom:28px;border:1px solid #353944;border-radius:12px;background:#1d2028}
+h1{font-size:24px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}header p{margin:4px 0;color:#aeb5c2;font-size:13px}
+.entry{scroll-margin-top:18px;border:1px solid #353944;border-radius:12px;margin:14px 0;padding:16px 18px;background:#1d2028;min-width:0}
+.entry.active{border-color:#38bdf8;box-shadow:0 0 0 1px #38bdf8}.entry-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.entry-heading h2{font-size:14px;margin:0;text-transform:uppercase;letter-spacing:.06em}.entry-heading small,.meta{color:#9ca3af;font-size:12px}
+.role-user h2{color:#86efac}.role-assistant h2{color:#93c5fd}.role-tool_result h2{color:#fcd34d}.role-system h2{color:#d8b4fe}
+.content{overflow-wrap:anywhere}.content p{white-space:pre-wrap;margin:8px 0}.content pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:60vh;margin:8px 0;padding:12px;border-radius:8px;background:#12141a;color:#d1d5db;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+.block{margin:10px 0;padding:10px 12px;border-left:3px solid #4b5563;background:#191b22;border-radius:0 7px 7px 0}.block.thinking{border-color:#c084fc;color:#c4b5fd}.block.tool{border-color:#fbbf24}.block.error{border-color:#fb7185}
+details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}.images img{max-width:min(100%,480px);max-height:420px;object-fit:contain;border-radius:8px;border:1px solid #4b5563;background:#111}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:#303541;color:#cbd5e1;font-size:11px}.badge.current{background:#075985;color:#e0f2fe}
+.empty{color:#9ca3af;font-style:italic}.metadata{margin-top:14px}
+@media(max-width:760px){#layout{grid-template-columns:1fr}aside{position:relative;height:auto;max-height:32vh;border-right:0;border-bottom:1px solid #353944}main{padding:18px 12px}}
+</style>\n</head>\n<body>\n<div id=\"layout\">\n<aside><h2>Session tree</h2><ol>",
+    );
+
+    for (index, entry) in snapshot.entries.iter().enumerate() {
+        let id = entry.id.to_string();
+        let active = active_path.contains(&entry.id);
+        let is_leaf = snapshot.active_leaf == Some(entry.id);
+        let preview = entry_preview(entry);
+        let depth = depths.get(index).copied().unwrap_or_default().min(12);
+        let _ = write!(
+            html,
+            "<li class=\"nav-entry{}{}\" style=\"margin-left:{}px\"><a href=\"#entry-{}\"><span class=\"nav-kind\">",
+            if active { " active" } else { "" },
+            if is_leaf { " leaf" } else { "" },
+            depth * 12,
+            escape_attr(&id),
+        );
+        push_escaped(&mut html, &entry.kind);
+        html.push_str("</span> ");
+        push_escaped(&mut html, &preview);
+        if is_leaf {
+            html.push_str(" <span class=\"badge current\">active leaf</span>");
+        }
+        html.push_str("</a></li>");
+    }
+
+    html.push_str("</ol></aside><main><header><h1>");
+    push_escaped(&mut html, &title);
+    html.push_str("</h1><p>Session ID: <code>");
+    push_escaped(&mut html, &snapshot.id.to_string());
+    let _ = write!(
+        html,
+        "</code></p><p>Created at (Unix ms): {}</p><p>Entries: {}</p>",
+        snapshot.created_at_ms,
+        snapshot.entries.len()
+    );
+    if let Some(active_leaf) = snapshot.active_leaf {
+        html.push_str("<p>Active leaf: <code>");
+        push_escaped(&mut html, &active_leaf.to_string());
+        html.push_str("</code></p>");
+    }
+    html.push_str("</header>");
+
+    if snapshot.entries.is_empty() {
+        html.push_str("<p class=\"empty\">This session has no entries.</p>");
+    }
+    for entry in &snapshot.entries {
+        render_entry(
+            &mut html,
+            entry,
+            active_path.contains(&entry.id),
+            snapshot.active_leaf,
+        );
+    }
+
+    html.push_str("</main></div></body></html>\n");
+    html
+}
+
+fn entry_depths(snapshot: &SessionSnapshot) -> Vec<usize> {
+    let positions: std::collections::HashMap<_, _> = snapshot
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id, index))
+        .collect();
+    snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut depth = 0usize;
+            let mut parent = entry.parent_id;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(parent_id) = parent {
+                if !seen.insert(parent_id) {
+                    break;
+                }
+                let Some(parent_index) = positions.get(&parent_id).copied() else {
+                    break;
+                };
+                depth = depth.saturating_add(1);
+                parent = snapshot.entries[parent_index].parent_id;
+            }
+            depth
+        })
+        .collect()
+}
+
+fn entry_preview(entry: &SessionEntry) -> String {
+    let data = &entry.data;
+    let payload = data.get("payload").unwrap_or(data);
+    let preview = match data.get("type").and_then(Value::as_str) {
+        Some("user") => payload.as_str().map(str::to_owned),
+        Some("user_with_images") => payload
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        Some("assistant") => payload
+            .get("replay")
+            .and_then(|replay| replay.get("content"))
+            .and_then(Value::as_array)
+            .and_then(|content| {
+                content
+                    .iter()
+                    .find(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|block| block.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+        Some("tool_result") => payload
+            .get("replay")
+            .and_then(|replay| replay.get("toolName"))
+            .and_then(Value::as_str)
+            .map(|name| format!("{name} result")),
+        _ => None,
+    }
+    .unwrap_or_else(|| compact_json(payload));
+    truncate_chars(&preview, 90)
+}
+
+fn render_entry(
+    html: &mut String,
+    entry: &SessionEntry,
+    is_on_active_branch: bool,
+    active_leaf: Option<vanora_session::EntryId>,
+) {
+    let id = entry.id.to_string();
+    let is_active_leaf = active_leaf == Some(entry.id);
+    let _ = write!(
+        html,
+        "<article class=\"entry{}\" id=\"entry-{}\"><div class=\"entry-heading\"><h2>",
+        if is_active_leaf { " active" } else { "" },
+        escape_attr(&id),
+    );
+    push_escaped(html, &entry.kind);
+    html.push_str("</h2><small>");
+    push_escaped(html, &id);
+    let _ = write!(html, " · {} Unix ms</small>", entry.created_at_ms);
+    if is_on_active_branch {
+        html.push_str("<span class=\"badge\">active branch</span>");
+    }
+    if is_active_leaf {
+        html.push_str("<span class=\"badge current\">active leaf</span>");
+    }
+    html.push_str("</div><div class=\"content\">");
+
+    match entry.kind.as_str() {
+        "message" => render_message(html, &entry.data),
+        "goal_state" => render_json_details(html, "Goal state", &entry.data),
+        "todo_state" => render_json_details(html, "Todo state", &entry.data),
+        "context_edit" => render_json_details(html, "Context edit", &entry.data),
+        "codemode_store" => render_json_details(html, "CodeMode store update", &entry.data),
+        "thinking_level_change" => {
+            let selection = entry
+                .data
+                .get("selection")
+                .or_else(|| entry.data.get("level"))
+                .unwrap_or(&entry.data);
+            render_json_details(html, "Thinking selection", selection);
+        }
+        "model_change" => render_json_details(html, "Model selection", &entry.data),
+        "agent_settings_change" => render_json_details(html, "Agent settings", &entry.data),
+        _ => render_json_details(html, "Entry data", &entry.data),
+    }
+
+    html.push_str("</div></article>");
+}
+
+fn render_message(html: &mut String, data: &Value) {
+    let message_type = data
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("message");
+    let payload = data.get("payload").unwrap_or(data);
+    let role = match message_type {
+        "user" | "user_with_images" => "user",
+        "assistant" => "assistant",
+        "tool_result" => "tool_result",
+        _ => "system",
+    };
+    let _ = write!(html, "<div class=\"role-{role}\">");
+
+    match message_type {
+        "user" => {
+            if let Some(text) = payload.as_str() {
+                render_text(html, text);
+            } else if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                render_text(html, text);
+            }
+        }
+        "user_with_images" => {
+            if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                render_text(html, text);
+            }
+            if let Some(images) = payload.get("images").and_then(Value::as_array) {
+                render_images(html, images);
+            }
+        }
+        "assistant" => render_assistant(html, payload),
+        "tool_result" => render_tool_result(html, payload),
+        _ => render_json_details(html, "Message data", data),
+    }
+
+    html.push_str("</div>");
+}
+
+fn render_assistant(html: &mut String, payload: &Value) {
+    let replay = payload.get("replay");
+    let content = replay
+        .and_then(|replay| replay.get("content"))
+        .and_then(Value::as_array);
+    if let Some(content) = content {
+        for block in content {
+            render_assistant_block(html, block);
+        }
+    } else {
+        if let Some(text) = payload.get("text").and_then(Value::as_str) {
+            render_text(html, text);
+        }
+        if let Some(tool_calls) = payload.get("tool_calls").and_then(Value::as_array) {
+            for call in tool_calls {
+                render_tool_call(html, call);
+            }
+        }
+    }
+
+    let provider = replay
+        .and_then(|replay| replay.get("provider"))
+        .and_then(Value::as_str);
+    let model = replay
+        .and_then(|replay| replay.get("model"))
+        .and_then(Value::as_str);
+    let duration = replay
+        .and_then(|replay| replay.get("durationMs"))
+        .and_then(Value::as_u64);
+    let stop_reason = replay
+        .and_then(|replay| replay.get("stopReason"))
+        .and_then(Value::as_str);
+    let usage = replay
+        .and_then(|replay| replay.get("usage"))
+        .or_else(|| payload.get("usage"));
+    if provider.is_some() || model.is_some() || duration.is_some() || stop_reason.is_some() {
+        html.push_str("<p class=\"meta\">");
+        if let Some(provider) = provider {
+            push_escaped(html, provider);
+        }
+        if let Some(model) = model {
+            if provider.is_some() {
+                html.push_str(" / ");
+            }
+            push_escaped(html, model);
+        }
+        if let Some(duration) = duration {
+            let _ = write!(html, " · {duration} ms");
+        }
+        if let Some(stop_reason) = stop_reason {
+            html.push_str(" · ");
+            push_escaped(html, stop_reason);
+        }
+        html.push_str("</p>");
+    }
+    if let Some(usage) = usage.filter(|usage| !usage.is_null()) {
+        render_json_details(html, "Usage", usage);
+    }
+}
+
+fn render_assistant_block(html: &mut String, block: &Value) {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                render_text(html, text);
+            }
+        }
+        Some("thinking") => {
+            let text = block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            html.push_str("<details class=\"block thinking\"><summary>Thinking</summary><pre>");
+            push_escaped(html, text);
+            html.push_str("</pre></details>");
+        }
+        Some("toolCall") | Some("tool_call") => render_tool_call(html, block),
+        _ => render_json_details(html, "Content block", block),
+    }
+}
+
+fn render_tool_call(html: &mut String, call: &Value) {
+    let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+    let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+    let null = Value::Null;
+    let arguments = call
+        .get("arguments")
+        .or_else(|| call.get("input"))
+        .unwrap_or(&null);
+    html.push_str("<details class=\"block tool\"><summary>Tool call: ");
+    push_escaped(html, name);
+    if !id.is_empty() {
+        html.push_str(" <span class=\"meta\">(");
+        push_escaped(html, id);
+        html.push_str(")</span>");
+    }
+    html.push_str("</summary><pre>");
+    push_escaped(html, &pretty_json(arguments));
+    html.push_str("</pre>");
+    if let Some(error) = call.get("argumentsError").and_then(Value::as_str) {
+        html.push_str("<p class=\"meta\">Argument parse issue: ");
+        push_escaped(html, error);
+        html.push_str("</p>");
+    }
+    html.push_str("</details>");
+}
+
+fn render_tool_result(html: &mut String, payload: &Value) {
+    let replay = payload.get("replay");
+    let tool_name = replay
+        .and_then(|message| message.get("toolName"))
+        .and_then(Value::as_str);
+    let is_error = replay
+        .and_then(|message| message.get("isError"))
+        .and_then(Value::as_bool)
+        .or_else(|| payload.get("is_error").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if is_error {
+        html.push_str("<p class=\"badge\">Tool returned an error</p>");
+    }
+    if let Some(message) = replay {
+        if let Some(content) = message.get("content").and_then(Value::as_array) {
+            render_input_blocks(html, content);
+        }
+        let duration = message.get("durationMs").and_then(Value::as_u64);
+        let call_id = message.get("toolCallId").and_then(Value::as_str);
+        if let Some(value) = tool_name {
+            html.push_str("<p class=\"meta\">Tool: ");
+            push_escaped(html, value);
+            if let Some(call_id) = call_id {
+                html.push_str(" · Call ID: ");
+                push_escaped(html, call_id);
+            }
+            if let Some(duration) = duration {
+                let _ = write!(html, " · {duration} ms");
+            }
+            html.push_str("</p>");
+        }
+        if let Some(details) = message.get("details").filter(|details| !details.is_null()) {
+            render_json_details(html, "Tool details", details);
+        }
+    } else if let Some(content) = payload.get("content").and_then(Value::as_str) {
+        render_text(html, content);
+    }
+}
+
+fn render_input_blocks(html: &mut String, blocks: &[Value]) {
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    render_text(html, text);
+                }
+            }
+            Some("image") => render_images(html, std::slice::from_ref(block)),
+            _ => render_json_details(html, "Tool output block", block),
+        }
+    }
+}
+
+fn render_images(html: &mut String, images: &[Value]) {
+    if images.is_empty() {
+        return;
+    }
+    html.push_str("<div class=\"images\">");
+    for image in images {
+        let data = image
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mime_type = image
+            .get("mimeType")
+            .or_else(|| image.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if is_safe_inline_raster(mime_type, data) {
+            html.push_str("<img loading=\"lazy\" alt=\"Session image\" src=\"data:");
+            push_escaped(html, mime_type);
+            html.push_str(";base64,");
+            push_escaped(html, data);
+            html.push_str("\">");
+        } else {
+            html.push_str("<span class=\"badge\">Image omitted ");
+            push_escaped(html, mime_type);
+            html.push_str("</span>");
+        }
+    }
+    html.push_str("</div>");
+}
+
+fn is_safe_inline_raster(mime_type: &str, data: &str) -> bool {
+    matches!(
+        mime_type.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+    ) && !data.is_empty()
+        && data
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+fn render_text(html: &mut String, text: &str) {
+    html.push_str("<p>");
+    push_escaped(html, text);
+    html.push_str("</p>");
+}
+
+fn render_json_details(html: &mut String, label: &str, value: &Value) {
+    html.push_str("<details><summary>");
+    push_escaped(html, label);
+    html.push_str("</summary><pre>");
+    push_escaped(html, &pretty_json(value));
+    html.push_str("</pre></details>");
+}
+
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let preview: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn push_escaped(html: &mut String, value: &str) {
+    for character in value.chars() {
+        match character {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            '\'' => html.push_str("&#39;"),
+            _ => html.push(character),
+        }
+    }
+}
+
+fn escape_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    push_escaped(&mut escaped, value);
+    escaped
+}
