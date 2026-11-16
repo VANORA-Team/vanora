@@ -346,6 +346,9 @@ fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: Refresh
         credential.insert("refresh".to_owned(), Value::String(refresh));
     }
     credential.insert("expires".to_owned(), Value::from(refreshed.expires));
+    for field in refreshed.remove_fields {
+        credential.remove(&field);
+    }
     credential.extend(refreshed.fields);
 }
 
@@ -421,6 +424,8 @@ pub(super) struct RefreshedToken {
     pub(super) refresh: Option<String>,
     pub(super) expires: u64,
     pub(super) fields: Map<String, Value>,
+    /// Provider-specific credential fields that Pi would omit after refresh.
+    pub(super) remove_fields: Vec<String>,
 }
 
 impl RefreshedToken {
@@ -430,6 +435,7 @@ impl RefreshedToken {
             refresh: Some(refresh),
             expires,
             fields: Map::new(),
+            remove_fields: Vec::new(),
         }
     }
 
@@ -439,6 +445,7 @@ impl RefreshedToken {
             refresh: None,
             expires,
             fields: Map::new(),
+            remove_fields: Vec::new(),
         }
     }
 }

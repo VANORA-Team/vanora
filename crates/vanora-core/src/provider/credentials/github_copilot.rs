@@ -87,6 +87,8 @@ pub(super) async fn request_refresh(
         refreshed
             .fields
             .insert("enterpriseUrl".to_owned(), Value::String(domain));
+    } else {
+        refreshed.remove_fields.push("enterpriseUrl".to_owned());
     }
     Ok(refreshed)
 }
