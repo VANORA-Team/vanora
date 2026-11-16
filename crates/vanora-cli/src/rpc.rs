@@ -14,9 +14,9 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
     ImageContent, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    ManualCompactionResult, PromptBehavior, QueueMode, RetryControlHandle, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
-    parse_image_contents,
+    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    SessionForkPosition, SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel,
+    ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
@@ -776,7 +776,10 @@ async fn handle_idle_command(
                 Ok(images) => images,
                 Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
             };
-            let disposition = queue.steer_with_images(message, images);
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "steer", Some(data)))
         }
@@ -791,7 +794,12 @@ async fn handle_idle_command(
                     return write_failure(output, id, "follow_up", format!("{error:#}"));
                 }
             };
-            let disposition = queue.follow_up_with_images(message, images);
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "follow_up", Some(data)))
         }
@@ -939,7 +947,7 @@ async fn run_prompt(
     agent: &mut AgentSession,
     queue: AgentQueueHandle,
     prompt: String,
-    images: Vec<ImageContent>,
+    images: Vec<RawImageContent>,
     id: Option<String>,
     output: Output,
     pending: PendingInteractions,
@@ -973,7 +981,7 @@ async fn run_prompt(
         };
 
         let result = {
-            let prompt_future = agent.prompt_with_images(prompt, images, &mut sink);
+            let prompt_future = agent.prompt_with_raw_images(prompt, images, &mut sink);
             tokio::pin!(prompt_future);
             let mut input_closed = false;
             loop {
@@ -996,7 +1004,7 @@ async fn run_prompt(
                                     &retry_control,
                                     &session_name,
                                     &mut new_session,
-                                )?;
+                                ).await?;
                                 if is_new_session {
                                     queue.abort();
                                     close_pending_interactions(&pending, &output)?;
@@ -1040,7 +1048,7 @@ async fn run_prompt(
     Ok((eof, new_session))
 }
 
-fn handle_running_command(
+async fn handle_running_command(
     command: RpcCommand,
     queue: &AgentQueueHandle,
     output: &Output,
@@ -1065,7 +1073,10 @@ fn handle_running_command(
                 StreamingBehavior::Steer => PromptBehavior::Steer,
                 StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
             });
-            match queue.prompt_with_images(message, images, behavior) {
+            match queue
+                .prompt_with_raw_images(message, images, behavior)
+                .await
+            {
                 Ok(disposition) => write_response(
                     output,
                     RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
@@ -1082,7 +1093,10 @@ fn handle_running_command(
                 Ok(images) => images,
                 Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
             };
-            let disposition = queue.steer_with_images(message, images);
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
             write_response(
                 output,
                 RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
@@ -1099,7 +1113,12 @@ fn handle_running_command(
                     return write_failure(output, id, "follow_up", format!("{error:#}"));
                 }
             };
-            let disposition = queue.follow_up_with_images(message, images);
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
             write_response(
                 output,
                 RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),

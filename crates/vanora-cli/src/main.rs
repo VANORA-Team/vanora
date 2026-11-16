@@ -20,9 +20,9 @@ use vanora_core::model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models,
 };
 use vanora_core::{
-    AgentEvent, AgentSession, ImageContent, InteractionClient, InteractionKind,
-    InteractionReceiver, InteractionResponse, ModelConfig, PermissionDecision, PermissionMode,
-    ProviderApi, ProviderRequestOptions, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
+    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
+    ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
     ThinkingSelection, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
     radius_gateway_models, radius_models_store_entry,
 };
@@ -302,7 +302,7 @@ async fn run_agent(mut args: Args) -> Result<()> {
         Ok(())
     };
     let result = agent
-        .prompt_with_images(
+        .prompt_with_raw_images(
             prompt.expect("non-RPC mode always reads a prompt"),
             images,
             &mut sink,
@@ -317,7 +317,7 @@ async fn run_agent(mut args: Args) -> Result<()> {
     result
 }
 
-fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<ImageContent>> {
+fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<RawImageContent>> {
     const MAX_IMAGES: usize = 16;
     const MAX_IMAGE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_TOTAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -358,8 +358,8 @@ fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<ImageContent>> {
         }
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         images.push(
-            ImageContent::from_image_bytes(&bytes)
-                .with_context(|| format!("prepare image {}", path.display()))?,
+            RawImageContent::from_image_bytes(&bytes)
+                .with_context(|| format!("read image {}", path.display()))?,
         );
     }
     Ok(images)

@@ -49,9 +49,9 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    PromptBehavior, QueueMode, RetryControlHandle, RunConfig, SessionError, SessionForkPosition,
-    SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionStore,
-    ThinkingLevel, ThinkingSelection, parse_image_contents,
+    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RunConfig, SessionError,
+    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
+    SessionStore, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -385,8 +385,12 @@ impl SessionManager {
                                     .get("images")
                                     .and_then(serde_json::Value::as_array)
                                     .map_or(&[][..], Vec::as_slice);
-                                let images = parse_image_contents(images)
-                                    .map_err(ForkSessionError::Failed)?;
+                                let images = images
+                                    .iter()
+                                    .cloned()
+                                    .map(serde_json::from_value::<ImageContent>)
+                                    .collect::<std::result::Result<Vec<_>, _>>()
+                                    .map_err(|error| ForkSessionError::Failed(error.into()))?;
                                 (entry.parent_id, text, images)
                             }
                             _ => return Err(ForkSessionError::InvalidTarget),
@@ -2841,10 +2845,14 @@ async fn handle_idle_command(
                     return Ok(Some(failure(id, "steer", format!("{error:#}"))));
                 }
             };
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => return Ok(Some(failure(id, "steer", format!("{error:#}")))),
+            };
             Ok(Some(success(
                 id,
                 "steer",
-                Some(json!({ "disposition": queue.steer_with_images(message, images) })),
+                Some(json!({ "disposition": disposition })),
             )))
         }
         RpcCommand::FollowUp {
@@ -2858,12 +2866,16 @@ async fn handle_idle_command(
                     return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
                 }
             };
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
+                }
+            };
             Ok(Some(success(
                 id,
                 "follow_up",
-                Some(json!({
-                    "disposition": queue.follow_up_with_images(message, images)
-                })),
+                Some(json!({ "disposition": disposition })),
             )))
         }
         RpcCommand::Abort { id } => {
@@ -3004,7 +3016,7 @@ async fn run_prompt(
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     prompt: String,
-    images: Vec<ImageContent>,
+    images: Vec<RawImageContent>,
     id: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
@@ -3050,7 +3062,7 @@ async fn run_prompt(
     };
 
     let result = {
-        let prompt_future = agent.prompt_with_images(prompt, images, &mut sink);
+        let prompt_future = agent.prompt_with_raw_images(prompt, images, &mut sink);
         tokio::pin!(prompt_future);
         let mut commands_open = true;
         loop {
@@ -3080,7 +3092,8 @@ async fn run_prompt(
                                 retry_control,
                                 session_name,
                                 &mut abort_responses,
-                            );
+                            )
+                            .await;
                         }
                     }
                 }
@@ -3126,7 +3139,7 @@ async fn run_prompt(
     }
 }
 
-fn handle_running_command(
+async fn handle_running_command(
     request: WorkerRequest,
     command: RpcCommand,
     queue: &AgentQueueHandle,
@@ -3160,7 +3173,10 @@ fn handle_running_command(
                 StreamingBehavior::Steer => PromptBehavior::Steer,
                 StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
             });
-            match queue.prompt_with_images(message, images, behavior) {
+            match queue
+                .prompt_with_raw_images(message, images, behavior)
+                .await
+            {
                 Ok(disposition) => send_response(
                     response,
                     RpcResponse::success(
@@ -3187,15 +3203,16 @@ fn handle_running_command(
                     return;
                 }
             };
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    send_failure(response, id, "steer", format!("{error:#}"));
+                    return;
+                }
+            };
             send_response(
                 response,
-                RpcResponse::success(
-                    id,
-                    "steer",
-                    Some(json!({
-                        "disposition": queue.steer_with_images(message, images)
-                    })),
-                ),
+                RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
             );
         }
         RpcCommand::FollowUp {
@@ -3210,15 +3227,16 @@ fn handle_running_command(
                     return;
                 }
             };
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    send_failure(response, id, "follow_up", format!("{error:#}"));
+                    return;
+                }
+            };
             send_response(
                 response,
-                RpcResponse::success(
-                    id,
-                    "follow_up",
-                    Some(json!({
-                        "disposition": queue.follow_up_with_images(message, images)
-                    })),
-                ),
+                RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),
             );
         }
         RpcCommand::Abort { id } => {
