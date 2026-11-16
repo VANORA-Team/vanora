@@ -7,7 +7,8 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
-    io::{self, IsTerminal, Write},
+    fmt::Write as FmtWrite,
+    io::{self, Cursor, IsTerminal, Write},
     ops::Deref,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -15,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Parser, ValueEnum};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -26,6 +28,7 @@ use crossterm::{
     style::{Print, ResetColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
@@ -432,6 +435,7 @@ struct ToolCallDetails {
     name: String,
     input: Value,
     output: Option<String>,
+    image_previews: Vec<String>,
     is_error: bool,
     duration_ms: Option<u64>,
 }
@@ -442,6 +446,7 @@ struct Transcript {
     tool_details: BTreeMap<u64, ToolCallDetails>,
     call_detail_ids: HashMap<String, u64>,
     next_detail_id: u64,
+    image_preview_count: usize,
 }
 
 const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
@@ -449,6 +454,13 @@ const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
 const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";
 const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
 const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
+const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
+const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
+const MAX_TOOL_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOOL_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOOL_IMAGE_DIMENSION: u32 = 16_384;
+const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
+const TOOL_IMAGE_THUMBNAIL_HEIGHT: u32 = 18;
 
 impl Transcript {
     fn push_str(&mut self, value: &str) {
@@ -492,6 +504,7 @@ impl Transcript {
                         name: name.clone(),
                         input: input.clone(),
                         output: None,
+                        image_previews: Vec::new(),
                         is_error: false,
                         duration_ms: None,
                     },
@@ -528,6 +541,77 @@ impl Transcript {
         detail.is_error = is_error;
         detail.duration_ms = duration_ms;
         true
+    }
+
+    fn record_tool_result_images(&mut self, call_id: &str, content: &[Value]) {
+        let available_previews =
+            MAX_TRANSCRIPT_IMAGE_PREVIEWS.saturating_sub(self.image_preview_count);
+        if available_previews == 0 {
+            return;
+        }
+        let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
+            return;
+        };
+        let Some(detail) = self.tool_details.get_mut(&detail_id) else {
+            return;
+        };
+        if !detail.image_previews.is_empty() {
+            return;
+        }
+        let mut images = content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"));
+        let Some(first_image) = images.next() else {
+            return;
+        };
+        detail.image_previews.clear();
+        detail
+            .image_previews
+            .push(render_tool_image_preview(first_image));
+        let mut rendered_previews = 1usize;
+        let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
+        for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
+            detail.image_previews.push(render_tool_image_preview(image));
+            rendered_previews = rendered_previews.saturating_add(1);
+        }
+        if images.next().is_some() {
+            detail.image_previews.push(format!(
+                "[Additional image previews omitted (limit: {MAX_TOOL_IMAGE_PREVIEWS} per tool result, {MAX_TRANSCRIPT_IMAGE_PREVIEWS} per transcript).]"
+            ));
+        }
+        self.image_preview_count = self.image_preview_count.saturating_add(rendered_previews);
+    }
+
+    fn record_tool_result_message_images(&mut self, message: &Value) {
+        if message.get("role").and_then(Value::as_str) != Some("toolResult") {
+            return;
+        }
+        let Some(call_id) = message.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        self.record_tool_result_images(call_id, content);
+    }
+
+    fn record_persisted_tool_result_images(&mut self, payload: &Value) {
+        let replay = payload.get("replay");
+        let Some(replay) = replay else {
+            return;
+        };
+        let call_id = replay
+            .get("tool_call_id")
+            .or_else(|| replay.get("toolCallId"))
+            .or_else(|| payload.get("id"))
+            .and_then(Value::as_str);
+        let Some(call_id) = call_id else {
+            return;
+        };
+        let Some(content) = replay.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        self.record_tool_result_images(call_id, content);
     }
 
     fn tool_detail_ids_in_order(&self) -> Vec<u64> {
@@ -641,6 +725,7 @@ impl Transcript {
             .map(|index| index + 2)
             .unwrap_or(self.text.len());
         let mut history_text = history.text;
+        let history_image_preview_count = history.image_preview_count;
         let mut detail_ids = HashMap::new();
         for (old_id, detail) in history.tool_details {
             self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
@@ -655,6 +740,10 @@ impl Transcript {
                 self.call_detail_ids.insert(call_id, *new_id);
             }
         }
+        self.image_preview_count = self
+            .image_preview_count
+            .saturating_add(history_image_preview_count)
+            .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS);
         self.text.insert_str(insert_at, &history_text);
     }
 
@@ -674,6 +763,77 @@ impl Deref for Transcript {
 
 fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+fn render_tool_image_preview(image: &Value) -> String {
+    let Some(mime_type) = image
+        .get("mimeType")
+        .or_else(|| image.get("mime_type"))
+        .and_then(Value::as_str)
+    else {
+        return "[Image preview unavailable: missing MIME type.]".to_owned();
+    };
+    let Some(format) = tool_image_format(mime_type) else {
+        return "[Image preview unavailable: unsupported image format.]\n".to_owned();
+    };
+    let Some(encoded) = image.get("data").and_then(Value::as_str) else {
+        return format!("[Image preview unavailable: invalid {mime_type} data.]\n");
+    };
+    if encoded.len() > MAX_TOOL_IMAGE_BASE64_BYTES {
+        return format!("[Image preview skipped: {mime_type} payload is too large.]\n");
+    }
+    let Ok(bytes) = STANDARD.decode(encoded) else {
+        return format!("[Image preview unavailable: invalid {mime_type} data.]\n");
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_TOOL_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_TOOL_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_TOOL_IMAGE_DECODED_BYTES);
+    reader.limits(limits);
+    let Ok(decoded) = reader.decode() else {
+        return format!("[Image preview unavailable: could not decode {mime_type}.]\n");
+    };
+    drop(reader);
+    let (source_width, source_height) = decoded.dimensions();
+    let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
+    let mut preview = format!("Image preview · {mime_type} · {source_width}×{source_height}\n");
+    for y in (0..thumbnail.height()).step_by(2) {
+        for x in 0..thumbnail.width() {
+            let top = blend_preview_pixel(thumbnail.get_pixel(x, y).0);
+            let bottom = (y + 1 < thumbnail.height())
+                .then(|| blend_preview_pixel(thumbnail.get_pixel(x, y + 1).0));
+            let _ = match bottom {
+                Some(bottom) => write!(
+                    preview,
+                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
+                    top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
+                ),
+                None => write!(preview, "\x1b[38;2;{};{};{};49m▀", top[0], top[1], top[2]),
+            };
+        }
+        preview.push_str("\x1b[0m\n");
+    }
+    preview
+}
+
+fn tool_image_format(mime_type: &str) -> Option<ImageFormat> {
+    match mime_type {
+        "image/bmp" => Some(ImageFormat::Bmp),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/png" => Some(ImageFormat::Png),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
+}
+
+fn blend_preview_pixel([red, green, blue, alpha]: [u8; 4]) -> [u8; 3] {
+    const BACKGROUND: u32 = 20;
+    let alpha = u32::from(alpha);
+    let blend =
+        |channel: u8| ((u32::from(channel) * alpha + BACKGROUND * (255 - alpha) + 127) / 255) as u8;
+    [blend(red), blend(green), blend(blue)]
 }
 
 fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
@@ -732,6 +892,12 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
             sanitize_single_line(&detail.name),
             sanitize_terminal_text(output)
         ));
+    }
+    for image_preview in &detail.image_previews {
+        expanded.push_str(image_preview);
+        if !image_preview.ends_with('\n') {
+            expanded.push('\n');
+        }
     }
     expanded
 }
@@ -1051,6 +1217,9 @@ impl App {
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
                     self.retry_stream_start_offset = Some(self.transcript.text.len());
                 }
+            }
+            AgentEvent::MessageEnd { message } => {
+                self.transcript.record_tool_result_message_images(&message);
             }
             AgentEvent::Warning { message } => {
                 self.transcript.push_str(&format!(
@@ -3323,6 +3492,7 @@ fn transcript_from_session(
                         sanitize_terminal_text(content)
                     ));
                 }
+                transcript.record_persisted_tool_result_images(payload);
             }
             _ => {}
         }
@@ -4304,6 +4474,7 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                         sanitize_terminal_text(content)
                     ));
                 }
+                transcript.record_persisted_tool_result_images(payload);
             }
             _ => {}
         }
