@@ -338,7 +338,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let walk_root = root.clone();
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<ToolWalkResult> {
                 let walker = ignore::WalkBuilder::new(&walk_root)
                     .hidden(false)
                     .git_ignore(true)
@@ -349,7 +349,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
                     .build();
                 let mut result = ToolWalkResult::default();
-                for entry in walker.flatten() {
+                for entry in walker {
+                    let entry = entry.with_context(|| {
+                        format!("walk workspace search root {}", walk_root.display())
+                    })?;
                     if entry.path() == walk_root {
                         continue;
                     }
@@ -378,10 +381,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                         is_directory,
                     });
                 }
-                result
+                Ok(result)
             })
             .await
-            .context("workspace search worker failed")
+            .context("workspace search worker failed")?
         })
     }
 
