@@ -551,13 +551,17 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let unix_days = era * 146_097 + day_of_era - 719_468;
     let target_seconds = unix_days * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_seconds = SystemTime::now()
+    let now_millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
-        .as_secs()
-        .min(i64::MAX as u64) as i64;
-    Some(Duration::from_secs(
-        target_seconds.saturating_sub(now_seconds).max(0) as u64,
+        .as_millis()
+        .min(i128::MAX as u128) as i128;
+    let target_millis = i128::from(target_seconds) * 1000;
+    Some(Duration::from_millis(
+        target_millis
+            .saturating_sub(now_millis)
+            .max(0)
+            .min(i128::from(u64::MAX)) as u64,
     ))
 }
 
@@ -626,12 +630,38 @@ fn parse_http_month(value: &str) -> Option<i64> {
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
-    let body = truncate_error_body(body.trim());
+    let body = truncate_error_body(body.trim_matches(is_javascript_trim_whitespace));
     if body.is_empty() {
         format!("{LABEL} error ({status}): {LABEL} returned {status}")
     } else {
-        format!("{LABEL} error ({status}): {body}")
+        let message = format!("{LABEL} returned {status}");
+        let detail = if message.contains(&body) {
+            message
+        } else {
+            body
+        };
+        format!("{LABEL} error ({status}): {detail}")
     }
+}
+
+fn is_javascript_trim_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    ) || ('\u{2000}'..='\u{200A}').contains(&character)
 }
 
 fn truncate_error_body(body: &str) -> String {
