@@ -84,9 +84,8 @@ impl MistralProvider {
             .map(u64::from)
             .or_else(|| model_record.as_ref().map(|model| model.max_output_tokens));
         let context_tokens = request_max_tokens
-            .map(|_| estimate_mistral_context_tokens(messages, system, &self.model));
+            .map(|_| estimate_mistral_context_tokens(messages, system, tools, &self.model));
         let messages = transform_mistral_transcript(messages, &self.model);
-        let mut normalize_id = MistralToolCallIdNormalizer::default();
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
         let mut tool_names = HashMap::<String, String>::new();
         if !system.is_empty() {
@@ -99,16 +98,22 @@ impl MistralProvider {
                 }
                 Message::UserWithImages { text, images } => {
                     if !supports_images {
+                        let mut content = Vec::with_capacity(
+                            usize::from(!text.is_empty()) + usize::from(!images.is_empty()),
+                        );
                         if !text.is_empty() {
-                            chat_messages.push(json!({
-                                "role": "user",
-                                "content": [{"type": "text", "text": text}]
+                            content.push(json!({"type": "text", "text": text}));
+                        }
+                        if !images.is_empty() {
+                            // Pi replaces unsupported image blocks before converting the
+                            // remaining multimodal content into Mistral text chunks.
+                            content.push(json!({
+                                "type": "text",
+                                "text": "(image omitted: model does not support images)"
                             }));
-                        } else if !images.is_empty() {
-                            chat_messages.push(json!({
-                                "role": "user",
-                                "content": "(image omitted: model does not support images)"
-                            }));
+                        }
+                        if !content.is_empty() {
+                            chat_messages.push(json!({"role": "user", "content": content}));
                         }
                         continue;
                     }
@@ -185,7 +190,7 @@ impl MistralProvider {
                                 .map(|call| {
                                     tool_names.insert(call.id.clone(), call.name.clone());
                                     json!({
-                                        "id": normalize_id.normalize(&call.id),
+                                        "id": call.id,
                                         "type": "function",
                                         "index": 0,
                                         "function": {
@@ -203,15 +208,25 @@ impl MistralProvider {
                     id,
                     content,
                     is_error,
-                    ..
+                    replay,
                 } => {
+                    let replayed = replay.as_ref();
+                    let is_error = replayed.map_or(*is_error, |result| result.is_error);
+                    let (content, images) =
+                        mistral_tool_result_content(content, replayed, is_error, supports_images);
                     let mut tool_result = json!({
                         "role": "tool",
-                        "toolCallId": normalize_id.normalize(id),
-                        "content": [{"type": "text", "text": tool_result_text(content, *is_error)}]
+                        "toolCallId": id,
+                        "content": content
                     });
-                    if let Some(name) = tool_names.get(id) {
+                    if let Some(name) = replayed
+                        .map(|result| &result.tool_name)
+                        .or_else(|| tool_names.get(id))
+                    {
                         tool_result["name"] = json!(name);
+                    }
+                    if let Some(result_content) = tool_result["content"].as_array_mut() {
+                        result_content.extend(images);
                     }
                     chat_messages.push(tool_result);
                 }
@@ -591,6 +606,9 @@ impl MistralSseReader {
             return Ok(None);
         }
         loop {
+            if signal.is_some_and(|signal| signal.is_cancelled()) {
+                bail!("Mistral request was aborted");
+            }
             if let Some((frame_end, delimiter_len)) = find_mistral_frame_end(&self.buffer) {
                 let frame = self.buffer.drain(..frame_end).collect::<Vec<_>>();
                 self.buffer.drain(..delimiter_len);
@@ -1126,11 +1144,48 @@ fn assistant_turn_is_incomplete(
 
 /// Apply the transcript repair rules from pi-ai's `transformMessages`.
 fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Message> {
-    let mut result = Vec::with_capacity(messages.len());
+    let mut id_normalizer = MistralToolCallIdNormalizer::default();
+    let mut transformed = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut message = message.clone();
+        match &mut message {
+            Message::Assistant {
+                tool_calls, replay, ..
+            } => {
+                let same_source = replay.as_ref().is_some_and(|replay| {
+                    replay.provider == "mistral"
+                        && replay.api == "mistral-conversations"
+                        && replay.model == model
+                });
+                if !same_source {
+                    if let Some(replay) =
+                        replay.as_mut().filter(|replay| !replay.content.is_empty())
+                    {
+                        for block in &mut replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                call.id = id_normalizer.normalize(&call.id);
+                            }
+                        }
+                    } else {
+                        for call in tool_calls {
+                            call.id = id_normalizer.normalize(&call.id);
+                        }
+                    }
+                }
+            }
+            Message::ToolResult { id, .. } => {
+                *id = id_normalizer.normalize_if_mapped(id);
+            }
+            Message::User(_) | Message::UserWithImages { .. } => {}
+        }
+        transformed.push(message);
+    }
+
+    let mut result = Vec::with_capacity(transformed.len());
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
 
-    for message in messages {
+    for message in &transformed {
         match message {
             Message::Assistant {
                 tool_calls,
@@ -1276,7 +1331,12 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
     })
 }
 
-fn estimate_mistral_context_tokens(messages: &[Message], system: &str, model: &str) -> u64 {
+fn estimate_mistral_context_tokens(
+    messages: &[Message],
+    system: &str,
+    tools: &[ToolSpec],
+    model: &str,
+) -> u64 {
     let last_usage = messages
         .iter()
         .enumerate()
@@ -1308,11 +1368,52 @@ fn estimate_mistral_context_tokens(messages: &[Message], system: &str, model: &s
         });
     }
 
-    messages
+    messages.iter().fold(
+        estimate_mistral_text_tokens(system).saturating_add(estimate_mistral_tools_tokens(tools)),
+        |total, message| total.saturating_add(estimate_mistral_message_tokens(message, model)),
+    )
+}
+
+fn estimate_mistral_tools_tokens(tools: &[ToolSpec]) -> u64 {
+    if tools.is_empty() {
+        return 0;
+    }
+    let declarations = tools
         .iter()
-        .fold(estimate_mistral_text_tokens(system), |total, message| {
-            total.saturating_add(estimate_mistral_message_tokens(message, model))
+        .map(|tool| {
+            let mut declaration = json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema
+            });
+            if let Some(sampling) = tool.constrained_sampling.as_ref() {
+                declaration["constrainedSampling"] = match sampling {
+                    crate::tool_sampling::ConstrainedSampling::JsonSchema { strict } => json!({
+                        "type": "json_schema",
+                        "strict": match strict {
+                            crate::tool_sampling::StrictSampling::Prefer => "prefer",
+                            crate::tool_sampling::StrictSampling::Require => "require",
+                        }
+                    }),
+                    crate::tool_sampling::ConstrainedSampling::Grammar {
+                        openai_lark,
+                        openai_regex,
+                    } => {
+                        let mut variants = serde_json::Map::new();
+                        if let Some(definition) = openai_lark {
+                            variants.insert("openai_lark".to_owned(), json!(definition));
+                        }
+                        if let Some(definition) = openai_regex {
+                            variants.insert("openai_regex".to_owned(), json!(definition));
+                        }
+                        json!({"type": "grammar", "variants": variants})
+                    }
+                };
+            }
+            declaration
         })
+        .collect::<Vec<_>>();
+    estimate_mistral_text_tokens(&Value::Array(declarations).to_string())
 }
 
 fn estimate_mistral_message_tokens(message: &Message, model: &str) -> u64 {
@@ -1336,7 +1437,21 @@ fn estimate_mistral_message_tokens(message: &Message, model: &str) -> u64 {
                     PiAssistantContent::ToolCall(call) => total_mistral_tool_call_chars(call),
                 })
             }),
-        Message::ToolResult { content, .. } => ecmascript_string_length(content),
+        Message::ToolResult {
+            content, replay, ..
+        } => replay.as_ref().map_or_else(
+            || ecmascript_string_length(content),
+            |result| {
+                result.content.iter().fold(0_u64, |total, part| {
+                    total.saturating_add(match part {
+                        crate::model::PiInputContent::Text(text) => {
+                            ecmascript_string_length(&text.text)
+                        }
+                        crate::model::PiInputContent::Image(_) => MISTRAL_ESTIMATED_IMAGE_CHARS,
+                    })
+                })
+            },
+        ),
     };
     estimate_mistral_text_tokens_from_chars(chars)
 }
@@ -1450,14 +1565,82 @@ fn append_mistral_thinking(fragment: &str, content: &mut Vec<MistralContentBlock
     }
 }
 
-fn tool_result_text(content: &str, is_error: bool) -> String {
-    let trimmed = content.trim_matches(is_ecmascript_whitespace);
-    let prefix = if is_error { "[tool error] " } else { "" };
-    if trimmed.is_empty() {
-        format!("{prefix}(no tool output)")
+fn mistral_tool_result_content(
+    fallback_text: &str,
+    replay: Option<&crate::model::PiToolResultMessage>,
+    is_error: bool,
+    supports_images: bool,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut text_parts = Vec::new();
+    let mut image_parts = Vec::new();
+    let mut has_images = false;
+    let omitted_image_placeholder = "(tool image omitted: model does not support images)";
+    let mut previous_was_omitted_image = false;
+
+    if let Some(replay) = replay {
+        for part in &replay.content {
+            match part {
+                crate::model::PiInputContent::Text(text) => {
+                    text_parts.push(text.text.clone());
+                    previous_was_omitted_image = text.text == omitted_image_placeholder;
+                }
+                crate::model::PiInputContent::Image(image) => {
+                    if supports_images {
+                        has_images = true;
+                        image_parts.push(json!({
+                            "type": "image_url",
+                            "imageUrl": format!("data:{};base64,{}", image.mime_type, image.data)
+                        }));
+                    } else if !previous_was_omitted_image {
+                        // `transformMessages` replaces unsupported tool images before the
+                        // adapter joins the result's text blocks.
+                        text_parts.push(omitted_image_placeholder.to_owned());
+                        previous_was_omitted_image = true;
+                    }
+                }
+            }
+        }
     } else {
-        format!("{prefix}{trimmed}")
+        text_parts.push(fallback_text.to_owned());
     }
+
+    let text = if replay.is_some() {
+        text_parts.join("\n")
+    } else {
+        fallback_text.to_owned()
+    };
+    let formatted_text =
+        build_mistral_tool_result_text(&text, has_images, supports_images, is_error);
+    (
+        vec![json!({"type": "text", "text": formatted_text})],
+        image_parts,
+    )
+}
+
+fn build_mistral_tool_result_text(
+    text: &str,
+    has_images: bool,
+    supports_images: bool,
+    is_error: bool,
+) -> String {
+    let trimmed = text.trim_matches(is_ecmascript_whitespace);
+    let error_prefix = if is_error { "[tool error] " } else { "" };
+    if !trimmed.is_empty() {
+        let image_suffix = if has_images && !supports_images {
+            "\n[tool image omitted: model does not support images]"
+        } else {
+            ""
+        };
+        return format!("{error_prefix}{trimmed}{image_suffix}");
+    }
+
+    if has_images {
+        if supports_images {
+            return format!("{error_prefix}(see attached image)");
+        }
+        return format!("{error_prefix}(image omitted: model does not support images)");
+    }
+    format!("{error_prefix}(no tool output)")
 }
 
 #[derive(Default)]
@@ -1483,6 +1666,10 @@ impl MistralToolCallIdNormalizer {
             }
             attempt += 1;
         }
+    }
+
+    fn normalize_if_mapped(&self, id: &str) -> String {
+        self.ids.get(id).cloned().unwrap_or_else(|| id.to_owned())
     }
 }
 
