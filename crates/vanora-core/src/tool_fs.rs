@@ -5,11 +5,12 @@
 //! provide an executor-backed filesystem without changing those tool contracts.
 
 use std::{
+    collections::HashMap,
     future::Future,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +22,9 @@ pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 
 /// A path understood by the selected tool filesystem.
 ///
 /// Local implementations use an absolute native path. Other implementations
-/// may use an executor URI or another opaque identifier.
+/// may use an executor URI or another opaque identifier. A backend should use
+/// a stable representation for the same resource so concurrent writes can be
+/// serialized by the core.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ToolPath(String);
 
@@ -158,12 +161,19 @@ pub trait ToolFileSystem: Send + Sync {
 pub struct ToolWorkspace {
     pub(crate) file_system: Arc<dyn ToolFileSystem>,
     pub(crate) root: ToolPath,
+    /// Per-path locks shared by cloned/scoped handles, used to serialize
+    /// built-in writes and edits without blocking operations on other files.
+    write_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl ToolWorkspace {
     /// Construct a workspace backed by a custom local or remote filesystem.
     pub fn new(root: ToolPath, file_system: Arc<dyn ToolFileSystem>) -> Self {
-        Self { file_system, root }
+        Self {
+            file_system,
+            root,
+            write_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Construct the default local filesystem workspace.
@@ -186,7 +196,30 @@ impl ToolWorkspace {
         Ok(Self {
             file_system: Arc::clone(&self.file_system),
             root,
+            write_locks: Arc::clone(&self.write_locks),
         })
+    }
+
+    pub(crate) async fn lock_write_path(
+        &self,
+        path: &ToolPath,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .write_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks
+                .get(path.as_str())
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(path.as_str().to_owned(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        lock.lock_owned().await
     }
 }
 

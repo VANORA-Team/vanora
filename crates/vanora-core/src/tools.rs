@@ -2164,6 +2164,7 @@ async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> 
         .file_system
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
+    let _write_guard = workspace.lock_write_path(&path).await;
     workspace
         .file_system
         .write(&path, content.as_bytes().to_vec())
@@ -2178,6 +2179,7 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         .file_system
         .resolve_existing(&workspace.root, path_arg)
         .await?;
+    let _write_guard = workspace.lock_write_path(&path).await;
     let edits = parse_edit_replacements(input)?;
     let raw_content = workspace
         .file_system
