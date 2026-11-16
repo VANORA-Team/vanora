@@ -579,8 +579,31 @@ fn sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
         .lines()
         .find_map(|line| line.strip_prefix("data:"))?
-        .trim();
+        .trim_matches(is_ecmascript_whitespace);
     (!data.is_empty()).then(|| data.to_owned())
+}
+
+/// Pi parses pi-messages SSE data and JSON argument strings with JavaScript trim semantics.
+fn is_ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -976,7 +999,7 @@ fn parse_tool_call(value: &Value, partial: Option<&PartialToolCall>) -> Result<T
         Some(arguments) => normalize_tool_call_arguments(arguments.clone()),
         None => partial
             .map(|call| call.arguments.as_str())
-            .filter(|arguments| !arguments.trim().is_empty())
+            .filter(|arguments| !arguments.trim_matches(is_ecmascript_whitespace).is_empty())
             .map(parse_tool_call_arguments)
             .unwrap_or_else(|| (json!({}), None)),
     };
