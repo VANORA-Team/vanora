@@ -36,7 +36,10 @@ server startup.
 
 Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
 are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
-hashes rather than bearer tokens.
+hashes rather than bearer tokens. Server-owned Durable tasks use the separate
+SQLite database `<tool-dir>/.vanora/durable.sqlite`. On server startup Vanora
+opens that database, takes its exclusive owner lock, applies Durable restart
+recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
 
 ## HTTP API
 
@@ -55,6 +58,33 @@ by route.
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant for a session. |
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
+| `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
+| `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition. |
+| `GET` | `/v2/durable/tasks` | Owner | List Durable task records. |
+| `GET` | `/v2/durable/tasks/{task_id}` | Owner | Read one task's persisted state and outcome. |
+| `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |
+| `POST` | `/v2/durable/tasks/{task_id}/signals` | Owner | Persist a versioned signal and wake a waiting task. |
+| `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
+
+The first registered workflow is `server.wait_for_signal` (version 1). Submit
+one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"}}`.
+The response returns its numeric `task.id`. When it is sleeping, deliver a
+signal with `{"signal":"approval","key":"change-42","version":1,"value":{"approved":true}}`
+to `/v2/durable/tasks/{task_id}/signals`. Read the settled task and its Durable
+entry at `/v2/durable/tasks/{task_id}` and
+`/v2/durable/conversations/1/entries`. Repeating a delivery while the task is
+live is reported as `duplicate`; a delivery after the task closes is reported
+as `closed`, and an unknown task returns HTTP `404`.
+
+This initial vertical slice proves server ownership, typed task dispatch,
+SQLite persistence, signal wakeup, and restart recovery without pretending the
+workflow is an ordinary Pi-compatible session. GenerationTask and ToolTask
+are not registered yet: they need a core runtime seam that can run a provider
+turn against Durable transcript entries and return structured assistant/tool
+calls. Existing interactive session generation still goes through
+`AgentSession`. Durable task recovery does not make arbitrary external side
+effects exactly-once; future tool tasks must define their replay policy and
+use idempotency keys where an external service supports them.
 
 Responses include `protocolVersion: 2`. `GET /v2/access` returns
 `principal: {"kind":"owner"}` for the owner or a grant principal containing

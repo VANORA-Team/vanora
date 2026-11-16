@@ -5,7 +5,10 @@
 //! all connected clients. Network transports authenticate clients and enforce
 //! session grants before calling [`SessionHandle::request`].
 
+mod durable;
 mod grants;
+
+pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -44,6 +47,7 @@ use vanora_core::{
     SessionForkPosition, SessionId, SessionReadHandle, SessionReadSnapshot, SessionStore,
     parse_image_contents,
 };
+use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery};
 use vanora_protocol::{
     ForkMessage, GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetTreeResult, InteractionKind as ProtocolInteractionKind,
@@ -479,6 +483,7 @@ impl SessionHandle {
 #[derive(Clone)]
 struct ServerState {
     sessions: SessionManager,
+    durable: DurableManager,
     owner_token: Arc<str>,
     grants: Arc<SessionGrantStore>,
     grant_revocations: broadcast::Sender<SessionGrantId>,
@@ -501,6 +506,7 @@ enum AuthenticatedPrincipal {
 pub async fn serve(
     listener: TcpListener,
     sessions: SessionManager,
+    durable: DurableManager,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
 ) -> Result<()> {
@@ -516,12 +522,30 @@ pub async fn serve(
 
     let state = ServerState {
         sessions,
+        durable: durable.clone(),
         owner_token: Arc::from(owner_token),
         grants: Arc::new(grants),
         grant_revocations,
     };
     let app = Router::new()
         .route("/v2/health", get(health))
+        .route("/v2/durable/task-kinds", get(durable_task_kinds))
+        .route(
+            "/v2/durable/tasks",
+            get(list_durable_tasks).post(submit_durable_task),
+        )
+        .route(
+            "/v2/durable/tasks/{task_id}",
+            get(get_durable_task).delete(abort_durable_task),
+        )
+        .route(
+            "/v2/durable/tasks/{task_id}/signals",
+            post(deliver_durable_signal),
+        )
+        .route(
+            "/v2/durable/conversations/{conversation_id}/entries",
+            get(get_durable_entries),
+        )
         .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
@@ -532,13 +556,28 @@ pub async fn serve(
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket))
         .with_state(state);
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serve Vanora HTTP/WebSocket API")
+    let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .context("serve Vanora HTTP/WebSocket API")
+    };
+    tokio::pin!(server);
+    let scheduler = durable.run_forever(durable_shutdown_rx);
+    tokio::pin!(scheduler);
+    let server_result = tokio::select! {
+        result = &mut server => result,
+        result = &mut scheduler => {
+            result.context("run server Durable scheduler")?;
+            bail!("server Durable scheduler stopped before server shutdown");
+        }
+    };
+    durable_shutdown.send_replace(true);
+    scheduler.await.context("run server Durable scheduler")?;
+    server_result
 }
 
 /// Validate a token before binding the server, including tokens supplied by an
@@ -559,6 +598,199 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "protocolVersion": PROTOCOL_VERSION,
     }))
+}
+
+async fn durable_task_kinds(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskKinds": [{ "kind": WAIT_FOR_SIGNAL_TASK_KIND, "version": 1 }],
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitDurableTaskRequest {
+    kind: String,
+    input: serde_json::Value,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    abandon_on_restart: bool,
+}
+
+async fn submit_durable_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitDurableTaskRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    state
+        .durable
+        .validate_submission(&request.kind, &request.input)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let task = state
+        .durable
+        .submit(
+            &request.kind,
+            request.input,
+            request.background,
+            request.abandon_on_restart,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "task": task,
+    })))
+}
+
+async fn list_durable_tasks(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let tasks = state
+        .durable
+        .tasks()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "tasks": tasks,
+    })))
+}
+
+async fn get_durable_task(
+    State(state): State<ServerState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    let task = state
+        .durable
+        .task(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "task": task,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliverDurableSignalRequest {
+    signal: String,
+    key: String,
+    version: u32,
+    value: serde_json::Value,
+}
+
+async fn deliver_durable_signal(
+    State(state): State<ServerState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<DeliverDurableSignalRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if request.signal.trim().is_empty()
+        || request.signal.contains('/')
+        || request.key.trim().is_empty()
+        || request.version == 0
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    let delivery = state
+        .durable
+        .deliver_signal(
+            task_id,
+            &request.signal,
+            &request.key,
+            request.version,
+            request.value,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match delivery {
+        SignalDelivery::Invalid => return Err(StatusCode::BAD_REQUEST),
+        SignalDelivery::NotFound => return Err(StatusCode::NOT_FOUND),
+        _ => {}
+    }
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskId": task_id,
+        "delivery": delivery,
+    })))
+}
+
+async fn abort_durable_task(
+    State(state): State<ServerState>,
+    Path(raw_task_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    if state
+        .durable
+        .task(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let affected = state
+        .durable
+        .request_abort(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskId": task_id,
+        "affected": affected,
+    })))
+}
+
+async fn get_durable_entries(
+    State(state): State<ServerState>,
+    Path(raw_conversation_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let conversation_id = parse_durable_conversation_id(&raw_conversation_id)?;
+    if !state
+        .durable
+        .has_conversation(conversation_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let entries = state
+        .durable
+        .entries(conversation_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "conversationId": conversation_id,
+        "entries": entries,
+    })))
+}
+
+fn parse_durable_task_id(raw_id: &str) -> Result<DurableTaskId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn parse_durable_conversation_id(raw_id: &str) -> Result<ConversationId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
 }
 
 async fn access_info(

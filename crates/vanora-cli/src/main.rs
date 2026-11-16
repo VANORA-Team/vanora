@@ -248,6 +248,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         restore_session_model_selection(&mut args.runtime, &store, id)?;
     }
     let config = build_run_config(&args.runtime).await?;
+    let durable =
+        vanora_server::DurableManager::open(args.runtime.tool_dir.join(".vanora/durable.sqlite"))?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
@@ -271,7 +273,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
 
     let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
-    vanora_server::serve(listener, sessions, owner_token, grants_database).await
+    vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
 }
 
 fn restore_session_model_selection(
