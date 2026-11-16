@@ -1140,9 +1140,11 @@ impl StreamedToolCall {
         } else {
             parse_tool_input(&self.arguments).context("parse Mistral tool call arguments")?
         };
-        if !input.is_object() {
-            bail!("Mistral tool call arguments must be a JSON object");
-        }
+        // Pi's parseToolCallArguments keeps the tool call and falls back to an
+        // empty object for valid JSON values that aren't objects, while attaching
+        // an argumentsError to the call. The current Rust ToolCall has no place
+        // for that diagnostic, so preserve the call and match its argument value.
+        let input = if input.is_object() { input } else { json!({}) };
         Ok(ToolCall {
             id: self.id,
             name: self.name,
@@ -1280,4 +1282,25 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
     };
     call.arguments.push_str(&argument_fragment);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_object_tool_arguments_keep_the_call_with_an_empty_object() {
+        for arguments in ["[]", "null", "42", "\"text\""] {
+            let call = StreamedToolCall {
+                id: "call_123".to_owned(),
+                name: "lookup".to_owned(),
+                arguments: arguments.to_owned(),
+                index: Some(0),
+            }
+            .finish()
+            .expect("Pi keeps tool calls with non-object arguments");
+
+            assert_eq!(call.input, json!({}), "arguments: {arguments}");
+        }
+    }
 }
