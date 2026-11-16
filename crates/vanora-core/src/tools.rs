@@ -634,6 +634,7 @@ async fn run_subagents(
     if !requested_project_agents.is_empty() {
         confirm_project_agents(
             &requested_project_agents,
+            &definitions,
             input,
             interaction,
             session_allowed_tools,
@@ -893,13 +894,18 @@ fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
 
 async fn confirm_project_agents(
     names: &std::collections::BTreeSet<String>,
+    definitions: &BTreeMap<String, SubagentDefinition>,
     input: &Value,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
 ) -> Result<()> {
     let ungranted_names = names
         .iter()
-        .filter(|name| !session_allowed_tools.contains(&project_subagent_grant_key(name)))
+        .filter(|name| {
+            definitions.get(*name).is_none_or(|definition| {
+                !session_allowed_tools.contains(&project_subagent_grant_key(definition))
+            })
+        })
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
     if ungranted_names.is_empty() {
@@ -923,11 +929,12 @@ async fn confirm_project_agents(
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
-            session_allowed_tools.extend(
-                ungranted_names
-                    .iter()
-                    .map(|name| project_subagent_grant_key(name)),
-            );
+            for name in &ungranted_names {
+                let definition = definitions.get(name).with_context(|| {
+                    format!("project subagent {name:?} disappeared before its grant was stored")
+                })?;
+                session_allowed_tools.insert(project_subagent_grant_key(definition));
+            }
             Ok(())
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
@@ -939,8 +946,31 @@ async fn confirm_project_agents(
     }
 }
 
-fn project_subagent_grant_key(agent_id: &str) -> String {
-    format!("{PROJECT_SUBAGENT_GRANT_PREFIX}{agent_id}")
+fn project_subagent_grant_key(definition: &SubagentDefinition) -> String {
+    let mut key = PROJECT_SUBAGENT_GRANT_PREFIX.to_owned();
+    append_grant_component(&mut key, &definition.id);
+    append_grant_component(&mut key, &definition.name);
+    append_grant_component(&mut key, &definition.description);
+    key.push_str(&definition.tools.len().to_string());
+    key.push(':');
+    for tool in &definition.tools {
+        append_grant_component(&mut key, tool);
+    }
+    match &definition.model {
+        Some(model) => {
+            key.push('1');
+            append_grant_component(&mut key, model);
+        }
+        None => key.push('0'),
+    }
+    append_grant_component(&mut key, &definition.instructions);
+    key
+}
+
+fn append_grant_component(key: &mut String, value: &str) {
+    key.push_str(&value.len().to_string());
+    key.push(':');
+    key.push_str(value);
 }
 
 async fn run_one_subagent(
